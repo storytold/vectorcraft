@@ -1035,6 +1035,17 @@ fn points_align_to_a_key_object_where_its_blend_draws_it() {
     }
 }
 
+/// Measure Closest Distance measures a turned key where the canvas draws it: the bar drawn from
+/// x 240 is 30 pt from a path that ends at 210, and its stored outline 10 pt.
+#[test]
+fn the_closest_distance_to_a_turned_key_is_the_one_on_the_canvas() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let beside = rect(&mut s, (205.0, 250.0), (10.0, 10.0));
+    let v = s.execute("addon.pathtools.closestDistance", &json!({"ids": [bar.0, beside.0]})).unwrap();
+    assert!((v["distance"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{v}");
+}
+
 /// Align to Artboard without a named one takes the artboard under the place an object inside a
 /// turned key is drawn at.
 #[test]

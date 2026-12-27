@@ -30221,7 +30221,8 @@ Tools:
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
   (`ui.inspect`'s `toolOptions` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
-  the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
+  the document. `addon.pathtools.closestDistance` shows its gap as the tool's measurement.
+  With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
   path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
   They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
   `preferSnapTargetsOverGrid` off.
@@ -30383,6 +30384,21 @@ Commands:
   length, the direction the path runs there and its radius of curvature (`null` where straight), and, within
   `tolerance` (3 pt) of an anchor, that anchor's angle (90 at a square's corner, 180 where the path runs straight on;
   `null` at an open end) and its handles' lengths and directions.
+- `addon.pathtools.closestDistance {ids?}` (Object › Plug-ins › Path Precision Tools › Measure Closest Distance)
+  measures the shortest gap between the outlines of two paths or compound paths (`ids`, or the selection), from the
+  one higher in the stacking order to the other. It chooses the Measure & Inspect tool, which shows the gap as its
+  measurement until the next press with the tool, and the desktop app's status bar gives its length and angle. A path
+  of a compound path selected on its own is measured as that path. Every subpath counts, a path of one anchor counts
+  as its point, and strokes and effects are left out. A path that a blend draws turned or moved is measured where the
+  canvas shows it. Outlines that cross, touch or come within 0.000001 pt of each other are 0 apart. In those cases,
+  `from` and `to` are the same point on the upper path. A path inside the other is measured to its outline. The two
+  paths do not change, and there is no undo step. It is an error when
+  there are not exactly two paths or compound paths, when one has no anchors, or when they have more than 10,000
+  segments together. If the search takes more than 1,000,000 steps or cannot split a curve further, it reports
+  "the paths are too intricate to measure". If a coordinate or distance is not finite, it reports
+  "a selected path reaches too far to measure".
+  → `{from: [x, y] (on the upper path), to: [x, y], distance, angle, dx, dy, ids: [upper, lower]}`, lengths in pt and
+  the angle in degrees counter-clockwise
 - The Anchor Inspector's edits act on the direct-selected anchors, or on every anchor of a path selected whole:
   `addon.pathtools.setAnchor {x?, y?, inLength?, inAngle?, outLength?, outAngle?}` (page coordinates; angles in
   degrees counter-clockwise; a length of 0 retracts), `addon.pathtools.smooth {ratio?}`, `addon.pathtools.corner

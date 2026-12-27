@@ -813,6 +813,8 @@ impl VectorcraftApp {
         } else if saved {
             let left = self.ui.svg_source_save_warning.take();
             io::clear_notes_left(self, left);
+        } else if id == crate::addons::pathtools::CLOSEST_DISTANCE {
+            crate::addons::pathtools::report_closest_distance(self, reply);
         }
     }
 

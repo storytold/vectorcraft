@@ -184,6 +184,86 @@ fn inspect_reads_the_path_under_a_point() {
     assert!(s.execute("addon.pathtools.inspect", &json!({"id": r.0, "x": 1, "y": 1, "tolerance": -1})).is_err());
 }
 
+/// Measure Closest Distance measures from the upper of two paths to the lower, whichever order they
+/// are named in, and shows the gap as the Measure & Inspect tool's measurement; the document does
+/// not change.
+#[test]
+fn closest_distance_measures_from_the_upper_path_and_shows_it() {
+    const C: &str = "addon.pathtools.closestDistance";
+    let mut s = session();
+    let mut rect = |x: i32, y: i32, w: i32, h: i32| {
+        let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap());
+        (id, id.0)
+    };
+    let ((lower, lower_id), (upper, upper_id)) = (rect(0, 0, 100, 100), rect(130, 20, 50, 40));
+    let ((far, _), (near, _)) = (rect(300, 200, 20, 20), rect(110, 0, 10, 10));
+    let ((_, across), (inside, _)) = (rect(90, 90, 40, 40), rect(5, 40, 10, 10));
+    select(&mut s, &[lower, upper]);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let v = s.execute(C, &json!({})).unwrap();
+    let near_to = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9;
+    assert!(near_to(&v["distance"], 30.0) && near_to(&v["from"][0], 130.0) && near_to(&v["to"][0], 100.0), "{v}");
+    assert!(near_to(&v["dx"], -30.0) && near_to(&v["dy"], 0.0), "{v}");
+    assert_eq!(v["ids"], json!([upper_id, lower_id]));
+    assert_eq!(steps(&s), n, "no undo step");
+    assert!(*s.doc().unwrap().doc == *before, "the document changed");
+    assert_eq!(s.tool_id(), "measureInspect");
+    let shown = s.tool_options();
+    assert!(near_to(&shown["distance"], 30.0) && near_to(&shown["x"], 130.0), "{shown}");
+    for ids in [[lower_id, upper_id], [upper_id, lower_id]] {
+        assert_eq!(s.execute(C, &json!({ "ids": ids })).unwrap(), v);
+    }
+    // Outlines that cross are 0 apart, and a path inside the other is measured to its outline.
+    let v = s.execute(C, &json!({ "ids": [lower_id, across] })).unwrap();
+    assert_eq!(v["distance"], json!(0.0));
+    assert!(s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Measure { .. })), "a gap of 0 shows");
+    let v = s.execute(C, &json!({ "ids": [lower_id, inside.0] })).unwrap();
+    assert!(near_to(&v["distance"], 5.0), "{v}");
+    // Every member of a compound path counts: the nearer one is 10 pt away.
+    select(&mut s, &[far, near]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let v = s.execute(C, &json!({ "ids": [lower_id, compound.0] })).unwrap();
+    assert!(near_to(&v["distance"], 10.0), "{v}");
+    // Its farther member selected on its own is measured alone.
+    select(&mut s, &[lower, far]);
+    let v = s.execute(C, &json!({})).unwrap();
+    assert!(near_to(&v["distance"], 200.0_f64.hypot(100.0)), "{v}");
+    // One anchor counts as its point, and a path of 10,001 segments is refused.
+    let point = line(&mut s, &[(50.0, -20.0)], false);
+    let v = s.execute(C, &json!({ "ids": [lower_id, point.0] })).unwrap();
+    assert!(near_to(&v["distance"], 20.0), "{v}");
+    let shown = s.tool_options();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(point).unwrap().path_data_mut().unwrap().subpaths[0].anchors.clear();
+    let refused = s.execute(C, &json!({ "ids": [lower_id, point.0] })).unwrap_err().to_string();
+    assert!(refused.contains("a selected path has no anchors"), "{refused}");
+    assert_eq!(s.tool_id(), "measureInspect");
+    assert_eq!(s.tool_options(), shown);
+
+    let zigzag: Vec<(f64, f64)> = (0..10_002).map(|i| (f64::from(i) * 0.01, if i % 2 == 0 { 300.0 } else { 301.0 })).collect();
+    let long = line(&mut s, &zigzag, false);
+    let refused = s.execute(C, &json!({ "ids": [lower_id, long.0] })).unwrap_err().to_string();
+    assert!(refused.contains("more than 10000 segments"), "{refused}");
+    select(&mut s, &[inside]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let layer = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    select(&mut s, &[lower, upper, layer]);
+    refuses(
+        &mut s,
+        C,
+        &[
+            json!({}),
+            json!({ "ids": [lower_id] }),
+            json!({ "ids": [lower_id, lower_id] }),
+            json!({ "ids": [lower_id, upper_id, compound.0] }),
+            json!({ "ids": [lower_id, compound.0, near.0] }),
+            json!({ "ids": [lower_id, group.0] }),
+            json!({ "ids": [lower_id, 99999] }),
+            json!({ "ids": "all" }),
+        ],
+    );
+}
+
 #[test]
 fn smooth_corner_and_equalize_edit_the_selected_anchors_in_one_step_each() {
     let mut s = session();

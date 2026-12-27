@@ -801,6 +801,7 @@ pub(super) const ALLOWED: &[&str] = &[
 /// render plate previews, or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
+    "addon.pathtools.closestDistance",
     "addon.pathtools.movePointsTogether",
     "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",

@@ -279,6 +279,38 @@ fn common_tangents_on_a_point_gives_the_same_lines_for_every_choice() {
     assert!(app.ui.status.contains("The point lies inside the path"), "{}", app.ui.status);
 }
 
+/// Measure Closest Distance's menu item, with two paths selected, chooses the Measure & Inspect
+/// tool showing the gap between them, without a dialog or an undo step.
+#[test]
+fn measure_closest_distance_shows_the_gap_in_measure_and_inspect() {
+    let mut app = app_with_window();
+    let find = |app: &VectorcraftApp| {
+        let entries = menus::menu_entries(app);
+        entries
+            .into_iter()
+            .find(|e| e.path == ["Object", "Plug-ins", "Path Precision Tools"] && e.label == "Measure Closest Distance")
+            .expect("Measure Closest Distance")
+    };
+    let item = find(&app);
+    assert_eq!((item.command.as_deref(), &item.params), (Some(super::CLOSEST_DISTANCE), &json!({})));
+    assert!(!item.enabled, "with nothing selected");
+    let a = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 10, "y": 85, "width": 20, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let steps = app.session.doc().unwrap().history.undo.len();
+    let item = find(&app);
+    assert!(item.enabled);
+    let (cmd, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
+    menus::invoke(&mut app, &cmd, p);
+    assert!(held(&app, |d| d.is_none()), "no dialog opens");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "no undo step");
+    assert_eq!(app.session.tool_id(), vectorcraft_tools::addons::measure_inspect::ID);
+    let shown = app.session.tool_options();
+    assert!((shown["distance"].as_f64().unwrap() - 25.0).abs() < 1e-9 && (shown["y"].as_f64().unwrap() - 85.0).abs() < 1e-9, "{shown}");
+    let length = app.session.general_unit().readout(25.0);
+    assert!(app.ui.status.contains(&length), "the status bar gives the gap: {}", app.ui.status);
+}
+
 #[test]
 fn add_inscribed_circle_draws_its_circles_without_a_dialog() {
     let mut app = app_with_window();

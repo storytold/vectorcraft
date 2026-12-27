@@ -4,7 +4,8 @@
 //! area it encloses, the radius of curvature and the direction it runs at the pointer, and over an
 //! anchor its angle and handles. Over a curve, Shift shows normals at equal steps of the segment
 //! and Alt the one at the pointer. Readouts are in the document's units; nothing is drawn into the
-//! document (`addon.pathtools.inspect` gives agents the same readouts).
+//! document (`addon.pathtools.inspect` gives agents the same readouts). Measure Closest Distance
+//! (`addon.pathtools.closestDistance`) shows its gap as the tool's measurement (option `line`).
 
 use craft_geom::Point;
 use craft_pathops::addons::pathtools::{Inspection, inspect};
@@ -42,6 +43,17 @@ pub struct MeasureInspectTool {
     hover_mods: Mods,
     /// Snapping for both ends of a measurement.
     snap: DrawSnap,
+    /// The measurement was set (`line`) rather than dragged: it shows even when its ends meet.
+    set: bool,
+    /// Whether the measurement before the drag under way was set.
+    before_set: bool,
+}
+
+/// `v` as the two ends of a measurement, [x1, y1, x2, y2].
+fn line_of(v: &Value) -> Option<(Point, Point)> {
+    let [x1, y1, x2, y2] = v.as_array()?.as_slice() else { return None };
+    let (a, b) = (Point::new(x1.as_f64()?, y1.as_f64()?), Point::new(x2.as_f64()?, y2.as_f64()?));
+    a.distance(b).is_finite().then_some((a, b))
 }
 
 /// An area of `pt2` square points in `unit` (`12.5 mm²`).
@@ -110,8 +122,8 @@ impl Tool for MeasureInspectTool {
             }
             PointerKind::Down => {
                 let p = self.snap.measure(cx, ev.pos, None);
-                self.before = self.line;
-                self.line = Some((p, p));
+                (self.before, self.before_set) = (self.line, self.set);
+                (self.line, self.set) = (Some((p, p)), false);
                 self.dragging = true;
                 self.hover = None;
             }
@@ -130,7 +142,7 @@ impl Tool for MeasureInspectTool {
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key == ToolKey::Escape && self.dragging {
             self.dragging = false;
-            self.line = self.before;
+            (self.line, self.set) = (self.before, self.before_set);
         }
         vec![]
     }
@@ -141,7 +153,7 @@ impl Tool for MeasureInspectTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
-        if let Some((a, b)) = self.line.filter(|(a, b)| a != b) {
+        if let Some((a, b)) = self.line.filter(|(a, b)| a != b || self.set) {
             let (dist, ang, dx, dy) = measure(a, b);
             out.push(Overlay::Line { a, b, color: CYAN, dashed: false });
             // By the pointer during the drag, by the end of the line after it.
@@ -169,6 +181,18 @@ impl Tool for MeasureInspectTool {
 
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
         Cursor::MeasureInspect
+    }
+
+    /// `line`: [x1, y1, x2, y2] shows a measurement from (x1, y1) to (x2, y2), as a drag between them
+    /// does. It ends a drag under way. Only Measure Closest Distance sets it: `tool.setOption`
+    /// refuses it, as [`Tool::check_option`] takes no option.
+    fn set_option(&mut self, key: &str, value: &Value) {
+        if key == "line"
+            && let Some(line) = line_of(value)
+        {
+            (self.line, self.set, self.dragging) = (Some(line), true, false);
+            self.hover = None;
+        }
     }
 
     /// The last measurement, as the Measure tool reports it.
@@ -283,6 +307,47 @@ mod tests {
         assert!(!t.busy());
         assert_eq!(t.options(), Value::Null);
         assert_eq!(area_label(Unit::Points, 2.0), "2.00 pt²");
+    }
+
+    /// A measurement set as `line` shows as a drag between its ends does, also when the ends meet
+    /// (paths that cross are 0 apart), and Escape during the next drag puts it back.
+    #[test]
+    fn a_set_line_shows_as_the_measurement() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        let mut t = MeasureInspectTool::default();
+        let shown = |t: &MeasureInspectTool| {
+            t.overlays(&cx).into_iter().find_map(|o| match o {
+                Overlay::Measure { text, .. } => text.lines().next().map(str::to_owned),
+                _ => None,
+            })
+        };
+        let shows_segment =
+            |t: &MeasureInspectTool| t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Segment")));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 150.0, 101.0));
+        assert!(shows_segment(&t));
+        t.set_option("line", &json!([0, 0, 30, 40]));
+        assert!(!shows_segment(&t));
+        assert_eq!(shown(&t), Some(format!("D: {}", cx.len(50.0))));
+        t.set_option("line", &json!([0, 0, 30]));
+        assert_eq!(shown(&t), Some(format!("D: {}", cx.len(50.0))), "a line without four numbers is not one");
+        assert!(t.check_option("line", &json!([0, 0, 30, 40])).is_err(), "tool.setOption refuses it");
+        t.set_option("line", &json!([10, 10, 10, 10]));
+        let zero = Some(format!("D: {}", cx.len(0.0)));
+        assert_eq!(shown(&t), zero, "a gap of 0 shows");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        assert_eq!(shown(&t), None, "a press without a drag shows nothing");
+        t.key(&cx, ToolKey::Escape, Mods::default());
+        assert_eq!(shown(&t), zero, "Escape puts the set measurement back");
+
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 100.0, 50.0));
+        t.set_option("line", &json!([0, 0, 30, 40]));
+        let set = t.options();
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 100.0, 50.0));
+        assert_eq!(t.options(), set);
     }
 
     /// A Shift-drag snaps its end point to the grid, then projects it onto its 45° step.
