@@ -42,6 +42,8 @@ pub(super) struct Canvas {
     alpha: f32,
     /// What the colours are: light, or some of a CMYK object's inks, which are painted apart.
     channels: Channels,
+    /// How many pixels of the object's bounds show the paper: it counts as white among its tones.
+    paper: u64,
 }
 
 impl Canvas {
@@ -53,8 +55,14 @@ impl Canvas {
         }
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
-        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels };
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
+        // Measured from the bounds in the document: the raster around the object can be any size,
+        // and turned.
+        let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
+        let painted = alpha.iter().filter(|a| **a >= FAINT).count();
+        // Any count far above the raster's own means that nearly all of the object is clear.
+        let paper = if inside.is_finite() { (inside - painted as f64).clamp(0.0, 1e15) as u64 } else { 0 };
+        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels, paper };
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
         let next = vec![((-1, 1), (-1, 1))];
@@ -74,6 +82,14 @@ impl Canvas {
     /// inks: in both, they would darken twice.
     pub(super) fn black_ink(&self) -> bool {
         self.channels == Channels::KPlane
+    }
+
+    /// Which pixels of a CMYK object's coloured inks have none of them: paper, or black ink alone.
+    /// No pixel of other channels is.
+    pub(super) fn bare(&self) -> Vec<bool> {
+        let coloured = self.channels == Channels::CmyPlane;
+        let [c, m, y] = &self.colour;
+        c.iter().zip(m).zip(y).map(|((c, m), y)| coloured && [*c, *m, *y] == [255; 3]).collect()
     }
 
     /// The colours painted back over `px`, whose coverage stays.
@@ -164,6 +180,45 @@ impl Canvas {
     /// The lightest covered value of `plane` within `window` of each pixel.
     pub(super) fn lightest(&self, plane: &[u8], window: &Window) -> Plane {
         self.extreme(plane, window, 255)
+    }
+
+    /// The darkest covered value of `plane` on the line through each pixel that reaches `half`
+    /// (columns, rows) to either side; a pixel with none covered there keeps its own. A line that
+    /// is neither level, upright nor halfway between is up to a pixel wider on either side.
+    pub(super) fn darkest_along(&self, plane: &[u8], half: (f64, f64)) -> Plane {
+        let far = half.0.abs().max(half.1.abs());
+        let reach = far.round().clamp(0.0, self.w.max(self.h) as f64) as isize;
+        let mut out: Plane = plane.iter().zip(&self.covered).map(|(v, covered)| if *covered { *v } else { 255 }).collect();
+        // Each pass reads the lines found so far on both sides, one pixel past their own reach at
+        // most, so they stay whole and get twice as long. Its shift is what is left to the point
+        // they reach after it, so the passes' rounding doesn't add up.
+        let mut done = 0;
+        while done < reach {
+            let step = (done + 1).min(reach - done);
+            let at = |length: f64, n: isize| (length / far * n as f64).round() as isize;
+            let shift = |length: f64| at(length, done + step) - at(length, done);
+            let (across, down) = (shift(half.0), shift(half.1));
+            let read = |x: usize, y: usize, across: isize, down: isize| {
+                let x = x.checked_add_signed(across).filter(|x| *x < self.w)?;
+                let y = y.checked_add_signed(down).filter(|y| *y < self.h)?;
+                Some(out[y * self.w + x])
+            };
+            let next = (0..self.w * self.h)
+                .map(|k| {
+                    let (x, y) = (k % self.w, k / self.w);
+                    let ends = [read(x, y, across, down), read(x, y, -across, -down)];
+                    ends.into_iter().flatten().fold(out[k], u8::min)
+                })
+                .collect();
+            out = next;
+            done += step;
+        }
+        for ((v, own), covered) in out.iter_mut().zip(plane).zip(&self.covered) {
+            if *v == 255 && !covered {
+                *v = *own;
+            }
+        }
+        out
     }
 
     /// [`Self::darkest`] of the values with the bits of `flip` turned: 255 finds the lightest.
@@ -371,17 +426,15 @@ impl Canvas {
         });
     }
 
-    /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
-    /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
-    /// no farther from it than rounding sets them.
-    ///
-    /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
-    /// is: the black ink stays, and where the others are missing, which may be paper or black ink,
-    /// they don't count as light.
-    pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
-        if self.black_ink() {
-            return std::array::from_fn(|v| v as f32);
-        }
+    /// How far apart rounding alone sets the tones of a single colour.
+    fn rounding(&self) -> f32 {
+        2.0 * 255.0 / self.alpha
+    }
+
+    /// The tones that the shares `at` (0..1) of the object's tones `tone` are darker than. The paper
+    /// that shows inside its bounds counts as white. Where the coloured inks of a CMYK object are
+    /// missing, which may be paper or black ink, they don't count.
+    fn shares(&self, tone: &[u8], at: [f64; 2]) -> [f32; 2] {
         let mut counts = [0u64; 256];
         for (v, covered) in tone.iter().zip(&self.covered) {
             counts[usize::from(*v)] += u64::from(*covered);
@@ -389,8 +442,9 @@ impl Canvas {
         if self.channels == Channels::CmyPlane {
             counts[255] = 0;
         }
+        counts[255] += self.paper;
         let all: u64 = counts.iter().sum();
-        let at = |share: f64| {
+        at.map(|share| {
             let mut left = ((all as f64 * share.clamp(0.0, 1.0)) as u64).min(all.saturating_sub(1));
             counts
                 .iter()
@@ -400,10 +454,50 @@ impl Canvas {
                     here
                 })
                 .unwrap_or(255) as f32
-        };
-        let (lo, hi) = (at(dark), at(1.0 - light));
-        // Rounding alone sets the tones of a single colour up to this far apart.
-        let rounding = 2.0 * 255.0 / self.alpha;
+        })
+    }
+
+    /// How much light (0..255) the tones `tone` gain at Highlight Area `area` (0..20): none in the
+    /// darker part of the object, and rising to white in its lightest. A larger area starts darker
+    /// and reaches white sooner. The object's black ink gains none.
+    pub(super) fn highlights(&self, tone: &[u8], area: f64) -> impl Fn(f32) -> f32 + use<> {
+        let area = area.clamp(0.0, 20.0);
+        let [lo, hi] = self.shares(tone, [0.60 - 0.028 * area, 0.98 - 0.033 * area]);
+        // Opaque colours are exact; rounding in a translucent one must not light up as speckles.
+        let lo = lo + (self.rounding() - 2.0).max(0.0);
+        let (range, black_ink) = ((hi - lo).max(1.0), self.black_ink());
+        move |v| if black_ink { 0.0 } else { ((v - lo) / range).clamp(0.0, 1.0) * 255.0 }
+    }
+
+    /// A table that turns the darkest `dark` (0..1) of the object's tones black and the lightest
+    /// `light` white, and spreads those between. A tone that fills all between is among the darkest,
+    /// unless it is white. One plate of a CMYK object doesn't tell whether its tone is dark beside
+    /// the rest, so there it stays (see [`Self::stretch`]).
+    pub(super) fn crush(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
+        if matches!(self.channels, Channels::CmyPlane | Channels::KPlane) {
+            return self.stretch(tone, dark, light);
+        }
+        let [lo, hi] = self.shares(tone, [dark, 1.0 - light]);
+        // Opaque colours are exact; a translucent one's rounding must not leave light speckles.
+        let floor = lo + (self.rounding() - 2.0).max(0.0);
+        std::array::from_fn(|v| {
+            let v = v as f32;
+            if v <= floor && v < 255.0 { 0.0 } else { ((v - lo).max(1.0) * 255.0 / (hi - lo).max(1.0)).min(255.0) }
+        })
+    }
+
+    /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
+    /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
+    /// no farther from it than rounding sets them.
+    ///
+    /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
+    /// is: the black ink stays.
+    pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
+        if self.black_ink() {
+            return std::array::from_fn(|v| v as f32);
+        }
+        let [lo, hi] = self.shares(tone, [dark, 1.0 - light]);
+        let rounding = self.rounding();
         let strength = |range: f32| ((range - rounding) / 32.0).clamp(0.0, 1.0);
         let between = strength(hi - lo);
         std::array::from_fn(|v| {

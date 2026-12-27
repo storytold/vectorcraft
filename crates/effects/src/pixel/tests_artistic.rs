@@ -1,0 +1,193 @@
+//! The Artistic filters that light or darken a share of the object's tones, Smudge Stick's strokes
+//! and Sponge's tones.
+
+use craft_geom::Affine;
+use serde_json::json;
+
+use super::patches::Canvas;
+use super::tests_paint::{fx, grey, image, run, space, tone};
+use super::*;
+
+/// The object's bounds four times as large as the `w` × `h` raster of it: the rest is clear.
+fn mostly_clear(w: usize, h: usize) -> PixelSpace {
+    PixelSpace { size: craft_geom::Vec2::new(2.0 * w as f64, 2.0 * h as f64), ..space(w, h) }
+}
+
+fn applied(id: &str, p: serde_json::Value, src: &[u8], w: usize, h: usize, space: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx(id, p).apply(&mut out, w, h, space);
+    out
+}
+
+#[test]
+fn intensity_lights_the_lightest_share_of_the_object() {
+    let (w, h) = (256, 4);
+    let ramp = image(w, h, |x, _| grey(x as u8));
+    let dim = image(w, h, |x, _| grey((x / 2) as u8));
+    let lit = |src: &[u8], area: f64, intensity: f64| {
+        run("artistic.filmGrain", json!({"grain": 0, "highlightArea": area, "intensity": intensity}), src, w, h)
+    };
+    assert_eq!(lit(&ramp, 0.0, 0.0), ramp);
+    let full = lit(&ramp, 0.0, 10.0);
+    assert!((0..=150).all(|x| tone(&full, w, x) == x as u8), "the darker tones stay");
+    assert_eq!(tone(&full, w, 252), 255);
+    let half = lit(&ramp, 0.0, 5.0);
+    assert!(160 < tone(&half, w, 160) && tone(&half, w, 160) < tone(&full, w, 160), "{} {}", tone(&half, w, 160), tone(&full, w, 160));
+    assert!(tone(&lit(&ramp, 10.0, 10.0), w, 120) > 200, "a wider area starts darker");
+    assert_eq!(tone(&lit(&dim, 0.0, 10.0), w, 252), 255, "the lightest tones of a dark object turn white too");
+}
+
+#[test]
+fn clear_parts_of_the_bounds_count_as_white() {
+    let (w, h) = (60, 20);
+    let two = image(w, h, |x, _| grey(if x < 42 { 60 } else { 200 }));
+    let p = json!({"grain": 0});
+    assert_eq!(tone(&run("artistic.filmGrain", p.clone(), &two, w, h), w, 55), 255);
+    assert_eq!(applied("artistic.filmGrain", p, &two, w, h, &mostly_clear(w, h)), two, "the white around it is the lightest part");
+    // One tone is as light as the object gets, until there is white beside it.
+    let flat = image(w, h, |_, _| grey(100));
+    assert_eq!(run("artistic.watercolor", json!({}), &flat, w, h), flat);
+    assert_eq!(applied("artistic.watercolor", json!({}), &flat, w, h, &mostly_clear(w, h)), image(w, h, |_, _| grey(0)));
+}
+
+#[test]
+fn fresco_turns_one_tone_black_unless_it_is_white() {
+    let (w, h) = (40, 30);
+    let flat = |v: u8| image(w, h, |_, _| grey(v));
+    assert_eq!(run("artistic.fresco", json!({}), &flat(130), w, h), flat(0));
+    assert_eq!(run("artistic.fresco", json!({}), &flat(255), w, h), flat(255));
+    // Two tones stay apart, however near.
+    let two = image(w, h, |x, _| grey(if x < 20 { 100 } else { 102 }));
+    let out = run("artistic.fresco", json!({}), &two, w, h);
+    assert_eq!((tone(&out, w, 5), tone(&out, w, 35)), (0, 255));
+    // A tint may be light beside the other inks: no plate of it turns solid.
+    for channels in [Channels::CmyPlane, Channels::KPlane] {
+        assert_eq!(applied("artistic.fresco", json!({}), &flat(229), w, h, &PixelSpace { channels, ..space(w, h) }), flat(229));
+    }
+}
+
+#[test]
+fn smudge_stick_draws_dark_marks_out_along_falling_strokes() {
+    // A small dark square on light paint, its middle at (30, 20), and a line one pixel wide.
+    let (w, h) = (64, 40);
+    let src = image(w, h, |x, y| grey(if (29..=31).contains(&x) && (19..=21).contains(&y) || x == 50 { 20 } else { 200 }));
+    let smudged = |stroke: f64, space: &PixelSpace| {
+        let out = applied("artistic.smudgeStick", json!({"strokeLength": stroke, "intensity": 0}), &src, w, h, space);
+        move |x: usize, y: usize| out[(y * w + x) * 4] < 80
+    };
+    let short = smudged(2.0, &space(w, h));
+    assert!(short(33, 23) && short(27, 17), "along the falling diagonal");
+    assert!(!short(33, 17) && !short(27, 23), "not across it");
+    assert_eq!((44..57).filter(|x| short(*x, 6)).collect::<Vec<_>>(), [48, 49, 50, 51, 52], "the line widens");
+    let long = smudged(10.0, &space(w, h));
+    assert!(long(36, 26) && !short(36, 26), "longer strokes reach farther");
+    // In a view turned by 90 degrees the strokes turn too.
+    let turned = smudged(2.0, &PixelSpace { to_doc: Affine::rotate(std::f64::consts::FRAC_PI_2), ..space(w, h) });
+    assert!(turned(33, 17) && !turned(33, 23));
+}
+
+#[test]
+fn smudge_stick_keeps_a_specks_own_or_neighboring_hue() {
+    // A speck as light as the paint around it, in another hue.
+    let (w, h) = (24, 24);
+    let paint = [30, 200, 30, 255];
+    let src = image(w, h, |x, y| if (x, y) == (12, 12) { [200, 30, 30, 255] } else { paint });
+    let out = run("artistic.smudgeStick", json!({"intensity": 0}), &src, w, h);
+    let p = out.as_chunks::<4>().0[12 * w + 12];
+    assert!(p[0].max(p[1]) > 120, "{p:?}");
+}
+
+#[test]
+fn a_zoomed_out_view_shows_grain_that_changes_little_as_it_moves() {
+    let (w, h) = (48, 48);
+    let grey_out = |shift: f64| {
+        let center = craft_geom::Point::new(2.0 * w as f64 + shift, 2.0 * h as f64);
+        let s = PixelSpace { to_doc: Affine::scale(4.0), px: 4.0, center, ..space(4 * w, 4 * h) };
+        applied("artistic.filmGrain", json!({"grain": 20}), &image(w, h, |_, _| grey(128)), w, h, &s)
+    };
+    let change = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+    // A point is a quarter of a pixel; ten points are other grain altogether.
+    let (still, near, far) = (grey_out(0.25), grey_out(1.25), grey_out(10.25));
+    assert!(change(&still, &near) * 10 < change(&still, &far) * 7, "{} {}", change(&still, &near), change(&still, &far));
+}
+
+#[test]
+fn shallow_strokes_reach_their_ends() {
+    let (w, h) = (31, 21);
+    let art = Canvas::new(&vec![grey(9); w * h], w, h, &space(w, h)).unwrap();
+    let mut plane = vec![200u8; w * h];
+    plane[10 * w + 15] = 0;
+    for (half, end) in [((4.0, 0.8), (4, 1)), ((9.0, 2.0), (9, 2)), ((-2.2, 7.0), (-2, 7))] {
+        let found = art.darkest_along(&plane, half);
+        let dark = |across: isize, down: isize| found[((10 + down) * w as isize + 15 + across) as usize] == 0;
+        assert!(dark(end.0, end.1) && dark(-end.0, -end.1), "{half:?}");
+        assert!(!dark(end.0, -end.1), "{half:?}");
+    }
+}
+
+#[test]
+fn grain_and_streaks_put_no_colored_ink_where_there_is_none() {
+    // The coloured inks of black type: none of them, in light or in black.
+    let (w, h) = (40, 30);
+    let none = image(w, h, |_, _| grey(255));
+    let inks = PixelSpace { channels: Channels::CmyPlane, ..space(w, h) };
+    for id in ["artistic.filmGrain", "artistic.smudgeStick"] {
+        assert_eq!(applied(id, json!({}), &none, w, h, &inks), none, "{id}");
+    }
+    // Strokes still draw ink out over the bare paper beside it.
+    let half = image(w, h, |x, _| grey(if x < 20 { 40 } else { 255 }));
+    let out = applied("artistic.smudgeStick", json!({}), &half, w, h, &inks);
+    assert!(tone(&out, w, 21) < 90 && tone(&out, w, 35) == 255);
+}
+
+#[test]
+fn strokes_of_any_length_find_the_darkest_covered_value() {
+    let (w, h) = (37, 29);
+    let px: Vec<[u8; 4]> = (0..w * h)
+        .map(|k| {
+            let v = (k * 7919 % 251) as u8;
+            if k * 31 % 17 == 0 { [0; 4] } else { grey(v) }
+        })
+        .collect();
+    let art = Canvas::new(&px, w, h, &space(w, h)).unwrap();
+    let plane = art.tone();
+    // Only the clear pixels are not read, so their neighbours' outlines aren't either.
+    let read = |k: usize| art.darkest_along(&plane, (0.0, 0.0))[k];
+    assert!((0..w * h).all(|k| read(k) == plane[k]));
+    let solid = Canvas::new(&vec![grey(9); w * h], w, h, &space(w, h)).unwrap();
+    for n in [1isize, 2, 3, 6, 12, 40] {
+        let found = solid.darkest_along(&plane, (n as f64, n as f64));
+        for y in 0..h as isize {
+            for x in 0..w as isize {
+                let on = |d: isize| (0..w as isize).contains(&(x + d)) && (0..h as isize).contains(&(y + d));
+                let want = (-n..=n).filter(|d| on(*d)).map(|d| plane[((y + d) * w as isize + x + d) as usize]).min().unwrap();
+                assert_eq!(found[(y * w as isize + x) as usize], want, "{n} at {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_larger_sponge_leaves_black_clean() {
+    let (w, h) = (64, 48);
+    let black = image(w, h, |_, _| grey(0));
+    let dabbed = |brush: f64| run("artistic.sponge", json!({ "brushSize": brush }), &black, w, h);
+    assert!(dabbed(2.0).as_chunks::<4>().0.iter().all(|p| p[0] > 10), "a small one evens the tones out");
+    assert_eq!(dabbed(10.0), black);
+}
+
+#[test]
+fn the_lift_reads_the_whole_object_and_the_strokes_only_their_reach() {
+    for id in ["artistic.filmGrain", "artistic.smudgeStick"] {
+        assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
+    }
+    let (w, h) = (80, 24);
+    let base = image(w, h, |x, y| grey((x * 37 % 200 + y * 2) as u8));
+    for (id, p) in [("artistic.filmGrain", json!({"intensity": 0})), ("artistic.smudgeStick", json!({"intensity": 0, "strokeLength": 10}))] {
+        let cut = 20 + fx(id, p.clone()).reach(1.0).unwrap().ceil() as usize + 1;
+        let other = image(w, h, |x, y| if x >= cut { grey(0) } else { grey((x * 37 % 200 + y * 2) as u8) });
+        let (a, b) = (run(id, p.clone(), &base, w, h), run(id, p, &other, w, h));
+        assert!((0..w * h).filter(|k| k % w < 20).all(|k| a[k * 4] == b[k * 4]), "{id}");
+        assert_ne!(a, b, "{id}");
+    }
+}

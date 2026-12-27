@@ -43,8 +43,9 @@ fn an_object_of_one_colour_keeps_it() {
         [201.0, 119.0, 61.0, 255.0].map(|v: f64| (v * a / 255.0).round() as u8)
     });
     for (id, p) in cases() {
-        // Sponge's blobs and the bristles are drawn on flat colours too.
-        if id == "artistic.sponge" || p["brushType"] == "lightRough" {
+        // Sponge's blobs and the bristles are drawn on flat colours too, and Fresco and Watercolor
+        // spread the disc's tone away from the clear corners'.
+        if ["artistic.sponge", "artistic.fresco", "artistic.watercolor"].contains(&id) || p["brushType"] == "lightRough" {
             continue;
         }
         let out = run(id, p.clone(), &src, w, h);
@@ -99,15 +100,13 @@ fn solid_art_elsewhere_leaves_faint_art_filtered() {
 }
 
 #[test]
-fn a_mostly_light_object_stays_light() {
+fn a_mostly_light_object_stays_light_in_watercolor() {
     // One light tone but for a dark bar over 5% of it: hardly any tones to spread.
     let (w, h) = (80, 40);
     let src = image(w, h, |x, _| grey(if x < 4 { 40 } else { 200 }));
-    for id in ["artistic.fresco", "artistic.watercolor"] {
-        let out = run(id, json!({"shadowIntensity": 4}), &src, w, h);
-        let light: Vec<u8> = (20..w).map(|x| tone(&out, w, x)).collect();
-        assert_eq!(light, vec![200; w - 20], "{id}");
-    }
+    let out = run("artistic.watercolor", json!({"shadowIntensity": 4}), &src, w, h);
+    let light: Vec<u8> = (20..w).map(|x| tone(&out, w, x)).collect();
+    assert_eq!(light, vec![200; w - 20]);
 }
 
 #[test]
@@ -120,10 +119,11 @@ fn a_translucent_fill_beside_a_dark_detail_is_not_speckled() {
         let v = if corner { 40.0 } else { 201.0 };
         [v, v, v, 255.0].map(|v: f64| (v * a / 255.0).round() as u8)
     });
-    for id in ["artistic.fresco", "artistic.watercolor"] {
+    // Fresco turns the whole of it black, and Watercolor keeps it.
+    for (id, kept) in [("artistic.fresco", 0), ("artistic.watercolor", 1)] {
         let out = run(id, json!({}), &src, w, h);
         for (k, (o, s)) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).enumerate().filter(|(k, _)| k % w >= 12) {
-            assert!(o[0].abs_diff(s[0]) <= 8, "{id} at {}, {}: {} from {}", k % w, k / w, o[0], s[0]);
+            assert!(o[0].abs_diff(s[0] * kept) <= 8, "{id} at {}, {}: {} from {}", k % w, k / w, o[0], s[0]);
         }
     }
 }

@@ -121,6 +121,27 @@ impl Place {
         self.to_rel * Point::new(x as f64 + 0.5, y as f64 + 0.5)
     }
 
+    /// What pixel (`x`, `y`) shows of `field`, random values around 0 for the cells of a grid of
+    /// points. A pixel up to a point in size shows the cell at its centre. A larger one shows the
+    /// mean of the cells it covers, or of 16 of them, as faint as the mean of them all is.
+    pub(super) fn evened(&self, x: usize, y: usize, field: impl Fn(i64, i64) -> f64) -> f64 {
+        let at = |dx: f64, dy: f64| {
+            let q = self.to_rel * Point::new(x as f64 + dx, y as f64 + dy);
+            cell(q.x).zip(cell(q.y)).map_or(0.0, |(i, j)| field(i, j))
+        };
+        let own = at(0.5, 0.5);
+        if self.px <= 1.0 {
+            return own;
+        }
+        let side = self.px.ceil().min(4.0) as u32;
+        let step = |n: u32| (f64::from(n) + 0.5) / f64::from(side);
+        let sum: f64 = (0..side * side).map(|n| at(step(n % side), step(n / side))).sum();
+        let mean = sum / f64::from(side * side);
+        // No sudden change in strength as a view zooms past a point to a pixel.
+        let share = (self.px - 1.0).min(1.0);
+        (own + (mean - own) * share) / (0.25 * self.px).max(1.0)
+    }
+
     /// The index of the pixel holding point `p`; `None` outside the raster.
     pub(super) fn index(&self, p: Point) -> Option<usize> {
         let q = self.to_px * p;

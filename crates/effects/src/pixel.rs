@@ -125,19 +125,20 @@ pub enum PixelFx {
     /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
     /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
     DryBrush { size: f64, detail: f64, texture: f64 },
-    /// Artistic › Film Grain: monochrome grain in shadows and midtones, a wider bright
-    /// highlight area (0..20), and tonal intensity (0..10), preserving coverage.
+    /// Artistic › Film Grain: each point mixed with a random tone as strongly as `grain` (0..20)
+    /// says, the object's lightest tones lightened by `intensity` (0..10) over a range that
+    /// `highlight` (0..20) widens.
     FilmGrain { grain: f64, highlight: f64, intensity: f64 },
     /// Artistic › Fresco: coarse dabs on dark plaster, the tones spread to black and white; the dabs
     /// widen with `brush_size` (1..10) and narrow with `brush_detail` (0..10), and `texture` (1..3)
     /// darkens busy areas.
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
-    /// Artistic › Smudge Stick: the dark areas smudged along short diagonal strokes `stroke`
-    /// (0..10) long, the light areas (widened by `highlight`, 0..20) smudged longer and lightened
-    /// by up to `intensity` (0..10).
+    /// Artistic › Smudge Stick: the darker tones smudged into the lighter ones along short
+    /// diagonal strokes `stroke` (0..10) long, the object's lightest tones lightened by `intensity`
+    /// (0..10) over a range that `highlight` (0..20) widens.
     SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
     /// Artistic › Sponge: flat blobs of lighter and darker colour, contrasting as `definition`
-    /// (0..25) says, larger with `brush` (0..10) and simpler with `smoothness` (1..15).
+    /// (0..25) says, larger and darker with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
     /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
     /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
@@ -453,7 +454,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.smudgeStick" => PixelFx::SmudgeStick {
             stroke: num(p, "strokeLength", 2.0).clamp(0.0, 10.0),
-            highlight: num(p, "highlightArea", 12.0).clamp(0.0, 20.0),
+            highlight: num(p, "highlightArea", 0.0).clamp(0.0, 20.0),
             intensity: num(p, "intensity", 10.0).clamp(0.0, 10.0),
         },
         "artistic.sponge" => PixelFx::Sponge {
@@ -779,7 +780,7 @@ impl PixelFx {
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
+    /// (Radial Blur, the filters that turn a share of the object's tones black or white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
     /// reach farther, as the filters read whole pixels.
     pub fn reach(&self, line: f64) -> Option<f64> {
@@ -787,6 +788,8 @@ impl PixelFx {
             PixelFx::RadialBlur { .. } => None,
             PixelFx::SmartBlur { radius, mode: SmartBlurMode::Normal, .. } => Some(radius),
             PixelFx::SmartBlur { radius, samples, .. } => Some(blur::edge_reach(radius, samples)),
+            // Which tones they lighten depends on how much of the whole object has them.
+            PixelFx::SmudgeStick { intensity, .. } | PixelFx::FilmGrain { intensity, .. } if intensity > 0.0 => None,
             PixelFx::SmudgeStick { stroke, .. } => Some(paint::smudge_reach(stroke)),
             PixelFx::Sponge { brush, smoothness, .. } => Some(paint::sponge_reach(brush, smoothness)),
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
@@ -1595,6 +1598,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_artistic;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]

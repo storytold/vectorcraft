@@ -69,19 +69,20 @@ catalogue row, a menu entry and translations. Measured throughput: 0.7–1.2 age
 (see [calibration](target-app-parity.md#calibration)). Every Photoshop-style filter is in the catalogue, and the Effect
 Gallery dialog shipped (#2883), with a thumbnail for each filter and a preview area inside the dialog. Both use an original landscape drawing passed through the filter; the canvas preview and the one-undo OK are unchanged.
 
-Film Grain (`artistic.filmGrain`, Effect › Artistic) adds stable monochrome noise to shadows and
-midtones, with Grain, Highlight Area and Intensity sliders, live preview and appearance editing.
-Its smooth grain field follows translations, preserves transparency and stays in document units;
-zoomed-out rendering uses bounded approximate footprint filtering. Changing the bounds shifts
-the pattern. Command exports bake it to an image in SVG and PDF, while the native document keeps the effect editable. Behaviour is an original visual
+Film Grain (`artistic.filmGrain`, Effect › Artistic) mixes each point of the object with a random tone in
+its own hue, as strongly in the shadows as in the lights, with Grain, Highlight Area and Intensity sliders,
+live preview and appearance editing. The grain is a point wide, moves with the object and preserves
+transparency; changing the bounds shifts the pattern, and zoomed-out rendering shows it evened out.
+In a CMYK document it puts no colored ink where there is none, such as under black type.
+Intensity lightens the lightest tones of the object to full brightness in their own hue, and Highlight Area widens the range of
+tones it lightens. Which tones those are depends on the whole object, so a zoomed-in view draws it from a
+raster of all of it unless Intensity is 0. Command exports bake it to an image in SVG and PDF, while the native document keeps the effect editable. Behaviour is an original visual
 approximation based on [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Artistic filters guide](https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html),
-not a pixel-identical proprietary implementation. Intensity is interpreted as highlight strength and
-quieter highlight grain. Grain strength stays even across shadows and midtones and rolls off above
-mid-grey to a quarter-strength floor at full Intensity before highlight headroom; cream retains
-soft grain, black takes light speckles and white stays clean. The tonal curve and endpoint behaviour
-are interpretations, not verified proprietary behaviour. Saturated colour channels may clip. The parameter
+not a pixel-identical proprietary implementation. The parameter
 ranges and defaults are chosen for VectorCraft, not asserted as measured proprietary defaults.
+Tests: `pixel::tests::film_grain_*`, `pixel::tests_artistic::*`, `tests_rasterfilters`,
+`tests_adjust::film_grain_dialog_*` and `tests_labels::effect_menu_lists_the_artistic_filters_*`.
 
 Cutout (`artistic.cutout`) follows the same two public references, with an original algorithm. It softens the
 object's colours (Edge Simplicity, less with Edge Fidelity), splits each colour channel into Number of Levels
@@ -125,14 +126,16 @@ algorithms and ranges and defaults chosen for VectorCraft. They keep coverage an
 covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
 The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
 pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
-it, as with Cutout. In a CMYK document they leave the tones of the black ink unspread, except in Separations
-Preview, which filters screen colors.
+it, as with Cutout. The transparent part of the object's bounds counts as white among those tones. In a CMYK
+document they leave the tones of the black ink unspread, except in Separations Preview, which filters screen
+colors.
 - Dry Brush (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): small dabs
   that meet at crisp borders, wider with Brush Size and narrower with Brush Detail. Texture strengthens their
   colours.
 - Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
   dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
-  busy areas darken, more with Texture. A tone that fills over four fifths of the object stays.
+  busy areas darken, more with Texture. A tone that fills over four fifths of the object turns black, unless it
+  is white.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
   wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks
@@ -150,50 +153,21 @@ Effect › Artistic, are original visual approximations from the public descript
 pixel-identical copies. Each has live preview, appearance editing, document-unit patterns that follow the
 object, bounded work per pixel and kept coverage (they paint nothing outside the object), and bakes to an
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
-- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
-  diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
+- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, default 0, Intensity 0–10): the darker tones smudged
+  into the lighter ones along short strokes that fall to the right, each pixel in its own hue. Intensity lightens the lightest tones of the
+  object, and Highlight Area widens the range of tones it lightens, as in Film Grain.
 - Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
   darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
-  Smoothness makes the blobs larger or simpler and keeps less detail.
+  Smoothness makes the blobs larger or simpler and keeps less detail. A small brush evens the tones out towards
+  the middle; a large one darkens, and leaves black and white cleaner.
 - Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
   larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
   the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single color keeps it.
+  object of a single color that fills its bounds keeps it.
 
-Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
+Tests: `pixel::tests_paint::*`, `pixel::tests_artistic::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
-Near white, highlight headroom can limit grain equally at every Intensity; highlight lift still
-depends on Intensity when Highlight Area is nonzero.
-The two rotated, variance-normalised noise layers can leave a faint diagonal weave at high
-magnification. Removing that remaining direction would require a more expensive field; the
-current implementation keeps bounded per-pixel work. Film Grain is still slower than Texture
-Grain (Regular), particularly when its wider footprint needs four samples.
-Calibration on uniform grey at Grain 20, using 32×32 fine samples per coarse pixel, measured
-grain standard deviation within about 15% of the dense area average at pixel widths of 2, 4
-and 8 document units (ratios 1.13, 0.89, 0.85). This is evidence for the bounded approximation,
-not an accuracy guarantee for arbitrary artwork. Tests: `pixel::tests::film_grain_*`,
-`tests_rasterfilters`, `tests_adjust::film_grain_dialog_*` and `tests_labels::effect_menu_lists_the_artistic_filters_*`.
-
-Smudge Stick (`artistic.smudgeStick`), Sponge (`artistic.sponge`) and Watercolor (`artistic.watercolor`),
-Effect › Artistic, are original visual approximations from the public descriptions in
-[Illustrator's effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html) and the
-[public Artistic filters guide](https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html), not
-pixel-identical copies. Each has live preview, appearance editing, document-unit patterns that follow the
-object, bounded work per pixel and kept coverage (they paint nothing outside the object), and bakes to an
-image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
-- Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
-  diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
-  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
-  Smoothness makes the blobs larger or simpler and keeps less detail.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
-  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
-  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single color keeps it.
-
-Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
-`tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
 Bas Relief, Chrome, Note Paper, Plaster and Torn Edges (`sketch.basRelief`, `sketch.chrome`,
 `sketch.notePaper`, `sketch.plaster`, `sketch.tornEdges`, Effect › Sketch; `pixel/sketch_relief.rs`) redraw

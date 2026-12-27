@@ -93,21 +93,19 @@ pub(super) fn survives(id: &str, params: &[serde_json::Value]) {
 
 #[test]
 fn smudge_stick_smudges_the_dark_and_lightens_the_light() {
-    assert_eq!(fx("artistic.smudgeStick", json!({})), PixelFx::SmudgeStick { stroke: 2.0, highlight: 12.0, intensity: 10.0 });
+    assert_eq!(fx("artistic.smudgeStick", json!({})), PixelFx::SmudgeStick { stroke: 2.0, highlight: 0.0, intensity: 10.0 });
     assert_eq!(
         fx("artistic.smudgeStick", json!({"strokeLength": 1e308, "highlightArea": -5, "intensity": "x"})),
         PixelFx::SmudgeStick { stroke: 10.0, highlight: 0.0, intensity: 10.0 }
     );
-    // A fine checkerboard of dark tones on the left, of light tones on the right, and a half
+    // Fine stripes of dark tones over two thirds, a light tone on the right, and a half
     // transparent bottom.
     let (w, h) = (64, 48);
     let src = image(w, h, |x, y| {
-        let on = (x + y) % 2 == 0;
-        let v = match (x < 32, on) {
+        let v = match (x < 44, x % 2 == 0) {
             (true, true) => 20,
             (true, false) => 70,
-            (false, true) => 190,
-            (false, false) => 240,
+            (false, _) => 230,
         };
         if y < 40 { grey(v) } else { [v / 2, v / 2, v / 2, 128] }
     });
@@ -115,12 +113,12 @@ fn smudge_stick_smudges_the_dark_and_lightens_the_light() {
     assert_eq!(out, run("artistic.smudgeStick", json!({}), &src, w, h), "draws the same twice");
     assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept");
-    // The dark detail is smudged away, the light areas brighter.
+    // The dark detail is smudged away, the light area white.
     assert!(roughness(&out, w, 4, 28) < 0.5 * roughness(&src, w, 4, 28));
-    assert!(mean(&out, w, 36, 60) > mean(&src, w, 36, 60) + 10.0);
-    // Intensity 0 leaves the light areas unlightened.
+    assert_eq!(tone(&out, w, 58), 255);
+    // Intensity 0 leaves the light area unlightened.
     let flat = run("artistic.smudgeStick", json!({"intensity": 0}), &src, w, h);
-    assert!(mean(&flat, w, 36, 60) < mean(&out, w, 36, 60) - 5.0);
+    assert!(tone(&flat, w, 58) < 230);
     survives(
         "artistic.smudgeStick",
         &[json!({}), json!({"strokeLength": 1e308, "highlightArea": 1e308, "intensity": 1e308}), json!({"strokeLength": "NaN"})],
@@ -193,7 +191,8 @@ fn watercolor_simplifies_detail_and_deepens_colour() {
     let [plain, lined] = [1, 3].map(|texture| run("artistic.watercolor", json!({ "texture": texture }), &edge, w, h));
     assert!((20..32).all(|x| tone(&plain, w, x) > 200), "the light side is plain");
     assert!((24..32).any(|x| tone(&lined, w, x) < 50), "a tide line crosses it");
-    assert!((32..w).all(|x| tone(&lined, w, x) <= tone(&plain, w, x)), "the dark side stays dark");
+    let dark: Vec<u8> = (33..w).map(|x| tone(&lined, w, x)).collect();
+    assert!(dark.iter().all(|v| *v == dark[0] && *v < tone(&lined, w, 10)), "no line crosses the dark side: {dark:?}");
     survives(
         "artistic.watercolor",
         &[json!({}), json!({"brushDetail": -1e308, "shadowIntensity": 1e308, "texture": 1e308}), json!({"brushDetail": "NaN"})],

@@ -462,14 +462,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.filmGrain",
             "Film Grain…",
             ARTISTIC,
-            "{grain: 0..20 (4; monochrome noise in shadows and midtones), highlightArea: 0..20 (0; widens the bright highlight area), intensity: 0..10 (10; highlight strength and quieter highlight grain)}. Smooth document-space grain follows translations; minification uses approximate footprint filtering. Coverage and pure white are preserved; black takes light speckles, and saturated colour channels may clip. Grain 0 with either highlightArea 0 or intensity 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
+            "{grain: 0..20 (4; how strongly each point is mixed with a random tone), highlightArea: 0..20 (0; widens the range of tones that are lightened), intensity: 0..10 (10; how far the lightest tones of the object are lightened)} covers the object with fine grain in its own hues, as strong in the shadows as in the lights, and lightens its lightest tones to full brightness. The transparent part of the object's bounds counts as white among its tones. The grain is a point wide and moves with the object. Coverage is kept. Grain 0 with intensity 0 leaves the art unchanged. Original visual approximation; chosen VectorCraft defaults.",
             json!({"grain": 4.0, "highlightArea": 0.0, "intensity": 10.0}),
         ),
         r(
             "artistic.fresco",
             "Fresco…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken; a tone that fills over four fifths of the object stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. The transparent part of the object's bounds counts as white among its tones, and a tone that fills over four fifths of them turns black unless it is white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
@@ -526,8 +526,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.smudgeStick",
             "Smudge Stick…",
             ARTISTIC,
-            "{strokeLength: 0..10 (2; length of the short diagonal strokes), highlightArea: 0..20 (12; widens the area counted as light), intensity: 0..10 (10; how far the light areas are lightened)} smudges the dark areas along short diagonal strokes; the lighter areas become brighter and lose detail. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"strokeLength": 2.0, "highlightArea": 12.0, "intensity": 10.0}),
+            "{strokeLength: 0..10 (2; length of the short diagonal strokes), highlightArea: 0..20 (0; widens the range of tones that are lightened), intensity: 0..10 (10; how far the lightest tones of the object are lightened)} smudges the darker tones into the lighter ones along short strokes that fall to the right, each pixel in its own hue; the lightest areas become brighter and lose detail. The transparent part of the object's bounds counts as white among its tones. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"strokeLength": 2.0, "highlightArea": 0.0, "intensity": 10.0}),
         ),
         r(
             "artistic.sponge",
@@ -555,7 +555,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.watercolor",
             "Watercolor…",
             ARTISTIC,
-            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges and brighter paper)} paints the object in flat, round washes with darker borders, its tones spread from black to white; an object of a single color keeps it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges and brighter paper)} paints the object in flat, round washes with darker borders, its tones spread from black to white; an object of a single color that fills its bounds keeps it, and otherwise the transparent part of them counts as white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushDetail": 9.0, "shadowIntensity": 1.0, "texture": 1.0}),
         ),
         r(

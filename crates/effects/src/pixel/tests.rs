@@ -85,41 +85,19 @@ fn film_grain_parameters_are_bounded_and_neutral_settings_preserve_the_art() {
 }
 
 #[test]
-fn film_grain_is_monochrome_and_quieter_in_highlights() {
-    let (w, h) = (64, 48);
-    let grain = fx("artistic.filmGrain", json!({"grain": 20, "intensity": 0}));
-    let mut changes = Vec::new();
-    for tone in [64, 128, 240] {
+fn film_grain_is_monochrome_and_as_strong_on_every_tone() {
+    let (w, h) = (128, 96);
+    let grain = fx("artistic.filmGrain", json!({"grain": 4, "intensity": 0}));
+    // A fifth of a random tone spreads by a fifth of 255 / √12.
+    let expected = 0.2 * 255.0 / 12.0f64.sqrt();
+    for tone in [0, 64, 128, 240] {
         let mut out = image(w, h, |_, _| grey(tone));
         grain.apply(&mut out, w, h, &space(w, h));
         assert_eq!(out.as_chunks::<4>().0.len(), w * h);
         assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
-        changes.push(out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0].abs_diff(tone))).sum::<f64>() / (w * h) as f64);
+        let deviation = film_grain_deviation(out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])));
+        assert!((deviation / expected - 1.0).abs() < 0.05, "tone {tone}: {deviation}, not {expected}");
     }
-    assert!(changes[0] > 3.0 * changes[2] && changes[1] > 3.0 * changes[2], "shadows and midtones take more grain: {changes:?}");
-}
-
-#[test]
-fn film_grain_highlight_area_and_intensity_change_the_tones() {
-    let (w, h) = (16, 16);
-    let apply = |tone, area, intensity| {
-        let mut out = image(w, h, |_, _| grey(tone));
-        fx("artistic.filmGrain", json!({"grain": 0, "highlightArea": area, "intensity": intensity})).apply(&mut out, w, h, &space(w, h));
-        out[0]
-    };
-    assert_eq!(apply(64, 0, 10), 64, "intensity alone doesn't recolour shadows");
-    assert_eq!(apply(192, 0, 10), 192, "intensity alone doesn't add global contrast");
-    assert!(apply(192, 20, 10) > apply(192, 20, 0), "intensity sets highlight strength");
-    let tone = 192;
-    let mut strong = image(w, h, |_, _| grey(tone));
-    let mut quiet = strong.clone();
-    fx("artistic.filmGrain", json!({"grain": 20, "highlightArea": 0, "intensity": 0})).apply(&mut strong, w, h, &space(w, h));
-    fx("artistic.filmGrain", json!({"grain": 20, "highlightArea": 0, "intensity": 10})).apply(&mut quiet, w, h, &space(w, h));
-    let spread = |data: &[u8]| data.as_chunks::<4>().0.iter().map(|p| u32::from(p[0].abs_diff(tone))).sum::<u32>();
-    assert!(spread(&strong) > spread(&quiet), "Intensity also quiets highlight grain with the default Highlight Area");
-    let highlights = [0, 10, 20].map(|area| apply(192, area, 10));
-    assert!(highlights.windows(2).all(|p| p[0] < p[1]), "wider highlight area lifts more midtones: {highlights:?}");
-    assert_eq!(apply(0, 20, 10), 0, "black doesn't become a white background");
 }
 
 #[test]
@@ -183,20 +161,21 @@ fn film_grain_pattern_survives_redraws_moves_resolution_changes_and_tiles() {
 }
 
 #[test]
-fn film_grain_keeps_colour_without_an_extra_contrast_curve_and_scales_with_alpha() {
+fn film_grain_keeps_the_hue_and_scales_with_alpha() {
     let (w, h) = (256, 256);
     let original = [180, 100, 60, 255];
     let mut out = image(w, h, |_, _| original);
-    // Intensity with no highlight area must not silently change colour or clip channels.
+    // One tone has no lighter part for Intensity to lighten.
     fx("artistic.filmGrain", json!({"grain": 0, "intensity": 10})).apply(&mut out, w, h, &space(w, h));
     assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().all(|p| *p == original));
     let grain = fx("artistic.filmGrain", json!({"grain": 4}));
     grain.apply(&mut out, w, h, &space(w, h));
+    assert_ne!(at(&out, w, 0, 0), at(&out, w, 1, 0), "each point has its own grain");
     for p in out.as_chunks::<4>().0 {
-        // A neutral floating offset can round either side of a half-byte tie in each channel.
-        assert!((i32::from(p[0]) - i32::from(p[1]) - 80).abs() <= 1, "one neutral offset, no channel clipping");
-        assert!((i32::from(p[1]) - i32::from(p[2]) - 40).abs() <= 1);
+        // The channels keep their proportions to the largest one, but for rounding.
+        assert!((f64::from(p[1]) - f64::from(p[0]) * 100.0 / 180.0).abs() <= 1.0, "{p:?}");
+        assert!((f64::from(p[2]) - f64::from(p[0]) * 60.0 / 180.0).abs() <= 1.0, "{p:?}");
     }
     // These straight colours have exact premultiplied representations at alpha 85 and 170.
     let colour = [180, 120, 60];
@@ -216,10 +195,6 @@ fn film_grain_keeps_colour_without_an_extra_contrast_curve_and_scales_with_alpha
             assert_eq!(p[3], alpha);
         }
     }
-    let mut white = image(w, h, |_, _| grey(255));
-    fx("artistic.filmGrain", json!({"grain": 20, "highlightArea": 20, "intensity": 10})).apply(&mut white, w, h, &space(w, h));
-    assert_eq!(white.as_chunks::<4>().0.len(), w * h);
-    assert!(white.as_chunks::<4>().0.iter().all(|p| *p == grey(255)), "white stays clean");
 }
 
 #[test]
@@ -238,20 +213,6 @@ fn film_grain_is_visible_on_dark_fills_with_even_shadow_and_midtone_strength() {
     let mid = render(128);
     let [dark, mid] = [dark, mid].map(|out| film_grain_deviation(out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0]))));
     assert!(dark > 4.0 && (dark / mid - 1.0).abs() < 0.02, "default grain must remain even across shadows and midtones: {dark}, {mid}");
-}
-
-#[test]
-fn film_grain_leaves_soft_but_visible_grain_on_light_fills_at_defaults() {
-    let (w, h) = (128, 96);
-    let colour = [245, 240, 225, 255];
-    let mut cream = image(w, h, |_, _| colour);
-    fx("artistic.filmGrain", json!({})).apply(&mut cream, w, h, &space(w, h));
-    let deviation = film_grain_deviation(cream.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])));
-    let changed = cream.as_chunks::<4>().0.iter().filter(|p| **p != colour).count();
-    assert!((0.5..3.0).contains(&deviation), "soft grain must remain visible on cream: {deviation}");
-    assert!(changed > w * h / 4, "grain should cover the fill, not just a few outliers: {changed}");
-    assert_eq!(cream.as_chunks::<4>().0.len(), w * h);
-    assert!(cream.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 }
 
 #[test]
@@ -317,13 +278,14 @@ fn film_grain_coarse_variance_tracks_an_independent_dense_footprint_average() {
         let s = PixelSpace {
             to_doc: Affine::scale(scale),
             px: scale,
-            center: Point::new(w as f64 * scale / 2.0 + 0.375, h as f64 * scale / 2.0 - 0.625),
+            // The grain's points line up with the coarse pixels.
+            center: Point::new(w as f64 * scale / 2.0, h as f64 * scale / 2.0),
             ..space(w, h)
         };
         let mut actual = image(w, h, |_, _| grey(128));
         grain.apply(&mut actual, w, h, &s);
-        // 16×16 independent point samples per coarse pixel; the finest raster never takes
-        // the footprint branch, so this does not reproduce the filter's quadrature weights.
+        // 16×16 point samples per coarse pixel, of a raster fine enough to show each point's own
+        // grain.
         let fine_scale = scale / samples as f64;
         let mut fine = image(w * samples, h * samples, |_, _| grey(128));
         grain.apply(&mut fine, w * samples, h * samples, &PixelSpace { to_doc: Affine::scale(fine_scale), px: fine_scale, ..s });
@@ -342,7 +304,7 @@ fn film_grain_coarse_variance_tracks_an_independent_dense_footprint_average() {
             }
         }
         let ratio = deviation(&coarse) / deviation(&reference);
-        assert!((0.75..=1.25).contains(&ratio), "bounded footprint approximation at px={scale}: relative deviation {ratio}");
+        assert!((0.85..=1.15).contains(&ratio), "a pixel shows its points evened out at px={scale}: relative deviation {ratio}");
     }
 }
 
@@ -393,7 +355,7 @@ fn film_grain_preserves_byte_values_when_the_grain_is_too_small_to_round() {
 }
 
 #[test]
-fn film_grain_cmy_and_k_planes_share_the_noise_and_preserve_coverage() {
+fn film_grain_puts_no_black_ink_on_cmyk_art_and_preserves_coverage() {
     let (w, h) = (64, 48);
     let grain = fx("artistic.filmGrain", json!({"grain": 14}));
     // Complemented inks of a rich black, premultiplied by the same coverage.
@@ -401,19 +363,18 @@ fn film_grain_cmy_and_k_planes_share_the_noise_and_preserve_coverage() {
     let mut k = image(w, h, |_, _| [40, 40, 40, 200]);
     grain.apply(&mut cmy, w, h, &PixelSpace { channels: Channels::CmyPlane, ..space(w, h) });
     grain.apply(&mut k, w, h, &PixelSpace { channels: Channels::KPlane, ..space(w, h) });
-    let mut changed = 0;
+    let (mut lighter, mut darker, mut less_black) = (0, 0, 0);
     for (cmy, k) in cmy.as_chunks::<4>().0.iter().zip(k.as_chunks::<4>().0) {
         assert_eq!((cmy[3], k[3]), (200, 200));
         assert!(cmy[..3].iter().all(|v| *v <= 200) && k[..3].iter().all(|v| *v <= 200));
         assert_eq!(k[0], k[1]);
         assert_eq!(k[1], k[2]);
-        let (dc, dk) = (i16::from(cmy[0]) - 70, i16::from(k[0]) - 40);
-        if dc != 0 && dk != 0 {
-            assert_eq!(dc.signum(), dk.signum(), "the same field modulates both ink planes");
-            changed += 1;
-        }
+        assert!(k[0] >= 40, "the grain adds no black ink: {k:?}");
+        lighter += usize::from(cmy[0] > 70);
+        darker += usize::from(cmy[0] < 70);
+        less_black += usize::from(k[0] > 40);
     }
-    assert!(changed > w * h / 2);
+    assert!(lighter > w * h / 5 && darker > w * h / 5 && less_black > w * h / 2, "{lighter} {darker} {less_black}");
 }
 
 #[test]
