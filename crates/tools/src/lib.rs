@@ -426,6 +426,11 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? The points of a blend's spine that Direct Selection picked are.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.

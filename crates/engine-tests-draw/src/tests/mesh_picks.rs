@@ -767,6 +767,54 @@ fn alt_click_clears_mesh_picks_and_alt_drag_copies_whole_objects() {
     }
 }
 
+/// An Alt-drag that starts on a picked mesh point copies the selected objects whole, with some of the path's anchors
+/// selected and with the path selected whole. The originals stay, and the points picked on them are let go.
+#[test]
+fn an_alt_drag_from_a_picked_mesh_point_copies_whole_objects() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (to, press) in [(Point::new(110.0, 20.0), alt), (Point::new(160.0, 70.0), alt), (Point::new(160.0, 70.0), Mods::default())] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), to);
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        for (kind, by, mods) in [(PointerKind::Down, 0.0, press), (PointerKind::Drag, 30.0, alt), (PointerKind::Up, 30.0, alt)] {
+            s.pointer(&PointerEvent::new(kind, 60.0 + by, 10.0 + by).with_mods(mods), ViewInfo::default()).unwrap();
+        }
+        assert_eq!((points(&s, m), points(&s, square)), (mesh, path), "marquee to {to:?}, Alt at press: {}", press.alt);
+        assert!(s.tool_mesh_points().is_none());
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(st.doc.layers[0].children().unwrap().len(), 4);
+        assert!(st.selection.objects.len() == 2 && st.selection.objects.iter().all(|id| *id != m && *id != square));
+    }
+}
+
+/// A drag whose `meshPoints` list is empty, or whose only listed mesh is locked, moves no mesh points. Transform
+/// Again repeats it, as it does after `path.moveAnchors` runs with the empty list the journal then holds.
+#[test]
+fn a_drag_that_moved_no_mesh_points_is_repeated_by_transform_again() {
+    for (drag, locked) in [(true, false), (true, true), (false, false)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        if locked {
+            s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+            s.execute("object.lock", &json!({})).unwrap();
+        }
+        s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": [[0, 0]]}]})).unwrap();
+        let list = if locked { json!([{"id": m.0, "points": [1]}]) } else { json!([]) };
+        let params = json!({"dx": 4, "dy": 3, "meshPoints": list});
+        if drag {
+            s.begin_interaction("Move").unwrap();
+            s.preview("path.moveAnchors", &params).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("path.moveAnchors", &params).unwrap();
+        }
+        let Some(LastTransform::Matrix(by, _)) = &s.doc().unwrap().last_transform else {
+            panic!("no transform to repeat: drag {drag}, locked {locked}")
+        };
+        assert_eq!(*by, craft_geom::Affine::translate((4.0, 3.0)));
+    }
+}
+
 /// With Snap to Grid, a drag by the fill of a whole path picked together with mesh points puts the path's edges on the
 /// grid, as it does for the path alone, and the points move by the same offset.
 #[test]

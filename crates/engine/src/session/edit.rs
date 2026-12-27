@@ -2447,11 +2447,16 @@ impl Session {
         }
         let transform = if preview.0 == "object.transform" && changed {
             committed_matrix_transform(&preview.1)
-        } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) && preview.1.get("meshPoints").is_none_or(Value::is_null) {
+        } else if preview.0 == "path.moveAnchors"
+            && changed
+            && (moved.x != 0.0 || moved.y != 0.0)
+            && preview.1.get("meshPoints").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
             // by the same distance. A drag that ends where it began leaves the last transform, and so
-            // does one that moved mesh points, whose meshes Transform Again would move whole.
+            // does one that moved mesh points, whose meshes Transform Again would move whole. An empty
+            // list names none, also when the drag left out meshes that were locked during it.
             let mut options = serde_json::json!({ "copy": false });
             for key in ["patterns", "interpolate", "drawn"] {
                 if let Some(v) = preview.1.get(key) {
