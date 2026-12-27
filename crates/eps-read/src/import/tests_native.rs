@@ -3129,7 +3129,10 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
         let instance = placed_symbol("Label", x, 50);
         let Some(change) = change else { return instance };
         let hex: String = serde_json::to_vec(&[change]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{instance}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n", crate::ai_editing::OVERRIDES_KEY)
+        // An instance's dictionary comes before its state block, as an art state ends what follows an object.
+        let end = "9 () XW\n";
+        let record = instance.strip_suffix(end).expect("the instance's state block");
+        format!("{record}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n{end}", crate::ai_editing::OVERRIDES_KEY)
     };
     let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
     let label = symbol_def("Label", &(yellow + &text_object(0)), 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
