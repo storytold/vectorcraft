@@ -13,7 +13,7 @@
 
 use super::flow::{Callable, Source, arguments, callables, source};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_ws, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_ident, matching, norm, skip_ws, stringify_args, words};
 
 /// The types whose `new` keeps the bytes it gets.
 const KEEPERS: &[&str] = &["Arc", "DialogFile"];
@@ -23,9 +23,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let texts = stringify_args(&m, 0, m.len());
+    let runs = |at: usize| !texts.iter().any(|&(open, close)| open < at && at < close);
     let copies: Vec<_> = calls_at(&m, 0, m.len())
         .into_iter()
-        .filter(|(_, name, method)| !method && name == "new")
+        .filter(|(at, name, method)| !method && name == "new" && runs(*at))
         .filter_map(|(at, ..)| Some((at, keeper(&m, at)?, copied(&m, at)?)))
         .collect();
     if copies.is_empty() {
@@ -70,7 +72,9 @@ fn copied(m: &[u8], at: usize) -> Option<(String, usize)> {
     let method = [".to_vec()", ".to_owned()"].iter().find_map(|copy| value.strip_suffix(copy));
     // A call over several lines has a comma after its argument.
     let name = method.or_else(|| Some(value.strip_prefix("Vec::from(")?.strip_suffix(')')?.trim_end_matches(',')))?;
-    (!name.is_empty() && name.bytes().all(is_ident)).then(|| (name.to_owned(), skip_ws(m, from)))
+    // A name can be raw (`r#type`) or have letters outside ASCII.
+    let bare = name.strip_prefix("r#").unwrap_or(name);
+    (!bare.is_empty() && bare.bytes().all(|c| is_ident(c) || c >= 0x80)).then(|| (name.to_owned(), skip_ws(m, from)))
 }
 
 /// Whether the parameter `name` of the function or named closure `of` is a `&[u8]` bound without `mut`.
@@ -127,6 +131,8 @@ mod tests {
             "fn read(app: &mut App) {\n    let keep = |bytes: &[u8]| app.file = Arc::new(bytes.to_vec());\n    keep(&app.icon);\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n\n    Arc::<Vec<u8>>::new(bytes.to_vec())\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(\n        bytes.to_vec(),\n    )\n}\n",
+            "fn read(r#type: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(r#type.to_vec())\n}\n",
+            "fn read(größe: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(Vec::from(größe))\n}\n",
         ] {
             let found = lines(src);
             let copy = src.lines().position(|l| [".to_vec()", ".to_owned()", "Vec::from("].iter().any(|copy| l.contains(copy))).unwrap() + 1;
@@ -156,6 +162,9 @@ mod tests {
             "fn read(bytes: &[u8], icc: Option<&[u8]>) {\n    keep(icc.map(|bytes| Arc::new(bytes.to_vec())));\n}\n",
             "fn read(bytes: &[u8]) {\n    if let Some(bytes) = icon(bytes) {\n        keep(Arc::new(bytes.to_vec()));\n    }\n}\n",
             "impl Bytes<'_> {\n    fn shared(self, bytes: &[u8]) -> Arc<Vec<u8>> {\n        match self {\n            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),\n        }\n    }\n}\n",
+            "fn read(r#type: &[u8]) {\n    let r#type = unpacked(r#type);\n    keep(Arc::new(r#type.to_vec()));\n}\n",
+            // The text of a call, which copies nothing.
+            "fn describe(bytes: &[u8]) -> &'static str {\n    stringify!(Arc::new(bytes.to_vec()))\n}\n",
             // Not shared, and more than the bytes.
             "fn read(bytes: &[u8]) {\n    keep(Box::new(bytes.to_vec()));\n}\n",
             "fn read(bytes: &[u8]) {\n    keep(Arc::new(parsed(bytes)));\n}\n",

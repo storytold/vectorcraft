@@ -870,7 +870,8 @@ fn route_gate_changed(
 /// module, an allow comment left it out, or a parameter that is copied had another type. The file at
 /// `base` is read under `base_ctx`. A loop is known by the line of its hit, which the diff follows to the
 /// base, so a module that gets another name keeps its loops, and an equal loop elsewhere in the file does
-/// not stand in for one.
+/// not stand in for one. A copied file is also known by its note, which names the parameter, since a line
+/// can copy two of them.
 fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::CopiedFile);
     if !hits.iter().any(slow) {
@@ -878,9 +879,10 @@ fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx)
     }
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let key = |h: &Hit, line: usize| (h.rule, line, if h.rule == Rule::CopiedFile { h.note.clone() } else { String::new() });
+    let known: HashSet<_> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| key(h, h.line)).collect();
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&key(h, line)));
     Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
 }
 
@@ -22239,6 +22241,17 @@ mod tests {
             let new = newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap();
             assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
         }
+        // The line copies two files, and the copy of `a` was there.
+        let two = "fn keep(a: &[u8], b: &[u8]) {\n    keep_both(Arc::new(a.to_vec()), Arc::new(b.to_vec()));\n}\n";
+        let hits = lint_file(path, two, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2), (Rule::CopiedFile, 2)]);
+        std::fs::write(repo.join(path), two.replace("b: &[u8]", "b: &[u16]")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), two).unwrap();
+        let new = newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap();
+        let notes: Vec<_> = new.iter().map(|h| h.note.as_str()).collect();
+        assert_eq!(notes, ["`Arc::new` gets a copy of all of `b`, which the caller still holds"]);
     }
 
     #[test]
