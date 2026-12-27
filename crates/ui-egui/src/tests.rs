@@ -73,6 +73,7 @@ mod tab_reorder;
 pub(crate) mod taskbar;
 mod trace_runs;
 mod type_keys;
+mod type_paste_asks;
 
 pub(crate) use crate::testing::panel_harness;
 

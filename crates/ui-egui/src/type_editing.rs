@@ -542,7 +542,8 @@ impl<'a> TypeEditor<'a> {
 
     /// Applies a frame's inputs and commands in the order they came. After a refused surrounding deletion, or a refused
     /// preedit that ended a composition, the text queued with the next IME commit is dropped, unless a later preedit in
-    /// the frame started a composition that the commit ends.
+    /// the frame started a composition that the commit ends. After a Paste that opens a question, nothing more of the
+    /// frame is applied: the question has the keys.
     fn apply_steps(&mut self, steps: Vec<EditorStep<TypeEditorCommand>>, view: ViewInfo, pasted: Option<String>, mut interrupt_ime: impl FnMut()) {
         // Inputs and commands in the order they came: once a command (Cmd+Enter) ended the edit, the frame's later
         // typing is not the edit's, as production read the frame's keys in order.
@@ -560,7 +561,11 @@ impl<'a> TypeEditor<'a> {
                     {
                         let _ = steps.next();
                     }
+                    let paste = matches!(input, EditorInput::Edit(EditCommand::Paste));
                     drop_commit_text |= self.apply(input, view, pasted.clone(), &mut interrupt_ime);
+                    if paste && self.app.modal_pending() {
+                        break;
+                    }
                 }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
@@ -756,7 +761,8 @@ impl Component for TypeEditor<'_> {
         let view = self.app.view_info();
         self.apply_steps(steps, view, pasted, || cx.ime_interrupt());
         for command in fired {
-            if self.app.session.tool_wants_text() {
+            // A question that a Paste of the frame opened has the keys.
+            if self.app.session.tool_wants_text() && !self.app.modal_pending() {
                 self.run(command, view);
             }
         }
@@ -891,6 +897,14 @@ pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: e
     if back {
         focus::request(ctx, FocusTarget::Id(editor));
     }
+}
+
+/// Applies `inputs`, which came in one frame, to the type being edited.
+#[cfg(test)]
+pub(crate) fn apply_inputs(app: &mut VectorcraftApp, inputs: impl IntoIterator<Item = EditorInput>) {
+    let view = app.view_info();
+    let mut editor = TypeEditor::new(app, Rect::NOTHING, egui::Context::default());
+    editor.apply_steps(inputs.into_iter().map(EditorStep::Input).collect(), view, None, || {});
 }
 
 #[cfg(test)]

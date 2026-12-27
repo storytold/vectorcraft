@@ -678,10 +678,12 @@ const GROUPS: &[(&str, &str)] = &[
     ("docInfo.", "Window › Document Info"),
     ("imageTrace.", "Window › Image Trace"),
     ("livePaint.", "Object › Live Paint"),
+    ("newTypeOptions.", "Window › Control"),
     ("penOptions.", "Window › Control"),
     ("plugin.", "Object › Plug-ins"),
     ("pointOptions.", "Window › Control"),
     ("scissorsOptions.", "Window › Control"),
+    ("selectionOptions.", "Window › Control"),
     ("svgFilter.", "SVG Filters"),
     ("svgInteractivity.", "Window › SVG Interactivity"),
     ("threeD.", "Window › 3D and Materials"),
@@ -2387,7 +2389,10 @@ fn ask_text_file(
             return Ok(ask_text_file(app, Some(picked), again, km, set, page));
         }
         let there = std::path::Path::new(&path).exists();
-        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| write_text_file(app, &km, &set, picked, page, Some(path)))
+        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| {
+            let write = move |app: &mut VectorcraftApp, path: &str| write_text_file(app, &km, &set, picked, page, Some(path.to_string()));
+            crate::io::save::write_asking(app, path, write, |_, _, saved| Ok(saved))
+        })
     })
 }
 

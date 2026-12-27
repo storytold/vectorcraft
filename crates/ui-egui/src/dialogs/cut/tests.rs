@@ -713,6 +713,29 @@ fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_change
     assert_eq!(std::fs::read(&file).unwrap(), expected);
 }
 
+/// A file that only the writer finds at the picked name is kept until the replace question's OK.
+#[test]
+fn ok_asks_about_a_file_that_only_its_writer_finds() {
+    for proceed in [false, true] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-dialog-writer");
+        let file = dir.join("late.plt");
+        std::fs::write(&file, b"another program's file").unwrap();
+        // The file is not there yet when the save panel's answer is checked.
+        app.services.exists = Some(Arc::new(|_: &str| false));
+        app.services.write = Some(Box::new(|p: &str, b: &[u8]| fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())));
+        let picked = file.to_string_lossy().to_string();
+        super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+        confirm(&mut app);
+        super::super::tests_export::answer_saves(&mut app);
+        assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("late.plt"), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&file).unwrap(), b"another program's file");
+        crate::tests_picks::answer_replace(&mut app, proceed);
+        frame(&mut app);
+        assert_eq!(std::fs::read(&file).unwrap() == b"another program's file", !proceed);
+    }
+}
+
 #[test]
 fn the_replace_question_checks_the_document_the_program_was_made_from() {
     let mut app = opened();
