@@ -55,6 +55,7 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &bytes);
         assert_eq!(r["format"], format, "{name}");
         assert_eq!(r["title"], if format == "vectorcraft" { "Untitled-1" } else { name }, "{name}");
+        assert!(r.get("imageId").is_none(), "{name}: non-raster files answer no imageId: {r}");
         assert!(s.doc().unwrap().doc.node_count() >= 2, "{name}: the rectangle came through");
     }
     for (name, kind) in [
@@ -68,7 +69,12 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &image_bytes(5, 4, kind));
         assert_eq!(r["format"], format(name.rsplit('.').next().unwrap()).unwrap().id, "{name}");
         let im = image_of(&s);
+        let expected_id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+        assert_eq!(r["imageId"], json!(expected_id), "{name}: {r}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{name}: selection stays empty");
         assert_eq!((im.width, im.height), (5, 4), "{name}");
+        let info = s.execute("image.info", &json!({"id": r["imageId"]})).unwrap();
+        assert_eq!((info["id"].clone(), info["pixelWidth"].clone(), info["pixelHeight"].clone()), (json!(expected_id), json!(5), json!(4)), "{name}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width(), doc.artboards[0].rect.height()), (5.0, 4.0));
         // Browser-safe formats keep their bytes; TIFF and BMP are stored as PNG.

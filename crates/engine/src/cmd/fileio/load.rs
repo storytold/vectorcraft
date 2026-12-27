@@ -3421,11 +3421,33 @@ fn open_loaded(
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;
     let opened = &s.documents()[index];
     let (title, file_info_title, uid) = (opened.title(), opened.doc.info_title().to_string(), opened.uid);
+    let image_id = format.raster.then(|| single_image_id(&opened.doc)).flatten();
     s.note_plugin_event(vectorcraft_plugins::Event::DocumentOpened, uid);
-    Ok(super::merge(
+    let mut reply = super::merge(
         json!({ "index": index, "title": title, "fileInfoTitle": file_info_title, "format": format.id, "warnings": warnings, "restored": restored }),
         links.to_json(),
-    ))
+    );
+    if let Some(id) = image_id {
+        reply["imageId"] = json!(id.0);
+    }
+    Ok(reply)
+}
+
+/// The sole image object id of a document opened from a raster picture (including one wrapped in
+/// its file's clipping group), so callers can pass it directly to `image.info`, `imageTrace.make`
+/// and similar commands without selecting it or inspecting the document first.
+fn single_image_id(doc: &Document) -> Option<NodeId> {
+    let [layer] = doc.layers.as_slice() else { return None };
+    let [top] = layer.children()?.as_slice() else { return None };
+    match &top.kind {
+        NodeKind::Image(_) => Some(top.id),
+        NodeKind::Group { children, clip: true } => {
+            let mut images = children.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)));
+            let img = images.next()?;
+            images.next().is_none().then_some(img.id)
+        }
+        _ => None,
+    }
 }
 
 /// A file named by a command's params: `{path}` (read from disk) or `{name, dataBase64}`.

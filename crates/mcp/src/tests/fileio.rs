@@ -702,3 +702,23 @@ fn open_file_passes_the_importer_s_params_on() {
     assert_eq!(method, "app.open");
     assert_eq!(params, &args);
 }
+
+/// `open_file` on a picture answers its object id as `imageId` without selecting it, so
+/// `image.info` can take `imageId` directly.
+#[test]
+fn open_file_on_a_picture_returns_image_id() {
+    let dir = TempFolder::new("fileio-image-id");
+    let png = tmp(&dir, "pic.png");
+    let raw =
+        craft_image_codecs::Image::from_raw(4, 3, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, vec![200u8; 4 * 3 * 3])
+            .unwrap();
+    let bytes = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    std::fs::write(&png, bytes).unwrap();
+    let mut h = Headless::new();
+    let opened = text(&call_tool(&mut h, "open_file", &json!({"path": png})));
+    assert_eq!(opened["format"], "png", "{opened}");
+    let image_id = opened["imageId"].as_u64().expect("imageId in open_file reply");
+    assert!(h.session.doc().unwrap().selection.objects.is_empty(), "selection stays empty");
+    let info = text(&call_tool(&mut h, "run_command", &json!({"command": "image.info", "params": {"id": image_id}})));
+    assert_eq!((info["id"].as_u64(), info["pixelWidth"].as_u64(), info["pixelHeight"].as_u64()), (Some(image_id), Some(4), Some(3)));
+}
