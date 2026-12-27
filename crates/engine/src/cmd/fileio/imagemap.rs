@@ -239,7 +239,7 @@ fn polygons<'a>(
             }
             true
         }
-        NodeKind::Group { children, clip: true } => children.first().is_some_and(|clip| polygons(clip, region, tolerance, &strokes, 0, all)),
+        NodeKind::Group { clip: true, .. } => n.clipping_path().is_some_and(|clip| polygons(clip, region, tolerance, &strokes, 0, all)),
         NodeKind::Group { .. } => n.drawn_children().all(|c| polygons(c, region, tolerance, &strokes, 0, all)),
         NodeKind::Compound { .. } => {
             let mut before = 0;

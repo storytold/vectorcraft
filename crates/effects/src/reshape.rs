@@ -2953,7 +2953,7 @@ fn live_members_as_art(
             art = with_attributes(art, c);
         }
         if art.extras().wrap != c.extras().wrap {
-            art.take_text_wrap(c);
+            let _ = art.take_text_wrap(c);
         }
         Some(Arc::new(art))
     };
@@ -3082,9 +3082,9 @@ fn outline_art_with(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
-    apart: bool,
+    (apart, paint): (bool, OutlinePaint),
 ) -> Option<Node> {
-    let made = || outlined_art(symbols, paint_doc, n, symbol_art, outline, within, apart);
+    let made = || outlined_art(symbols, paint_doc, n, symbol_art, outline, within, (apart, paint));
     let reshaped_instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !geometry_effects(n).is_empty();
     sharing_generation(reshaped_instance && symbol_art.is_some_and(vectorcraft_doc::live::subtree_has_live), made)
 }
@@ -5681,8 +5681,9 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// reshaped by the geometry effects after it. Each copy also holds the crop marks among those effects
 /// ([`crate::marks::carried_marks`]). The art keeps `n`'s id and carries the raster effects from `t`
 /// on, without `n`'s name, visibility, lock, transparency and opacity mask, and neither the art nor the
-/// copies have `n`'s attributes and slice options ([`with_attributes`]). Type is copied with its type path as that path's own effects draw it ([`crate::marks::draw_type_paths`]). The copies stop
-/// where [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before
+/// copies have `n`'s attributes and slice options ([`with_attributes`]). Type is copied with its type
+/// path as that path's own effects draw it ([`crate::marks::draw_type_paths`]). The copies stop where
+/// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before
 /// `t` make each copy of a path an object of its own ([`copy_leaf`]). Type, an image, a symbol
 /// instance or a live object becomes its art through `outlined` ([`as_art_carrying`]) before it is
 /// copied: type as its outlines, an image in its frame, an instance as its symbol's art, and a live

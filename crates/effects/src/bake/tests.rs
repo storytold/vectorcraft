@@ -1040,7 +1040,7 @@ fn crop_marks_put_the_image_slice_on_the_baked_group_but_keep_it_on_the_expanded
     group.walk(&mut |node| slices += usize::from(node.extras().slice.is_some()));
     assert_eq!(slices, 1);
 
-    let expanded = crop_marks_art(&n).unwrap();
+    let expanded = crop_marks_art(None, &n).unwrap();
     let [object, _] = expanded.children().unwrap().as_slice() else { panic!("expected the object and its marks") };
     assert_eq!(object.extras().slice.as_deref(), Some(&slice));
     assert!(expanded.extras().slice.is_none());
