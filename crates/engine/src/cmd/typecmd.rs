@@ -18,6 +18,7 @@ use super::flatten::Clips;
 use super::oncanvas::{holding, on_canvas, stored_offset};
 use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
+use super::typemenu::{has_selected_text, has_selected_text_kind};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
@@ -32,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type", "Orientation"],
             None,
             "{ids?|id?} set vertical writing for the selected type and every frame of its threads; no undo step when every object is already vertical → {vertical, ids}",
-            has_selection,
+            has_selected_text,
             |s, p| orientation(s, p, true)
         ),
         cmd!(
@@ -41,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type", "Orientation"],
             None,
             "{ids?|id?} set horizontal writing for the selected type and every frame of its threads; no undo step when every object is already horizontal → {vertical, ids}",
-            has_selection,
+            has_selected_text,
             |s, p| orientation(s, p, false)
         ),
         cmd!(
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?, on?: bool} turn Optical Margin Alignment on or off for the selected type and every frame of its threads (on omitted: the opposite of the first object's setting): in every paragraph of point and area type, quotation marks, hyphens, full stops and commas at a line's start or end hang wholly outside the margin there; asterisks, tildes, ellipses, en and em dashes, colons and semicolons hang by half; and A, V, W, Y, v, w and y hang by a tenth of their advance; a left-aligned line hangs at its left margin, a right-aligned line hangs at its right margin, and centered and justified lines hang at both; Auto aligns a right-to-left line at its right; type on a path hangs at the start bracket when its line is placed there, hangs at the end bracket when the line is placed there, and hangs at both when it is centered; no undo step when every object already has the setting → {on, ids}",
-            has_selection,
+            has_selected_text,
             optical_margin_alignment
         ),
         cmd!(
@@ -86,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{ids?|id?, on?: bool} turn Fractional Widths on or off for the selected type and every frame of its threads (on omitted: the opposite of the first object's setting). On (the default, and what a document from before it reads as), spacing between characters uses fractions of a point. Off, each character that takes any space advances by a whole number of points, at least one, so small type does not run together; a character with no width stays at none. The setting is the whole type object, not a range of characters. No undo step when every object already has the setting → {on, ids}",
-            has_selection,
+            has_selected_text,
             fractional_widths
         ),
         cmd!(
@@ -104,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?, width?: pt, height?: pt, rows?, columns?, gutter?: pt (between rows and columns), rowGutter?: pt|null (between rows when it differs from gutter, which is then between columns; gutter given alone sets both; the reply gives the rows' gutter either way), inset?: pt, firstBaseline?: ascent|capHeight|xHeight|leading|emBoxHeight|fixed (emBoxHeight: the top of the first line's ideographic em box, the largest on the line, touches the top of the type area inside the inset), firstBaselineMin?: pt (the least distance from that top to the first baseline; with fixed, the distance), verticalAlign?: top|center|bottom|justify, flow?: columns|rows (Text Flow: down each column's rows, then across, the default; or across each row's columns, then down), fit?: none|autoHeight|shrinkText|block, fitMinPercent?: 10..100, wordGap?: % 0..1000, lineGap?: pt -1296..1296, …the keys of its own reply (it can be passed back; the values it only reports are ignored)} set the selected area type's options (each frame takes the options given over its own and keeps the rest; fit resolves against each frame's own; options that change nothing add no undo step); width and height size the type area from its top-left corner, along the type's own axes, and the text reflows at its size (with fit autoHeight, Auto Size, the frame's height follows the text after every edit and height is ignored; setting the height by hand turns it off); fit shrinkText scales overflowing text down (size, leading, baseline shift) by the largest factor down to fitMinPercent % (default 50) that makes it fit; fit block is Dynamic Text's Block, as type.dynamicText sets it (in place of Auto Size and Shrink Text to Fit; threaded frames are refused; another fit turns it off, keeping the sizes it wrote), and wordGap and lineGap set its gaps (kept while Block is off; out of range is an error; a leading change on the text also sets lineGap, as type.dynamicText says) (none given: query) → the first object's options, plus wordGap and lineGap, overflow (the text doesn't fit its frame) and fitScale (Shrink Text's factor, 1 unshrunk)",
-            has_selection,
+            |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type (text in a frame)"),
             area_options
         ),
         cmd!(
@@ -140,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} track the first line of area type so it fills the frame width; no undo step when the first line already has that tracking → {tracking}",
-            has_selection,
+            |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type whose first line can fit its frame"),
             fit_headline
         ),
         cmd!(
@@ -158,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{ids?|id?, start?: byte, end?: byte, text?: reading, position?: above|below (vertical type: right|left), align?: start|center|end, size?: 1–100 (percent of the base text's size, default 50), overhang?: bool (default true), optionsOnly?: bool (set only the options given, on the readings the range touches, and no reading), remove?: bool} set the ruby (furigana) over the selected text's bytes in `start..end` (without them: all its text): the reading over the base characters, above them in horizontal type and right of them in vertical type; `remove` takes the ruby off the range instead; with `optionsOnly`, every reading the range touches keeps its reading and its range and takes the options given, so two that overlap stay apart (it takes no `text` and no `remove`); no undo step when the ruby does not change (the same reading and options again, `remove` where there is none, or no reading under the range) → {ids, ruby: [{start, end, text, position, align, sizePercent, overhang}…] (the first object's ruby)}",
-            has_selection,
+            has_selected_text,
             ruby
         ),
     ]

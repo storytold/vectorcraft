@@ -443,6 +443,53 @@ impl Session {
         r
     }
 
+    /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
+    /// selects those objects before it runs. Clear, Cut, Copy and Change Case need only a document when their params
+    /// name what they act on.
+    fn enabled_for_params(
+        &mut self,
+        spec: &CommandSpec,
+        id: &str,
+        params: &Value,
+        given: Option<Vec<NodeId>>,
+        selects_first: bool,
+    ) -> std::result::Result<(), String> {
+        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        let names_its_target = match id {
+            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
+            "type.changeCase" => given.is_none() && has("selectedText"),
+            _ => false,
+        };
+        if names_its_target {
+            return cmd::has_doc(self);
+        }
+        if selects_first {
+            return self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()));
+        }
+        match given {
+            // A path of a compound path given in `ids` is the object itself; selected, it stands for
+            // the compound path.
+            Some(objects) if id == "object.textWrap.release" => cmd::textwrap::can_release(self, &objects),
+            // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
+            // as it is with them selected (#1575).
+            Some(objects) => self.enabled_with_selection(spec, Selection { objects, ..Selection::default() }),
+            None => (spec.enabled)(self),
+        }
+    }
+
+    /// The guide commands take ruler guides by index; an object command given one's id is refused.
+    fn refuse_ruler_guides(&self, id: &str, ids: &[NodeId]) -> Result<()> {
+        if TAKES_GUIDE_IDS.contains(&id) {
+            return Ok(());
+        }
+        let Some(st) = self.active() else { return Ok(()) };
+        match ids.iter().find(|i| st.doc.node(**i).is_some_and(|n| n.is_ruler_guide())) {
+            Some(NodeId(guide)) => Err(cmd::bad(id, format!("id {guide} is a ruler guide, not an object"))),
+            None => Ok(()),
+        }
+    }
+
     fn execute_spec(
         &mut self,
         spec: &'static CommandSpec,
@@ -500,13 +547,8 @@ impl Session {
         // the artboards the journal recorded need only a document too, whatever is selected and
         // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
-        // The guide commands take ruler guides by index; an object command given one's id is refused.
-        if !TAKES_GUIDE_IDS.contains(&id)
-            && let (Some(ids), Some(st)) = (&given, self.active())
-            && let Some(guide) = ids.iter().find(|i| st.doc.node(**i).is_some_and(|n| n.is_ruler_guide()))
-        {
-            let value = guide.0;
-            return Err(cmd::bad(id, format!("id {value} is a ruler guide, not an object")));
+        if let Some(ids) = &given {
+            self.refuse_ruler_guides(id, ids)?;
         }
         // Selection-only commands apply `select.set` before running. Check enablement against
         // the objects that selection will keep, including when the requested list is empty.
@@ -520,22 +562,7 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear"
-            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
-            || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
-            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
-        {
-            cmd::has_doc(self)
-        } else if select_first.is_some() {
-            self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()))
-        } else if let Some(objects) = given {
-            // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
-            // as it is with them selected (#1575).
-            self.enabled_with_selection(spec, Selection { objects, ..Selection::default() })
-        } else {
-            (spec.enabled)(self)
-        };
-        if let Err(why) = enabled {
+        if let Err(why) = self.enabled_for_params(spec, id, params, given, select_first.is_some()) {
             return Err(EngineError::Disabled(id.to_string(), why));
         }
         // Only top-level commands are journaled (commands that call other commands would otherwise

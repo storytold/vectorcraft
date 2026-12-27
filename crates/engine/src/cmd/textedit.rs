@@ -14,7 +14,8 @@ use vectorcraft_text::{FontDb, FontFace, edit};
 use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
-use super::typecmd::refresh_bounds;
+use super::typecmd::{area_text, refresh_bounds};
+use super::typemenu::has_selected_text;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, finite_numbers, has_doc, has_selection,
     index, number_or, object_param, str_param, switch_or, targets, text_param,
@@ -109,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} track the first line of area type so it fills the frame width → {ids, tracking}",
-            has_selection,
+            has_selected_area_type,
             fit_headline
         ),
         cmd!(
@@ -127,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+."),
             "{by?: steps (1)} type.step {attribute: size}",
-            has_selection,
+            has_selected_text,
             |s, p| type_step(s, &json!({"attribute": "size", "by": number_or(p, "by", 1.0, "type.size.increase")?}))
         ),
         cmd!(
@@ -136,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+,"),
             "{by?: steps (1)} type.step {attribute: size, by: -by}",
-            has_selection,
+            has_selected_text,
             |s, p| type_step(s, &json!({"attribute": "size", "by": -number_or(p, "by", 1.0, "type.size.decrease")?}))
         ),
         cmd!(
@@ -145,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Shift+."),
             "{} type.step {attribute: size, by: 5}: five times the Size/Leading increment (typeSizeIncrement)",
-            has_selection,
+            has_selected_text,
             |s, _| type_step(s, &json!({"attribute": "size", "by": 5.0}))
         ),
         cmd!(
@@ -154,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Shift+,"),
             "{} type.step {attribute: size, by: -5}: five times the Size/Leading increment (typeSizeIncrement)",
-            has_selection,
+            has_selected_text,
             |s, _| type_step(s, &json!({"attribute": "size", "by": -5.0}))
         ),
         cmd!(
@@ -163,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Q"),
             "{ids?: [id…]} set tracking to 0 and clear manual kerning (kerning and kerningBefore) without changing the automatic method in all the text of the type objects in `ids`, else in the text the Type tool has selected (at a caret: only the kerning there, as type.step steps it), else in every selected type object, as one undo step → {ids}",
-            has_selection,
+            has_selected_text,
             reset_tracking
         ),
         cmd!(
@@ -172,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+X"),
             "{ids?: [id…]} set the horizontal scale to 100% (as the Character panel shows it, the object's own transform included) in all the text of the type objects in `ids`, else in the text the Type tool has selected (nothing at a caret), else in every selected type object, as one undo step → {ids}",
-            has_selection,
+            has_selected_text,
             reset_horizontal_scale
         ),
         cmd!(
@@ -2715,17 +2716,25 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
     Some(((target - w0) / slope - 0.05).clamp(-1000.0, 10000.0))
 }
 
+/// Why `type.fitHeadline` is off, or refused, for objects that are not area type.
+const NO_AREA_TYPE: &str = "select area type";
+
+/// `type.fitHeadline` is enabled while area type itself is selected: it does not look into groups.
+fn has_selected_area_type(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let st = s.active().ok_or("no document open")?;
+    let found = st.selection.objects.iter().any(|id| area_text(st.doc.node(*id)).is_some());
+    if found { Ok(()) } else { Err(NO_AREA_TYPE.into()) }
+}
+
 fn fit_headline(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.fitHeadline";
     let ids: Vec<NodeId> = {
         let st = s.doc()?;
-        targets(s, p)?
-            .into_iter()
-            .filter(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. })))
-            .collect()
+        targets(s, p)?.into_iter().filter(|id| area_text(st.doc.node(*id)).is_some()).collect()
     };
     if ids.is_empty() {
-        return Err(bad(C, "select area type"));
+        return Err(bad(C, NO_AREA_TYPE));
     }
     let mut applied = vec![];
     s.edit("Fit Headline", |d, _| {

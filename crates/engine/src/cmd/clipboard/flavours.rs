@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::cms;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CanvasKind, Document, ImageBlob, ImageObject, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };

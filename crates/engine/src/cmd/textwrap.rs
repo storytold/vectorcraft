@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject, TextWrap};
 use vectorcraft_tools::builder::{is_live_paint, sources};
 
+use super::edit::{outermost, selected_roots};
 use super::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
 use crate::session::each_text_where;
@@ -198,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             make
         ),
-        cmd!("object.textWrap.release", "Release", ["Object", "Text Wrap"], None, "{ids?} → {ids}", has_selection, release),
+        cmd!("object.textWrap.release", "Release", ["Object", "Text Wrap"], None, "{ids?} → {ids}", has_selected_wrap, release),
         cmd!(
             "object.textWrap.options",
             "Text Wrap Options…",
@@ -457,16 +458,38 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Whether `n` is a wrap object, which Release takes the wrap off.
+fn is_wrap_object(n: &Node) -> bool {
+    n.extras().wrap.is_some() || image_holds_wrap(n)
+}
+
+/// Why Release is off, or refused, for objects that wrap no text.
+const NO_WRAP_OBJECT: &str = "Text Wrap: select a wrap object";
+
+/// Release is enabled for a selection with a wrap object in it, a compound path standing for its
+/// selected parts as it does for the command.
+fn has_selected_wrap(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let st = s.active().ok_or("no document open")?;
+    let roots = selected_roots(s).map_err(|e| e.to_string())?;
+    let found = roots.iter().any(|id| st.doc.node(*id).is_some_and(is_wrap_object));
+    if found { Ok(()) } else { Err(NO_WRAP_OBJECT.into()) }
+}
+
+/// Release checks the outermost objects. A missing ID passes so the command can report it.
+pub(crate) fn can_release(s: &Session, ids: &[NodeId]) -> std::result::Result<(), String> {
+    let st = s.active().ok_or("no document open")?;
+    let targets = outermost(&st.doc, ids.to_vec());
+    if targets.iter().any(|id| st.doc.node(*id).is_none_or(is_wrap_object)) { Ok(()) } else { Err(NO_WRAP_OBJECT.into()) }
+}
+
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = {
         let d = &s.doc()?.doc;
-        checked_ids_or_selection(s, p, "object.textWrap.release")?
-            .into_iter()
-            .filter(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some() || image_holds_wrap(n)))
-            .collect()
+        checked_ids_or_selection(s, p, "object.textWrap.release")?.into_iter().filter(|i| d.node(*i).is_some_and(is_wrap_object)).collect()
     };
     if ids.is_empty() {
-        return Err(EngineError::Other("Text Wrap: select a wrap object".into()));
+        return Err(EngineError::Other(NO_WRAP_OBJECT.into()));
     }
     s.edit("Release Text Wrap", |d, _| {
         for id in &ids {
