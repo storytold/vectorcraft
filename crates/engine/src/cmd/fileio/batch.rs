@@ -169,6 +169,20 @@ pub(super) fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> 
     }
 }
 
+/// Refuses the steps when one of them, or a shape in a trail among them, has options that
+/// [`execution_options`] refuses.
+fn check_step_options(steps: &[Value]) -> Result<()> {
+    for step in steps {
+        execution_options(step)?;
+        if step["command"] == "shape.drawTrail" {
+            for child in checked_shape_trail_steps(&step["params"])? {
+                execution_options(child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl FnMut(Step<'_>)) -> Result<Value> {
     match p.get("discard") {
         None | Some(Value::Null | Value::Bool(false)) => {}
@@ -185,14 +199,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
     let (no_files, require_save_path) = execution_options(p)?;
-    for step in &cmds {
-        execution_options(step)?;
-        if step["command"] == "shape.drawTrail" {
-            for child in checked_shape_trail_steps(&step["params"])? {
-                execution_options(child)?;
-            }
-        }
-    }
+    check_step_options(&cmds)?;
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the preferences with
     // the presets saved in them and the snap to a marked size, whose mark is in the documents, the

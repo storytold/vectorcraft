@@ -820,6 +820,12 @@ fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut
     }
 }
 
+/// `n` with the knockout that [`group_knockout`] gives it: `n` itself when that is its own.
+fn with_group_knockout(n: &Node, enclosing: bool) -> std::borrow::Cow<'_, Node> {
+    let knockout = group_knockout(n, enclosing);
+    if knockout == n.knockout { std::borrow::Cow::Borrowed(n) } else { std::borrow::Cow::Owned(Node { knockout, ..n.clone() }) }
+}
+
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
@@ -870,14 +876,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
-    let settled;
-    let n = match group_knockout(n, w.knocks_out) {
-        knockout if knockout != n.knockout => {
-            settled = Node { knockout, ..n.clone() };
-            &settled
-        }
-        _ => n,
-    };
+    let settled = with_group_knockout(n, w.knocks_out);
+    let n = settled.as_ref();
     // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);

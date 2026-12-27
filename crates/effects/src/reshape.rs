@@ -8445,6 +8445,21 @@ impl Step<'_> {
         ran
     }
 
+    /// The groups in `art` whose gradients follow the effect ([`group_marks`]). The images that
+    /// earlier Warps bend (`warped`) are measured by their pieces only when such a group needs the
+    /// bounds.
+    fn marked_groups(&self, art: &Node, warped: Option<&WarpedImages>) -> Vec<GroupMark> {
+        let mut groups = vec![];
+        group_marks(self.doc, art, None, &mut groups);
+        if !groups.is_empty()
+            && let Some(images) = warped.and_then(|w| w.when_cut(art))
+        {
+            groups.clear();
+            group_marks(self.doc, art, Some(images), &mut groups);
+        }
+        groups
+    }
+
     /// [`Step::run`] of an effect other than a painted plug-in, with `warp` the style of a Warp
     /// effect that bends the art.
     #[allow(clippy::too_many_arguments)]
@@ -8475,18 +8490,7 @@ impl Step<'_> {
         if boxes {
             leaf_bounds(art, &mut leaves);
         }
-        let mut groups = vec![];
-        if follows {
-            group_marks(self.doc, art, None, &mut groups);
-            // The images earlier Warps bend are measured by their pieces only when a group's
-            // gradient needs the bounds.
-            if !groups.is_empty()
-                && let Some(images) = warped.as_deref().and_then(|w| w.when_cut(art))
-            {
-                groups.clear();
-                group_marks(self.doc, art, Some(images), &mut groups);
-            }
-        }
+        let groups = if follows { self.marked_groups(art, warped.as_deref()) } else { vec![] };
         // The places of the paths that kept their shape (past the budget), in the order
         // [`for_each_leaf`] visits the paths; each is marked too ([`holds_kept`]). And the ids of the
         // leaves transformed as objects, whose linked masks move with them.
