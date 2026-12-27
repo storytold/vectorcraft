@@ -48,6 +48,7 @@ mod lighting;
 mod lighting_presets;
 mod live;
 mod marks;
+mod member_images;
 mod offset;
 pub mod pixel;
 mod placed;
@@ -121,6 +122,7 @@ pub use live::{
     expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, without_carried_marks, without_outer_crop_marks};
+pub use member_images::drawn_container;
 pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};

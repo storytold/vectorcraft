@@ -1735,7 +1735,7 @@ impl Renderer {
             .or_else(|| if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) })
         {
             Some(r) => r,
-            None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
+            None if container => effects::drawn_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),
             None => match knockout_steps(doc, a) {
                 Some(group) => {
@@ -1823,7 +1823,7 @@ impl Renderer {
                     .appearance
                     .items
                     .iter()
-                    .find(|i| effects::paints(i))
+                    .find(|i| effects::draws(i))
                     .is_some_and(|i| super::bounds::item_raster(rows, i).iter().any(RasterFx::is_below))
             {
                 self.draw_node(ctx, f, rows, true);

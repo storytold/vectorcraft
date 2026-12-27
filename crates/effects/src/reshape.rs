@@ -5702,12 +5702,20 @@ fn one_piece(n: &Node) -> Node {
 /// Expand Appearance take it apart into a group of the frame and the characters
 /// ([`Node::separate_type_path`]). A symbol instance is too when its active fill or stroke has a
 /// Rasterize effect ([`has_instance_row_raster`]).
-fn places_no_image(n: &Node) -> bool {
+pub(crate) fn places_no_image(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
     let rasterizes = |fx: &[Effect]| fx.iter().any(|e| e.visible && e.id == crate::RASTERIZE);
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let apart = |frame: Node| {
+        let a = &frame.appearance;
+        (!a.is_basic() || a.items.iter().any(brushed))
+            && (a.items.iter().any(crate::draws)
+                || crate::raster::paints_without_input(&a.effects)
+                || crate::has_crop_marks(&frame)
+                || has_painted_effects(&frame))
+    };
     (instance && (active_fill(n).is_some_and(|f| rasterizes(&f.effects)) || active_stroke(n).is_some_and(|s| rasterizes(&s.effects))))
-        || n.type_path_shape().is_some_and(|frame| !frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed))
+        || n.type_path_shape().is_some_and(apart)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
@@ -6120,7 +6128,7 @@ fn fixed_transforms(n: &Node, path: &PathData, before: &[Effect], after: &[Effec
 /// Do the effects of `n`, a path or compound path whose fills and strokes have none, place an image of it
 /// as the renderer draws one? Not when `n` without the Transform effects that place it is drawn through
 /// art of several objects ([`has_transform_art`]) that is no image either.
-fn places_own_image(n: &Node) -> bool {
+pub(crate) fn places_own_image(n: &Node) -> bool {
     if places_no_image(n) {
         return false;
     }
@@ -6226,7 +6234,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
             art.extras_mut().drawn_instance = true;
             art
         }
-        _ => applied_own_effects(doc, n)?,
+        _ => crate::member_images::placed_images_art(doc, n).or_else(|| applied_own_effects(doc, n))?,
     };
     art.extras_mut().drawn_object = true;
     Some(art)
@@ -6526,8 +6534,35 @@ fn each_drawn_object(n: &mut Node, own: bool, f: &mut dyn FnMut(&mut vectorcraft
     }
 }
 
+/// The group of [`placed_image_group`] for `n`, a path or compound path whose effects end with the
+/// Transform effects that place its image ([`crate::rasterize_stage`]): its one member is `n` with all its
+/// effects, and nothing is painted around it.
+pub(crate) fn image_alone(n: &Node) -> Node {
+    let mut group = one_piece(n);
+    for piece in group.children_mut().into_iter().flatten().map(Arc::make_mut) {
+        (piece.name, piece.visible) = (None, true);
+        piece.appearance.effects = n.appearance.effects.clone();
+    }
+    dressed_keeping_effects(group, n)
+}
+
+/// The one path or compound path that `art`, a group, holds. `None` when it holds anything else.
+pub(crate) fn only_path(mut art: Node) -> Option<Node> {
+    let only = art.children_mut().filter(|c| c.len() == 1)?.pop()?;
+    matches!(only.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| Arc::unwrap_or_clone(only))
+}
+
+/// `leaf`, a path or compound path without effects of its own, reshaped by the geometry effects `fx` within
+/// `budget`. `None` when the budget keeps its shape, and when they make more than one path of it.
+pub(crate) fn reshape_path_alone(leaf: Node, fx: &[Effect], budget: Budget, doc: Option<&Document>) -> Option<Node> {
+    let mut art = Node::group(leaf.id, vec![Arc::new(leaf)]);
+    let listed: Vec<&Effect> = fx.iter().collect();
+    let carry = reshape_leaves_apart(&mut art, &listed, fx, budget, (false, false), doc);
+    if carry.skipped() { None } else { only_path(art) }
+}
+
 /// The art of [`own_effects_art`] for `n`, which [`has_own_effects_art`].
-fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
+pub(crate) fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = copied_raster_at(n) {
         return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|(art, _)| dressed_keeping_effects(art, n));
     }
@@ -7476,7 +7511,7 @@ fn reshape_linked_leaves(
         let step = Step { e, params: &params, bounds, seed, effect, apart, rows, doc, wholes: &wholes, held, strict, room, offset_later };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
-        let before = masked.then(|| (art.clone(), used));
+        let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
         let ran = step.run(art, max, &mut used, copy_whole, Some(&mut warped), false, 0);
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
@@ -7488,10 +7523,11 @@ fn reshape_linked_leaves(
             return whole;
         }
         if (ran.masks || ran.short)
-            && let Some((was, cost)) = before
+            && let Some((was, cost, counted)) = before
         {
             *art = was;
             used = cost;
+            crate::member_images::uncount_places(counted);
             if let Some(i) = moving {
                 crate::raster::leave_out(applied.to_mut(), i);
                 whole.skip(i);
@@ -7862,11 +7898,13 @@ impl Step<'_> {
                 // Fills and strokes that stack paint each copy below the one before (#5920, #6316).
                 // Each copy of a path with a linked mask carries the mask, moved with it.
                 // With `rows`, each copy carries the raster effects of its fills and strokes,
-                // following that copy's map.
+                // following that copy's map. Each copy of a member with a placed image has
+                // its own placement.
                 let rows = self.rows && copies > 0 && leaf.appearance.items.iter().any(follows_row_raster);
                 let separate = copies > 0
                     && (self.apart
                         || rows
+                        || crate::member_images::has_place(leaf)
                         || leaf.appearance.has_unplaced_gradient()
                         || leaf.appearance.has_placed_gradient()
                         || paints_copies_apart(&leaf.appearance, &path, rule)
@@ -8027,6 +8065,7 @@ impl Step<'_> {
             took &= placed == 0 || kept_leaves.len() < leaf_at || placed_count(art) > placed;
             kept |= placed > 0;
         }
+        crate::member_images::follow_transform(art, transform);
         // A mask's art takes them as a group inside the art: its own raster effects follow too.
         if let Some(a) = raster_map {
             follow_art(art, a, Some(&moved_ids), own.then_some(Affine::IDENTITY), depth);
@@ -8092,7 +8131,7 @@ impl Step<'_> {
         let stays = skip.kept && holds_kept(n);
         let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
-        let before = (*used, self.room.get());
+        let before = (*used, self.room.get(), crate::member_images::places_counted());
         let mut art = (*m.art).clone();
         let whole = whole.unwrap_or_else(|| copies_whole(&art));
         let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, true, depth + 1));
@@ -8110,6 +8149,7 @@ impl Step<'_> {
             _ => {
                 *used = before.0;
                 self.room.set(before.1);
+                crate::member_images::uncount_places(before.2);
                 true
             }
         }
@@ -8767,6 +8807,7 @@ fn copy_art_counting(
     let made_nodes = drawn.count_with_masks();
     let one = made_nodes.saturating_sub(around);
     let steps = placing_work(&drawn);
+    let places = crate::member_images::copy_counts(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
@@ -8787,9 +8828,15 @@ fn copy_art_counting(
         let held = copy_cost(&copy);
         // Each copy's live geometry effects make a different amount, as the copy and its effects scale.
         let cost = held.plus(live_effects_cost(&copy));
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(held.anchors) {
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !taken.take(held.anchors)
+            || !crate::member_images::places_fit(places.iter().map(|(&id, &count)| (id, count)))
+        {
             break;
         }
+        crate::member_images::follow(&mut copy, xf);
+        crate::member_images::count_places(places.iter().map(|(&id, &count)| (id, count)));
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
@@ -8913,6 +8960,7 @@ fn copy_leaf(
     room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
     let steps = placing_work(&drawn);
+    let places = crate::member_images::copy_counts(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
     let mut taken = vectorcraft_doc::live::EffectCopies::default();
     let mut xf = Affine::IDENTITY;
@@ -8938,9 +8986,15 @@ fn copy_leaf(
         let mut cost = Budget::of(&moved).plus(effects_cost(&copy, &moved));
         // Each copy carries the art of its linked masks, moved with it.
         each_linked_mask(&copy, true, 0, &mut |_, m| cost = cost.plus(art_cost(m)));
-        if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) || !taken.take(cost.anchors) {
+        if !budget.fits(made.plus(cost))
+            || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
+            || !taken.take(cost.anchors)
+            || !crate::member_images::places_fit(places.iter().map(|(&id, &count)| (id, count)))
+        {
             break;
         }
+        crate::member_images::follow(&mut copy, xf);
+        crate::member_images::count_places(places.iter().map(|(&id, &count)| (id, count)));
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
@@ -8993,6 +9047,7 @@ fn paint_leaf(
         one.name = None;
         one.appearance = vectorcraft_plugins::painted::appearance(&leaf.appearance, p).into();
         set_geometry(&mut one, p.path.clone(), p.rule);
+        crate::member_images::refuse(&mut one);
         // The pieces' own geometry effects keep to what the pieces before them leave of the budget.
         made = made.plus(dress_piece(&mut one, &p.look, budget.minus(made), doc)?);
         children.push(Arc::new(one));
@@ -10896,7 +10951,7 @@ pub(crate) fn for_each_leaf(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 
 /// What the paths under `n` that [`for_each_leaf`] visits cost together, as [`leaf_geometry`]
 /// gives them.
-fn art_cost(n: &Node) -> Budget {
+pub(crate) fn art_cost(n: &Node) -> Budget {
     let none = Budget { anchors: 0, lines: 0 };
     match &n.kind {
         NodeKind::Path { guide: false, path, .. } => Budget::of(path),

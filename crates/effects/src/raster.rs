@@ -629,9 +629,12 @@ pub fn has_raster_effects(n: &Node) -> bool {
 
 /// Whether visible raster effects can create pixels without painted input.
 pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
-    effects.iter().any(|e| {
-        e.paints_without_input() && (e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some())
-    })
+    effects.iter().any(|e| e.paints_without_input() && can_be_read(e))
+}
+
+/// Is `e` anything but an SVG filter that cannot be read, which draws nothing?
+pub(crate) fn can_be_read(e: &Effect) -> bool {
+    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some()
 }
 
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without

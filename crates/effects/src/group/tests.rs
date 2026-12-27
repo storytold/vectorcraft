@@ -89,6 +89,18 @@ fn a_groups_own_fills_count_toward_the_work_limit() {
     assert_eq!(art.map(|a| a.count()), Some(1 + 10 + 110));
 }
 
+#[test]
+fn a_clipping_layer_stops_clipping_when_pathfinder_replaces_its_members() {
+    for (id, clips) in [(crate::trap::TRAP, true), ("pathfinder.add", false)] {
+        let mut layer = Node::layer(NodeId(10), "Clipping Layer", vectorcraft_doc::LayerColor::Preset(1));
+        layer.set_clips(true);
+        layer.children_mut().unwrap().extend([sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+        layer.appearance.effects = vec![effect(id, serde_json::json!({})), offset_10()];
+        let art = crate::drawn_container(None, &layer).unwrap();
+        assert_eq!(art.clips(), clips, "{id}");
+    }
+}
+
 /// Effect › Pathfinder › Trap keeps the members and adds an overprinting strip of the lighter
 /// colour inside the darker one along the edge where they meet.
 #[test]
@@ -1614,6 +1626,42 @@ fn a_weightless_stroke_that_draws_is_art_below_the_fill_over_it() {
         let mut n = square_at_100();
         n.appearance.items = vec![stroke.items.pop().unwrap(), AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
         assert_eq!(crate::over_art_without_frame(&n), first_over_art, "{background}");
+    }
+}
+
+#[test]
+fn taking_a_paths_rows_apart_keeps_unpainted_open_outlines_and_effect_only_strokes() {
+    let mut fill = FillLayer::new(Paint::None);
+    assert!(!makes_piece(&AppearanceItem::Fill(fill.clone())));
+    fill.open = open_fills::OpenFill::Outline { colored: true };
+    assert!(makes_piece(&AppearanceItem::Fill(fill)));
+
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+    // The stroke is above the fill.
+    assert!(makes_piece(&look.items[1]));
+    look.stroke_mut().unwrap().effects.clear();
+    assert!(!makes_piece(&look.items[1]));
+}
+
+/// Only the last 16 visible Rasterize effects count, also beside an SVG filter that cannot be read:
+/// neither a white Rasterize before those nor that filter makes a stroke of no weight draw. A white
+/// Rasterize that clips to the outline of such a stroke leaves nothing either.
+#[test]
+fn a_white_rasterize_past_the_limit_beside_an_unreadable_filter_draws_nothing() {
+    let limit = vectorcraft_doc::appearance::MAX_RASTERIZE;
+    let white = |mask: bool| effect("rasterize", serde_json::json!({"background": "white", "clippingMask": mask}));
+    let unreadable = effect(crate::SVG_FILTER, serde_json::json!({"xml": "not a filter"}));
+    for (mask, after, draws) in [(false, limit - 1, true), (false, limit, false), (true, 0, false)] {
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let effects = &mut stroke.stroke_mut().unwrap().effects;
+        effects.extend([white(mask), unreadable.clone()]);
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), after));
+        let mut n = square_at_100();
+        n.appearance.items = vec![stroke.items.pop().unwrap(), AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        assert_eq!(crate::draws(&n.appearance.items[0]), draws, "clipping {mask}, {after} after the white one");
+        assert_eq!(crate::over_art_without_frame(&n), if draws { 1 } else { 2 }, "clipping {mask}, {after} after the white one");
     }
 }
 

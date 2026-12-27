@@ -1024,7 +1024,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
     };
     match &n.kind {
         _ if effects::has_container_appearance(n) => {
-            let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
+            let mut art = effects::measuring_three_d_members(|| effects::drawn_container(Some(symbols.document()), n));
             if let Some(art) = art.as_mut() {
                 crate::bounds::retain_painted_results(symbols.document(), n, art);
             }
@@ -1312,7 +1312,7 @@ fn has_instance_row_effects(n: &Node) -> bool {
 /// effects of their fills and strokes, shadows and glows included, as drawn when `drawn`
 /// ([`visual_bounds_in`]), the symbol instances in it that took those effects by their own reshaped
 /// art in turn, its groups and layers with their own fills and strokes by the art those paint
-/// ([`effects::evaluate_container`]), its clip groups by their clipping paths and what those paint
+/// ([`effects::drawn_container`]), its clip groups by their clipping paths and what those paint
 /// outside the clip ([`clip_paint_reach`]), and other objects as [`Node::visual_bounds_with`] measures
 /// them. Hidden objects are left out. An instance more than
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] instances deep, or whose art would take the objects
@@ -1331,7 +1331,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
     match &art.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
             // A group's or layer's own fills and strokes as the art among its members that they paint.
-            let evaluate = || effects::evaluate_container(Some(symbols.document()), art);
+            let evaluate = || effects::drawn_container(Some(symbols.document()), art);
             let evaluated = effects::has_container_appearance(art).then(|| effects::measuring_three_d_members(evaluate)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
@@ -2021,7 +2021,7 @@ fn container_cull_bounds(
 ) -> Option<Rect> {
     // Source IDs identify nested operations after geometry has removed their effects.
     // Viewport measurements keep their unpainted result geometry.
-    let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
+    let mut art = effects::measuring_three_d_members(|| effects::drawn_container(Some(symbols.document()), n));
     if painted_results && let Some(art) = art.as_mut() {
         crate::bounds::retain_painted_results(symbols.document(), n, art);
     }
