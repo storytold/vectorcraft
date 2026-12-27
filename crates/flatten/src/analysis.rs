@@ -2576,8 +2576,9 @@ pub fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
 /// mask, text wrap options ([`Node::take_text_wrap`]) and effects, without the visible Pathfinder
 /// effects, which do nothing on `from` and would combine its art, unless its 3D effect builds faces
-/// for them ([`effects::take_group_effects`]). `clipping` tells whether `from`, an object for `doc`,
-/// is in a clipping path there.
+/// for them ([`effects::take_group_effects`]). `to` also has `from`'s attributes and mode in a
+/// compound shape ([`Node::stand_in_for`]). `clipping` tells whether `from`, an object for `doc`, is
+/// in a clipping path there.
 pub fn carry(doc: &Document, from: &Node, to: Node, clipping: bool) -> Node {
     carry_with_wrap(doc, from, to, clipping).0
 }
@@ -2592,6 +2593,7 @@ pub fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
     let dropped = to.take_text_wrap(from);
+    to.stand_in_for(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     (to, dropped)
 }

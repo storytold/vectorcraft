@@ -20,8 +20,8 @@ pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 use vectorcraft_flatten::outline::each_leaf;
 pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
 pub(crate) use vectorcraft_flatten::outline::{
-    Style, assemble, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, styled_copy, text_outline,
-    try_outline_strokes, with_transparency,
+    Style, assemble, drop_copied_attributes, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, stand_in_once,
+    styled_copy, text_outline, try_outline_strokes, with_transparency,
 };
 use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};

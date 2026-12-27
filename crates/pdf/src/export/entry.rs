@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::writer::{Sheet, Writer, date_time};
@@ -105,6 +107,11 @@ fn export_with_report_inner(
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
+    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
+    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
+    let links = !set.standard.is_pdfx();
+    let links_from = opts.links_from.as_ref().map(|from| if links { baked_for_links(from, layers) } else { Cow::Borrowed(from) });
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
 
     // The file's Title is File Info's; the page information names the document, as its tab does.
     let title = crate::pdfx::title(set.standard, opts.title.clone().unwrap_or_else(|| doc.info_title().to_owned()));
@@ -160,11 +167,9 @@ fn export_with_report_inner(
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
-    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
-    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
-    let links = !set.standard.is_pdfx();
+    ex.links_from = links_from.as_deref().map(|from| (from, from.symbol_boxes().quick().with_brush_art()));
     let mut linked = false;
-    for layer in doc.layers.iter().filter(|_| !links) {
+    for layer in links_from.as_deref().unwrap_or(doc).layers.iter().filter(|_| !links) {
         layer.walk(&mut |n| linked |= !n.is_ruler_guide() && n.url().is_some());
     }
     if linked {
@@ -245,6 +250,28 @@ fn export_with_report_inner(
     warnings.dedup();
     settings.dedup();
     Ok(Some(ExportReport { bytes, warnings, setting_notes: settings }))
+}
+
+/// Prepares `from` ([`PdfOptions::links_from`]) like the exported document so links cover the art
+/// it draws. A document without linked objects and placed documents stays as it is.
+fn baked_for_links(from: &Document, layers: vectorcraft_effects::WrittenLayers) -> Cow<'_, Document> {
+    let mut holds_links = false;
+    let mut look = |n: &vectorcraft_doc::Node| holds_links |= n.url().is_some() || matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_));
+    from.layers.iter().for_each(|l| l.walk(&mut look));
+    from.symbols.iter().for_each(|s| s.art.walk(&mut look));
+    if !holds_links {
+        return Cow::Borrowed(from);
+    }
+    let drawn = from.with_open_fills_hidden();
+    let changed = {
+        let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+        let baked = vectorcraft_effects::bake_document_placing_symbols(&scoped, true, layers);
+        baked.or(match scoped {
+            Cow::Owned(scoped) => Some(scoped),
+            Cow::Borrowed(_) => None,
+        })
+    };
+    changed.map_or(drawn, Cow::Owned)
 }
 
 /// The artboards `opts` exports, in page order, with the boxes of their pages: Marks and Bleeds
@@ -406,6 +433,7 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     native: None,
                     private_data: None,
                     thumbnails: vec![],
+                    links_from: None,
                 };
                 let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
                 matches!(written, Err(PdfError::BadSetting(_)))

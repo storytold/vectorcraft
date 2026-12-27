@@ -73,6 +73,9 @@ pub(crate) struct Exporter<'a> {
     /// art holds brushed strokes grows by as far as their brush art can paint
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
+    /// The document whose linked objects the pages' links cover, when it isn't `doc`
+    /// ([`crate::PdfOptions::links_from`]), with the art boxes of its symbols.
+    links_from: Option<(&'a Document, SymbolBoxes<'a>)>,
     warnings: Vec<String>,
     /// The images made so far (`None`: left out), by what they were made from.
     images: HashMap<images::ImageKey, Option<Image>>,

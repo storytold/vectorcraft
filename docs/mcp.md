@@ -15019,7 +15019,8 @@ with the art of their opacity masks, when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
 reflected, stretched or sheared, or scaled while its art has geometry effects, and its art has raster or 3D effects,
-or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. The geometry effects of a gradient or pattern fill (such as Offset Path)
+or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. A path in a compound
+shape keeps its gradient and pattern fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
@@ -15094,6 +15095,9 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
+Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
+replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
 `vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
 writes no image map, and `action.batch` counts the map's name only after a step that can change the URL

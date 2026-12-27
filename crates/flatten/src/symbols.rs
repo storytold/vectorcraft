@@ -27,7 +27,8 @@ pub fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, f64)>) 
 /// appearance changes, stain and generated color, placed through its symbol's 9-slice
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
-/// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
+/// the art or on a wrapper when the art already has a mask, and so do its attributes. The art or the
+/// wrapper has the instance's mode in a compound shape ([`Node::stand_in_for`]). The wrapper carries the instance's
 /// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle, and
 /// the text wrap options that the art has in the symbol.
 pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
@@ -45,6 +46,7 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         || inst.blend != vectorcraft_color::BlendMode::Normal
         || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
+        || (inst.extras().attrs.is_some() && art.extras().attrs.is_some())
     {
         let wrap = art.extras_mut().wrap.take();
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
@@ -57,11 +59,13 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.knockout = vectorcraft_doc::Knockout::Off;
         group.knockout_shape = inst.knockout_shape;
         group.extras_mut().mask = mask.clone();
+        group.stand_in_for(inst);
         return Some(group);
     }
     if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
+    art.stand_in_for(inst);
     Some(art)
 }
 
@@ -88,7 +92,7 @@ pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
 /// The placement estimate for instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
-/// a possible wrapper for instance compositing, effects or a mask, plus the
+/// a possible wrapper for instance compositing, effects, attributes or a mask, plus the
 /// art of the instance's opacity mask. 0 for any other object.
 pub fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };

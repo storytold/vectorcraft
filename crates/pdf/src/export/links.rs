@@ -2,7 +2,7 @@
 //! object's bounds on the page that opens its URL (ISO 32000-1 §12.5.6.5 Link Annotations, with a
 //! URI action, §12.6.4.7).
 
-use super::{Affine, Exporter, Node, NodeKind, Rect, krilla};
+use super::{Affine, Exporter, Node, NodeKind, Rect, SymbolBoxes, krilla};
 
 /// Most links written on one page: the rest are left out with a warning.
 pub(super) const MAX_LINKS: usize = 10_000;
@@ -28,17 +28,20 @@ impl Exporter<'_> {
     /// prints, or any layer when non-printing layers are written; not on a template layer), over
     /// its bounds within the clipping groups it is in and within `area` (document space, the art
     /// drawn), mapped onto the page by `to_page`. A group's link comes before its objects', so an
-    /// object's own link lies over it. The second value: links were left out past [`MAX_LINKS`].
+    /// object's own link lies over it. The linked objects are those of
+    /// [`crate::PdfOptions::links_from`] when it is set. The second value: links were left out past
+    /// [`MAX_LINKS`].
     pub(super) fn links(&self, area: Rect, to_page: Affine) -> (Vec<Link>, bool) {
         let mut links = vec![];
         let mut more = false;
-        for layer in &self.doc.layers {
-            self.link_node(layer, area, to_page, &mut links, &mut more);
+        let (doc, symbols) = self.links_from.as_ref().map_or((self.doc, &self.symbols), |(doc, symbols)| (*doc, symbols));
+        for layer in &doc.layers {
+            self.link_node(layer, symbols, area, to_page, &mut links, &mut more);
         }
         (links, more)
     }
 
-    fn link_node(&self, n: &Node, within: Rect, to_page: Affine, links: &mut Vec<Link>, more: &mut bool) {
+    fn link_node(&self, n: &Node, symbols: &SymbolBoxes, within: Rect, to_page: Affine, links: &mut Vec<Link>, more: &mut bool) {
         if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return;
         }
@@ -49,7 +52,7 @@ impl Exporter<'_> {
         }
         // Only a link and a clipping group read the box.
         let uri = n.url().filter(|u| opens(u));
-        let bounds = (uri.is_some() || n.clips()).then(|| self.measure_for_links(n)).flatten();
+        let bounds = (uri.is_some() || n.clips()).then(|| measure(n, symbols)).flatten();
         if let (Some(uri), Some(b)) = (uri, bounds) {
             let shown = b.intersect(within);
             if shown.width() > 0.0 && shown.height() > 0.0 {
@@ -73,16 +76,17 @@ impl Exporter<'_> {
             return;
         }
         for child in n.children().into_iter().flatten() {
-            self.link_node(child, within, to_page, links, more);
+            self.link_node(child, symbols, within, to_page, links, more);
         }
     }
+}
 
-    /// The visual box of `n`, when all its coordinates are finite.
-    fn measure_for_links(&self, n: &Node) -> Option<Rect> {
-        #[cfg(test)]
-        super::MEASURES.with(|m| m.set(m.get() + 1));
-        n.visual_bounds_with(&self.symbols).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-    }
+/// The visual box of `n`, in a document whose symbols' art boxes are `symbols`, when all its
+/// coordinates are finite.
+fn measure(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    #[cfg(test)]
+    super::MEASURES.with(|m| m.set(m.get() + 1));
+    n.visual_bounds_with(symbols).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
 }
 
 /// `uri` as a PDF URI (ISO 32000-1 §12.6.4.7: 7-bit ASCII): spaces, control characters and

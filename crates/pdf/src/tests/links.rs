@@ -132,6 +132,48 @@ fn a_linked_instance_keeps_its_link_under_its_own_effect() {
     assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
 }
 
+/// A linked blend, envelope, repeat and symbol instance link once each in a group with a geometry
+/// effect, as they do without one.
+#[test]
+fn linked_live_objects_keep_their_links_in_a_group_with_an_effect() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatSpec, live::EnvelopeOptions};
+
+    for offset in [None, Some(1.0)] {
+        let mut d = doc(200.0, 200.0);
+        let mut square = |x: f64, y: f64| Arc::new(d.reid(&rect_node(Rect::new(x, y, x + 10.0, y + 10.0), Color::BLACK)));
+        let art = square(20.0, 150.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = NodeKind::Blend { children: vec![square(20.0, 20.0), square(80.0, 20.0)], spec };
+        let envelope = NodeKind::Envelope {
+            content: vec![square(20.0, 60.0)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![square(20.0, 100.0)], 5.0, 5.0));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY };
+        let members = [("blend", blend), ("envelope", envelope), ("repeat", repeat), ("instance", instance)].map(|(name, kind)| {
+            let mut n = Node::new(d.alloc_id(), kind);
+            n.edit_attrs(|a| a.url = format!("https://example.com/{name}"));
+            Arc::new(n)
+        });
+        let mut group = Node::group(NodeId(0), members.into());
+        group.appearance.effects.extend(offset.map(|offset| vectorcraft_doc::Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": offset}),
+            visible: true,
+        }));
+        add(&mut d, group);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let urls: Vec<&str> = pages[0].iter().map(|(uri, _)| uri.as_str()).collect();
+        let want = ["blend", "envelope", "repeat", "instance"].map(|name| format!("https://example.com/{name}"));
+        assert_eq!(urls, want, "offset {offset:?}");
+    }
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);
@@ -145,6 +187,31 @@ fn each_page_links_its_own_artboard_objects() {
     let [(uri, rect)] = pages[1].as_slice() else { panic!("one link: {pages:?}") };
     assert_eq!(uri, "mailto:a@example.com");
     assert!(near(*rect, [10.0, 60.0, 30.0, 80.0]), "{rect:?}");
+}
+
+/// The links cover the objects of `links_from` where their live effects draw them, also when the exported
+/// document holds other art in their place, and the objects' own page has them.
+#[test]
+fn links_cover_the_objects_of_another_document() {
+    let mut from = doc(200.0, 100.0);
+    let mut moved = linked(Rect::new(10.0, 40.0, 20.0, 50.0), "https://example.com/moved");
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 100.0}), visible: true };
+    moved.appearance.effects.push(effect);
+    add(&mut from, moved);
+    let mut flat = doc(200.0, 100.0);
+    add(&mut flat, linked(Rect::new(110.0, 40.0, 115.0, 50.0), "https://example.com/piece"));
+    let mut o = PdfOptions { links_from: Some(from), ..Default::default() };
+    let pages = links(&export(&flat, &o).unwrap());
+    let [(uri, rect)] = pages[0].as_slice() else { panic!("one link: {pages:?}") };
+    assert_eq!(uri, "https://example.com/moved");
+    assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
+
+    // A PDF/X file warns about the links of those objects.
+    (o.settings.standard, o.settings.compatibility) = (Standard::PdfX4, Standard::PdfX4.version());
+    o.created = Some(1_700_000_000);
+    let report = export_with_report(&doc(200.0, 100.0), &o).unwrap();
+    assert_eq!(links(&report.bytes), vec![Vec::<(String, [f32; 4])>::new()]);
+    assert!(report.warnings.iter().any(|w| w.contains("URLs aren't clickable")), "{:?}", report.warnings);
 }
 
 #[test]

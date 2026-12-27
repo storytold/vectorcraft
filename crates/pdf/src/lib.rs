@@ -143,6 +143,9 @@ pub struct PdfOptions {
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer
     /// doesn't draw; [`page_areas`] says what each page shows).
     pub thumbnails: Vec<Thumbnail>,
+    /// The document whose linked objects the pages' link annotations cover; `None` = the exported
+    /// one. For an exported document whose flattened art takes the place of the linked objects.
+    pub links_from: Option<vectorcraft_doc::Document>,
 }
 
 impl PdfOptions {

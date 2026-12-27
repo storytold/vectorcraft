@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, ShapeMode, TextObject};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
@@ -264,6 +264,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
     }
     if has_transform_art(source) {
         let Some(mut art) = reshape(Some(&*d), source, None) else { return Ok(None) };
+        stand_in_once(&mut art, source);
         outline_member_strokes(d, brushes, &mut art)?;
         return Ok(Some(d.reid(&art)));
     }
@@ -344,6 +345,42 @@ pub fn try_outline_strokes_with_retry(d: &mut Document, brushes: &[vectorcraft_b
     }
 }
 
+/// Give `art`, evaluated from path `l`, the attributes of `l` and its mode in a compound shape once
+/// ([`Node::stand_in_for`]). The parts of `art` are copies of `l`: they lose the attributes and the
+/// mode they have from it. A compound shape in `art` keeps the modes of its members.
+pub fn stand_in_once(art: &mut Node, l: &Node) {
+    fn clear_mode(n: &mut Node, l: &Node) {
+        if n.is_compound_shape() {
+            return;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            let c = Arc::make_mut(c);
+            if c.extras().shape_mode == l.extras().shape_mode {
+                c.extras_mut().shape_mode = ShapeMode::Add;
+            }
+            clear_mode(c, l);
+        }
+    }
+    drop_copied_attributes(art, l);
+    if l.extras().shape_mode != ShapeMode::Add {
+        clear_mode(art, l);
+    }
+    art.stand_in_for(l);
+}
+
+/// Take the attributes that `art` and the objects in it have from `l` off them. Other attributes stay.
+pub fn drop_copied_attributes(art: &mut Node, l: &Node) {
+    if l.extras().attrs.is_none() {
+        return;
+    }
+    if art.extras().attrs == l.extras().attrs {
+        art.extras_mut().attrs = None;
+    }
+    for c in art.children_mut().into_iter().flatten() {
+        drop_copied_attributes(Arc::make_mut(c), l);
+    }
+}
+
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
 /// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
@@ -360,8 +397,8 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
     Ok(())
 }
 
-/// A plain copy of path `l` (new ids, no transparency, name or mask) painted with `items`.
-/// The copy is shown and unlocked.
+/// A plain copy of path `l` (new ids, no transparency, name, mask or attributes, and the default
+/// mode in a compound shape) painted with `items`. The copy is shown and unlocked.
 pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
     f.appearance = Appearance { items, ..Default::default() }.into();
@@ -369,7 +406,9 @@ pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> No
     f.blend = BlendMode::Normal;
     (f.visible, f.locked, f.knockout_shape) = (true, false, false);
     f.name = None;
-    f.extras_mut().mask = None;
+    let mut extras = f.extras_mut();
+    (extras.mask, extras.attrs, extras.shape_mode) = (None, None, ShapeMode::Add);
+    drop(extras);
     if let NodeKind::Path { live, .. } = &mut f.kind {
         *live = None;
     }
@@ -380,11 +419,14 @@ pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> No
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
 /// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
 /// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
-/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
+/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). It has `l`'s
+/// attributes and mode in a compound shape ([`Node::stand_in_for`]); one part with attributes of its
+/// own goes in a group for those of `l`. `None` without parts.
 pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
+    let both = |part: &Node| part.extras().attrs.is_some() && l.extras().attrs.is_some();
     let root = match parts.len() {
         0 => return None,
-        1 if parts[0].appearance.effects.is_empty() => parts.remove(0),
+        1 if parts[0].appearance.effects.is_empty() && !both(&parts[0]) => parts.remove(0),
         _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
     };
     let mut root = with_transparency(d, root, l.opacity, l.blend);
@@ -397,6 +439,7 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
     } else {
         root.appearance.effects = l.appearance.effects.clone();
     }
+    root.stand_in_for(l);
     Some(root)
 }
 
