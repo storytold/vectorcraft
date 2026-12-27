@@ -215,7 +215,7 @@ fn exported_jxl_images_hold_the_exported_pixels() {
     let png = image::load_from_memory(&file("png", json!({"scale": 2})).unwrap()).unwrap().to_rgba8();
     let bytes = file("jxl", json!({"scale": 2})).unwrap();
     assert!(is_jxl(&bytes));
-    let read = image::load_from_memory(&super::load::raster_image(&bytes).unwrap().blob.bytes).unwrap().to_rgba8();
+    let read = image::load_from_memory(&raster_image(&bytes).unwrap().blob.bytes).unwrap().to_rgba8();
     assert!(png.pixels().any(|p| p[3] == 0) && png.pixels().any(|p| (1..255).contains(&p[3])), "clear and partly clear pixels");
     assert!(read == png, "{:?} and {:?}: other pixels", read.dimensions(), png.dimensions());
     for rect in [[0, 0, 50, 1], [0, 0, 1, 50]] {
