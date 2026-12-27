@@ -3851,15 +3851,14 @@ pub(super) fn hide(text: &str, out: &mut String) {
 
 /// The ICC profile the image `bytes` embeds, if any.
 fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
-    let reader = image::ImageReader::new(vectorcraft_doc::cmyk::shown_image(bytes)?).with_guessed_format().ok()?;
-    image::ImageDecoder::icc_profile(&mut reader.into_decoder().ok()?).ok().flatten()
+    image::ImageDecoder::icc_profile(&mut vectorcraft_doc::cmyk::image_reader(bytes)?.into_decoder().ok()?).ok().flatten()
 }
 
 /// The image `bytes` decoded, when its header gives at most `max` pixels; the decoder may allocate
 /// at most 8 bytes a pixel.
 fn decode_bounded(bytes: &[u8], max: u64) -> Option<image::DynamicImage> {
     let reader = || {
-        let mut r = image::ImageReader::new(vectorcraft_doc::cmyk::shown_image(bytes)?).with_guessed_format().ok()?;
+        let mut r = vectorcraft_doc::cmyk::image_reader(bytes)?;
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(max * 8);
         r.limits(limits);

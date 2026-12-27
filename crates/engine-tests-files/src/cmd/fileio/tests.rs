@@ -242,6 +242,61 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
     }
 }
 
+/// Open and Place warn of the channels of a TIFF that aren't shown, in RGB, Lab, gray and CMYK, and
+/// not of its alpha.
+#[test]
+fn a_tiff_with_channels_that_are_not_shown_opens_and_places_with_a_warning() {
+    const ONE: &str = "an extra channel of this TIFF image isn't shown";
+    const TWO: &str = "2 extra channels of this TIFF image aren't shown";
+    for (photometric, color) in [(1, 1), (2, 3), (5, 4), (8, 3)] {
+        for (extra, want) in [(&[2][..], None), (&[0][..], Some(ONE)), (&[2, 0][..], Some(ONE)), (&[0, 0][..], Some(TWO))] {
+            let what = format!("photometric {photometric}, extra samples {extra:?}");
+            let file = hand_tiff(photometric, 8, extra, false, &vec![vec![100; 6]; color + extra.len()]);
+            let note = |r: &Value| {
+                let warnings = r["warnings"].as_array().unwrap();
+                warnings.iter().filter_map(Value::as_str).find(|w| w.contains("TIFF image")).map(str::to_string)
+            };
+            let mut s = Session::new();
+            let opened = note(&open(&mut s, "a.tif", &file));
+            let args = json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)});
+            let placed = note(&s.execute("file.place", &args).unwrap());
+            for got in [opened, placed] {
+                assert_eq!(got.is_some(), want.is_some(), "{what}: {got:?}");
+                assert!(want.is_none_or(|want| got.is_some_and(|got| got.contains(want))), "{what}");
+            }
+        }
+    }
+}
+
+/// A 16-bit gray BigTIFF with alpha opens with its samples at 16 bits.
+#[test]
+fn a_gray_bigtiff_with_alpha_keeps_its_depth() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let samples = [300u16, 65_535, 40_000, 1000];
+    let data = samples.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+    let img = Image::from_raw(2, 1, ChannelLayout::GrayA, SampleType::U16, data).unwrap();
+    let file = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let opened = raster_image(&file).unwrap();
+    match image::load_from_memory(&opened.blob.bytes).unwrap() {
+        image::DynamicImage::ImageLumaA16(img) => assert_eq!(img.into_raw(), samples),
+        other => panic!("16-bit gray with alpha: {:?}", other.color()),
+    }
+    assert_eq!(opened.note, None);
+}
+
+/// A BigTIFF of CMYK inks opens with its inks, as a TIFF does.
+#[test]
+fn a_cmyk_bigtiff_opens_with_its_inks() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    let inks = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut out = Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut out).unwrap().write_image::<CMYK8>(2, 1, &inks).unwrap();
+    let mut s = Session::new();
+    open(&mut s, "a.tif", &out.into_inner());
+    let blob = &s.doc().unwrap().doc.images[&image_of(&s).key];
+    assert_eq!(blob.cmyk().map(|i| i.data), Some(inks.to_vec()));
+}
+
 /// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
 /// after it, at that image's resolution and the way its orientation turns it.
 #[test]

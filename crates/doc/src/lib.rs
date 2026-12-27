@@ -93,8 +93,7 @@ mod raster_limit;
 #[doc(hidden)]
 pub use raster_limit::with_max_raster_alloc;
 pub use raster_limit::{
-    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, file_allowance, follow_memory, max_ink_alloc, max_raster_alloc,
-    raster_allowance, too_large_to_draw,
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
 };
 pub mod rastersettings;
 mod reach;

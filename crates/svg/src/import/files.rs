@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
-use vectorcraft_doc::cmyk::TooLarge;
+use vectorcraft_doc::cmyk::{TooLarge, image_format};
 use vectorcraft_doc::links::missing_placeholder;
 
 use super::circles::{Images, Usage};
@@ -105,6 +105,8 @@ pub(in crate::import) struct Files {
     too_much_data: AtomicBool,
     /// Images were left out for want of the memory for their samples.
     no_memory: AtomicBool,
+    /// TIFF images usvg used have extra channels that aren't shown.
+    extra_channels: AtomicBool,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
     /// elements, bytes of copied style values, selector tests, and the elements made and read
     /// converting patterns, masks, clip paths, filters and markers.
@@ -162,6 +164,8 @@ struct Shown {
     bytes: Arc<Vec<u8>>,
     /// The CMYK TIFF stored in their place: a turned CMYK image's inks, turned.
     cmyk: Option<Vec<u8>>,
+    /// Whether the file has extra channels that aren't shown.
+    extra_channels: bool,
 }
 
 /// How usvg holds the bytes of a raster of one format (`ImageKind::PNG`…).
@@ -169,8 +173,8 @@ type RasterKind = fn(Arc<Vec<u8>>) -> ImageKind;
 
 #[derive(Clone)]
 enum Source {
-    /// A raster file of the kind usvg reads it as.
-    Raster(RasterKind, Arc<Vec<u8>>),
+    /// A raster file as usvg reads it, with whether it has extra channels that aren't shown.
+    Raster(RasterKind, Arc<Vec<u8>>, bool),
     /// An SVG file, parsed by usvg as an image.
     Svg(Arc<SvgFile>),
 }
@@ -432,7 +436,7 @@ impl Files {
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
                     self.placeholders.push((warning, path.clone()));
                     self.links.insert(key(&bytes), Linked { link: LinkInfo::new(path), missing: true });
-                    Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes))
+                    Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes, false))
                 });
                 let Ok(source) = source else { continue };
                 sources.insert(h.to_string(), source);
@@ -463,7 +467,7 @@ impl Files {
         }
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
-        if nested && reading.spent() && image::guess_format(&bytes).is_ok() {
+        if nested && reading.spent() && image_format(&bytes).is_some() {
             self.too_much_linked.store(true, Ordering::Relaxed);
             return None;
         }
@@ -535,16 +539,17 @@ impl Files {
     /// (formats usvg doesn't read are stored as PNG) or an SVG, its own links not read yet; `None`
     /// for anything else, and an error for an image there isn't enough memory for.
     fn source(&mut self, bytes: Vec<u8>, link: LinkInfo) -> Result<Option<Source>, TooLarge> {
-        let Ok(format) = image::guess_format(&bytes) else {
+        let Some(format) = image_format(&bytes) else {
             // Unpacked once, here, within what the SVGZ images may unpack to.
             let Ok(text) = crate::text_within(&bytes, &self.unpacked) else { return Ok(None) };
             let svg = || Source::Svg(Arc::new(SvgFile { text: Arc::from(text.as_ref()), sources: HashMap::new() }));
             return Ok(text.contains("<svg").then(svg));
         };
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
+        let extra_channels = shown.extra_channels;
         let (kind, bytes) = self.keep(shown);
         self.links.insert(key(&bytes), Linked { link, missing: false });
-        Ok(Some(Source::Raster(kind, bytes)))
+        Ok(Some(Source::Raster(kind, bytes, extra_channels)))
     }
 
     /// [`shown`] for a data URL's image, one there isn't enough memory for left out, noted.
@@ -575,7 +580,7 @@ impl Files {
 
     /// Is `source` a placeholder?
     fn missing(&self, source: &Source) -> bool {
-        matches!(source, Source::Raster(_, b) if self.links.get(&key(b)).is_some_and(|l| l.missing))
+        matches!(source, Source::Raster(_, b, _) if self.links.get(&key(b)).is_some_and(|l| l.missing))
     }
 
     /// What usvg gets for href `h` where it is read: inside a linked SVG file, from that file's
@@ -612,7 +617,7 @@ impl Files {
         unread.warning()
     }
 
-    /// The warnings about the SVG images: those left out, and what others couldn't keep.
+    /// The warnings about the images: those left out, and what others couldn't keep.
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
         if self.too_deep.load(Ordering::Relaxed) {
@@ -644,6 +649,9 @@ impl Files {
         }
         if self.no_memory.load(Ordering::Relaxed) {
             notes.push("images were left out: they are too large for the available memory".into());
+        }
+        if self.extra_channels.load(Ordering::Relaxed) {
+            notes.push("extra channels of TIFF images aren't shown".into());
         }
         if let Ok(warnings) = self.changes.lock() {
             notes.extend(warnings.iter().cloned());
@@ -702,9 +710,9 @@ impl Files {
 
     /// usvg's image resolver, for an SVG whose elements nest `height` deep: data URLs by their
     /// keys ([`Files::data_url`]), and those usvg decoded itself as it reads them, within
-    /// [`MAX_DATA_URL_BYTES`]; other hrefs only from the files read. SVG images are read here
-    /// ([`Files::svg`]), never by usvg's own resolver, which caps neither how deep they nest nor
-    /// what they unpack to.
+    /// [`MAX_DATA_URL_BYTES`]; other hrefs only from the files read. A linked TIFF's extra
+    /// channels are noted when usvg uses it. SVG images are read here ([`Files::svg`]), never by
+    /// usvg's own resolver, which caps neither how deep they nest nor what they unpack to.
     pub(in crate::import) fn resolver(&self, height: usize) -> ImageHrefResolver<'_> {
         self.depth.store(height, Ordering::Relaxed);
         ImageHrefResolver {
@@ -724,7 +732,12 @@ impl Files {
                     None => Arc::from(h),
                 };
                 match self.find(&link)? {
-                    Source::Raster(kind, bytes) => Some(kind(bytes)),
+                    Source::Raster(kind, bytes, extra_channels) => {
+                        if extra_channels {
+                            self.extra_channels.store(true, Ordering::Relaxed);
+                        }
+                        Some(kind(bytes))
+                    }
                     Source::Svg(file) => self.svg(&file.text.clone(), Some(file), opts),
                 }
             }),
@@ -797,7 +810,8 @@ impl Files {
 
     /// What usvg gets for data `bytes` of type `mime`: by type as usvg reads them, and TIFF; one
     /// without a type (`text/plain`) by its bytes: one of those rasters, else SVG. A raster as
-    /// [`shown`] gives it; SVG or SVGZ as [`Files::svg_text`] gives it.
+    /// [`shown`] gives it, with extra channels that aren't shown noted; SVG or SVGZ as
+    /// [`Files::svg_text`] gives it.
     fn decoded(&self, mime: &str, bytes: Bytes) -> Decoded {
         use image::ImageFormat as F;
         let format = match mime {
@@ -807,7 +821,7 @@ impl Files {
             "image/webp" => F::WebP,
             "image/tiff" => F::Tiff,
             "image/svg+xml" => return self.svg_text(&bytes),
-            "text/plain" => match image::guess_format(&bytes).ok().filter(|f| raster(*f).is_some() || *f == F::Tiff) {
+            "text/plain" => match image_format(&bytes).filter(|f| raster(*f).is_some() || *f == F::Tiff) {
                 Some(format) => format,
                 None => return self.svg_text(&bytes),
             },
@@ -815,6 +829,9 @@ impl Files {
         };
         match self.shown(bytes, format) {
             Some(shown) => {
+                if shown.extra_channels {
+                    self.extra_channels.store(true, Ordering::Relaxed);
+                }
                 let (kind, bytes) = self.keep(shown);
                 Decoded::Raster(kind, bytes)
             }
@@ -1205,9 +1222,9 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown
     if let Some(kind) = raster(format)
         && orientation.is_none()
     {
-        return Ok(Some(Shown { kind, bytes, cmyk: None }));
+        return Ok(Some(Shown { kind, bytes, cmyk: None, extra_channels: false }));
     }
-    let tiff = image::guess_format(&bytes).ok() == Some(F::Tiff);
+    let tiff = image_format(&bytes) == Some(F::Tiff);
     let pixels = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format) };
     let Some((mut img, icc)) = pixels else { return Ok(None) };
     let ppi = vectorcraft_doc::ppi::resolution(&bytes);
@@ -1241,7 +1258,8 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown
     if let Some(ppi) = shown_ppi {
         png = vectorcraft_doc::ppi::with_png_resolution(&png, ppi);
     }
-    Ok(Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), cmyk }))
+    let extra_channels = tiff && vectorcraft_doc::cmyk::tiff_channels_left_out(&bytes) > 0;
+    Ok(Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), cmyk, extra_channels }))
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':

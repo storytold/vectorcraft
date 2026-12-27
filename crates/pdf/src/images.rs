@@ -96,27 +96,26 @@ fn icc_for(icc: Option<Vec<u8>>, space: ImageColorspace) -> Option<Arc<Vec<u8>>>
 }
 
 /// The reader of image `bytes`, in the format they are in. A TIFF's reads the image the file is
-/// shown as ([`vectorcraft_doc::cmyk::shown_image`]).
+/// shown as ([`vectorcraft_doc::cmyk::image_reader`]).
 fn image_reader(bytes: &[u8]) -> image::ImageResult<ImageReader<Patched<'_>>> {
     let insufficient = || image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory));
-    let shown = vectorcraft_doc::cmyk::shown_image(bytes).ok_or_else(insufficient)?;
-    Ok(ImageReader::new(shown).with_guessed_format()?)
+    vectorcraft_doc::cmyk::image_reader(bytes).ok_or_else(insufficient)
 }
 
 /// The ICC profile image `bytes` carries: a TIFF's tag 34675 (read by the TIFF decoder itself, up
 /// to 16 MiB), another format's as its decoder reads it. `None` without one.
 pub(crate) fn source_icc(bytes: &[u8]) -> Option<Vec<u8>> {
-    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let format = vectorcraft_doc::cmyk::image_format(bytes);
     #[cfg(test)]
-    if reader.format() != Some(ImageFormat::Png) {
+    if format != Some(ImageFormat::Png) {
         TEST_RECODE_CONSTRUCTS.with(|count| count.set(count.get() + 1));
     }
-    if reader.format() == Some(ImageFormat::Tiff) {
+    if format == Some(ImageFormat::Tiff) {
         #[cfg(test)]
         TEST_RECODE_PROFILE_READS.with(|count| count.set(count.get() + 1));
         return vectorcraft_doc::cmyk::tiff_icc_profile(bytes);
     }
-    let mut decoder = reader.into_decoder().ok()?;
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format?).into_decoder().ok()?;
     decoder.icc_profile().ok().flatten().filter(|icc| !icc.is_empty())
 }
 
@@ -1230,7 +1229,7 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
 /// for a WebP or GIF profile longer than [`MAX_ICC`], which [`valid_icc`] refuses (a TIFF's is
 /// at most [`MAX_ICC`] bytes, and a JPEG's segments can't hold more).
 fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
-    match image::guess_format(bytes).ok()? {
+    match vectorcraft_doc::cmyk::image_format(bytes)? {
         // The assembled profile starts at 1000 bytes and doubles, with the old allocation live.
         ImageFormat::Jpeg => {
             let len = jpeg_segments(bytes).filter(is_icc_segment).map(|(_, data)| data.len() as u64).sum::<u64>();

@@ -3263,7 +3263,7 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
                 !b.bytes.is_empty()
                     && !(shown.link.is_some() && w.opts.images == crate::ImageMode::Link)
                     && matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/tiff")
-                    && image::guess_format(&b.bytes).is_ok()
+                    && vectorcraft_doc::cmyk::image_format(&b.bytes).is_some()
             });
             (no_effects && !n.is_distorted_image() && n.extras().colorize.is_none() && raster, false)
         }

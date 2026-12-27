@@ -289,6 +289,46 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
     }
 }
 
+/// An image that is a TIFF with an extra channel besides its alpha comes in with a warning that the
+/// channel isn't shown, one with alpha alone without it.
+#[test]
+fn a_tiff_with_a_channel_that_is_not_shown_adds_a_warning() {
+    let warned = |extra: &[u16]| {
+        let channels = vec![vec![100; 4]; 3 + extra.len()];
+        let tiff = vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra, channels: &channels, ..Default::default() };
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&vectorcraft_testkit::tiff::tiff(&tiff)));
+        let (d, w) = import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &ImportOptions::default()).unwrap();
+        assert_eq!(images(&d).len(), 1, "{extra:?}");
+        w.iter().any(|w| w == "extra channels of TIFF images aren't shown")
+    };
+    assert!(warned(&[0]), "a channel that isn't alpha");
+    assert!(warned(&[2, 0]), "one after the alpha");
+    assert!(!warned(&[2]), "alpha alone");
+}
+
+/// A linked TIFF with an extra channel warns only when the image is drawn.
+#[test]
+fn a_linked_tiff_with_an_extra_channel_warns_when_drawn() {
+    let channels = [vec![100; 4], vec![100; 4], vec![100; 4], vec![100; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra: &[0], channels: &channels, ..Default::default() };
+    let dir = folder("extra-channel");
+    std::fs::write(dir.join("scan.tif"), vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
+    let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
+    let f = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&f), read: Some(&read) };
+    let image = r#"<image href="scan.tif" width="20" height="20"/>"#;
+    let warning = "extra channels of TIFF images aren't shown";
+
+    let (d, w) = import_with(&svg(image), &opts).unwrap();
+    assert_eq!(images(&d).len(), 1);
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+
+    let (d, w) = import_with(&svg(&format!("<defs>{image}</defs>")), &opts).unwrap();
+    assert!(images(&d).is_empty());
+    assert!(!w.iter().any(|w| w == warning), "{w:?}");
+}
+
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
 /// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
 /// warning; as a data URL, it is left out.

@@ -830,7 +830,7 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
 
 /// The size in pixels of the preview in `bytes`. For TIFF, reads the image the file displays.
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(crate::cmyk::shown_image(bytes)?).with_guessed_format().ok()?.into_dimensions().ok()
+    crate::cmyk::image_reader(bytes)?.into_dimensions().ok()
 }
 
 // ---------- reading files ----------

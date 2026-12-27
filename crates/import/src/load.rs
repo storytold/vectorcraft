@@ -35,8 +35,9 @@ pub struct RasterImage {
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), unsupported spot
     /// channels or the ink plates of a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]),
-    /// or the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
-    /// [`psdread::ink_profile_note`]).
+    /// the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
+    /// [`psdread::ink_profile_note`]), or the extra channels of a TIFF besides its alpha
+    /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -129,6 +130,7 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
 /// either, become RGBA too, whether they store their channels together or one plane per channel.
+/// A TIFF's extra channels besides its alpha are left out, with a [`RasterImage::note`].
 /// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
 /// [`super::pcxread::decode`], which refuses an image past [`raster_allowance`] before decoding.
 /// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
@@ -169,6 +171,19 @@ pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<Rast
 /// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy,
 /// read within `most` bytes when [`raster_allowance`] is more.
 fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
+    let mut img = decode_raster(bytes, shared, most)?;
+    if img.note.is_none() {
+        img.note = match vectorcraft_doc::cmyk::tiff_channels_left_out(bytes) {
+            0 => None,
+            1 => Some("an extra channel of this TIFF image isn't shown".into()),
+            n => Some(format!("{n} extra channels of this TIFF image aren't shown")),
+        };
+    }
+    Ok(img)
+}
+
+/// [`read_raster`] without a note of the channels a TIFF's readers leave out.
+fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -276,9 +291,9 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
                     vectorcraft_doc::decode::decode_image(kind, bytes, allowance).map_err(err)?
                 };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
-                // read by the TIFF reader, as before, which reads the first page of a file that is not
-                // a BigTIFF. That of a BigTIFF, or of a later page, shown when the first is a reduced
-                // copy, is the decoder's.
+                // read by the TIFF reader, as before, for the first page of a file that is not a
+                // BigTIFF. That of a BigTIFF, also in colors that reader doesn't take, or of a later
+                // page, shown when the first is a reduced copy, is the decoder's.
                 let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
                 icc = if kind == F::Tiff && first_page() { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { profile };
                 img

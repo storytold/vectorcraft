@@ -136,7 +136,7 @@ pub fn tiff(b: &[u8]) -> Option<(f64, f64)> {
 }
 
 /// Is `b` a BigTIFF, whose directories count with 8 bytes and have entries of 20 bytes?
-fn is_big_tiff(b: &[u8]) -> bool {
+pub(crate) fn is_big_tiff(b: &[u8]) -> bool {
     b.starts_with(b"II+\0") || b.starts_with(b"MM\0+")
 }
 
