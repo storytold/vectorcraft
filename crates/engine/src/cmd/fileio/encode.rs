@@ -1784,8 +1784,8 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     with_drawing_notes(doc, f, || encode_files(doc, f, p, base))
 }
 
-/// Does an export in `f` write a native file, which [`encode_native_to`] writes as it is encoded?
-pub(super) fn writes_native(f: &Format) -> bool {
+/// Returns whether `f` is a native export format supported by [`encode_native_to`].
+pub fn writes_native(f: &Format) -> bool {
     matches!(f.id, "vectorcraft" | "template")
 }
 

@@ -227,6 +227,18 @@ fn a_native_export_to_a_file_holds_no_copy_of_it() {
         assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "{command} to {name} left the image out");
         assert_eq!(read.template, name.ends_with(".vctemplate"), "{name}");
     }
+    // A frontend that writes the selection's file itself holds no copy either.
+    let path = dir.join("streamed.vectorcraft");
+    let params = json!({"format": "vectorcraft", "preview": false, "pdfCompatible": false});
+    let r = measure(IMAGE, || s.export_native_selection(&params, || std::fs::File::create(&path)).map_err(|e| e.to_string()));
+    let (reply, writer) = r.output.unwrap();
+    assert!(writer.is_some(), "{reply}");
+    assert!(reply.get("dataBase64").is_none() && reply["format"] == "vectorcraft", "{reply}");
+    assert!(r.peak < IMAGE, "the streamed selection held {} bytes more", r.peak);
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!(reply["bytes"], json!(written.len()));
+    let read = vectorcraft_format::load(&written).unwrap();
+    assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the streamed selection left the image out");
 }
 
 /// The counts show a reader that copies all it has read for each part.

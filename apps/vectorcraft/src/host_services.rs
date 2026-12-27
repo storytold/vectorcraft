@@ -949,7 +949,7 @@ pub(crate) fn services(window: Parent) -> Services {
         write_new: Some(std::sync::Arc::new(write_new_file)),
         save_write: Some(std::sync::Arc::new(fileio::write_save_file)),
         save_stream: Some(std::sync::Arc::new(fileio::write_save_file_with)),
-        // Native saves stream into the file as they are encoded.
+        // Streams native saves and exports to disk.
         stream_shared: Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
             fileio::write_file_with(p, fill).map_err(|e| e.to_string())
         })),

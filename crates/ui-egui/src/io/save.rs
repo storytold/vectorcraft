@@ -2777,11 +2777,11 @@ pub(crate) fn saved_status(path: &str, r: &Value) -> String {
     }
 }
 
-/// A string writer's error during a save: [`EngineError::Cancelled`] when the save was canceled and
+/// A string writer's error during a save or an export: [`EngineError::Cancelled`] when it was canceled and
 /// the writer stopped on that Cancel (its message is the Cancel's own, alone or after the path), so
 /// the file was not put in place. Any other message, such as one naming the copies a failed
 /// replacement kept, stays [`EngineError::Other`].
-fn writer_error(e: String) -> EngineError {
+pub(super) fn writer_error(e: String) -> EngineError {
     use vectorcraft_engine::cancel;
     let stopped = [EngineError::Cancelled.to_string(), cancel::Cancelled.to_string()]
         .iter()
