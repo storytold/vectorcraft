@@ -331,6 +331,9 @@ mod tests {
     const SHORT: &str = "[package]\nname = \"x\"\n\n[dependencies]\nvectorcraft-plugins = { workspace = true }\n";
     const STEADY: &str = "[package]\nname = \"x\"\n\n[dependencies]\nvectorcraft-plugins = { workspace = true }\n\n[dev-dependencies]\nvectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }\n";
 
+    /// What `run` asks of the `.cargo/config.toml` of every repository: a fixed seed for property tests.
+    const SEED: &str = "[env]\nPROPTEST_RNG_SEED = \"7\"\n";
+
     fn hits_at(path: &str, src: &str, manifest: &str, cfgs: &[&str]) -> Vec<super::Hit> {
         let read = |p: &str| (p != "crates/y/Cargo.toml").then(|| manifest.to_owned());
         let ctx = Ctx {
@@ -518,6 +521,7 @@ mod tests {
             std::fs::write(path, text).unwrap();
         };
         let test = "#[test]\nfn t() {\n    assert_eq!(load(json!({\"kind\": \"tool\"})), 1);\n}\n";
+        write(".cargo/config.toml", SEED);
         write("crates/x/Cargo.toml", STEADY);
         write("crates/x/src/lib.rs", "#[cfg(test)]\nmod tests;\n");
         write("crates/x/src/tests.rs", test);
@@ -549,12 +553,15 @@ mod tests {
     fn a_parent_edit_counts_only_new_plugin_time_hits() {
         let repo = tempfile::Builder::new().prefix("test-lint-plugin-gates-").tempdir().unwrap();
         let root = repo.path();
-        std::fs::create_dir_all(root.join("crates/x/src")).unwrap();
+        for folder in [".cargo", "crates/x/src"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
         let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
         let parent = "crates/x/src/lib.rs";
         let cases = "crates/x/src/cases.rs";
         let already = "crates/x/src/already.rs";
         let test = "#[test]\nfn t() {\n    assert_eq!(load(json!({\"kind\": \"tool\"})), 1);\n}\n";
+        write(".cargo/config.toml", SEED);
         write("crates/x/Cargo.toml", SHORT);
         write(parent, "#[cfg(any())]\nmod cases;\n#[cfg(test)]\nmod already;\n");
         write(cases, test);
