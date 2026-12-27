@@ -1803,7 +1803,8 @@ fn pair_kerning_off(range: &Range<usize>) -> Vec<Feature> {
     tags.iter().map(|t| feature_over(Tag::new(t), 0, range)).collect()
 }
 
-fn is_mark(c: char) -> bool {
+/// Is `c` a combining mark, a variation selector or a joiner: a part of the character before it?
+pub fn is_mark(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
