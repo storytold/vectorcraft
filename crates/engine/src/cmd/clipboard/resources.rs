@@ -1846,7 +1846,7 @@ impl Imported {
         wrap.resolve(d, |d, art| {
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(art);
         });
-        if let Some(warning) = wrap.warning {
+        if let Some(warning) = wrap.note() {
             log::warn!("{warning}");
             self.warnings.push(warning.into());
         }

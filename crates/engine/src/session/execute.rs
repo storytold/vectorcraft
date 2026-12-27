@@ -11,8 +11,8 @@ use super::{
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
-/// A command's result `r` with the warnings of the previews that settling an interaction applied
-/// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
+/// A command's result `r` with the warnings of the edits it made and of the previews that settling
+/// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
 /// own, so the status bar shows the command's own warning when there is one. A null result becomes
 /// an object holding them; any other result that isn't an object is returned as it is.
 fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {

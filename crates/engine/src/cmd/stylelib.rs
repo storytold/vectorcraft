@@ -363,7 +363,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
             })
             .collect();
         brushes.store(d);
-        Ok((placed, wrap.warning))
+        Ok((placed, wrap.note()))
     })
 }
 
