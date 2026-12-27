@@ -8709,6 +8709,13 @@ fn the_window_before_a_narrow_blur_reaches_the_adjacent_pixel() {
     }
     let wide = fx("blur.gaussian", json!({"radius": 10.0}));
     assert_eq!(window(&wide, 1.0), window(&wide, 4.0));
+    // Diffuse Glow blurs tones that the coverage around each pixel decides: past its 30 pt reach, the
+    // adjacent pixel, and the pixels around that one.
+    let glow = fx("distort.diffuseGlow", json!({"glowAmount": 10}));
+    let around = glow[0].pixels_around();
+    assert!(around > 0.0);
+    let past = window(&glow, 40.0).x1 - view.x1;
+    assert!((past - 40.0 * (1.0 + around)).abs() < 1e-9, "{past} pt around the view, for {around} pixels 40 pt wide");
 }
 
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
@@ -8797,16 +8804,31 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
 #[test]
 fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
     use super::pixels::crop_budget;
-    use super::raster::{view_margin, widest_pixel};
+    use super::raster::{split_window, view_margin, widest_pixel};
 
     let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.5, linear: false };
     let budget = crop_budget(true);
     let side = 4.0 * budget.sqrt();
+    // The width of the pixels of a raster `margin` around the view.
+    let drawn = |side: f64, margin: f64, budget: f64| widest_pixel((side + 2.0 * margin, side + 2.0 * margin), 0.0, budget).unwrap();
     let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
-    let padded = side + 2.0 * margin;
-    let wide = widest_pixel((padded, padded), 0.0, budget).unwrap();
-    assert!(margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
-    assert_eq!(widest, 1.0);
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+    assert!((widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    // The content kept before a split holds that pixel too.
+    let (view, whole) = (Rect::new(0.0, 0.0, side, side), Rect::new(-1e6, -1e6, 1e6, 1e6));
+    let past = split_window(view, whole, std::slice::from_ref(&blur), 1.0, 1.0, (side, side), budget).x1 - view.x1;
+    assert!(past >= wide - 1e-6, "{past} px kept around the view for a pixel {wide} px wide");
+
+    // The pixels that Crosshatch looks across make the raster's wider than the reach of the blur.
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let mut chain = vectorcraft_effects::raster_effects(&vec![crosshatch; 7]);
+    let (hatching, _) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    chain.push(vectorcraft_effects::RasterFx::GaussianBlur { radius: 3.0, linear: false });
+    let (margin, widest) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    let wide = drawn(4000.0, margin, 500_000.0);
+    assert!(wide > 4.5 && (widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    assert!(margin - hatching >= wide - 1e-6, "{margin} px with the blur and {hatching} px without, for a pixel {wide} px wide");
 
     let side = budget.sqrt() / 2.0;
     let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();

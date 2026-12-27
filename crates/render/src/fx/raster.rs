@@ -1115,10 +1115,11 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
-/// lines `line` apart. The margin includes two spare device pixels and extra reach for narrow
-/// blurs when the raster uses wider pixels. Also returns the raster's maximum pixel width in device
-/// pixels (1 when no effect looks across a fixed number of pixels). `None` when an effect looks
-/// anywhere in the object, or when no raster within `budget` holds those fixed pixel reaches.
+/// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
+/// for each blur narrower than that pixel. Also returns the raster's maximum pixel width in device
+/// pixels (1 when no effect looks across pixels whatever their size and no blur is narrower than
+/// them). `None` when an effect looks anywhere in the object, or when no raster within `budget`
+/// holds the pixels the effects look across.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
     line: f64,
@@ -1127,22 +1128,33 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
-    let mut nearby = Vec::new();
+    // Each blur's reach, and how much of it the margin holds, in device pixels.
+    let mut blurs = Vec::new();
     for fx in effects {
-        margin += looks_around(fx, line)? / px;
+        let looks = looks_around(fx, line)? / px;
+        margin += looks;
         pixels += fx.pixels_around();
-        nearby.push(fx);
-    }
-    if let Some(wide) = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), 0.0, budget).filter(|&wide| wide > 1.0) {
-        for fx in nearby {
-            margin += fx.narrow_blur_extra(px * wide) / px;
+        if let Some(reach) = fx.blur_reach() {
+            blurs.push((reach / px, looks.min(reach / px)));
         }
+    }
+    let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
+    let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };
+    // A blur narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
+    // the pixels wider than the next blur's reach too, so the narrowest blurs come first.
+    blurs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (reach, held) in blurs {
+        if wide <= 1.0 || wide <= reach {
+            break;
+        }
+        margin -= held;
+        pixels += 1.0;
+        wide = widest(margin, pixels)?;
     }
     if pixels <= 0.0 {
         return Some((margin, 1.0));
     }
-    let widest = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget)?;
-    Some((margin + pixels * widest, widest))
+    Some((margin + pixels * wide, wide))
 }
 
 /// The view size and the pixels that [`view_margin`] and [`split_window`] take for a raster cropped

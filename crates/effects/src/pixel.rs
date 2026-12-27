@@ -781,8 +781,8 @@ impl PixelFx {
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
     /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
-    /// reach farther, as the filters read whole pixels. A narrow Unsharp Mask blur can also read
-    /// the adjacent pixel beyond this distance.
+    /// reach farther, as the filters read whole pixels. A blur narrower than a pixel reads the
+    /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_blur_extra`]).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,

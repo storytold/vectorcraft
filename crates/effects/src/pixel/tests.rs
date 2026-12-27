@@ -1100,6 +1100,8 @@ fn a_blur_narrower_than_a_pixel_spreads_by_its_width() {
 /// The narrowest blur changes a raster by a level at most, so that a blur sets in without a jump.
 #[test]
 fn the_narrowest_blur_changes_a_raster_by_a_level_at_most() {
+    assert!(matches!(Gauss::of(1.0 / 128.0), Some(Gauss::Near(side)) if side > 0.0), "a blur of 1/128 of a pixel is drawn");
+    assert_eq!(Gauss::of(1.0 / 128.0 - 1e-6), None, "a narrower one is not");
     let src = image(12, 6, |x, y| grey(if x < 6 || (x, y) == (9, 3) { 0 } else { 255 }));
     for blur in [gaussian_rgba, gaussian_rgba_linear] {
         let (mut narrower, mut least) = (src.clone(), src.clone());
