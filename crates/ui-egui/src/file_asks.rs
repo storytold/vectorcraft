@@ -87,22 +87,21 @@ pub(crate) struct FileAsks {
 /// Once per frame, after every dialog's answer has run: when nothing that was asked for is left to
 /// write a picked name (its options dialog was canceled, say), the names no longer count as free
 /// ([`vectorcraft_engine::cmd::fileio::expect_new`]). A modeless dialog, a script's palette say, writes
-/// no picked name.
+/// no picked name, and a save or an export that runs or waits in the background holds its own
+/// ([`vectorcraft_engine::cmd::fileio::NewNames`]).
 pub(crate) fn settle_picked(app: &mut VectorcraftApp) {
-    if app.file_asks.picked_free.is_empty()
-        || app.file_asks.asking()
-        // The replace-files question can still wait to open.
-        || !app.saves.replace_unanswered.is_empty()
-        || app.dialogs().is_some_and(|d| d.with(|host| host.shows_modal()))
-        || !app.background.idle()
-        || app.background.looking_up()
-        || app.saves.in_progress()
-    {
+    if app.file_asks.picked_free.is_empty() || holds_picked(app) || app.background.looking_up() || app.saves.in_progress() {
         return;
     }
     for path in std::mem::take(&mut app.file_asks.picked_free) {
         vectorcraft_engine::cmd::fileio::settle_new(&path);
     }
+}
+
+/// Whether a panel, a question or a modal dialog is open whose answer can write a picked name.
+pub(crate) fn holds_picked(app: &VectorcraftApp) -> bool {
+    // The replace-files question can still wait to open.
+    app.file_asks.asking() || !app.saves.replace_unanswered.is_empty() || app.modal_pending()
 }
 
 impl FileAsks {

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -394,6 +394,318 @@ fn an_export_asks_about_a_file_that_only_its_writer_finds() {
             std::fs::remove_dir_all(&dir).unwrap();
             std::fs::create_dir_all(&dir).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Background jobs that wait until the test runs them, on its own thread.
+#[derive(Default)]
+struct HeldJobs(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+/// Runs the jobs started so far, one after another, then applies their results.
+fn run_held(app: &mut VectorcraftApp, jobs: &HeldJobs) {
+    let held = std::mem::take(&mut *jobs.0.lock().unwrap());
+    held.into_iter().for_each(|job| job());
+    crate::background::poll(app);
+}
+
+/// Two background exports, or two saves, start for one name while no file is there: the second asks about the file of
+/// the first. Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_second_write_to_one_free_name_asks_about_the_file_of_the_first() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for (cmd, name) in [("file.exportAs", "card.png"), ("file.saveAs", "card.vectorcraft")] {
+        for proceed in [false, true] {
+            let (mut app, _, dir) = on_disk("one-free-name");
+            let jobs = Arc::new(HeldJobs::default());
+            super::background::with_jobs(&mut app, jobs.clone());
+            let files = Arc::new(Mutex::new(Vec::new()));
+            let written = files.clone();
+            app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+                fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())?;
+                written.lock().unwrap().push(b.to_vec());
+                Ok(())
+            }));
+            let path = in_dir(&dir, name);
+            let params = if cmd == "file.exportAs" { json!({"format": "png", "path": path}) } else { json!({"path": path, "options": {}}) };
+            for size in [20, 60] {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": size, "height": size})).unwrap();
+                // The save panel answers with a name that is free.
+                fileio::expect_new(&path);
+                let r = app.run(cmd, params.clone()).unwrap();
+                assert_eq!(r["background"], true, "{r}");
+                assert!(!Path::new(&path).exists(), "{cmd}: the job waits");
+            }
+            run_held(&mut app, &jobs);
+            assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd}: {}", app.ui.status);
+            let first = files.lock().unwrap().clone();
+            assert_eq!(first.len(), 1, "{cmd}: the second wrote nothing yet");
+            assert_eq!(std::fs::read(&path).unwrap(), first[0], "{cmd}: nothing replaces the first while it asks");
+            answer_replace(&mut app, proceed);
+            run_held(&mut app, &jobs);
+            assert!(!app.any_dialog_open(), "{cmd}: the answer asks nothing more");
+            let all = files.lock().unwrap().clone();
+            assert_eq!(all.len(), if proceed { 2 } else { 1 }, "{cmd}");
+            assert_eq!(all.last(), std::fs::read(&path).ok().as_ref(), "{cmd}");
+            assert_eq!(all.last() == first.last(), !proceed, "{cmd}: the two drawings differ");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// File > Save of an EPS with a file per artboard asks about the file of a new artboard that another program created.
+/// Another file of the set that changes while the question is open is asked about before it is replaced, also when
+/// other saves of the document (`pressed`) run or wait as OK is pressed.
+#[test]
+fn a_save_in_place_asks_about_a_finished_file_that_changed_before_its_ok() {
+    use crate::dialogs::confirm::open_replace_files;
+
+    for pressed in [0, 1, 2] {
+        let (mut app, _, dir) = on_disk("own-file-changed");
+        let jobs = Arc::new(HeldJobs::default());
+        super::background::with_jobs(&mut app, jobs.clone());
+        app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+        let (path, changed, late) = (in_dir(&dir, "Art.eps"), in_dir(&dir, "Art_B.eps"), in_dir(&dir, "Art_C.eps"));
+        app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+        let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+        app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+        run_held(&mut app, &jobs);
+        assert!(Path::new(&changed).exists(), "the first save writes a file per artboard");
+        app.run("artboard.new", json!({"x": 400, "y": 0, "width": 100, "height": 80, "name": "C"})).unwrap();
+        let (own, arriving) = (path.clone(), late.clone());
+        app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+            if p == own && !Path::new(&arriving).exists() {
+                std::fs::write(&arriving, b"another program's file").map_err(|e| e.to_string())?;
+            }
+            std::fs::write(p, b).map_err(|e| e.to_string())
+        }));
+        // Runs the save whose file is compared, to its end.
+        let ends = |app: &mut VectorcraftApp| {
+            io::save::wait_for_checks(app);
+            run_held(app, &jobs);
+        };
+        app.run("file.save", json!({})).unwrap();
+        ends(&mut app);
+        assert_eq!(open_replace_files(&app), Some(vec![late.clone()]), "pressed: {pressed}, {}", app.ui.status);
+        for _ in 0..pressed {
+            app.run("file.save", json!({})).unwrap();
+            io::save::wait_for_checks(&mut app);
+        }
+        std::fs::write(&changed, b"changed").unwrap();
+        answer_replace(&mut app, true);
+        // OK starts immediately, queues behind the held save, or joins the second press.
+        assert_eq!(app.background.queued_labels().count(), usize::from(pressed > 0), "pressed: {pressed}");
+        if pressed > 0 {
+            // The held save asks about the late file before the queued save starts.
+            ends(&mut app);
+            assert_eq!(open_replace_files(&app), Some(vec![late.clone()]), "pressed: {pressed}");
+            answer_replace(&mut app, false);
+        }
+        ends(&mut app);
+        assert_eq!(open_replace_files(&app), Some(vec![changed.clone()]), "pressed: {pressed}");
+        assert_eq!(std::fs::read(&changed).unwrap(), b"changed", "it is not replaced while it asks");
+        answer_replace(&mut app, true);
+        ends(&mut app);
+        assert!(!app.any_dialog_open(), "OK asks nothing more");
+        assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
+        for file in [&path, &changed, &late] {
+            assert!(std::fs::read(file).unwrap().starts_with(b"%!PS"), "{file}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A change to the document's own file after OK of a partial save opens the changed-on-disk question once.
+#[test]
+fn a_save_in_place_asks_once_about_its_own_file_that_changes_after_ok() {
+    use craft::ui::dialog::{PromptKind, StandardPrompt};
+
+    use crate::dialogs::confirm::open_replace_files;
+
+    let (mut app, _, dir) = on_disk("own-file-changed-after-ok");
+    let jobs = Arc::new(HeldJobs::default());
+    super::background::with_jobs(&mut app, jobs.clone());
+    app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    let (path, beside, late) = (in_dir(&dir, "Art.eps"), in_dir(&dir, "Art_B.eps"), in_dir(&dir, "Art_C.eps"));
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+    run_held(&mut app, &jobs);
+    app.run("artboard.new", json!({"x": 400, "y": 0, "width": 100, "height": 80, "name": "C"})).unwrap();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let files = written.clone();
+    let (own, arriving) = (path.clone(), late.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        if p == own && !Path::new(&arriving).exists() {
+            std::fs::write(&arriving, b"another program's file").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())?;
+        files.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    app.run("file.save", json!({})).unwrap();
+    io::save::wait_for_checks(&mut app);
+    run_held(&mut app, &jobs);
+    assert_eq!(open_replace_files(&app), Some(vec![late.clone()]));
+    assert!(written.lock().unwrap().contains(&path), "the partial save writes the document's own file");
+
+    // A held save keeps the retry queued after OK, so the change precedes the retry's comparison.
+    app.run("file.save", json!({})).unwrap();
+    io::save::wait_for_checks(&mut app);
+    answer_replace(&mut app, true);
+    assert_eq!(app.background.queued_labels().count(), 1, "the retry waits behind the held save");
+    std::fs::write(&path, b"changed").unwrap();
+    run_held(&mut app, &jobs);
+    assert_eq!(open_replace_files(&app), Some(vec![late.clone()]), "the held save stops before writing");
+    answer_replace(&mut app, false);
+    io::save::wait_for_checks(&mut app);
+
+    let question = open_dialogs(&app).pop().expect("the changed-on-disk question is open").id;
+    assert!(app.dialogs().unwrap().with(|host| {
+        let kind = host.get_by_id::<StandardPrompt>(question).map(StandardPrompt::kind);
+        matches!(kind, Some(PromptKind::ChangedOnDisk { name, .. }) if name == "Art.eps")
+    }));
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed", "the file stays as it is until Replace");
+    written.lock().unwrap().clear();
+    answer_dialog(&mut app, question, &[("choice", json!("proceed"))], true);
+    run_held(&mut app, &jobs);
+    assert!(!app.any_dialog_open(), "Replace asks nothing more");
+    assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
+    for file in [&path, &beside, &late] {
+        assert!(written.lock().unwrap().contains(file), "Replace writes {file}");
+        assert!(std::fs::read(file).unwrap().starts_with(b"%!PS"), "{file}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An export that fails or is canceled leaves the name free: the next export to it writes without a question, and once
+/// it has ended alone, its name is an ordinary one again.
+#[test]
+fn an_export_that_writes_nothing_holds_no_name_afterwards() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for canceled in [false, true] {
+        let (mut app, _, dir) = on_disk("no-name-held");
+        let jobs = Arc::new(HeldJobs::default());
+        super::background::with_jobs(&mut app, jobs.clone());
+        let path = in_dir(&dir, "card.png");
+        let export = |app: &mut VectorcraftApp, write: crate::background::SharedWriteFn| {
+            app.services.write_shared = Some(write);
+            fileio::expect_new(&path);
+            app.run("file.exportAs", json!({"format": "png", "path": path})).unwrap();
+        };
+        let ends = |app: &mut VectorcraftApp| {
+            export(app, Arc::new(|_: &str, _: &[u8]| Err("the disk is full".into())));
+            if canceled {
+                app.background.jobs.last().unwrap().progress.as_ref().unwrap().cancel();
+            }
+        };
+        ends(&mut app);
+        run_held(&mut app, &jobs);
+        assert!(!Path::new(&path).exists(), "canceled: {canceled}");
+        assert!(!fileio::expects_new(&path), "canceled: {canceled}");
+        ends(&mut app);
+        export(&mut app, Arc::new(|p: &str, b: &[u8]| fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())));
+        run_held(&mut app, &jobs);
+        assert_eq!(crate::dialogs::confirm::open_replace_files(&app), None, "canceled: {canceled}");
+        assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"), "canceled: {canceled}");
+        fileio::settle_new(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Another export writes the picked name while the options of the export that picked it are open, and in one case fails
+/// before another program puts a file there: OK in the options asks about the file.
+#[test]
+fn an_export_with_its_options_open_keeps_its_free_name() {
+    for fails in [false, true] {
+        let (mut app, picker, dir) = on_disk("options-open");
+        app.run("select.all", json!({})).unwrap();
+        save_with(&mut app, &picker, "document.exportSelection", json!({}), (&in_dir(&dir, "card.png"), None));
+        let path = dialog_path(&app).expect("the options dialog is open");
+        let options = open_dialogs(&app).pop().unwrap().id;
+        app.services.write = Some(Box::new(
+            move |p: &str, b: &[u8]| {
+                if fails { Err("the disk is full".into()) } else { std::fs::write(p, b).map_err(|e| e.to_string()) }
+            },
+        ));
+        let other = app.run("file.exportAs", json!({"format": "png", "path": path}));
+        assert_eq!(other.is_err(), fails, "{other:?}");
+        if fails {
+            std::fs::write(&path, b"another program's file").unwrap();
+        }
+        let there = std::fs::read(&path).unwrap();
+        answer_dialog(&mut app, options, &[], true);
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        picks::draw_dialogs(&mut app, &ctx);
+        assert_eq!(app.saves.replace_unanswered.len(), 1, "fails: {fails}");
+        assert_eq!(std::fs::read(&path).unwrap(), there, "fails: {fails}: nothing replaces it while it asks");
+        vectorcraft_engine::cmd::fileio::settle_new(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// An export of several files that is canceled after its first one ends without clearing the name that another export
+/// picked, which is also one of its files: that export still asks about a file another program puts there.
+#[test]
+fn a_canceled_export_keeps_the_free_name_of_another() {
+    use std::sync::OnceLock;
+    use vectorcraft_engine::cmd::fileio;
+
+    let (mut app, _, dir) = on_disk("name-of-another");
+    let jobs = Arc::new(HeldJobs::default());
+    super::background::with_jobs(&mut app, jobs.clone());
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let path = in_dir(&dir, "Art-B.png");
+    let several = Arc::new(OnceLock::new());
+    let (progress, late) = (several.clone(), path.clone());
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())?;
+        if p.ends_with("Art-Artboard-1.png") {
+            std::fs::write(&late, b"another program's file").unwrap();
+            let progress: &Arc<fileio::progress::Progress> = progress.get().unwrap();
+            progress.cancel();
+        }
+        Ok(())
+    }));
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "path": in_dir(&dir, "Art.png")})).unwrap();
+    assert!(several.set(app.background.jobs[0].progress.clone().unwrap()).is_ok());
+    fileio::expect_new(&path);
+    app.run("file.exportAs", json!({"format": "png", "path": path})).unwrap();
+    run_held(&mut app, &jobs);
+    assert!(Path::new(&in_dir(&dir, "Art-Artboard-1.png")).exists(), "the first export wrote its first file");
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{}", app.ui.status);
+    assert_eq!(std::fs::read(&path).unwrap(), b"another program's file");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without a window nobody can answer: a save or an export to a name that another program took fails each time, and
+/// that program's file stays.
+#[test]
+fn a_write_without_a_window_keeps_a_late_file_each_time() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for (cmd, name) in [("file.exportAs", "card.png"), ("file.saveAs", "card.vectorcraft")] {
+        let (mut app, _, dir) = on_disk("no-window");
+        app.ui_ctx = None;
+        let path = in_dir(&dir, name);
+        let params = if cmd == "file.exportAs" { json!({"format": "png", "path": path}) } else { json!({"path": path, "options": {}}) };
+        fileio::expect_new(&path);
+        std::fs::write(&path, b"another program's file").unwrap();
+        for attempt in 0..2 {
+            let refused = app.run(cmd, params.clone()).unwrap_err();
+            assert!(refused.contains("not ready to ask about replacing files"), "{cmd}, attempt {attempt}: {refused}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd}, attempt {attempt}");
+        }
+        fileio::settle_new(&path);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -7,9 +7,10 @@ use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
-    FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, export_path, is_web,
-    loss_allowed, made_file_path, notes_of, remember_active_artboard, report_saved, report_write_error, saved_status, show_with_notes, target_path,
-    target_path_keeping, view_file, with_path, write_asking_for_source, write_named_for, write_reporting,
+    FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
+    export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window, report_saved,
+    report_write_error, run_with_names, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path,
+    write_asking_for_source, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
 use crate::background::Waits;
@@ -202,6 +203,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     {
         return Ok(r);
     }
+    let names = claim_names(app, Some(&path));
     // An SVG given a .svgz name is written compressed.
     let f = match fileio::format_for_name(&path) {
         Some(z) if f.id == "svg" && z.id == "svgz" => z,
@@ -326,13 +328,12 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 }
                 *stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
                 out["replaces"] = json!([p]);
-            } else {
-                // A file per artboard leaves the picked name itself unwritten.
-                fileio::settle_new(&path);
             }
             Ok(out)
         })
     };
+    let held = names.clone();
+    let work = move |write: Writer| held.run(|| work(write));
     // While an action records, the files are written before the command returns, so its step comes
     // before the edits that follow it, from the document it wrote.
     let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
@@ -373,14 +374,21 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         if !replaces.is_empty() && app.ui.status == started {
             app.status("");
         }
+        if !replaces.is_empty()
+            && let Err(e) = replacement_window(app)
+        {
+            note_picked(app, &names);
+            return Err(e);
+        }
         // Nothing written: asked first.
         if staged.is_none() && !replaces.is_empty() {
-            super::save::replacement_window(app)?;
             let (scope, automated) = asked_access;
             scope.run(|| {
                 crate::file_asks::as_automated(app, automated, |app| {
                     let then = Box::new(move |app: &mut VectorcraftApp| {
-                        crate::dialogs::export_as::scoped(app, export_as_scope, |app| retry_export(app, "file.exportAs", rerun, made_at))
+                        run_with_names(app, names, |app| {
+                            crate::dialogs::export_as::scoped(app, export_as_scope, |app| retry_export(app, "file.exportAs", rerun, made_at))
+                        })
                     });
                     let (note, then) = losing.asking(&replaces, then);
                     crate::dialogs::confirm::ask_replace_files_noting(app, uid, &replaces, &allowed_before, &note, then);

@@ -5,19 +5,78 @@
 //! about, so the writers create such a name and don't replace what is there by then. A name stays
 //! here until it is written, asked about, or refused once, or the save it was picked for has ended. A
 //! save that asks about a taken name runs its write in [`asking_if_taken`].
+//!
+//! A save or an export that can wait or run beside another one holds its names in [`NewNames`], apart
+//! from the list of the process: two of them can hold the same name, and the one that ends first
+//! leaves the name of the other noted.
 
-use std::cell::Cell;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex, PoisonError};
 
+/// The names noted outside [`NewNames::run`].
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// While [`asking_if_taken`] runs a write on this thread: whether the writer found its noted name taken.
     static TAKEN: Cell<Option<bool>> = const { Cell::new(None) };
+    /// While [`NewNames::run`] runs on this thread: the names noted there.
+    static HELD: RefCell<Option<NewNames>> = const { RefCell::new(None) };
 }
 
-fn names() -> MutexGuard<'static, Vec<String>> {
-    NAMES.lock().unwrap_or_else(PoisonError::into_inner)
+/// Runs `f` on the names in force on this thread: those of [`NewNames::run`], else those of the process.
+fn with_names<T>(f: impl FnOnce(&mut Vec<String>) -> T) -> T {
+    let held = HELD.with_borrow(Clone::clone);
+    let names = held.as_ref().map_or(&NAMES, |held| &*held.0);
+    f(&mut names.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The names that one save or export writes only while no file is there. A clone holds the same names.
+#[derive(Clone, Default)]
+pub struct NewNames(Arc<Mutex<Vec<String>>>);
+
+impl NewNames {
+    /// Takes `path` over from the names in force on this thread, when it is noted there ([`expect_new`]).
+    /// They keep it when `keep` is true or these names hold it already.
+    pub fn claim(&self, path: &str, keep: bool) {
+        if self.run(|| expects_new(path)) || !expects_new(path) {
+            return;
+        }
+        if !keep {
+            settle_new(path);
+        }
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+    }
+
+    /// Runs `f` with these names in force on this thread: what it notes, looks up and writes leaves
+    /// the names of the process and of other saves as they are.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Outer(Option<NewNames>);
+        impl Drop for Outer {
+            fn drop(&mut self) {
+                HELD.set(self.0.take());
+            }
+        }
+        let _outer = Outer(HELD.replace(Some(self.clone())));
+        f()
+    }
+
+    /// Lets go of the names → them.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Moves the noted names into the names in force on this thread and returns them.
+    pub fn hand_back(&self) -> Vec<String> {
+        let returned = self.take();
+        with_names(|names| {
+            for path in &returned {
+                if !names.contains(path) {
+                    names.push(path.clone());
+                }
+            }
+        });
+        returned
+    }
 }
 
 /// Note that no file is at `path`: the next write there creates the file and never replaces one. A
@@ -26,20 +85,21 @@ pub fn expect_new(path: &str) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !std::path::Path::new(path).exists() {
         return settle_new(path);
     }
-    let mut names = names();
-    if !names.iter().any(|n| n == path) {
-        names.push(path.to_string());
-    }
+    with_names(|names| {
+        if !names.iter().any(|n| n == path) {
+            names.push(path.to_string());
+        }
+    });
 }
 
 /// Whether the next write to `path` only creates it ([`expect_new`]).
 pub fn expects_new(path: &str) -> bool {
-    names().iter().any(|n| n == path)
+    with_names(|names| names.iter().any(|n| n == path))
 }
 
 /// Writes to `path` may replace the file there again: it was written, or replacing it was asked about.
 pub fn settle_new(path: &str) {
-    names().retain(|n| n != path);
+    with_names(|names| names.retain(|n| n != path));
 }
 
 /// What `write` returns, and whether a file writer it ran on this thread refused a name noted as free
@@ -155,6 +215,32 @@ mod tests {
         settle_new(path);
     }
 
+    /// Two saves hold one free name and a third pick notes it: the write of the first takes the name
+    /// from neither of the others, and the second finds the file and keeps it.
+    #[test]
+    fn a_write_leaves_the_name_noted_for_another_save() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-held");
+        let file = dir.join("held.svg");
+        let path = file.to_str().unwrap();
+        let (first, second) = (NewNames::default(), NewNames::default());
+        for names in [&first, &second] {
+            expect_new(path);
+            names.claim(path, false);
+            assert!(!expects_new(path), "a claimed name leaves the list");
+        }
+        expect_new(path);
+        second.claim(path, false);
+        assert!(expects_new(path), "a save that holds the name leaves the pick of another");
+        first.run(|| write_file(path, b"first")).unwrap();
+        assert!(first.take().is_empty(), "the name is written");
+        assert!(expects_new(path));
+        let (refused, taken) = second.run(|| asking_if_taken(|| write_file(path, b"second")));
+        assert!(refused.is_err() && taken);
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        assert_eq!(second.take(), [path]);
+        settle_new(path);
+    }
+
     /// A name that is still free is written, and later writes replace the file as usual.
     #[test]
     fn writing_a_free_name_settles_it() {
@@ -201,6 +287,29 @@ mod tests {
         assert!(!refused.contains(NAME_TAKEN), "{refused}");
         assert_eq!(std::fs::read_link(&link).unwrap(), target);
         assert!(!target.exists());
+    }
+
+    /// A link to a missing file that appears at a noted name leaves the name noted through transfers.
+    #[cfg(unix)]
+    #[test]
+    fn a_noted_name_survives_transfers_after_a_link_appears() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-link-transfer");
+        let (target, link) = (dir.join("target.svg"), dir.join("link.svg"));
+        let path = link.to_str().unwrap();
+        let names = NewNames::default();
+        expect_new(path);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        names.claim(path, true);
+        assert!(expects_new(path));
+        assert_eq!(names.run(|| names.hand_back()), [path]);
+        assert!(names.run(|| expects_new(path)));
+
+        settle_new(path);
+        assert_eq!(names.hand_back(), [path]);
+        assert!(expects_new(path));
+        settle_new(path);
+        assert!(names.take().is_empty());
     }
 
     /// A link another program puts at a free name, to a file that is there, is kept like a file.
