@@ -32,6 +32,11 @@ const STEPS: usize = 12;
 /// its first and last row around the pixel.
 type Window = Vec<((isize, isize), (isize, isize))>;
 
+/// How far `v` lies above `from`, as a share (0..1) of `range`.
+pub(super) fn share(v: f32, from: f32, range: f32) -> f32 {
+    ((v - from) / range).clamp(0.0, 1.0)
+}
+
 /// The object's straight colours, a plane per channel, and the pixels a window reads.
 pub(super) struct Canvas {
     pub(super) w: usize,
@@ -116,6 +121,23 @@ impl Canvas {
     pub(super) fn square(&self, side: f64) -> Window {
         let side = span(self.pixels(side));
         vec![(side, side)]
+    }
+
+    /// A square window that reaches `radius` (document units) to every side, and at least to the
+    /// pixels next to each.
+    pub(super) fn block(&self, radius: f64) -> Window {
+        let r = self.pixels(radius) as isize;
+        vec![((-r, r), (-r, r))]
+    }
+
+    /// `plane` without the light marks that are narrower than `window`.
+    pub(super) fn without_light(&self, plane: &[u8], window: &Window) -> Plane {
+        self.lightest(&self.darkest(plane, window), window)
+    }
+
+    /// `plane` without the dark marks that are narrower than `window`.
+    pub(super) fn without_dark(&self, plane: &[u8], window: &Window) -> Plane {
+        self.darkest(&self.lightest(plane, window), window)
     }
 
     /// [`Self::disc`], with at least the pixels next to each in it.

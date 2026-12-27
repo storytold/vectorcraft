@@ -469,7 +469,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.fresco",
             "Fresco…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. The transparent part of the object's bounds counts as white among its tones. A tone that fills over four fifths of the object turns black in RGB unless it is white or a pure hue such as red. In a CMYK document that tone stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 1..10 (2; wider brush dabs and rims), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas and rims darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. A shape gets a dark rim where it meets a lighter one, and a thin dark line on white spreads into a gray band, which a brush of 8 or more drops. The transparent part of the object's bounds counts as white among its tones. A tone that fills over four fifths of the object turns black in RGB unless it is white or a pure hue such as red. In a CMYK document that tone stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
@@ -533,7 +533,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.sponge",
             "Sponge…",
             ARTISTIC,
-            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of lighter and darker colour. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of two tones, one lighter and one darker than its colours. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "definition": 12.0, "smoothness": 5.0}),
         ),
         r(
@@ -555,7 +555,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.watercolor",
             "Watercolor…",
             ARTISTIC,
-            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges and brighter paper)} paints the object in flat, round washes with darker borders, its tones spread from black to white; an object of a single color that fills its bounds keeps it, and otherwise the transparent part of them counts as white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges, brighter paper, and patches in uneven light paint)} paints the object in flat, round washes with darker borders, and dark flecks in the dark ones, its tones spread from black to white; an object of a single color that fills its bounds keeps it, and otherwise the transparent part of them counts as white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushDetail": 9.0, "shadowIntensity": 1.0, "texture": 1.0}),
         ),
         r(

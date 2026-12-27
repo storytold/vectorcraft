@@ -4,7 +4,7 @@
 //! <https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html>.
 //! These are visual approximations, not reproductions of a proprietary algorithm.
 
-use super::patches::{Canvas, JUDGE};
+use super::patches::{Canvas, JUDGE, share};
 use super::pixelate::{Place, rand};
 use super::texture::{premultiply, smooth_noise, straight};
 use super::{PixelSpace, blur_plane, pick};
@@ -233,8 +233,10 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
 /// Fresco: the object in short, coarse dabs on dark plaster. Its tones are spread so that the
 /// darkest fifth turns black and the lightest fifth white, and busy areas darken further. The
 /// transparent part of its bounds counts among them as white, and one tone that fills more than
-/// four fifths as dark, unless it is white. `brush_size` (1..10) and a smaller `brush_detail` (0..10) widen the dabs; `texture` (1..3)
-/// darkens the busy areas more. Coverage is kept.
+/// four fifths as dark, unless it is white. A shape gets a dark rim where it meets a lighter one, and
+/// a thin dark line on white paper spreads into a gray band (see [`FrescoBands`]). `brush_size`
+/// (1..10) and a smaller `brush_detail` (0..10) widen the dabs, and a larger brush the rims;
+/// `texture` (1..3) darkens the busy areas and the rims more. Coverage is kept.
 pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush_size: f64, brush_detail: f64, texture: f64) {
     if ![brush_size, brush_detail, texture].iter().all(|v| v.is_finite()) {
         return;
@@ -245,19 +247,107 @@ pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
     let texture = texture.round().clamp(1.0, 3.0) as f32;
     let tone = art.tone();
     let spread = art.crush(&tone, 0.2, 0.2);
+    let bands = FrescoBands::new(&art, &tone, brush_size);
     // Light and dark marks narrower than the window: none in a plain area or along a plain edge.
     let window = art.square(4.0 + 0.35 * brush_size + 0.1 * coarse);
-    let without_light = art.lightest(&art.darkest(&tone, &window), &window);
-    let without_dark = art.darkest(&art.lightest(&tone, &window), &window);
+    let marks: Vec<u8> =
+        art.without_dark(&tone, &window).iter().zip(art.without_light(&tone, &window)).map(|(light, dark)| light.saturating_sub(dark)).collect();
+    let even = 5.0 + 0.5 * brush_size;
+    let busy = art.rank(&marks, (even, even), 0.5);
+    // The dabs are laid on a picture without the marks that are narrower than half of one.
+    let clear = 3.6 + 0.35 * brush_size + 0.2 * coarse;
+    art.colour = art.ranked((clear, clear), 0.5);
+    let tone = art.tone();
+    let around = art.mean(&tone, 13.0 + brush_size);
+    let rim = 1.7 + 0.66 * brush_size;
+    let (beside, beyond) = (art.lightest(&tone, &art.neighbours(rim)), art.lightest(&tone, &art.neighbours(2.4 * rim)));
+    let black_ink = art.black_ink();
     art.set_tone(|k| {
-        let (own, busy) = (f32::from(tone[k]), f32::from(without_dark[k].saturating_sub(without_light[k])));
+        let (own, busy) = (f32::from(tone[k]), f32::from(busy[k]));
         let dabbed = spread[usize::from(tone[k])] * (-(0.03 + 0.01 * texture) * (busy - 9.0).max(0.0)).exp();
-        // A little of the first colour glimmers in the dark of a busy area.
-        dabbed.max(0.16 * (own - 30.0 * (texture - 1.0)).max(0.0) * (busy / 6.0).min(1.0))
+        let near = share(f32::from(beside[k]) - own, 14.0, 40.0);
+        let plain = near * (0.17 + 0.145 * texture);
+        // In a busy area the rim is wider, and as dark as the plaster.
+        let rough = (near * share(busy, 4.0, 8.0) * (0.7 + 0.1 * texture))
+            .max(share(f32::from(beyond[k]) - own, 45.0, 40.0) * share(busy, 6.0, 10.0) * (0.55 + 0.1 * texture));
+        let lit = if black_ink { 1.0 } else { 1.0 - plain.max(rough) };
+        // The lighter dabs of a busy area glimmer in its dark.
+        let glimmer = 0.1 * (own - 30.0 * (texture - 1.0)).max(0.0) + (1.3 - 0.15 * texture) * (own - around[k] - 1.0 - 2.5 * texture).max(0.0);
+        (dabbed * lit).max((glimmer * share(busy, 0.0, 6.0) * lit).min(120.0))
     });
     let side = 2.0 + 0.3 * brush_size + 0.1 * coarse;
     art.dab(0.0, side, side + JUDGE);
+    if let Some(bands) = bands {
+        bands.paint(&mut art);
+    }
     art.paint(px);
+}
+
+/// How far (points) Fresco spreads a thin line to either side.
+const BAND: f64 = 2.0;
+
+/// The gray bands that Fresco spreads the thin dark lines on white paper into. A brush up to 4
+/// paints them whole, and one from 8 none: it drops the lines.
+struct FrescoBands {
+    /// The paper around each pixel.
+    paper: [Vec<u8>; 3],
+    /// How much of each pixel a band covers (0..1), and how light it is beside the paper (0..1).
+    cover: Vec<f32>,
+    light: Vec<f32>,
+}
+
+impl FrescoBands {
+    /// The bands of `art`, whose tones are `tone`, or `None` where there are none.
+    fn new(art: &Canvas, tone: &[u8], brush_size: f64) -> Option<Self> {
+        let whole = ((8.0 - brush_size) / 4.0).clamp(0.0, 1.0) as f32;
+        if whole <= 0.0 {
+            return None;
+        }
+        let window = art.square(7.0);
+        let clear = art.without_dark(tone, &window);
+        let wide = art.mean(tone, 17.0);
+        // A line has light paper on both its sides, and more of it around than of anything dark.
+        let line: Vec<u8> = clear
+            .iter()
+            .zip(tone)
+            .zip(&wide)
+            .map(|((clear, own), wide)| {
+                let clear = f32::from(*clear);
+                let line = share(clear - f32::from(*own), 120.0, 40.0) * share(clear, 235.0, 10.0) * share(*wide, 150.0, 30.0);
+                (line * 255.0).round() as u8
+            })
+            .collect();
+        if line.iter().all(|v| *v == 0) {
+            return None;
+        }
+        let near = art.mean(tone, 5.0);
+        let weight: Vec<u8> = clear
+            .iter()
+            .zip(&near)
+            .map(|(clear, near)| (((f32::from(*clear) - near) / 255.0 - 0.2) * 1.3 * 255.0).clamp(0.0, 204.0).round() as u8)
+            .collect();
+        let (band, next) = (art.lightest(&line, &art.block(BAND)), art.block(1.0));
+        let (inner, weight) = (art.darkest(&band, &next), art.lightest(&weight, &next));
+        let light = band.iter().zip(&inner).zip(&weight).map(|((band, inner), weight)| {
+            let [band, inner, weight] = [*band, *inner, *weight].map(|v| f32::from(v) / 255.0);
+            // A heavier line leaves a darker band with darker borders.
+            0.6 * (1.0 - 1.2 * (weight - 0.3).max(0.0)) * (1.0 - weight * band * (1.0 - inner))
+        });
+        Some(FrescoBands {
+            light: light.collect(),
+            cover: band.iter().map(|v| f32::from(*v) / 255.0 * whole).collect(),
+            paper: [0, 1, 2].map(|c| art.without_dark(&art.colour[c], &window)),
+        })
+    }
+
+    /// Paint the bands over `art`.
+    fn paint(&self, art: &mut Canvas) {
+        for (plane, paper) in art.colour.iter_mut().zip(&self.paper) {
+            for (((v, paper), cover), light) in plane.iter_mut().zip(paper).zip(&self.cover).zip(&self.light) {
+                *v = (f32::from(*v) * (1.0 - cover) + f32::from(*paper) * light * cover).round() as u8;
+            }
+        }
+    }
 }
 
 /// How wide (points) Dry Brush's dabs are at Brush Size `size` (1..10) and Brush Detail `detail`

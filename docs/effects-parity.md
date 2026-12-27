@@ -134,7 +134,8 @@ colors.
   colours.
 - Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
   dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
-  busy areas darken, more with Texture. A tone that fills over four fifths of the object turns black in RGB unless
+  busy areas darken, more with Texture. A shape gets a dark rim where it meets a lighter one, wider with Brush
+  Size. A thin dark line on white paper spreads into a gray band, which a brush of 8 or more drops. A tone that fills over four fifths of the object turns black in RGB unless
   it is white or a pure hue such as red. In a CMYK document that tone stays.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
@@ -156,14 +157,15 @@ image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not assert
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, default 0, Intensity 0–10): the darker tones smudged
   into the lighter ones along short strokes that fall to the right, each pixel in its own hue. Intensity lightens the lightest tones of the
   object, and Highlight Area widens the range of tones it lightens, as in Film Grain.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
-  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
-  Smoothness makes the blobs larger or simpler and keeps less detail. A small brush evens the tones out towards
-  the middle; a large one darkens, and leaves black and white cleaner.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
-  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
-  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single color that fills its bounds keeps it.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs in two tones, one a little
+  lighter and one a little darker than the object's colours, in the same hue. Definition sets their contrast. A
+  larger Brush Size or Smoothness makes the blobs larger or simpler and keeps less detail. A small brush evens the
+  tones out towards the middle; a large one covers more of the dark colours with the darker tone, and leaves
+  black and white cleaner.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders and
+  dark flecks in the dark ones, larger as Brush Detail falls, the object's tones spread from black to white.
+  Shadow Intensity turns more of the dark tones black. Texture above 1 draws tide lines beside the edges,
+  brightens the paper there and lets uneven light paint settle in patches. An object of a single color that fills its bounds keeps it.
 
 Tests: `pixel::tests_paint::*`, `pixel::tests_artistic::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.

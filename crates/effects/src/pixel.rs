@@ -131,16 +131,16 @@ pub enum PixelFx {
     FilmGrain { grain: f64, highlight: f64, intensity: f64 },
     /// Artistic › Fresco: coarse dabs on dark plaster, the tones spread to black and white; the dabs
     /// widen with `brush_size` (1..10) and narrow with `brush_detail` (0..10), and `texture` (1..3)
-    /// darkens busy areas.
+    /// darkens busy areas and the rims of shapes beside lighter ones.
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
     /// Artistic › Smudge Stick: the darker tones smudged into the lighter ones along short
     /// diagonal strokes `stroke` (0..10) long, the object's lightest tones lightened by `intensity`
     /// (0..10) over a range that `highlight` (0..20) widens.
     SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Sponge: flat blobs of lighter and darker colour, contrasting as `definition`
+    /// Artistic › Sponge: flat blobs of a lighter and a darker tone, contrasting as `definition`
     /// (0..25) says, larger and darker with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
-    /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
+    /// Artistic › Watercolor: flat washes with dark borders and flecks, larger the smaller `detail` (1..14)
     /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
     Watercolor { detail: f64, shadow: f64, texture: u32 },
     /// Artistic › Neon Glow: the object in grays, with `colour` (straight RGB, 0..1) glowing in the

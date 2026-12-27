@@ -236,6 +236,100 @@ fn a_larger_sponge_leaves_black_clean() {
 }
 
 #[test]
+fn a_sponge_dabs_two_flat_tones_with_crisp_borders() {
+    let (w, h) = (96, 96);
+    let flat = image(w, h, |_, _| grey(128));
+    let mut tones: Vec<u8> = run("artistic.sponge", json!({}), &flat, w, h).as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    tones.sort_unstable();
+    let (dark, light) = (tones[tones.len() / 10], tones[tones.len() * 9 / 10]);
+    assert!(light - dark > 20, "{dark} {light}");
+    let between = tones.iter().filter(|v| **v > dark + 3 && **v + 3 < light).count();
+    assert!(between * 4 < tones.len(), "{between} of {} lie between {dark} and {light}", tones.len());
+}
+
+#[test]
+fn a_larger_sponge_darkens_dark_colors_more_than_light_ones() {
+    let (w, h) = (96, 96);
+    // The share of the lighter of the two tones.
+    let light = |v: u8| {
+        let out = run("artistic.sponge", json!({"brushSize": 8, "definition": 20}), &image(w, h, |_, _| grey(v)), w, h);
+        let out = out.as_chunks::<4>().0;
+        let (low, high) = (out.iter().map(|p| p[0]).min().unwrap(), out.iter().map(|p| p[0]).max().unwrap());
+        out.iter().filter(|p| p[0] > low.midpoint(high)).count() * 100 / out.len()
+    };
+    let (dark, pale) = (light(70), light(200));
+    assert!(dark + 15 < pale, "{dark} {pale}");
+}
+
+#[test]
+fn fresco_rims_a_shape_beside_a_lighter_one() {
+    let (w, h) = (96, 48);
+    let src = image(w, h, |x, _| {
+        grey(if x < 24 {
+            20
+        } else if x < 60 {
+            150
+        } else {
+            255
+        })
+    });
+    let widths = [2, 8].map(|brush| {
+        let out = run("artistic.fresco", json!({ "brushSize": brush }), &src, w, h);
+        let (rim, inside) = (tone(&out, w, 58), tone(&out, w, 42));
+        assert!(rim + 20 < inside, "{rim} {inside}");
+        assert_eq!(tone(&out, w, 80), 255, "the lighter side has none");
+        (30..60).filter(|x| tone(&out, w, *x) < rim.midpoint(inside)).count()
+    });
+    assert!(widths[1] > widths[0], "{widths:?}");
+}
+
+#[test]
+fn fresco_spreads_a_thin_line_into_a_gray_band_and_a_large_brush_drops_it() {
+    let (w, h) = (64, 48);
+    let src = image(w, h, |x, _| match x {
+        32 => grey(0),
+        _ => grey(255),
+    });
+    let drawn = |brush: i32| run("artistic.fresco", json!({ "brushSize": brush }), &src, w, h);
+    let band: Vec<u8> = (30..35).map(|x| tone(&drawn(2), w, x)).collect();
+    assert!(band.iter().max().unwrap() < &180 && band.iter().min().unwrap() > &90, "{band:?}");
+    assert_eq!((tone(&drawn(2), w, 26), tone(&drawn(2), w, 38)), (255, 255));
+    assert_eq!(drawn(8), image(w, h, |_, _| grey(255)));
+    // The band keeps the color of the paper.
+    let yellow = image(w, h, |x, _| if x == 32 { [0, 0, 0, 255] } else { [255, 255, 0, 255] });
+    let out = run("artistic.fresco", json!({}), &yellow, w, h);
+    let p = out.as_chunks::<4>().0[24 * w + 31];
+    assert!(p[0] > 90 && p[0] == p[1] && p[2] == 0, "{p:?}");
+}
+
+#[test]
+fn watercolor_leaves_dark_flecks_and_mottles_light_paint_only_with_texture() {
+    let (w, h) = (96, 96);
+    // A dark tone with a darker spot, beside white and black, which hold the spread of the tones.
+    let src = image(w, h, |x, y| match (x, y) {
+        (0..12, _) => grey(0),
+        (84.., _) => grey(255),
+        (46..50, 46..50) => grey(60),
+        _ => grey(110),
+    });
+    let out = run("artistic.watercolor", json!({}), &src, w, h);
+    let at = |x: usize, y: usize| out[(y * w + x) * 4];
+    assert!(at(48, 48) + 15 < at(48, 20), "{} {}", at(48, 48), at(48, 20));
+    // Slightly uneven light paint, in the middle half.
+    let src = image(w, h, |x, y| match x {
+        0..12 => grey(0),
+        84.. => grey(255),
+        _ => grey(if (x / 8 + y / 8) % 2 == 0 { 180 } else { 188 }),
+    });
+    let range = |texture: i32| {
+        let out = run("artistic.watercolor", json!({ "texture": texture }), &src, w, h);
+        let tones: Vec<u8> = (30..66).map(|x| tone(&out, w, x)).collect();
+        tones.iter().max().unwrap() - tones.iter().min().unwrap()
+    };
+    assert!(range(3) > range(1) + 10, "{} {}", range(3), range(1));
+}
+
+#[test]
 fn the_lift_reads_the_whole_object_and_the_strokes_only_their_reach() {
     for id in ["artistic.filmGrain", "artistic.smudgeStick"] {
         assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
