@@ -11,7 +11,7 @@ use vectorcraft_svg::{
     ImportOptions, ImportSizing, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_noting_placeholders, import_with, import_with_report,
     import_within,
 };
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_pixel, assert_similar, render_artboard};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
@@ -1618,21 +1618,237 @@ fn filter_images_whose_pixels_cannot_be_read_give_a_warning() {
     }
 }
 
-/// A file that a filter links to is left out with one warning. A filter that nothing uses gives none,
-/// and one whose file an image of the SVG shows gives the one of a filter that can't be kept.
+/// The SVG filters that the objects of `d` have as effects, as XML.
+fn kept_filters(d: &Document) -> Vec<String> {
+    let effects = art(d).into_iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == vectorcraft_effects::SVG_FILTER);
+    effects.map(|e| e.params["xml"].as_str().unwrap().to_string()).collect()
+}
+
+/// The warning that names the one file that the tests here have filters hold.
+const EMBEDDED: &str = "images linked from filters are embedded in the document: img/a.png";
+
+/// A PNG file that a filter links to is held by the filter as a data URL: the document draws it, also
+/// saved and opened again without the file, and SVG export writes it. A warning names the file. An image
+/// of the SVG that links to the file stays linked.
+#[test]
+fn a_file_linked_from_a_filter_is_held_by_the_filter() {
+    let picture = png(2, 2);
+    let data = format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(&picture));
+    let (embedded, _) = import_with_report(&svg(&filtered_by_image(&format!(r#"<feImage href="{data}"/>"#), 1))).unwrap();
+    let embedded = render_artboard(&embedded);
+    let image = r#"<image x="120" href="img/a.png" width="9" height="9"/>"#;
+    for (what, links, beside, linked) in [
+        ("href", r#"href="img/a.png""#, "", 0),
+        ("xlink:href", r#"xlink:href="img/a.png""#, "", 0),
+        ("both", r#"href="img/a.png" xlink:href="img/none.png""#, "", 0),
+        ("beside an image of the file", r#"href="img/a.png""#, image, 1),
+    ] {
+        let dir = folder("filterfile");
+        std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+        let (d, w) = open_in(&dir, &format!("{}{beside}", filtered_by_image(&format!("<feImage {links}/>"), 1)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(w, [EMBEDDED], "{what}");
+        assert_eq!(images(&d).iter().filter(|(_, im)| im.link.is_some()).count(), linked, "{what}");
+        let back: Document = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        let [xml] = &kept_filters(&back)[..] else { panic!("{what}: one filter is kept") };
+        assert!(xml.contains(&format!(r#"href="{data}""#)), "{what}: {xml}");
+        let drawn = render_artboard(&back);
+        assert_pixel(&drawn, 10, 10, [10, 200, 30, 255], 12);
+        assert_pixel(&drawn, 60, 60, [255; 4], 0);
+        if linked == 0 {
+            assert_similar(&drawn, &embedded, 1.0, 0.0);
+        }
+        let out = vectorcraft_svg::export(&back, &Default::default());
+        assert!(out.contains(&format!(r#"<feImage xlink:href="{data}"/>"#)), "{what}: {out}");
+    }
+}
+
+/// The warning names a file only when the document holds it: a group nested too deep is merged into the
+/// one around it, and its filter goes with it.
+#[test]
+fn a_file_of_a_filter_the_document_does_not_keep_is_not_named() {
+    let dir = folder("filterdeep");
+    std::fs::write(dir.join("img").join("a.png"), png(2, 2)).unwrap();
+    let filter = filtered_by_image(r#"<feImage href="img/a.png"/>"#, 0);
+    let opened = |depth: usize| {
+        let around: String = (0..depth).map(|i| format!(r#"<g id="g{i}">"#)).collect();
+        let rects = r#"<rect width="50" height="50"/><rect x="60" width="50" height="50"/>"#;
+        open_in(&dir, &format!(r#"{filter}{around}<g filter="url(#f)">{rects}</g>{}"#, "</g>".repeat(depth)))
+    };
+    let (shallow, deep) = (opened(2), opened(vectorcraft_doc::MAX_DEPTH + 2));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((kept_filters(&shallow.0).len(), shallow.1), (1, vec![EMBEDDED.to_string()]));
+    assert_eq!((kept_filters(&deep.0).len(), deep.1), (0, vec![vectorcraft_doc::depth::merged_note()]));
+}
+
+/// A symbolic link in the SVG's folder to a file elsewhere isn't followed for a filter.
+#[cfg(unix)]
+#[test]
+fn a_filter_holds_no_file_that_a_symbolic_link_leads_to_elsewhere() {
+    let dir = folder("filtersymlink");
+    let own = dir.join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(dir.join("other.png"), png(2, 2)).unwrap();
+    std::os::unix::fs::symlink(dir.join("other.png"), own.join("link.png")).unwrap();
+    let (d, w) = open_in(&own, &filtered_by_image(r#"<feImage href="link.png"/>"#, 1));
+    assert!(kept_filters(&d).is_empty());
+    assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+}
+
+/// Only a file in the SVG's folder is embedded in a filter, however the link is written: one that a path,
+/// a `file:` URL or `..` leads to elsewhere is left out with a warning, also when an image links to it, and
+/// so is every file when the SVG has no folder.
+#[test]
+fn a_filter_holds_only_files_in_the_folder_of_the_svg() {
+    let dir = folder("filterfolder");
+    let own = dir.join("own");
+    std::fs::create_dir_all(own.join("img")).unwrap();
+    std::fs::write(own.join("img").join("a.png"), png(2, 2)).unwrap();
+    std::fs::write(dir.join("other.png"), png(2, 2)).unwrap();
+    let written = |p: std::path::PathBuf| p.to_string_lossy().replace('\\', "/");
+    let url = |p: String| format!("file:///{}", p.trim_start_matches('/'));
+    let (inside, outside) = (written(own.join("img").join("a.png")), written(dir.join("other.png")));
+    let filtered = |href: &str| filtered_by_image(&format!(r#"<feImage href="{href}"/>"#), 1);
+    let linked = "images linked from filters were left out: a filter shows only the images it holds";
+    let cases = [
+        ("a path inside", inside.clone(), true),
+        ("a URL inside", url(inside.clone()), true),
+        ("back inside", "../own/img/a.png".to_string(), true),
+        ("a path outside", outside.clone(), false),
+        ("a URL outside", url(outside.clone()), false),
+        ("the folder above", "../other.png".to_string(), false),
+    ];
+    for (what, href, held) in cases {
+        let (d, w) = open_in(&own, &filtered(&href));
+        assert_eq!(kept_filters(&d).len(), usize::from(held), "{what}");
+        assert_eq!(w.iter().any(|w| w == EMBEDDED), held, "{what}: {w:?}");
+        assert_eq!(left_out(&w).contains(&linked), !held, "{what}: {w:?}");
+    }
+    let image = r#"<image href="../other.png" width="9" height="9"/>"#;
+    let (d, _) = open_in(&own, &format!("{image}{}", filtered("../other.png")));
+    assert_eq!((images(&d).len(), kept_filters(&d).len()), (1, 0));
+    let (d, w) = import_with(&svg(&filtered(&inside)), &ImportOptions { folder: None, read: Some(&read) }).unwrap();
+    assert!(kept_filters(&d).is_empty());
+    assert_eq!(left_out(&w), [linked]);
+}
+
+/// A PNG of `side` × `side` pixels that don't compress.
+fn noise(side: u32) -> Vec<u8> {
+    let mut v = 1u32;
+    let mut next = || {
+        v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (v >> 24) as u8
+    };
+    let pixels = image::RgbaImage::from_fn(side, side, |_, _| image::Rgba([next(), next(), next(), next()]));
+    let mut out = std::io::Cursor::new(vec![]);
+    pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// The files that filters link to take at most 64 MB in the objects' effects, once for each object: the
+/// objects past that are drawn without the filter, with a warning. Filters that nothing uses don't count.
+#[test]
+fn files_in_the_filters_of_many_objects_share_a_limit() {
+    let dir = folder("filterobjects");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let fe = r#"<feImage href="img/a.png"/>"#;
+    let linked = "images linked from filters were left out: a filter shows only the images it holds";
+    let (d, w) = open_in(&dir, &filtered_by_image(fe, most + 2));
+    assert_eq!(kept_filters(&d).len(), most);
+    assert_eq!(left_out(&w), [linked]);
+    assert!(w.iter().any(|w| w.starts_with("filter ") && w.contains("isn't supported")), "{w:?}");
+
+    let many = "url(#f) ".repeat(most + 1);
+    let body = format!(r#"<rect width="50" height="50" filter="{many}"/>{}"#, filtered_by_image(fe, 1));
+    let (d, w) = open_in(&dir, &body);
+    assert_eq!(kept_filters(&d).len(), 1);
+    assert_eq!(left_out(&w), [linked]);
+
+    let unused: String = (0..most + 2).map(|i| format!(r#"<filter id="u{i}">{fe}</filter>"#)).collect();
+    let (d, w) = open_in(&dir, &format!("{unused}{}", filtered_by_image(fe, 1)));
+    assert_eq!(kept_filters(&d).len(), 1);
+    assert_eq!(w, [EMBEDDED]);
+
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(most + 2);
+    let body = format!(
+        r##"<defs><filter id="f">{fe}<feComposite in2="SourceGraphic" operator="in"/></filter>
+        <symbol id="tile" overflow="visible"><rect width="50" height="50" filter="url(#f)"/></symbol></defs>{uses}"##
+    );
+    let (d, w) = open_in(&dir, &body);
+    assert_eq!(w, [EMBEDDED]);
+    let [symbol] = &d.symbols[..] else { panic!("one symbol is kept") };
+    let mut filters = 0;
+    symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+    assert_eq!(filters, 1);
+    assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
+}
+
+/// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count
+/// toward the 64 MB that the files in the objects' effects may take: those past it have no filter.
+#[test]
+fn definitions_created_during_symbol_comparisons_share_the_filter_file_limit() {
+    let dir = folder("filterdefinitions");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let patterns: String = (0..most + 2)
+        .map(|i| {
+            format!(
+                r##"<pattern id="p{i}" width="50" height="50" patternUnits="userSpaceOnUse">
+                <rect width="50" height="50" filter="url(#f)"/></pattern>"##
+            )
+        })
+        .collect();
+    let uses: String = (0..most + 2).map(|i| format!(r##"<use href="#tile" fill="url(#p{i})"/>"##)).collect();
+    // Only the last use gives the tile's rect a mask. Its art introduces another symbol during the comparison.
+    let body = format!(
+        r##"<defs>
+        <filter id="f"><feImage href="img/a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>
+        <symbol id="tile" overflow="visible" mask="inherit"><rect width="50" height="50" mask="inherit"/></symbol>
+        <symbol id="nested" overflow="visible"><rect width="50" height="50" filter="url(#f)"/></symbol>
+        <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="50" height="50"><use href="#nested"/></mask>
+        {patterns}</defs>
+        <use href="#tile" fill="red"/>{uses}<use href="#tile" fill="red" mask="url(#m)"/>"##
+    );
+    let (d, w) = open_in(&dir, &body);
+    let count_filters = |root: &Node| {
+        let mut filters = 0;
+        root.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        filters
+    };
+    assert_eq!(d.patterns.len(), most + 2);
+    assert_eq!(d.patterns.iter().flat_map(|p| &p.art).map(|n| count_filters(n)).sum::<usize>(), most);
+    let nested = d.symbols.iter().find(|s| s.name == "nested").expect("the mask introduces a symbol");
+    assert_eq!(count_filters(&nested.art), 0);
+    assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+}
+
+/// A file that a filter links to and can't hold (it can't be read, isn't a raster image, or is too large)
+/// is left out with one warning. A filter that nothing uses gives none, and one whose file an image of
+/// the SVG shows gives the one of a filter that can't be kept.
 #[test]
 fn images_linked_from_filters_are_left_out_with_one_warning() {
     let dir = folder("filterlink");
     std::fs::write(dir.join("img").join("a.png"), png(2, 2)).unwrap();
+    std::fs::write(dir.join("img").join("a.svg"), SMALL_SVG_IMAGE).unwrap();
+    // More than a filter may hold.
+    std::fs::write(dir.join("img").join("large.png"), noise(130)).unwrap();
     let linked = "images linked from filters were left out: a filter shows only the images it holds";
-    let fe = r#"<feImage href="img/a.png"/>"#;
+    let fe = r#"<feImage href="img/none.png"/>"#;
+    let too_large = filtered_by_image(r#"<feImage href="img/large.png"/>"#, 1);
     let image = r#"<image href="img/a.png" width="9" height="9"/>"#;
     let embedded = image_of("image/svg+xml", &svg(&filtered_by_image(fe, 1)));
     let damaged = filtered_by_image(r#"<feImage href="da&#9;ta:image/png;base64"/>"#, 1);
     // A name that starts as the keys that stand for data URLs do.
     let key = r#"<feImage href="vectorcraft-data-url-0.png"/>"#;
     for (what, body, shown, expected) in [
-        ("linked", filtered_by_image(fe, 2), 0, vec![linked]),
+        ("missing", filtered_by_image(fe, 2), 0, vec![linked]),
+        ("an SVG file", filtered_by_image(r#"<feImage href="img/a.svg"/>"#, 1), 0, vec![linked]),
+        ("too large", too_large.clone(), 0, vec![linked]),
         ("named like a key", filtered_by_image(key, 1), 0, vec![linked]),
         ("beside an image of another file", format!("{image}{}", filtered_by_image(key, 1)), 1, vec![linked]),
         ("unused", filtered_by_image(fe, 0), 0, vec![]),
@@ -1650,7 +1866,7 @@ fn images_linked_from_filters_are_left_out_with_one_warning() {
         assert_eq!(left_out(&w), expected, "{what}");
         assert_eq!(images(&d).len(), shown, "{what}");
     }
-    let (d, w) = open_in(&dir, &format!("{image}{}", filtered_by_image(fe, 1)));
+    let (d, w) = open_in(&dir, &format!(r#"<image href="img/large.png" width="9" height="9"/>{too_large}"#));
     assert_eq!(images(&d).len(), 1);
     let [one] = &w[..] else { panic!("{w:?}") };
     assert!(one.starts_with("filter ") && one.contains("isn't supported"), "{one}");

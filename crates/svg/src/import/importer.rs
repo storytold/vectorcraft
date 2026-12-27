@@ -41,7 +41,7 @@ fn linked_key(bytes: &[u8], path: &str) -> String {
 }
 
 /// The bytes and MIME type of the raster image usvg got as `kind`; `None` for an SVG.
-fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
+pub(super) fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
     match kind {
         usvg::ImageKind::JPEG(d) => Some((d, "image/jpeg")),
         usvg::ImageKind::PNG(d) => Some((d, "image/png")),
@@ -442,6 +442,7 @@ impl Importer {
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
+        let held = self.files.held_by_objects();
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -458,6 +459,7 @@ impl Importer {
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.discovering = false;
+        self.files.set_held_by_objects(held);
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -553,7 +555,8 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        let comparing = self.symbols.contains_key(sym);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY, comparing);
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
@@ -760,7 +763,20 @@ impl Importer {
         if filters.is_empty() {
             return vec![];
         }
-        let Some((effects, live)) = fx::imported(filters, ts, &self.blends, &self.filter_sources) else {
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.blends) {
+            return effects;
+        }
+        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
+        let held_before = self.files.held_by_objects();
+        let fits = held == 0 || self.files.fits_object(held);
+        if !fits {
+            self.warn(super::files::LINKED_FROM_FILTER.into());
+        }
+        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.blends, &self.filter_sources)).flatten();
+        if !matches!(imported, Some((_, false))) {
+            self.files.set_held_by_objects(held_before);
+        }
+        let Some((effects, live)) = imported else {
             // usvg wraps a filtered element in a group of its own: name the element then.
             let on = match g.children() {
                 [usvg::Node::Group(_)] | [] => label.to_string(),
@@ -811,10 +827,14 @@ impl Importer {
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
-    /// too, so it isn't made for the mask.
-    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+    /// too, so it isn't made for the mask. Art made only to be compared with a symbol's (`comparing`)
+    /// doesn't count toward what the objects' filters may hold; the art of a new symbol or pattern does,
+    /// also while other art is compared.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, comparing: bool) -> Vec<Arc<Node>> {
         let in_mask = std::mem::take(&mut self.in_mask);
+        let previous_comparison = self.files.replace_comparison_budget(comparing.then_some(0));
         let children = self.children(g, acc);
+        self.files.replace_comparison_budget(previous_comparison);
         self.in_mask = in_mask;
         children
     }
@@ -824,7 +844,7 @@ impl Importer {
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. A filter that didn't import (drawn without it) clips nothing.
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::imported(g.filters(), ts, &self.blends, &self.filter_sources).is_some_and(|(_, live)| live) {
+        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.blends, &self.filter_sources) {
             return Some(n);
         }
         let id = n.id;
@@ -1135,7 +1155,7 @@ impl Importer {
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
-        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()), false);
         self.uneven.leave(outer);
         if content.is_empty() {
             self.patterns.insert(key, None);
@@ -1657,6 +1677,31 @@ mod tests {
         PIXEL_CHECKS.set(0);
         let (doc, warnings) = crate::import::import(svg, opts, crate::MAX_NODES).unwrap();
         (doc, warnings, PIXEL_CHECKS.get())
+    }
+
+    /// A filter that links to a file is copied once for each effect that keeps it, and isn't copied for
+    /// an object whose filters would hold more than the files of all objects may take.
+    #[test]
+    fn a_filter_is_copied_only_into_the_effects_that_keep_it() {
+        let dir = std::env::temp_dir().join(format!("vectorcraft-svg-filter-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = png(90, 90, 1);
+        std::fs::write(dir.join("a.png"), &picture).unwrap();
+        let folder = dir.to_string_lossy();
+        let read = |path: &str| Some((std::fs::read(path).ok()?, vectorcraft_doc::LinkInfo::new(path)));
+        let opts = crate::ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let past = (64 << 20) / data_url("image/png", &picture).len() + 1;
+        let filter = r#"<filter id="f"><feImage href="a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
+        let found = [1, 3, past].map(|uses| {
+            let body = format!(r#"{filter}<rect width="50" height="50" filter="{}"/>"#, "url(#f) ".repeat(uses));
+            fx::COPIED.set(0);
+            let (doc, _) = crate::import::import(&svg_of(&body), &opts, crate::MAX_NODES).unwrap();
+            let mut effects = 0;
+            doc.walk(|n| effects += n.appearance.effects.len());
+            (effects, fx::COPIED.get())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
     }
 
     /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again

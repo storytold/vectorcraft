@@ -555,6 +555,7 @@ pub(crate) fn import_finding(
         });
         im.found.retain(|_, id| retained.contains(id));
     }
+    im.warnings.extend(files::embedded_note(&fx::files_in(&im.doc, &im.filter_sources)));
     let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
     // Every import test checks this for the warnings it gets.
     debug_assert!(im.warnings.iter().all(|w| note_kind::loses(w).is_some()), "a warning without a row in note_kind.rs: {:?}", im.warnings);

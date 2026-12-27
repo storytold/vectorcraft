@@ -3177,6 +3177,10 @@ warning says so. `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
+a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
+the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
 size, and a file linked from an embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP
