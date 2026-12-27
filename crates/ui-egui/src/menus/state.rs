@@ -63,14 +63,24 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // counts as off: the item turns it into area type with Block on).
         "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
         "view.pixelPreview" => v.pixel_preview,
+        "view.printSize" => app.session.prefs.display_print_size,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
+        id if let Some(option) = super::grid_options::option(id) => option.is_on(&app.session.prefs),
         "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
+        id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
+        id if let Some(option) = super::point_options::option(id) => option.is_on(&app.session.prefs),
+        crate::panels::transform::SQUARE_BOX => app.session.prefs.bounding_box_stays_square,
+        id if let Some(option) = super::selection_options::option(id) => option.is_on(&app.session.prefs),
+        id if let Some(option) = super::new_type_options::option(id) => option.is_on(&app.session.prefs),
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
+        id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
+        // With no set named, as on a toolbar button, the command asks for one and has no check.
+        super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -81,6 +91,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Object › Align's Align To items: the choice the Align panel shows.
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
+        "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         crate::application_frame::FRAME => app.ui.application_frame,
@@ -419,7 +430,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
-    if let Some(why) = crate::application_frame::off_reason(app, id) {
+    if let Some(why) = crate::application_frame::off_reason(app, id).or_else(|| super::smart_guides::off_reason(&app.session.prefs, id)) {
         return Some(Some(why.to_string()));
     }
     // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
@@ -517,6 +528,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         }
         id if let Some(v) = crate::panels::align::align_to_command(id) => document_shown() && crate::panels::align::can_choose(app, v),
         "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
+        // A package that waits for its document's save can be canceled before it runs.
+        "file.cancelExport" if crate::io::save::followed(app) => true,
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
         "file.cancelSave" | "file.saveInBackground" => app.background.running(crate::background::Kind::Save),
         "file.cancelOpen" => crate::opening::can_cancel(app),

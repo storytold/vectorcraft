@@ -1,6 +1,3 @@
-const DESATURATE: &[u8] = include_bytes!("../../../../../plugins/tests/fixtures/desaturate.wasm");
-const DESATURATE_ID: &str = "org.vectorcraft.example.desaturate";
-
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
@@ -45,8 +42,68 @@ pub(super) fn app_step(h: &mut Window) {
     crate::testing::run_fired(h.state_mut(), &ctx);
 }
 
+/// Draws a frame of `h` at `time` seconds.
+pub(super) fn at(h: &mut Window, time: f64) {
+    h.input_mut().time = Some(time);
+    app_step(h);
+}
+
+/// Draws a frame a tenth of a second after the one before.
+fn step(h: &mut Window) {
+    let time = h.input_mut().time.unwrap_or(0.0) + 0.1;
+    at(h, time);
+}
+
+/// The id of the dialog on top of the host.
+fn top(app: &VectorcraftApp) -> Option<egui::Id> {
+    app.dialogs()?.with(|host| host.open_dialogs().last().map(|d| d.id))
+}
+
+/// The values of the dialog on top of the host, as automation lists them.
+fn fields(app: &VectorcraftApp) -> Value {
+    app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().last().and_then(|d| d.fields.clone()))).unwrap_or(Value::Null)
+}
+
+/// Answers the top dialog with OK (`ok`) or Cancel and draws the frame that takes the answer.
+fn answer(h: &mut Window, ok: bool) {
+    let (ctx, id) = (h.ctx.clone(), top(h.state()).expect("a dialog is open"));
+    let host = h.state().dialogs().expect("the dialog host");
+    // A held OK (the effect dialog's) is filed for the app, which applies it and then closes the dialog.
+    let done = host.with(|host| if ok { host.confirm_by_id(&ctx, id) || host.held_state(id).is_some() } else { host.cancel_by_id(&ctx, id) });
+    assert!(done, "the dialog took the answer");
+    step(h);
+    for _ in 0..2 {
+        if top(h.state()) != Some(id) {
+            return;
+        }
+        step(h);
+    }
+    assert_ne!(top(h.state()), Some(id), "the answered dialog closed");
+}
+
+fn red_rect(app: &mut VectorcraftApp) -> vectorcraft_doc::NodeId {
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    vectorcraft_doc::NodeId(id)
+}
+
 fn entry<'a>(entries: &'a [menus::MenuEntry], path: &[&str], label: &str) -> Option<&'a menus::MenuEntry> {
     entries.iter().find(|e| e.path == path && e.label == label)
+}
+
+/// One control request to the app `h` draws, answered once its frames have run it.
+fn control(h: &mut Window, tx: &std::sync::mpsc::Sender<craft::automation::ControlRequest>, method: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let (req, reply) = craft::automation::ControlRequest::new(method, params);
+    tx.send(req).unwrap();
+    for _ in 0..8 {
+        h.state_mut().run_control(&ctx);
+        step(h);
+        if let Ok(r) = reply.try_recv() {
+            return r;
+        }
+    }
+    reply.try_recv().unwrap()
 }
 
 /// The label of each item of `items`, a submenu's as `name ›` followed by its items'.

@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -141,9 +142,21 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
     let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    if vectorcraft_effects::render_allowance::is_active() {
+        let (width, height) = region_pixels(region, scale);
+        let display_passes = 1 + u64::from(Renderer::blends_in_cmyk(doc, &RenderOptions::default()));
+        let passes = if ht.mono { display_passes } else { 2 } + u64::from(outline.is_some()) * display_passes;
+        let pixels = (u64::from(width) * u64::from(height)).saturating_mul(passes);
+        if !vectorcraft_effects::render_allowance::take_image(pixels) {
+            return None;
+        }
+    }
     let only_strokes = art.is_empty();
     let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
+    if vectorcraft_effects::render_allowance::refused() {
+        return None;
+    }
     if let Some(outline) = &outline {
         samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
@@ -152,10 +165,19 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
 
 /// The document whose resources `nodes` are read with, when they show a placed document. Taking the
 /// white strokes out of a live object replaces the placed documents in it with the art of their
-/// files, which draws with the files' images, patterns and symbols.
+/// files, which draws with the files' images, patterns and symbols. Those files are read again first
+/// where the active color settings need it ([`crate::live::refresh_placed_files`]).
 fn shown_resources(doc: &Document, nodes: &[Node]) -> Option<Arc<Document>> {
+    if doc.images.is_empty() {
+        return None;
+    }
     let symbols = doc.symbol_boxes();
-    nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+    let shown: Vec<&Node> = nodes.iter().filter(|n| crate::effects::shows_placed_document(&symbols, n)).collect();
+    if shown.is_empty() {
+        return None;
+    }
+    crate::live::refresh_placed_files(&symbols, shown);
+    symbols.placed_resources()
 }
 
 /// Where the inverted dots of a halftone lie ([`inverted_paper`]).
@@ -192,7 +214,8 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Opt
         dot_reach: ht.dot_reach(),
         shadows: !ht.clip,
         whole: &|s| draws_whole(doc, &brushes, s),
-        brush_reach: &brush_reach,
+        brush_reach: &vectorcraft_brush::reach,
+        symbol_brush_reach: vectorcraft_brush::instance_reach,
     };
     let original = ht.clip.then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
@@ -246,10 +269,6 @@ fn tints_art(art: &Node) -> bool {
     .is_continue()
 }
 
-fn brush_reach(stroke: &StrokeLayer) -> f64 {
-    vectorcraft_brush::reach(&stroked(PathData::default(), stroke))
-}
-
 /// `path` with nothing but `stroke`.
 fn stroked(path: PathData, stroke: &StrokeLayer) -> Node {
     let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
@@ -290,16 +309,28 @@ pub fn art(doc: &Document, n: &Node) -> Option<Node> {
     drafted_art(doc, n, false)
 }
 
+/// Mixes the reads of placed files and their ended pauses into `found`'s key, on the canvas and for
+/// art that shows a placed file: a pattern the dots are sampled from can show a file's preview.
+pub(crate) fn hash_placed_reads(found: &mut Found) {
+    if !found.2.is_empty() && crate::placed_document::reads_later() {
+        let mut hash = DefaultHasher::new();
+        (found.0, vectorcraft_doc::placed_document::reads_revision(), crate::placed_document::pauses_ended()).hash(&mut hash);
+        found.0 = hash.finish();
+    }
+}
+
 /// [`art`], with the 3D effects of `n` sampled at Low quality when `draft` is set, as the canvas
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
     // Strict evaluation must see any outline failure in the source. Its dots may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
-    if vectorcraft_effects::requires_complete_outlines() {
+    // Limited sampling must also count nested work without sharing incomplete dots.
+    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::render_allowance::is_active() {
         return make(doc, n, &ht, draft);
     }
-    let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
+    let mut found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
+    hash_placed_reads(&mut found);
     let trim = trim_key();
     // The library, whether its open paths draw without their fills, and whether those of the object
     // do: an object of a document made ready to draw has the marks for them already.
@@ -335,7 +366,12 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let uncut_before = uncut_strokes();
+    let previews = crate::placed_document::stand_ins();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
+    if crate::placed_document::stand_ins() != previews {
+        // Sampled from the preview of a file that is being read: made again once it is.
+        return art;
+    }
     let uncut = uncut_strokes() != uncut_before;
     let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
     with_cache(|cache| {
@@ -362,6 +398,9 @@ pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     let _export = crate::placed_document::LayerMode::EXPORT.enter();
     let _all = crate::view_items::ViewItems::measure_all();
     let b = crate::brush_fx::with_brush_art(|| crate::drawn_bounds(doc, object));
+    if vectorcraft_effects::render_allowance::refused() {
+        return b;
+    }
     SOURCES.with_borrow_mut(|s| {
         if s.kept.len() == MOST_SOURCES {
             s.kept.pop_front();
@@ -423,6 +462,7 @@ fn make_dots(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Nod
     let (object, mut group) = split(n);
     let bounds = source_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
+    ht.count_work(region, scale);
     let read = read(doc, vec![object], ht, region, scale, draft)?;
     if read.uncut {
         add_uncut_strokes(1);

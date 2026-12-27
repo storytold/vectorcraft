@@ -21,6 +21,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::overlay::{Anchor, Dismiss, Outside, Place};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::dialog_id;
+use craft::ui::display::{Icon, Shade, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
@@ -109,6 +110,8 @@ pub struct Strip {
     /// The selection's document bounds when the strip opened, so the strip stays put while the
     /// preview changes the paths.
     pub bounds: Option<Rect>,
+    /// Screen-space offset applied by dragging the strip's move grip.
+    pub drag_offset: egui::Vec2,
     /// Whether the popover is open.
     pub open: bool,
     /// The level the auto button picked: while the slider stays there, the canvas previews `{auto: true}`.
@@ -149,11 +152,11 @@ impl Strip {
 }
 
 /// The level a strip of `kind` opens at: Auto-Simplify's for the selection (or [`SIMPLIFY_LEVEL`]
-/// without a document), or Auto-Smooth's.
+/// without a document), or `0` (minimum smoothing, untouched) for Smooth.
 pub fn opening_level(app: &VectorcraftApp, kind: StripKind) -> f64 {
     match kind {
         StripKind::Simplify => auto_simplify_level(app.session()).unwrap_or(SIMPLIFY_LEVEL),
-        StripKind::Smooth => SMOOTH_AUTO_LEVEL,
+        StripKind::Smooth => 0.0,
     }
 }
 
@@ -167,6 +170,7 @@ pub fn open(app: &mut VectorcraftApp, kind: StripKind) {
         document: app.session().active().map(|doc| (doc.uid, doc.reverts)),
         level: opening_level(app, kind),
         bounds: app.selection_bounds(),
+        drag_offset: egui::Vec2::ZERO,
         open: true,
         auto: None,
         preview: LivePreview::default(),
@@ -204,15 +208,25 @@ pub fn auto_of(app: &mut VectorcraftApp, kind: StripKind) -> Result<Value, Strin
     if !strip.in_source(app) {
         return Err(not_open(kind));
     }
-    let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &json!({ "auto": true }));
-    let result = answer.unwrap_or_else(|| Ok(json!({ "level": strip.level() })));
-    if let Ok(v) = &result {
-        strip.level = v["level"].as_f64().unwrap_or(kind.default_level());
-        strip.auto = Some(strip.level());
-    }
-    let level = strip.level();
+    let params = json!({ "auto": true });
+    let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &params);
+    let shown = app
+        .session()
+        .active()
+        .and_then(|doc| doc.interaction.as_ref()?.preview.as_ref())
+        .is_some_and(|(cmd, showing)| cmd == kind.cmd() && showing == &params);
+    let result = match answer {
+        Some(Ok(v)) => {
+            strip.level = v["level"].as_f64().unwrap_or(kind.default_level());
+            strip.auto = Some(strip.level());
+            Ok(json!({ "level": strip.level() }))
+        }
+        Some(Err(e)) => Err(e),
+        None if shown => Ok(json!({ "level": strip.level() })),
+        None => Err(tl!("Finish the active edit first.").to_owned()),
+    };
     app.open_dialogs_mut().strip = Some(strip);
-    result.map(|_| json!({ "level": level }))
+    result
 }
 
 /// More Options (`ui.simplifyMoreOptions`): the Simplify dialog takes the slider's place, at the
@@ -357,9 +371,9 @@ pub fn dialog_method(app: &mut VectorcraftApp, method: &str, params: &Value, hos
     })
 }
 
-/// Where the strip hangs: a point under the lowest corner on screen of the selection's bounds from
-/// before the preview, centred on them, kept on the canvas.
-fn anchor_rect(view: &CanvasView, bounds: Option<Rect>) -> ScreenRect {
+/// Where the strip hangs before any user drag: a point under the lowest corner on screen of the
+/// selection's bounds from before the preview, centred on them, kept on the canvas.
+fn base_anchor_point(view: &CanvasView, bounds: Option<Rect>) -> Pos2 {
     let canvas = view.rect;
     let at = match bounds {
         Some(b) => {
@@ -368,8 +382,35 @@ fn anchor_rect(view: &CanvasView, bounds: Option<Rect>) -> ScreenRect {
         }
         None => canvas.center(),
     };
+    Pos2::new(at.x.clamp(canvas.left(), canvas.right()), at.y.clamp(canvas.top(), canvas.bottom()))
+}
+
+/// Where the strip hangs after applying `drag_offset`, clamped to the canvas.
+fn anchor_rect(view: &CanvasView, bounds: Option<Rect>, drag_offset: egui::Vec2) -> ScreenRect {
+    let canvas = view.rect;
+    let at = base_anchor_point(view, bounds) + drag_offset;
     let at = Pos2::new(at.x.clamp(canvas.left(), canvas.right()), at.y.clamp(canvas.top(), canvas.bottom()));
     ScreenRect::from_min_max(at, at)
+}
+
+/// Draws the small vertical grip bar at the start of the Smooth strip and returns any pointer drag
+/// delta so the user can reposition the floating slider anywhere on the canvas.
+fn move_grip(ui: &mut egui::Ui) -> egui::Vec2 {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(10.0, 22.0), egui::Sense::drag());
+    let dragged = resp.dragged();
+    let resp = resp.on_hover_cursor(if dragged { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Move")));
+    if ui.is_rect_visible(rect) {
+        let active = resp.hovered() || dragged;
+        let color = if active { ui.visuals().text_color() } else { ui.visuals().widgets.noninteractive.fg_stroke.color };
+        let bar = ScreenRect::from_center_size(rect.center(), egui::vec2(3.0, 14.0));
+        ui.painter().rect_filled(bar, 1.5, color);
+    }
+    let delta = if dragged { resp.drag_delta() } else { egui::Vec2::ZERO };
+    if !dragged {
+        resp.on_hover_text(tl!("Move"));
+    }
+    delta
 }
 
 /// Shows the open strip as a popover on the canvas and runs its preview; called once per frame by
@@ -380,9 +421,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         return;
     }
     let kind = strip.kind;
-    let anchor = anchor_rect(view, strip.bounds);
+    let anchor = anchor_rect(view, strip.bounds, strip.drag_offset);
     let (mut level, mut open) = (strip.level, strip.open);
-    let (mut auto_clicked, mut more_clicked) = (false, false);
+    let (mut auto_clicked, mut more_clicked, mut close_clicked) = (false, false, false);
+    let mut drag_delta = egui::Vec2::ZERO;
     let shown = Popover::new(tl!(kind.label()), Bind::bound(&mut open))
         .overlay(|o| o.place(Place::anchored(Anchor::Rect(anchor), Side::Below, Align::Center)))
         .dismiss(Dismiss::new().outside(Outside::Absorb))
@@ -392,8 +434,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         .escape(true)
         .show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
+                if kind == StripKind::Smooth {
+                    drag_delta = move_grip(ui);
+                }
                 auto_clicked = IconButton::new(IconSpec::svg(IconId::new("wand-sparkles"))).label(tl!(kind.auto_tip())).show(ui).clicked();
+                if kind == StripKind::Smooth {
+                    Icon::new(IconSpec::svg(IconId::new("dc-wrinkle"))).tooltip(tl!("Minimum Smoothing")).show(ui);
+                }
                 Slider::new(Bind::bound(&mut level), 0.0..=100.0).step(1.0).label(tl!(kind.label())).default_stop().show(ui);
+                if kind == StripKind::Smooth {
+                    Icon::new(IconSpec::svg(IconId::new("dc-arc"))).tooltip(tl!("Maximum Smoothing")).show(ui);
+                    Text::new(format!("{}%", level.round().clamp(0.0, 100.0) as i32)).sample("100%").shade(Shade::Muted).show(ui);
+                    close_clicked = IconButton::new(IconSpec::svg(IconId::new("x"))).label(tl!("Close")).show(ui).clicked();
+                }
                 if kind.has_more_options() {
                     more_clicked = IconButton::new(IconSpec::svg(IconId::new("ellipsis"))).label(tl!("More Options")).show(ui).clicked();
                 }
@@ -401,12 +454,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         });
     strip.level = level;
     strip.open = open;
+    if drag_delta != egui::Vec2::ZERO {
+        let base = base_anchor_point(view, strip.bounds);
+        let canvas = view.rect;
+        let next = base + strip.drag_offset + drag_delta;
+        let clamped = Pos2::new(next.x.clamp(canvas.left(), canvas.right()), next.y.clamp(canvas.top(), canvas.bottom()));
+        strip.drag_offset = clamped - base;
+    }
     let result = match shown.output.closed {
         Some(CloseReason::Escape) => {
             strip.cancel(app);
             return;
         }
         Some(_) => {
+            let params = strip.params();
+            let result = strip.preview.commit(app, kind.cmd(), params).map(|_| ());
+            if let Err(e) = result {
+                app.status(e);
+            }
+            return;
+        }
+        None if close_clicked => {
             let params = strip.params();
             let result = strip.preview.commit(app, kind.cmd(), params).map(|_| ());
             if let Err(e) = result {
@@ -424,7 +492,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         }
         None => {
             let params = strip.params();
+            let is_auto = params.get("auto").and_then(Value::as_bool) == Some(true);
             let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &params);
+            if !is_auto {
+                strip.auto = None;
+            } else if let Some(Ok(v)) = &answer
+                && let Some(level) = v["level"].as_f64()
+            {
+                strip.level = level;
+                strip.auto = Some(strip.level());
+            }
             app.open_dialogs_mut().strip = Some(strip);
             answer.unwrap_or(Ok(Value::Null))
         }

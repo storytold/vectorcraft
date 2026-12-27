@@ -37,12 +37,25 @@ pub(super) struct TypeNotes {
     tabs_left_out: bool,
     kinsoku_left_out: bool,
     mojikumi_left_out: bool,
+    paints_left_out: bool,
 }
 
 impl TypeNotes {
-    /// Counts the paragraph settings left out of `story`, which a text object has just been made from
-    /// (making it can leave out more tab stops, see [`Story::tabs_left_out`]).
+    /// Adds what `other` says, about other type of the file.
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.taller += other.taller;
+        self.deeper += other.deeper;
+        self.tabs_left_out |= other.tabs_left_out;
+        self.kinsoku_left_out |= other.kinsoku_left_out;
+        self.mojikumi_left_out |= other.mojikumi_left_out;
+        self.paints_left_out |= other.paints_left_out;
+    }
+
+    /// Counts the paragraph settings and paints left out of `story`, which a text object has just been
+    /// made from (making it can leave out more tab stops and paints, see [`Story::tabs_left_out`] and
+    /// [`Story::paints_left_out`]).
     fn left_out_of(&mut self, story: &Story) {
+        self.paints_left_out |= story.paints_left_out();
         self.tabs_left_out |= story.tabs_left_out();
         self.kinsoku_left_out |= story.kinsoku_sets_left_out();
         self.mojikumi_left_out |= story.mojikumi_sets_left_out();
@@ -66,8 +79,10 @@ impl TypeNotes {
             (self.tabs_left_out, crate::import::ate::TABS_LEFT_OUT),
             (self.kinsoku_left_out, crate::import::ate::KINSOKU_SETS_LEFT_OUT),
             (self.mojikumi_left_out, crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
+            (self.paints_left_out, super::ai::TYPE_PAINTS_LEFT_OUT),
         ] {
-            // Legacy text has the same note on its tab stops.
+            // Legacy text has the same note on its tab stops. The symbols and the layers share the room
+            // for paints, so the file has that note once.
             if left_out && !warn.iter().any(|w| w == note) {
                 warn.push(note.into());
             }
@@ -143,10 +158,11 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
     if let (Some(path), NodeKind::Text(text)) = (&info.art_path, &mut node.kind) {
         let size = text.runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
         match &mut text.kind {
-            TextKind::Area { frame } => {
+            TextKind::Area { .. } => {
                 // The object's path is on the page; turned area type keeps its frame in its own
                 // (turned) space.
-                *frame = path.transformed(text.xf.inverse());
+                let own = path.transformed(text.xf.inverse());
+                text.reframe(own);
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
@@ -246,7 +262,9 @@ pub(super) fn make_slots(
         .map(|(k, info)| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
-            let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
+            let id = NodeId(0);
+            let node = if info.in_symbol { story.symbol_node(id, info.frame, t, to_doc) } else { story.node(id, info.frame, t, to_doc) };
+            let mut node = node?;
             let bound = match &mut node.kind {
                 NodeKind::Text(text) => bind_fonts(text),
                 _ => false,
@@ -270,7 +288,7 @@ pub(super) fn make_slots(
 /// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
 /// are added to `notes`, as made type's are.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
-    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc)?;
+    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc, info.in_symbol)?;
     notes.left_out_of(story);
     let (node, region) = placed(info, story, node, template, to_doc);
     Some((Box::new(node), region))
@@ -3082,6 +3100,7 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize, 
                 shown.runs.clone_from(&slice.runs);
                 shown.set_paragraph_styles(slice.paras.clone());
                 shown.first_para_continues = slice.continues;
+                shown.polytonic_ends = slice.polytonic_ends;
                 shown.list_count = slice.list_count;
                 shown.list_level_counts.clone_from(&slice.list_level_counts);
                 shares.frames.insert(frames[k].1, shown);
@@ -3137,6 +3156,7 @@ fn measure_thread_with(
             shown.runs = slice.runs;
             shown.set_paragraph_styles(slice.paras);
             shown.first_para_continues = slice.continues;
+            shown.polytonic_ends = slice.polytonic_ends;
             shown.list_count = slice.list_count;
             shown.list_level_counts = slice.list_level_counts;
             let layout = path.map(|_| vectorcraft_text::layout(db, &shown));
@@ -3953,7 +3973,7 @@ mod tests {
         let mut warn = vec![TABS_LEFT_OUT.to_string()];
         TypeNotes::default().add_to(&mut warn);
         assert_eq!(warn, [TABS_LEFT_OUT]);
-        let notes = TypeNotes { taller: 3, deeper: 1, tabs_left_out: true, kinsoku_left_out: true, mojikumi_left_out: true };
+        let notes = TypeNotes { taller: 3, deeper: 1, tabs_left_out: true, kinsoku_left_out: true, mojikumi_left_out: true, paints_left_out: true };
         notes.add_to(&mut warn);
         assert_eq!(
             warn,
@@ -3963,6 +3983,7 @@ mod tests {
                 "area type whose last lines the file sets in frames too short for them here got taller frames (1): those lines wouldn't show otherwise",
                 KINSOKU_SETS_LEFT_OUT,
                 MOJIKUMI_SETS_LEFT_OUT,
+                super::super::ai::TYPE_PAINTS_LEFT_OUT,
             ]
         );
     }
@@ -4013,7 +4034,7 @@ mod tests {
 
     /// The shown slot of `frame` of `story`, with no look, group or path of its own.
     fn slot_info(story: Option<u32>, frame: usize) -> SlotInfo {
-        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None, key: false }
+        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None, key: false, in_symbol: false }
     }
 
     /// The page's hidden type goes into the hidden slot that lacks its type, never into the slots of a
@@ -6175,8 +6196,7 @@ mod tests {
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
         let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
-        let info =
-            SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None, key: false };
+        let info = SlotInfo { id: NodeId(1), art_path: Some(on_page.clone()), ..slot_info(Some(0), 0) };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };
@@ -6614,8 +6634,7 @@ mod tests {
             |x0: f64, x1: f64| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x0, 20.0), Point::new(x1, 60.0)], false));
         t.kind = TextKind::OnPath { path: line(0.0, 10.0), start: 0.0, end: None };
         let on_page = line(50.0, 150.0);
-        let info =
-            SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None, key: false };
+        let info = SlotInfo { id: NodeId(1), art_path: Some(on_page.clone()), ..slot_info(Some(0), 0) };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };

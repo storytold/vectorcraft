@@ -3,16 +3,18 @@
 //! transform say.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 
 use std::sync::Arc;
 use vectorcraft_color::Paint;
 
 use craft_geom::{Affine, Point, Vec2};
+use vectorcraft_doc::clipnest::Clip;
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
-use super::cid::{Base, Known, extends_unicode};
+use super::cid::{Base, Known, Unsure, extends_unicode};
 use super::graphics::MAX_APART;
 use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, ps_err};
@@ -282,7 +284,7 @@ pub fn family_style(name: &str) -> (String, String) {
 /// `28-Days-Later-Regular` gives `28 Days Later` and `Regular`. A name with no such part splits at
 /// its hyphen when it has just one (`MyriadPro-BoldCond`); otherwise the whole name is the family,
 /// in Regular (`Black-Ops-One` is Black Ops One). The family's hyphens become spaces.
-fn split_name(name: &str) -> (String, String) {
+pub(super) fn split_name(name: &str) -> (String, String) {
     let one_hyphen = || name.find('-').filter(|_| name.matches('-').count() == 1);
     let (family, style) = match vectorcraft_pdf::style_split(name).or_else(one_hyphen) {
         Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
@@ -488,7 +490,7 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
+                        let ch = (&*name != ".notdef").then(|| any_char(&name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap: one code, in a copy of the composite font.
                         let named = self.holding_codes(&[0], |it| {
@@ -749,18 +751,27 @@ impl Interp<'_> {
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
-    /// are several under the same clips.
+    /// are several under the same clips. A clip at the ends of the gradient some of them are painted
+    /// with goes around the group.
     fn group_glyphs(&mut self, start: usize, text: &str) {
         let here = self.out.chain(&self.g.clips);
+        let ends = self.out.ends_clip();
         let Some(drawn) = self.out.drawn.get(start..) else { return };
-        let same = drawn.iter().all(|(c, _)| c.iter().map(|c| c.id).eq(here.iter().map(|c| c.id)));
-        if drawn.len() < 2 || !same {
+        let same = |chain: &[Arc<Clip>]| chain.iter().map(|c| c.id).eq(here.iter().map(|c| c.id));
+        let cut = |chain: &[Arc<Clip>]| chain.split_last().is_some_and(|(last, rest)| ends.as_ref().is_some_and(|c| c.id == last.id) && same(rest));
+        if drawn.len() < 2 || !drawn.iter().all(|(c, _)| same(c) || cut(c)) {
+            return;
+        }
+        let around = ends.clone().filter(|_| drawn.iter().any(|(c, _)| cut(c)));
+        // Its clip is for art in that gradient: glyphs that draw in another color too stay apart.
+        if around.is_some() && !drawn.iter().all(|(_, n)| painted_with(n, &self.g.paint)) {
             return;
         }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());
-        let clips = self.g.clips.clone();
+        let mut clips = self.g.clips.clone();
+        clips.extend(around);
         self.out.push(group, &clips);
     }
 
@@ -820,6 +831,17 @@ impl Interp<'_> {
         d.insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         // Found again only once it is whole.
         let font = DictRef::new(d);
+        // A longer name isn't read when the font sets type.
+        if font_name(k).is_some() && super::symbol::has_encoding(&text) {
+            // Looking the font up, and about 200 names, each with text of its own.
+            self.spend(300)?;
+            self.alloc(256 * 64)?;
+            if let Some(encoding) = super::symbol::encoding(&text) {
+                let mut font = font.borrow_mut();
+                font.insert(Key::name("Encoding"), encoding);
+                font.insert(Key::name(super::symbol::BUILT_IN), key.obj());
+            }
+        }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
     }
@@ -922,11 +944,14 @@ impl Interp<'_> {
 
     /// The character each code of `s` stands for in the current font (one found by name, whose
     /// program isn't in the file): the one its glyph name says (the standard encodings by their
-    /// codes' names), else the code read as Latin-1.
+    /// codes' names; Symbol's and ITC Zapf Dingbats' names as [`super::symbol`] lists them), else the
+    /// code read as Latin-1.
     fn named_chars(&self, s: &[u8]) -> Vec<char> {
         let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
+        // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
+        let left_out = super::symbol::left_out(&f);
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -936,8 +961,9 @@ impl Interp<'_> {
                     name = Rc::from(standard_name(code, iso));
                 }
                 match &*name {
+                    ".notdef" if left_out.is_some_and(|gaps| gaps[usize::from(code)]) => '\0',
                     ".notdef" => char::from(code),
-                    n => named_char(code, n).unwrap_or(char::from(code)),
+                    n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
                 }
             })
             .collect()
@@ -954,10 +980,7 @@ impl Interp<'_> {
     /// width across and 880 units of 1000 above its origin 0 (PDF Reference 1.7, §5.6.3 "Glyph
     /// Metrics in CIDFonts", `DW2`).
     fn set_text_in(&mut self, text: &str, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
-        // Laying out type costs about as much as 300 operations, and 64 more a character
-        // (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string ends
-        // within the budget like any other loop instead of running for minutes.
-        self.spend((text.len() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend(layout_work(text.len()))?;
         self.spend_bytes(super::graphics::paint_bytes(&self.g.paint))?;
         let (name, f1) = self.font()?;
         // Text space (y down, `size` points an em) onto the document.
@@ -970,12 +993,28 @@ impl Interp<'_> {
         let style = CharStyle { font_family, font_style, font_version, font_postscript, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let layout = self.lay_out(&mut t)?;
         t.xf = m * Affine::scale_non_uniform(1.0 / size, -1.0 / size);
         t.cached_bounds = Some(layout.bounds);
         let adv: f64 = layout.glyphs.iter().map(|g| g.advance).sum();
         let moved = if vertical { Point::new(0.0, -adv / size) } else { Point::new(adv / size, 0.0) };
         Ok((t, layout, f1 * moved - f1 * Point::ZERO))
+    }
+
+    /// The layout of point type `t` with each character as wide as its font says: a font program's
+    /// widths, which `show` and `stringwidth` move by, never kern (PLRM 3rd ed., §5.4 "Glyph Metric
+    /// Information"). `t` takes a Kerning of 0 when its font would kern any of it, and stays
+    /// automatic otherwise, as PDF import leaves type. Down a column every character moves an em.
+    fn lay_out(&mut self, t: &mut TextObject) -> Res<TextLayout> {
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        if t.vertical || t.runs.iter().any(|r| r.style.kerning.is_some()) || !kerned(&layout, t) {
+            return Ok(layout);
+        }
+        // Laid out twice: paid for again.
+        self.spend(layout_work(t.runs.iter().map(|r| r.text.len()).sum()))?;
+        set_kerning(t, Some(0.0));
+        Ok(vectorcraft_text::layout(db, t))
     }
 
     /// [`Self::set_text_in`] for characters the file places one by one: where the layout joins
@@ -988,7 +1027,7 @@ impl Interp<'_> {
             for run in &mut t.runs {
                 run.style.features.push("-liga".into());
             }
-            layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            layout = self.lay_out(&mut t)?;
             t.cached_bounds = Some(layout.bounds);
         }
         Ok((t, layout))
@@ -1067,7 +1106,8 @@ impl Interp<'_> {
             codes.push(u32::from(code), c.filter(|c| !c.is_control()));
         }
         let widths: Option<Vec<Option<f64>>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| Some(g.width)).collect());
-        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, Draw::Fill)
+        let made = Made { draw: Draw::Fill, shown: &mut vec![] };
+        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, made).map(drop)
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
@@ -1148,10 +1188,11 @@ impl Interp<'_> {
     /// font as [`Self::show_plain`] shows a string's, spaced as `spacing` says, each code `widths`
     /// wide when given (in glyph space, one unit an em), else as wide as its characters' advances;
     /// as vertical type when `vertical`, the codes moving the point down the column. `kern` holds
-    /// the codes `kshow` gives its procedure, one for each code. With `draw` [`Draw::Path`] the
+    /// the codes `kshow` gives its procedure, one for each code. When `made` draws [`Draw::Path`] the
     /// type's glyph outlines are added to the current path, placed as the type would be
     /// (`charpath`). Moves along the baseline are kept as tracking, in one text object, but for
-    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts.
+    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts. → whether type
+    /// shows: a mesh pattern doesn't paint type.
     fn show_codes<C: Copy + Into<i64>>(
         &mut self,
         codes: &Decoded,
@@ -1159,15 +1200,22 @@ impl Interp<'_> {
         spacing: &Spacing,
         vertical: bool,
         kern: &[C],
-        draw: Draw,
-    ) -> Res {
+        made: Made,
+    ) -> Res<bool> {
+        let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept);
         let widths = widths.map(|w| w.of);
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         let text = &codes.text;
         let xf = self.xf();
-        let (t, layout) = self.set_placed_text(text, at, vertical)?;
+        let (mut t, layout) = self.set_placed_text(text, at, vertical)?;
+        if kept {
+            // The font kept from the file has its glyphs' widths and no kerning.
+            set_kerning(&mut t, None);
+        }
+        // `kshow`'s procedure can change it, and the type keeps the paint it has now.
+        let shading = self.g.shading.clone();
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let kept_widths = widths.filter(|_| kept);
         let natural = advances(text, &layout, &codes.codes, kept_widths, size);
@@ -1212,7 +1260,7 @@ impl Interp<'_> {
             // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
             let mut pen = at;
             let mut chars = text.chars();
-            for ((d, ..), &(_, n)) in moves.iter().zip(&codes.codes) {
+            for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
                 let c: String = chars.by_ref().take(n).collect();
                 if painted && !c.trim().is_empty() {
                     let (mut t, ..) = self.set_text_in(&c, pen, vertical)?;
@@ -1225,10 +1273,11 @@ impl Interp<'_> {
                         // `kshow`'s procedure can have changed the paint.
                         let bytes = paint_of_run(&t);
                         self.keep(bytes)?;
-                        if !self.push_type(t) {
+                        if !self.push_type(t, self.g.shading.clone())? {
                             self.unalloc(bytes);
                         }
                     }
+                    shown.push(i..i + 1);
                 }
                 pen += *d;
             }
@@ -1259,8 +1308,7 @@ impl Interp<'_> {
                 let (mut t, natural) = match (whole.take(), &blank) {
                     (Some(set), _) => set,
                     (None, Some(blank)) => {
-                        // Charged as `set_text_in` charges laying out type.
-                        self.spend((part.len() as u64).saturating_mul(64).saturating_add(300))?;
+                        self.spend(layout_work(part.len()))?;
                         self.spend_bytes(copied)?;
                         let mut t = blank.clone();
                         if let Some(run) = t.runs.first_mut() {
@@ -1274,7 +1322,7 @@ impl Interp<'_> {
                     (None, None) => break,
                 };
                 let mut kept_bytes = copied;
-                let own_moves = moves.get(stretch.codes).unwrap_or_default();
+                let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
                 let lead = stretch.lead + track(self, &mut t, own, own_moves, &natural, size, &mut kept_bytes)?;
                 if lead != Vec2::ZERO {
                     t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
@@ -1287,32 +1335,47 @@ impl Interp<'_> {
                     if kept {
                         super::file_fonts::mark(&mut t);
                     }
-                    if self.push_type(t) {
+                    if self.push_type(t, shading.clone())? {
                         pushed += 1;
                     } else {
                         self.unalloc(kept_bytes);
                     }
                 }
+                shown.push(stretch.codes);
             }
             if let Some(after) = self.out.drawn.get_mut(start..) {
                 after.rotate_right(pushed);
             }
         }
         self.g.cur = Some(self.xf() * (at + total));
-        Ok(())
+        Ok(painted)
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
-    /// characters are placed in the type's own space. Whether it was added.
-    fn push_type(&mut self, mut t: TextObject) -> bool {
+    /// characters are placed in the type's own space. `shading`: the graphics state's when it was
+    /// painted. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject, shading: Option<(DictRef, Affine)>) -> Res<bool> {
         let to_type = t.xf.inverse();
         if to_type.is_finite() {
             for run in &mut t.runs {
                 run.style.transform_placed_paints(to_type);
             }
         }
-        let clips = self.g.clips.clone();
-        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+        // Its glyphs can reach past the bounds of its layout.
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        let reach = t.first_style().size * a.hypot(b).max(c.hypot(d));
+        let node = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let clips = match node.visual_bounds() {
+            Some(area) => {
+                let now = std::mem::replace(&mut self.g.shading, shading);
+                let clips = self.painted_clips(area.inflate(reach, reach));
+                self.g.shading = now;
+                clips?
+            }
+            None => Some(self.g.clips.clone()),
+        };
+        let Some(clips) = clips else { return Ok(false) };
+        Ok(self.out.push(node, &clips).is_some())
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).
@@ -1496,6 +1559,58 @@ impl Interp<'_> {
     }
 }
 
+/// The operations laying out type of `len` bytes counts as. It costs about as much as 300, and 64
+/// more a character (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string
+/// ends within the budget like any other loop instead of running for minutes.
+fn layout_work(len: usize) -> u64 {
+    (len as u64).saturating_mul(64).saturating_add(300)
+}
+
+/// Is any glyph of `layout`, type `t` laid out, wider or narrower than its font says: did the font
+/// kern it? Glyphs that take no room (combining marks) and stand-ins for missing ones aren't kerned.
+fn kerned(layout: &TextLayout, t: &TextObject) -> bool {
+    let db = vectorcraft_text::FontDb::global();
+    let mut face: Option<Arc<vectorcraft_text::FontFace>> = None;
+    layout.glyphs.iter().any(|g| {
+        if g.gid == 0 || g.advance == 0.0 {
+            return false;
+        }
+        if face.as_ref().is_none_or(|f| f.id() != g.font_id) {
+            face = db.face_by_id(g.font_id);
+        }
+        let (Some(f), Some(run)) = (&face, t.runs.get(g.run)) else { return false };
+        let size = run.style.size;
+        (f.advance(g.gid) * size / f.units_per_em().max(1e-9) - g.advance).abs() > size * 1e-6
+    })
+}
+
+/// Gives every run of `t` the Kerning `kerning` (automatic when `None`).
+fn set_kerning(t: &mut TextObject, kerning: Option<f64>) {
+    for run in &mut t.runs {
+        run.style.kerning = kerning;
+    }
+}
+
+/// Do letters with `tracking` (thousandths of an em) after each stand evenly apart, give or take
+/// the rounding of the file's numbers? What follows the last moves none of them.
+fn even(tracking: &[f64]) -> bool {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    let (min, max) = between.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
+    between.is_empty() || max - min <= 4.0
+}
+
+/// Do letters with `tracking` after each stand as if they had none, give or take the rounding of
+/// the file's numbers?
+fn untracked(tracking: &[f64]) -> bool {
+    tracking.split_last().is_none_or(|(_, between)| between.iter().all(|t| t.abs() <= 2.0))
+}
+
+/// How often `tracking` changes from one letter to the next, but for what follows the last.
+fn changes(tracking: &[f64]) -> usize {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    between.windows(2).filter(|w| w[0] != w[1]).count()
+}
+
 /// How a show operator spaces its glyphs (Type 3 fonts; type in other fonts is laid out as point
 /// type).
 enum Spacing {
@@ -1554,6 +1669,8 @@ struct Mapped {
     vertical: bool,
     /// The value of the character's code in the shown string (what `kshow` gives its procedure).
     value: u32,
+    /// Whether the character may differ from the file's.
+    unsure: Unsure,
 }
 
 impl Mapped {
@@ -1574,12 +1691,32 @@ impl Mapped {
 }
 
 /// Type in a CIDFont only named ([`Interp::named_cid_type`]): its codes with their characters, the
-/// font it is set in, whether it runs down a column, and which of its codes move the point one em.
+/// font it is set in, whether it runs down a column, which of its codes move the point one em, and
+/// whether the characters of each code may differ from the file's.
 struct NamedCid {
     codes: Decoded,
     font: DictRef,
     vertical: bool,
     ems: Ems,
+    unsure: Vec<Unsure>,
+}
+
+impl NamedCid {
+    /// Combine uncertainty for the codes in the text objects or outlines made of these, which
+    /// [`Interp::show_codes`] gives as `shown`, and for those that stand for no character. Spaces
+    /// count only when an object keeps them, because whitespace alone adds none.
+    fn drawn_unsure(&self, shown: &[Range<usize>]) -> Unsure {
+        let mut unsure = Unsure::default();
+        for codes in shown {
+            unsure.include(Unsure::together(self.unsure.get(codes.clone()).unwrap_or_default()));
+        }
+        for (&(_, n), &code_unsure) in self.codes.codes.iter().zip(&self.unsure) {
+            if n == 0 {
+                unsure.include(code_unsure);
+            }
+        }
+        unsure
+    }
 }
 
 /// The codes of type in a CIDFont only named that move the point one em, the default displacement
@@ -1624,6 +1761,24 @@ pub(super) enum Draw {
     No,
 }
 
+/// Is all of `n` painted with `paint`?
+fn painted_with(n: &Node, paint: &Paint) -> bool {
+    match n.children() {
+        Some(children) => children.iter().all(|c| painted_with(c, paint)),
+        // Type has its gradient placed in its own space.
+        None => match &n.kind {
+            NodeKind::Text(t) => t.runs.iter().all(|r| {
+                let mut placed = CharStyle { fill: r.style.fill.clone(), ..CharStyle::default() };
+                placed.transform_placed_paints(t.xf);
+                placed.snap_placed_paints(&CharStyle { fill: paint.clone(), ..CharStyle::default() });
+                placed.fill == *paint
+            }),
+            // An image or a mesh has colors of its own, and no items.
+            _ => !n.appearance.items.is_empty() && n.appearance.items.iter().all(|i| i.paint() == paint),
+        },
+    }
+}
+
 /// The size of type whose em `m` maps onto the document; `None` when it is out of the range type
 /// is set at.
 fn type_size(m: Affine) -> Option<f64> {
@@ -1659,10 +1814,12 @@ fn missing_cid_text(glyphs: &[Mapped]) -> Option<NamedCid> {
     font.insert(Key::name("FDepVector"), Obj::array(vec![Obj::Dict(descendant.clone())]));
     let ems = if g.vertical { Ems::All } else { Ems::Blank };
     let mut codes = Decoded::default();
+    let mut unsure = Vec::with_capacity(glyphs.len());
     for g in glyphs {
         codes.push(g.value, g.text.iter().flat_map(|(_, t)| t.chars()));
+        unsure.push(g.unsure);
     }
-    Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems })
+    Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems, unsure })
 }
 
 /// Font `f`'s `FontType`.
@@ -1785,7 +1942,18 @@ impl Interp<'_> {
                 && font_type(&d.borrow()) != Some(0.0)
             {
                 let value = u32::from(pick) * 256 + u32::from(code);
-                out.push(Mapped { font: d.clone(), pick, code, name: None, cid: None, text: None, outer, vertical: false, value });
+                out.push(Mapped {
+                    font: d.clone(),
+                    pick,
+                    code,
+                    name: None,
+                    cid: None,
+                    text: None,
+                    outer,
+                    vertical: false,
+                    value,
+                    unsure: Unsure::default(),
+                });
             }
         }
         Ok(Some(out))
@@ -1810,9 +1978,6 @@ impl Interp<'_> {
         let (mut chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
         // Each code is compared with the CMap's ranges and mappings until one matches.
         self.spend((s.len() as u64).saturating_add(work / 64))?;
-        if chars.iter().any(|c| c.known == Known::Not) {
-            self.out.warn(UNMAPPED_CMAP);
-        }
         for c in &mut chars {
             if let Some(Base::Name(name)) = &c.base {
                 self.spend_encoding(name)?;
@@ -1849,18 +2014,21 @@ impl Interp<'_> {
             }
         };
         let mut glyphs = Vec::with_capacity(chars.len());
-        let mut warn_near = false;
+        let mut all_unsure = Unsure { near: false, unmapped: chars.iter().any(|c| c.known == Known::Not) };
         let notdef_name: Rc<str> = Rc::from(".notdef");
         for c in chars {
+            // Set below, once the font its text is in is known.
+            let unsure = Unsure::default();
             let glyph = match (fonts.get(c.font), c.base) {
                 // A base font's code, or its glyph name (at the code its encoding gives it, if any).
                 (Some(Obj::Dict(d)), Some(Base::Code(code))) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, text: None, outer, vertical, value: c.value })
+                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, text: None, outer, vertical, value: c.value, unsure })
                 }
                 (Some(Obj::Dict(d)), Some(Base::Name(name))) => {
                     let code = encoded(&d.borrow(), &name);
                     let name = code.is_none().then_some(name);
-                    Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, text: None, outer, vertical, value: c.value })
+                    let code = code.unwrap_or(0);
+                    Some(Mapped { font: d.clone(), pick: 0, code, name, cid: None, text: None, outer, vertical, value: c.value, unsure })
                 }
                 // A code without a character mapping in a base font takes its `.notdef` glyph.
                 (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => Some(Mapped {
@@ -1873,6 +2041,7 @@ impl Interp<'_> {
                     outer,
                     vertical,
                     value: c.value,
+                    unsure,
                 }),
                 (Some(Obj::Dict(d)), None) => {
                     let notdef = c.notdef.and_then(|(number, cid)| Some((cid_descendant(fonts.get(number)?)?.clone(), cid)));
@@ -1891,6 +2060,7 @@ impl Interp<'_> {
                         outer,
                         vertical,
                         value: c.value,
+                        unsure,
                     })
                 }
                 _ => None,
@@ -1899,12 +2069,11 @@ impl Interp<'_> {
             self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)), &notdef_name)?;
             // Text from a notdef descendant still needs the stand-in warning.
             let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
-            warn_near |= c.known == Known::Nearly && !own_unicode;
+            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not };
+            all_unsure.include(g.unsure);
             glyphs.push(g);
         }
-        if warn_near {
-            self.out.warn(NEAR_CMAP);
-        }
+        self.note_read(all_unsure);
         Ok(glyphs)
     }
 
@@ -1956,15 +2125,16 @@ impl Interp<'_> {
                 (super::predefined_cmap::unread_codes(&cmap, s), false)
             }
         };
-        // Control codes are the same characters in the stand-in.
-        if read && s.iter().any(|b| !b.is_ascii_control()) && super::predefined_cmap::read_by_near(&cmap) {
-            self.out.warn(NEAR_CMAP);
-        }
+        let near = read && super::predefined_cmap::read_by_near(&cmap);
         let Some(mut named) = self.named_cid_font()? else { return Ok(None) };
         let mut chars = decoded.text.chars();
         for &(code, n) in &decoded.codes {
             named.codes.push(code, chars.by_ref().take(n).filter(|c| !c.is_control()));
+            // Control codes are the same characters in the stand-in.
+            let control = u8::try_from(code).is_ok_and(|b| b.is_ascii_control());
+            named.unsure.push(Unsure { near: near && !control, unmapped: false });
         }
+        self.note_read(Unsure::together(&named.unsure));
         if !read {
             named.ems = Ems::All;
         }
@@ -2019,6 +2189,26 @@ impl Interp<'_> {
         Ok(missing_cid_text(&glyphs))
     }
 
+    /// Characters that `unsure` says may differ from the file's were read, to be shown, measured or
+    /// added to a path. The note stays only when the document has none of them
+    /// ([`drop_unshown_note`]).
+    fn note_read(&mut self, unsure: Unsure) {
+        if unsure != Unsure::default() {
+            self.out.warn(UNSHOWN_CMAP);
+        }
+    }
+
+    /// Characters that `unsure` says may differ from the file's are drawn as `draw` says. Those that
+    /// are painted are in the document. The outlines of those added to the current path are there
+    /// once the path is painted or used ([`super::graphics::GState::path_unsure`]).
+    fn note_drawn(&mut self, unsure: Unsure, draw: Draw) {
+        match draw {
+            Draw::Fill if self.paints() => self.out.warn_unsure(unsure),
+            Draw::Path => self.g.path_unsure.include(unsure),
+            Draw::Fill | Draw::No => {}
+        }
+    }
+
     /// The font [`Self::named_cid_type`] sets type in, with no codes yet, when the current font is
     /// a CID-keyed font over a predefined CMap the file doesn't define.
     fn named_cid_font(&mut self) -> Res<Option<NamedCid>> {
@@ -2032,7 +2222,7 @@ impl Interp<'_> {
         let mut named = copied(&font.borrow());
         named.insert(Key::name("FontName"), name);
         let ems = if vertical { Ems::All } else { Ems::None };
-        Ok(Some(NamedCid { codes: Decoded::default(), font: DictRef::new(named), vertical, ems }))
+        Ok(Some(NamedCid { codes: Decoded::default(), font: DictRef::new(named), vertical, ems, unsure: vec![] }))
     }
 
     /// The type of the code a running `cshow` procedure was given ([`Self::named_cshow`]), with
@@ -2044,13 +2234,15 @@ impl Interp<'_> {
             return None;
         }
         let mut codes = Decoded::default();
+        let mut unsure = vec![];
         if code {
             let mut chars = given.codes.text.chars();
             for &(value, n) in &given.codes.codes {
                 codes.push(value, chars.by_ref().take(n));
             }
+            unsure.clone_from(&given.unsure);
         }
-        Some(NamedCid { codes, font: given.font.clone(), vertical: given.vertical, ems: given.ems })
+        Some(NamedCid { codes, font: given.font.clone(), vertical: given.vertical, ems: given.ems, unsure })
     }
 
     /// The CMap's name, the composite font, the CIDFont's name and the writing mode of
@@ -2111,10 +2303,16 @@ impl Interp<'_> {
         };
         let saved = self.g.font.replace(named.font.clone());
         let before = std::mem::replace(&mut self.kshow_font, saved.clone());
-        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, draw);
+        let mut shown = vec![];
+        let made = Made { draw, shown: &mut shown };
+        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, made);
         self.kshow_font = before;
         self.g.font = saved;
-        r
+        // What was made before an error stays in the document.
+        if r == Ok(true) || !shown.is_empty() {
+            self.note_drawn(named.drawn_unsure(&shown), draw);
+        }
+        r.map(drop)
     }
 
     /// `cshow`'s procedure `proc` run for each code of type `named` in composite font `root`, with
@@ -2133,8 +2331,9 @@ impl Interp<'_> {
             _ => named.font.clone(),
         };
         let mut chars = named.codes.text.chars();
-        for &(code, n) in &named.codes.codes {
-            let mut one = NamedCid { codes: Decoded::default(), font: named.font.clone(), vertical: named.vertical, ems: named.ems };
+        for (i, &(code, n)) in named.codes.codes.iter().enumerate() {
+            let unsure = named.unsure.get(i).copied().into_iter().collect();
+            let mut one = NamedCid { codes: Decoded::default(), font: named.font.clone(), vertical: named.vertical, ems: named.ems, unsure };
             one.codes.push(code, chars.by_ref().take(n));
             let v = self.named_cid_width(&one, &one.codes)?;
             self.push(Obj::Int(i64::from(code & 0xff)))?;
@@ -2270,7 +2469,8 @@ impl Interp<'_> {
                 continue;
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), glyph_char) };
+            let by_code = || code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}');
+            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(by_code, glyph_char) };
             if c != '\u{2022}' {
                 text.push(c);
             }
@@ -2308,6 +2508,7 @@ impl Interp<'_> {
             self.show_named_cid(&named, &Spacing::Plain, paint)?;
             return Ok(self.user_point()? - at);
         }
+        self.note_drawn(g.unsure, paint);
         if let Some((cid, notdef)) = &g.cid {
             return self.cid_glyph_at(g, *cid, notdef.as_ref(), at, paint).map(|(width, _)| width);
         }
@@ -2333,7 +2534,8 @@ impl Interp<'_> {
             return Ok(Vec2::ZERO);
         }
         // Set as type in the descendant's font, under the composite font's matrix.
-        let c = g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
+        // `show` reads the code through the descendant's encoding.
+        let c = g.name.as_deref().map_or(char::from(g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
         let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
         let sized = self.transformed(&g.font, g.outer)?;
         let held = font_bytes(&g.font);
@@ -2541,6 +2743,13 @@ struct Widths<'a> {
     kept: bool,
 }
 
+/// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
+/// codes of each text object or outline once it is made, so they are known also when it fails later.
+struct Made<'a> {
+    draw: Draw,
+    shown: &'a mut Vec<Range<usize>>,
+}
+
 /// How far a code [`Interp::show_codes`] shows moves the point: in user space, and in text space
 /// along the baseline and across it.
 type Move = (Vec2, f64, f64);
@@ -2644,11 +2853,31 @@ fn track(
             lead += d;
         }
     }
-    let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
-    if let Some(last) = tracks.last_mut()
-        && !TRACKING.contains(last)
-    {
-        *last = 0.0;
+    let tracks_over = |natural: &[f64]| -> Vec<f64> {
+        let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
+        if let Some(last) = tracks.last_mut()
+            && !TRACKING.contains(last)
+        {
+            *last = 0.0;
+        }
+        tracks
+    };
+    let mut tracks = tracks_over(natural);
+    // Letters the file placed as the font kerns them keep the font's kerning, as in PDF import, when
+    // that takes less tracking than their plain widths do.
+    if !untracked(&tracks) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
+        let text = t.plain_text();
+        it.spend(layout_work(text.len()))?;
+        set_kerning(t, None);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let over = tracks_over(&advances(&text, &layout, codes, None, size));
+        let fewer = untracked(&over) || (!even(&tracks) && (even(&over) || changes(&over) < changes(&tracks)));
+        if fewer && over.iter().all(|t| TRACKING.contains(t)) {
+            tracks = over;
+            t.cached_bounds = Some(layout.bounds);
+        } else {
+            set_kerning(t, Some(0.0));
+        }
     }
     if tracks.iter().any(|t| *t != 0.0)
         && let Some(run) = t.runs.first().cloned()
@@ -2751,48 +2980,44 @@ const TRACKING: std::ops::RangeInclusive<f64> = -1000.0..=10000.0;
 /// at ([`Interp::file_cmap_split`]).
 const MAX_CMAP_NAME: usize = 128;
 
-/// The glyph names of the standard, Windows-1252 and Mac Roman encodings that type can be set by,
-/// with their characters ([`named_char`]).
+/// The glyph names of the standard, Windows-1252, Mac Roman, Symbol and ITC Zapf Dingbats encodings
+/// that type can be set by, with their characters.
 static READ_NAMES: std::sync::LazyLock<Vec<(&str, char)>> = std::sync::LazyLock::new(|| {
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     let standard = (0x20u8..=0xff).map(|c| PredefinedEncoding::Standard.name(c));
-    let mut names: Vec<_> = standard.chain(crate::latin::names()).filter(|n| *n != ".notdef").collect();
+    let mut names: Vec<_> = standard.chain(crate::latin::names()).chain(super::symbol::names()).filter(|n| *n != ".notdef").collect();
     names.sort_unstable();
     names.dedup();
-    names.into_iter().filter_map(|n| Some((n, named_char(0, n)?))).collect()
+    names.into_iter().filter_map(|n| Some((n, any_char(n)?))).collect()
 });
 
-/// The names of [`READ_NAMES`] that the Symbol font has (PLRM 3rd ed., Appendix E).
-const SYMBOL_GLYPHS: &str = "space exclam numbersign percent ampersand parenleft parenright plus comma period slash zero one two three four five six \
-                             seven eight nine colon semicolon less equal greater question bracketleft bracketright underscore braceleft bar \
-                             braceright Euro lessequal fraction infinity florin degree plusminus greaterequal multiply partialdiff bullet divide \
-                             notequal approxequal ellipsis logicalnot product summation integral radical lozenge Omega Delta mu pi";
+/// The character glyph name `name` says ([`named_char`]), also one of Symbol or ITC Zapf Dingbats.
+fn any_char(name: &str) -> Option<char> {
+    named_char(0, name).or_else(|| super::symbol::char_named(name))
+}
 
 /// Which of [`READ_NAMES`] a font can have, by its name: Symbol and dingbats fonts have no Latin
-/// letters, whatever font stands in for them.
+/// letters, whatever font stands in for them. `Own` has the font's table in [`super::symbol`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum GlyphNames {
     Any,
-    Symbol,
+    Own(&'static str),
     Dingbats,
 }
 
 impl GlyphNames {
     fn of(font: &str) -> Self {
-        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
-        if family == "symbol" {
-            Self::Symbol
-        } else if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) {
-            Self::Dingbats
-        } else {
-            Self::Any
+        if let Some(table) = super::symbol::table(font) {
+            return Self::Own(table);
         }
+        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
+        if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) { Self::Dingbats } else { Self::Any }
     }
 
     fn has(self, glyph: &str) -> bool {
         match self {
             Self::Any => true,
-            Self::Symbol => SYMBOL_GLYPHS.split(' ').any(|n| n == glyph),
+            Self::Own(table) => super::symbol::has_glyph(table, glyph),
             Self::Dingbats => glyph == "space",
         }
     }
@@ -2821,11 +3046,26 @@ const SHOWN_BYTES: usize = 128;
 /// The warning for type in a predefined CMap whose mappings VectorCraft doesn't have.
 pub(super) const UNREAD_CMAP: &str = "type in a CMap that couldn't be read was left out";
 
-/// The warning when a stand-in for a predefined CMap may change a character or its glyph form.
+/// The warning when a stand-in for a predefined CMap may change a character in the document or its
+/// glyph form.
 pub(super) const NEAR_CMAP: &str = "type in a CMap that VectorCraft doesn't have may show other characters, or other forms of them";
 
-/// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown as the notdef glyph.
+/// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown in the
+/// document as the notdef glyph.
 pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft doesn't have are shown as missing glyphs";
+
+/// The warning in place of [`NEAR_CMAP`] and [`UNMAPPED_CMAP`] for a file whose characters read that
+/// way are not in the document: they are only measured, say, which can move what the file draws.
+pub(super) const UNSHOWN_CMAP: &str =
+    "type that isn't shown is in a CMap that VectorCraft doesn't have: what the file places by the size of that type may lie in other places";
+
+/// Take [`UNSHOWN_CMAP`] out of the warnings of a file, those of its page and of its editing copy,
+/// when another of them says that the document has characters that may differ from the file's.
+pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
+    if warnings.iter().any(|w| w == NEAR_CMAP || w == UNMAPPED_CMAP) {
+        warnings.retain(|w| w != UNSHOWN_CMAP);
+    }
+}
 
 /// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
 pub(super) const TOO_MANY_TABLES: &str =
@@ -2839,10 +3079,11 @@ const MAX_TYPE42: usize = 16;
 
 /// The character code `code` of font `f` stands for: its glyph name's, or the code read as
 /// Latin-1 when the font names no glyph for it (a font found by name, whose program isn't run).
-fn code_char(f: &Dict, code: u8) -> char {
+/// `None` for a name that says no character and a code Symbol or ITC Zapf Dingbats leaves out.
+fn code_char(f: &Dict, code: u8) -> Option<char> {
     match &*glyph_name(f, code) {
-        ".notdef" => char::from(code),
-        name => glyph_char(name),
+        ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| !gaps[usize::from(code)]).then_some(char::from(code)),
+        name => named_char(code, name).or_else(|| super::symbol::char_named(name)),
     }
 }
 

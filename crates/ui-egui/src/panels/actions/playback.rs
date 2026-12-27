@@ -1,66 +1,20 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use vectorcraft_ui_dialogs::panels::actions::playback::playback_steps;
+#[cfg(test)]
+pub(crate) use vectorcraft_ui_dialogs::panels::actions::playback::testing::included_commands;
+pub use vectorcraft_ui_dialogs::panels::actions::playback::{
+    CONTINUE_PLAYBACK, PAUSE_SECONDS, PLAYBACK_OPTIONS, PlaybackOptions, PlaybackSpeed, STOP_STEP,
+};
 
 use craft::automation::actions::{Action, ActionList, ActionPlayer, ActionRunner, ActionStep, PlaybackBudget, StepOutcome};
 use craft::ui::dialog::DialogId;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::model::{self, recording_room};
 use super::step_dialogs::dialog_steps;
 use crate::VectorcraftApp;
-
-/// The included steps of `action` as `command.batch` takes them. A recorded `command.batch` step
-/// (an action played, or a panel operation that runs as one batch, while recording) gives its own
-/// steps, since batches do not nest. With Automatic Align To ([`model::automatic_align_to`]), each
-/// `object.align` copy, also one in a recorded Batch run (`action.batch`), gets `to: "auto"` and
-/// loses any stored `artboard`; the stored steps keep their recorded params.
-// PLAN: menus-w13's root `actions.rs` needs `pub(crate) use playback::included_commands` for menus-w20's `dialogs/action_batch.rs`.
-pub(crate) fn included_commands(action: &Action) -> Vec<Value> {
-    playback_steps(action).into_iter().map(|s| s.command).collect()
-}
-
-/// [`included_commands`], each with the index in the action's steps of the step it comes from: the
-/// steps of a recorded `command.batch` share its index.
-fn playback_steps(action: &Action) -> Vec<PlayStep> {
-    let align = model::automatic_align_to(action);
-    action
-        .enabled_steps()
-        .flat_map(|(row, step)| match step.params.get("commands").and_then(Value::as_array) {
-            Some(steps) if step.command == "command.batch" => steps
-                .iter()
-                .map(|c| {
-                    let mut command = c.clone();
-                    for (key, restrictive) in [("fileAccess", Some(false)), ("requireSavePath", Some(true)), ("standalonePaints", None)] {
-                        if let Some(value) = step.params.get(key)
-                            && (restrictive.is_some_and(|restricted| value.as_bool() == Some(restricted))
-                                || !(value.is_boolean() || (key == "fileAccess" && value.is_null())))
-                            && command.get(key).is_none_or(|value| value.is_boolean() || (key == "fileAccess" && value.is_null()))
-                            && let Some(options) = command.as_object_mut()
-                        {
-                            // Keep malformed batch and step options for preflight. Valid standalone paints remain a step option.
-                            options.insert(key.into(), value.clone());
-                        }
-                    }
-                    PlayStep { row, command }
-                })
-                .collect(),
-            _ => vec![PlayStep { row, command: json!({"command": step.command, "params": step.params}) }],
-        })
-        .map(|mut play| {
-            if align {
-                automatic_align(&mut play.command);
-                if play.command.get("command").and_then(Value::as_str) == Some("action.batch")
-                    && let Some(Value::Array(steps)) = play.command.get_mut("params").and_then(|p| p.get_mut("commands"))
-                {
-                    steps.iter_mut().for_each(automatic_align);
-                }
-            }
-            play
-        })
-        .collect()
-}
 
 /// For command `id` `script.run`, or the script of `script.startup.run`'s `then`: gives its
 /// `params` the panel's actions as `actions`, which the script's `app.doScript` plays, unless the
@@ -159,7 +113,7 @@ pub(crate) fn unknown_commands<'a>(
 }
 
 /// The command ids a step of an action can run now: the built-in engine commands, the commands the
-/// installed plug-ins add, the View menu commands the app plays itself ([`crate::menus::plays_in_app`])
+/// installed plug-ins add, the View and Window menu commands the app plays itself ([`crate::menus::plays_in_app`])
 /// and stops ([`STOP_STEP`]).
 pub(crate) struct KnownCommands(std::collections::HashSet<&'static str>);
 
@@ -197,40 +151,6 @@ pub(crate) fn shown_text(text: &str) -> String {
     shown
 }
 
-/// A step that playback runs: a command as `command.batch` takes it, and the index in the action's
-/// steps of the step it comes from, which an error names.
-#[derive(Clone, Debug)]
-pub(super) struct PlayStep {
-    pub(super) row: usize,
-    pub(super) command: Value,
-}
-
-impl PlayStep {
-    /// The step as the playback's snapshot ([`Playing::list`]) holds it.
-    fn into_step(self) -> ActionStep {
-        let id = self.command.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
-        let params = self.command.get("params").cloned().unwrap_or(Value::Null);
-        ActionStep::new(id, params)
-    }
-}
-
-/// Gives `step`, a command as `command.batch` takes it, `to: "auto"` and no `artboard` when it is
-/// an `object.align` step ([`model::automatic_align_to`]); other steps stay as they are.
-fn automatic_align(step: &mut Value) {
-    if step.get("command").and_then(Value::as_str) != Some("object.align") {
-        return;
-    }
-    let Some(step) = step.as_object_mut() else { return };
-    let params = step.entry("params").or_insert_with(|| json!({}));
-    if params.is_null() {
-        *params = json!({});
-    }
-    if let Some(params) = params.as_object_mut() {
-        params.insert("to".into(), json!("auto"));
-        params.remove("artboard");
-    }
-}
-
 /// Plays an action at the speed [`UiState::action_playback`](crate::UiState::action_playback) sets.
 /// Accelerated runs every included step at once as a single undoable batch. Step by Step and Pause
 /// For run the first step now, each as its own undo step, and leave the rest to [`tick_playback`].
@@ -242,7 +162,7 @@ fn automatic_align(step: &mut Value) {
 /// An action with an included stop ([`STOP_STEP`]) plays up to the stop and waits there at any speed
 /// ([`continue_playback`]). At Accelerated, the steps between two stops are one undo step.
 ///
-/// A View menu step ([`is_ui_step`]) runs on its own at every speed, in its place among the steps, and
+/// A View or Window menu step (`is_ui_step`) runs on its own at every speed, in its place among the steps, and
 /// adds no undo step ([`play_ui_step`]). At Accelerated the steps before it and the steps after it are
 /// then one undo step each.
 ///
@@ -301,14 +221,8 @@ pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, S
         asking: None,
         asked: (ScopeHandle::capture(), app.automation_asked()),
     };
-    let results = advance(app, playing)?;
+    let results = begin(app, playing)?;
     Ok(playback_result(app, results))
-}
-
-/// Whether a step as [`included_commands`] gives it is a View menu command that the app runs
-/// itself ([`crate::menus::plays_in_app`]), which `command.batch` does not run.
-pub(crate) fn is_ui_step(step: &Value) -> bool {
-    step.get("command").and_then(Value::as_str).is_some_and(crate::menus::plays_in_app)
 }
 
 /// The app's side of [`ActionPlayer::play`] for one call: it runs the snapshot's steps as saved
@@ -333,8 +247,8 @@ struct Runner<'a> {
 
 impl ActionRunner for Runner<'_> {
     /// A stop pauses, and so does a step that shows its dialog, which [`run_asked_step`] runs.
-    /// Otherwise a View menu step runs on its own, and any other step runs as one batch with, at
-    /// Accelerated, the steps after it up to the next stop, dialog or View menu step. At
+    /// Otherwise a View or Window menu step runs on its own, and any other step runs as one batch with,
+    /// at Accelerated, the steps after it up to the next stop, dialog, View or Window menu step. At
     /// Step by Step and Pause For each step waits for the next one's turn. The snapshot has no
     /// excluded step, so a run covers only steps the player would reach.
     fn run_step(&mut self, action: &Action, index: usize, step: &ActionStep, show_dialog: bool, _: &mut PlaybackBudget) -> StepOutcome {
@@ -373,6 +287,15 @@ impl ActionRunner for Runner<'_> {
                 let first = results.first().cloned().unwrap_or(Value::Null);
                 self.results.extend(results);
                 match self.speed {
+                    // The panels that Tab hides show again only in the next UI pass, and a later Window menu step
+                    // acts on what shows.
+                    PlaybackSpeed::Accelerated
+                        if crate::menus::plays_from_window_menu(&step.command)
+                            && crate::panel_docking::visibility_pending(self.app)
+                            && window_step_from(action, index + 1) =>
+                    {
+                        StepOutcome::Wait(first)
+                    }
                     PlaybackSpeed::Accelerated => StepOutcome::Done(first),
                     PlaybackSpeed::Step | PlaybackSpeed::Pause => StepOutcome::Wait(first),
                 }
@@ -399,6 +322,31 @@ fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[
         }
     };
     Ok(r.get("results").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// Whether `action` has a Window menu step at `from` or after it.
+fn window_step_from(action: &Action, from: usize) -> bool {
+    action.steps.iter().skip(from).any(|s| crate::menus::plays_from_window_menu(&s.command))
+}
+
+/// Plays `playing` on as Play or Continue asks ([`advance`]). From a button in the panel, the dock is
+/// drawing and puts off each change of the panels until its pass ends
+/// ([`crate::panel_docking::puts_off_changes`]), so a step would not find the change of the step before
+/// it. At Accelerated an action with a Window menu step left then plays in the next frame, from
+/// [`tick_playback`], and no step runs now.
+fn begin(app: &mut VectorcraftApp, mut playing: Playing) -> Result<Vec<Value>, String> {
+    let waits = playing.options.speed == PlaybackSpeed::Accelerated
+        && playing.list.action(0).is_some_and(|a| window_step_from(a, playing.from))
+        && crate::panel_docking::puts_off_changes(app);
+    if !waits {
+        return advance(app, playing);
+    }
+    playing.doc = active_doc(app);
+    app.ui.action_playing = Some(playing);
+    if let Some(ctx) = &app.ui_ctx {
+        ctx.request_repaint();
+    }
+    Ok(vec![])
 }
 
 /// Plays `playing` on from its next step at its speed → the results of the steps that ran. The
@@ -432,7 +380,8 @@ fn advance(app: &mut VectorcraftApp, mut playing: Playing) -> Result<Vec<Value>,
         Some(params) => hold_at_stop(app, playing, params),
         None if dialog => hold_at_dialog(app, playing),
         None if playing.pending() > 0 => {
-            playing.hold = playing.options.speed == PlaybackSpeed::Step;
+            // Accelerated waits here only for the UI pass that shows the panels again.
+            playing.hold = playing.options.speed != PlaybackSpeed::Pause;
             app.ui.action_playing = Some(playing);
         }
         None => return Ok(results),
@@ -461,7 +410,7 @@ fn step_error<T>(row: usize, id: &str, reason: &str) -> Result<T, String> {
     Err(format!("action step {} (`{id}`) failed: {reason}", row + 1))
 }
 
-/// Runs a View menu step, at place `row` in the action, as its menu item runs it, which adds no
+/// Runs a View or Window menu step, at place `row` in the action, as its menu item runs it, which adds no
 /// undo step → its result. While an action records, the step goes into the recording too, as a
 /// stop does, unless it does not fit in the action ([`recording_room`]): then the status bar shows
 /// the reason.
@@ -491,20 +440,6 @@ fn playback_result(app: &VectorcraftApp, results: Vec<Value>) -> Value {
         result["atDialog"] = json!(true);
     }
     result
-}
-
-/// The command id of a stop in an action's steps, with {message, allowContinue} as its params. No
-/// command runs under this id: playback holds where the step is.
-pub const STOP_STEP: &str = "action.stop";
-
-/// Whether a step as [`included_commands`] gives it is a stop.
-fn is_stop(step: &Value) -> bool {
-    step.get("command").and_then(Value::as_str) == Some(STOP_STEP)
-}
-
-/// Whether one of the steps as [`included_commands`] gives them is a stop.
-pub(crate) fn has_stop(commands: &[Value]) -> bool {
-    commands.iter().any(is_stop)
 }
 
 /// The message and Allow Continue setting in a stop's params; each may be left out. A saved stop
@@ -704,9 +639,6 @@ pub fn waiting_at_stop(app: &VectorcraftApp) -> bool {
     app.ui.action_playing.as_ref().is_some_and(|p| p.stop.is_some())
 }
 
-/// The command that plays on from a stop ([`continue_playback`]).
-pub const CONTINUE_PLAYBACK: &str = "ui.action.continue";
-
 /// The window's current pass once its tick has begun, else `None`: a step played before the tick of a pass (or with
 /// no window) lets the next tick start the pause.
 fn pass_now(app: &VectorcraftApp) -> Option<u64> {
@@ -726,39 +658,8 @@ pub fn continue_playback(app: &mut VectorcraftApp, _: &Value) -> Result<Value, S
     playing.released_by(app);
     playing.played_in = pass_now(app);
     close_stop_message(app);
-    let results = advance(app, playing)?;
+    let results = begin(app, playing)?;
     Ok(playback_result(app, results))
-}
-
-/// The speed actions play at (Actions panel menu › Playback Options…).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PlaybackSpeed {
-    /// Every included step at once.
-    #[default]
-    Accelerated,
-    /// One step at a time, with the window drawn after each step before the next step runs.
-    Step,
-    /// [`PlaybackOptions::seconds`] between steps.
-    Pause,
-}
-
-/// The pause between steps that Pause For takes, in whole seconds: VectorCraft's own range.
-pub const PAUSE_SECONDS: std::ops::RangeInclusive<u32> = 1..=60;
-
-/// How actions play, kept with the UI preferences.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybackOptions {
-    pub speed: PlaybackSpeed,
-    /// The pause between steps with [`PlaybackSpeed::Pause`], within [`PAUSE_SECONDS`]. It is kept
-    /// while another speed is chosen.
-    pub seconds: u32,
-}
-
-impl Default for PlaybackOptions {
-    fn default() -> Self {
-        Self { speed: PlaybackSpeed::Accelerated, seconds: *PAUSE_SECONDS.start() }
-    }
 }
 
 /// Reads saved [`PlaybackOptions`]: a value that is not a valid one loads as the default.
@@ -768,7 +669,7 @@ pub fn deserialize_playback<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Pl
 }
 
 /// A playback in progress, between the steps it runs: one that waits for its next step at Step by
-/// Step or Pause For, at a stop, or at a step's dialog.
+/// Step or Pause For, at a stop, at a step's dialog, or for the dock to finish drawing ([`begin`]).
 #[derive(Clone, Debug)]
 pub struct Playing {
     /// The action as it plays, alone in a list: its included steps as [`included_commands`] gives
@@ -792,9 +693,11 @@ pub struct Playing {
     /// With Step by Step, set after each step until the window shows a frame drawn after it
     /// ([`playback_drawn`]): no step runs while it is set, so the window shows each step's result
     /// before the next one runs, also when Play in the panel ran after the canvas drew and while the
-    /// window is minimized or covered.
+    /// window is minimized or covered. At Accelerated, set after a Window menu step that shows the
+    /// panels Tab hid when another one follows, until a UI pass has shown the panels, also a pass of a
+    /// covered window.
     pub(super) hold: bool,
-    /// With Step by Step, the frame whose pass showed the last step ([`playback_shown`]): the hold
+    /// The frame whose pass ended the wait of [`Playing::hold`] ([`playback_shown`]): the hold
     /// ends in a later frame, not in a pass egui runs again within that frame.
     shown_in: Option<u64>,
     /// The [`uid`](vectorcraft_engine::DocState::uid) of the document that was active after the
@@ -934,7 +837,7 @@ fn tick_step_dialog(app: &mut VectorcraftApp, token: &Arc<()>, shown: Option<Dia
     app.ui.action_playing.as_ref().and_then(|p| p.asking.as_ref()).filter(|asking| asking.shown.is_none()).map(|_| DIALOG_WAIT)
 }
 
-/// Whether a Step by Step playback waits for a frame that shows its last step ([`playback_drawn`]).
+/// Whether a playback waits for a UI pass that shows its last step ([`Playing::hold`]).
 pub fn playback_held(app: &VectorcraftApp) -> bool {
     app.ui.action_playing.as_ref().is_some_and(|p| p.hold)
 }
@@ -950,20 +853,19 @@ pub fn playback_drawn(app: &mut VectorcraftApp) {
     }
 }
 
-/// Called after a UI pass that the window shows, when [`playback_held`] was true as the pass began:
-/// the Step by Step playback runs its next step in the next frame ([`playback_drawn`] there), which
-/// it asks for. A pass egui runs again in this frame runs no step.
-pub fn playback_shown(app: &mut VectorcraftApp, frame: u64) {
-    if let Some(playing) = app.ui.action_playing.as_mut().filter(|p| p.hold) {
+/// Called after a UI pass, when [`playback_held`] was true as the pass began, `hidden` being whether the window
+/// is minimized or covered: the playback runs its next step in the next frame, which it asks for. A pass egui
+/// runs again in this frame runs no step. Step by Step waits for a pass the user sees. At Accelerated the pass
+/// has shown the panels again in the dock, which is all the next step needs, also in a hidden window whose
+/// floating panel shows. A hidden window with no other window showing runs no UI pass, so the step waits for one.
+pub fn playback_shown(app: &mut VectorcraftApp, frame: u64, hidden: bool) {
+    if let Some(playing) = app.ui.action_playing.as_mut().filter(|p| p.hold && !(hidden && p.options.speed == PlaybackSpeed::Step)) {
         playing.shown_in = Some(frame);
         if let Some(ctx) = &app.ui_ctx {
             ctx.request_repaint();
         }
     }
 }
-
-/// The command behind Playback Options… ([`playback_options`]).
-pub const PLAYBACK_OPTIONS: &str = "ui.action.playbackOptions";
 
 /// `ui.action.playbackOptions {speed?, seconds?}`: sets how actions play. `speed` is
 /// `accelerated` (every step at once, the default), `step` (one step at a time, the window drawn

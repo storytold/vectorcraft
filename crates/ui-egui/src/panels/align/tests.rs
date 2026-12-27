@@ -308,27 +308,6 @@ fn the_align_buttons_align_the_selected_artboards() {
     assert_eq!(last_sent(&panel.app()), ("artboard.align".to_string(), json!("artboard"), None));
 }
 
-/// With Align to Selection chosen, two selected artboards are the ends of the distribution
-/// already, so the Distribute buttons are off; with Align to Artboard and the active artboard
-/// selected, the spacing places the second from it, and they are on.
-#[test]
-fn the_distribute_buttons_need_three_artboards_without_a_spacing() {
-    let mut app = selected_artboards();
-    // Making an artboard active selects it alone, so the selection is set after.
-    crate::panels::artboards::select(&mut app, 1);
-    app.session.set_tool_option("selected", &json!([1, 2]));
-    let mut panel = Panel::new(app, show);
-    panel.frame();
-    let on = |panel: &Panel| ["Horizontal Distribute Left", "Horizontal Distribute Space"].map(|name| panel.enabled(name));
-    assert_eq!(on(&panel), [false, false], "Align to Selection: off for two artboards");
-    panel.app().ui.align_to = AlignTo::Artboard;
-    panel.frame();
-    assert_eq!(on(&panel), [true, true], "Align to Artboard: on for two artboards");
-    panel.app().ui.align_spacing = 20.0;
-    panel.click("Horizontal Distribute Space");
-    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (150.0, 40.0), (230.0, 10.0)], "a gap of 20: {}", panel.app().ui.status);
-}
-
 /// With Align to Artboard chosen, the spacing is measured from the active artboard, which is
 /// always one of the selected ones: selecting artboards 0 and 2 makes artboard 0 active, and
 /// Horizontal Distribute Space with 20 keeps it in place.

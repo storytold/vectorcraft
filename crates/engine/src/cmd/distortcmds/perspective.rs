@@ -1,9 +1,13 @@
+use vectorcraft_doc::hit::drawn_transform;
+
+use crate::cmd::oncanvas::holding;
 use crate::history::Holds;
 
 use super::{
-    Affine, Arc, Document, DrawnRun, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes,
-    Value, bad, bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param,
-    named_id, named_ids, number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    Affine, Arc, Document, DrawnRun, EngineError, Homography, Node, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session,
+    SymbolBoxes, Value, bad, bounds_in_perspective, check_numbers, check_switches, duplicate_in, finite_numbers, json, matrix_param, named_id,
+    named_ids, number_or, ok, outermost, persp, point_param, points_by_member, project_node_with, refuse_symbol_part, selected_roots, str_param,
+    switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -91,10 +95,11 @@ pub(super) fn grid_set(s: &mut Session, p: &Value) -> Result<Value> {
         if reproject {
             old.adopt_stored_attachments(d);
             for (id, plane, depth) in persp::attached_roots(d) {
-                let h = old.homography_at(plane, depth).and_then(|h| h.inverse()).zip(g.homography_at(plane, depth));
+                let planes = Planes { from: old.homography_at(plane, depth), to: g.homography_at(plane, depth) };
+                let h = planes.from.and_then(|h| h.inverse()).zip(planes.to);
                 let m = h.and_then(|(hi, h)| h.checked_then_after(&hi));
                 let m = m.ok_or_else(|| EngineError::Other("an object in perspective would leave the edited grid".into()))?;
-                warp_checked(d, &symbols, id, &m)?;
+                warp_checked(d, &symbols, id, &m, planes)?;
             }
         }
         store_grid(d, &g);
@@ -156,17 +161,54 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
 }
 
-/// Map `n` with `h` (type and symbols in perspective keep their art and are drawn through it),
-/// failing if any point would leave the plane's visible side or a projection would not be finite.
-/// `symbols` measures the symbol instances.
-fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography) -> Result<()> {
-    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
-    let mut pts = vec![];
-    collect_points_with(n, Some(symbols), &mut pts);
-    if pts.iter().any(|q| h.apply(*q).is_none()) || !project_node_with(n, h, Some(symbols)) {
-        return Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()));
+/// Whether the running command is a saved step, which keeps the choices it was recorded with. A command that a
+/// filter plug-in calls in a replay is not: no choice of such a command is saved, so it runs as a live one.
+fn plays_saved_step(s: &Session) -> bool {
+    s.replaying() && s.keeps_notes()
+}
+
+/// Named roots or the selection's perspective targets in paint order.
+fn edited_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    if named_ids(p)?.is_some() {
+        return roots(s, p);
     }
-    Ok(())
+    refuse_symbol_part(s)?;
+    let st = s.doc()?;
+    Ok(st.doc.paint_order(grid_of(&st.doc).selection_targets(&st.doc, &st.selection.objects)))
+}
+
+/// Where an object that [`warp_checked`] maps lies: the homographies of the plane it is on already, if
+/// any, and of the plane it goes onto.
+struct Planes {
+    from: Option<Homography>,
+    to: Option<Homography>,
+}
+
+/// Map object `id` with `h` (type and symbols in perspective keep their art and are drawn through it)
+/// onto the plane `planes.to`, failing if any point would leave the plane's visible side or a
+/// projection would not be finite. An object moved as a whole goes by the derivative of `h` at its
+/// center, which can take a corner of its box past the horizon although `h` does not, so the points of
+/// the mapped object are checked on the plane as well. A member of it that reached past the horizon of
+/// `planes.from` before, as a grid change can leave it, needs no place there after the edit either.
+/// `symbols` measures the symbol instances.
+fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
+    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    let [from, to] = [planes.from, planes.to].map(|h| h.and_then(|h| h.inverse()));
+    let before = from.map(|hi| members_in_front(n, symbols, &hi)).unwrap_or_default();
+    let stays = |n: &Node, hi: &Homography| {
+        let after = members_in_front(n, symbols, hi);
+        after.iter().enumerate().all(|(i, in_front)| *in_front || before.get(i) == Some(&false))
+    };
+    let maps = members_in_front(n, symbols, h).iter().all(|in_front| *in_front);
+    if maps && project_node_with(n, h, Some(symbols)) && to.is_some_and(|hi| stays(n, &hi)) {
+        return Ok(());
+    }
+    Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()))
+}
+
+/// Whether `h` maps every point of each member of `n` ([`points_by_member`]) in front of the viewer.
+fn members_in_front(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Vec<bool> {
+    points_by_member(n, symbols).iter().map(|points| points.iter().all(|q| h.apply(*q).is_some())).collect()
 }
 
 /// The geometric bounds of `id`, with symbol instances measured by their art from `symbols`
@@ -210,7 +252,7 @@ fn attach_in(d: &mut Document, symbols: &SymbolBoxes, g: &mut PerspectiveGrid, i
         Some(m) => m,
         None => g.keep_shape_homography(plane, bounds_of(d, symbols, id)?).ok_or_else(object_beyond_horizon)?,
     };
-    warp_checked(d, symbols, id, &m)?;
+    warp_checked(d, symbols, id, &m, Planes { from: None, to: g.homography(plane) })?;
     persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, g.offset(plane));
     g.attached.insert(id.0.to_string(), plane);
     Ok(())
@@ -307,12 +349,13 @@ fn persp_edit(
     if ids.is_empty() {
         return Err(EngineError::Other("select the objects to transform in perspective".into()));
     }
-    let mut g = grid_of(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    for &id in ids {
+        d.node(id).ok_or(EngineError::NoNode(id))?;
+    }
+    let mut g = grid_of(d);
     // An object not in perspective yet attaches to `fallback` where that plane is now.
-    let attaches = {
-        let d = &s.doc()?.doc;
-        fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()))
-    };
+    let attaches = fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()));
     let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let before = s.doc()?.doc.clone();
     let symbols = before.symbol_boxes();
@@ -340,8 +383,9 @@ fn persp_edit(
                 }
             };
             first.get_or_insert((plane, depth));
+            let from = g.homography_at(plane, depth);
             let (h, depth) = step(&g, plane, depth)?;
-            warp_checked(d, &symbols, *id, &h)?;
+            warp_checked(d, &symbols, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
             persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, depth);
         }
         store_grid(d, &g);
@@ -502,14 +546,58 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&targets))
 }
 
+/// Named edit targets or selection roots on the plane of the perspective box, as determined by
+/// [`PerspectiveGrid::resized_together`]. With no box, use all those targets or roots.
+fn roots_on_one_plane(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let named = named_ids(p)?;
+    let st = s.doc()?;
+    let d = &st.doc;
+    // The order named or selected gives the plane of the perspective box.
+    let g = grid_of(d);
+    if let Some(named) = named {
+        // Preserve unknown IDs so the transform rejects them.
+        if named.iter().any(|id| d.node(*id).is_none()) {
+            return roots(s, p);
+        }
+        return Ok(g.resized_together(d, &named).unwrap_or_else(|| g.edit_targets(d, &named)));
+    }
+    let ids = edited_roots(s, p)?;
+    let listed = g.selection_targets(d, &st.selection.objects);
+    let Some(kept) = g.resized_together(d, &listed) else { return Ok(ids) };
+    let kept: std::collections::HashSet<_> = kept.into_iter().collect();
+    Ok(ids.into_iter().filter(|id| kept.contains(id)).collect())
+}
+
 pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
+    apply_transform(s, p, false)
+}
+
+/// `perspective.transform`. With `repeat_edited_roots`, a transform on every plane takes [`edited_roots`]
+/// instead of [`roots`], as the drag or the nudge that Transform Again repeats did.
+fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Result<Value> {
     const C: &str = "perspective.transform";
     let m = matrix_param(p, "matrix").ok_or_else(|| bad(C, "missing matrix [a,b,c,d,e,f]"))?;
     let dz = number_or(p, "depth", 0.0, C)?;
     if !m.as_coeffs().iter().all(|v| v.is_finite()) || m.determinant().abs() < 1e-12 || !dz.is_finite() {
         return Err(bad(C, "matrix must be finite and invertible, depth finite"));
     }
-    let ids = roots(s, p)?;
+    // A scale of the selection leaves out the objects on other planes. The choice is recorded in the
+    // journal, and a saved step without it (recorded before scales did so) takes every object.
+    let [a, b, c, d, ..] = m.as_coeffs();
+    let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+    let one_plane = switch_or(p, "onePlane", scales_selection && !plays_saved_step(s), C)?;
+    let ids = if one_plane {
+        let ids = roots_on_one_plane(s, p)?;
+        s.note_journal("onePlane", json!(true));
+        ids
+    } else if repeat_edited_roots {
+        // Kept also when the ordinary selection roots are the same objects now: the step may be played on
+        // another selection.
+        s.note_journal("onePlane", json!(false));
+        edited_roots(s, p)?
+    } else {
+        roots(s, p)?
+    };
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
     let copy = switch_or(p, "copy", false, C)?;
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
@@ -528,18 +616,21 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
-    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy}), !still)?;
+    record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy, "onePlane": one_plane}), !still)?;
     Ok(ids_json(&targets))
 }
 
-/// Object › Transform › Transform Again after a perspective move or scale: the same plane-space
-/// transform on the selection.
-pub(crate) fn transform_again(s: &mut Session, again: &Value) -> Result<Value> {
+/// Repeat a plane-space transform, using its `onePlane` choice unless overridden.
+pub(crate) fn transform_again(s: &mut Session, again: &Value, given: &Value) -> Result<Value> {
+    let one_plane = switch_or(given, "onePlane", again["onePlane"] == true, "object.transformAgain")?;
     let mut p = again.clone();
     if let Some(o) = p.as_object_mut() {
         o.remove("ids");
+        o.insert("onePlane".into(), json!(one_plane));
     }
-    persp_transform(s, &p)
+    // Saved repeats without a choice used ordinary selection roots on multiple planes.
+    let legacy_roots = plays_saved_step(s) && given.get("onePlane").is_none_or(Value::is_null);
+    apply_transform(s, &p, !legacy_roots)
 }
 
 pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
@@ -614,7 +705,8 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let m = old.transform_map(plane, from, Affine::IDENTITY, to - from).ok_or_else(beyond_horizon)?;
             for id in &ids {
-                warp_checked(d, &symbols, *id, &m)?;
+                let planes = Planes { from: old.homography_at(plane, from), to: old.homography_at(plane, to) };
+                warp_checked(d, &symbols, *id, &m, planes)?;
                 persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, to);
             }
         }
@@ -663,11 +755,21 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
-    let ids = selected_roots(s)?;
-    // The step is measured on the page at the centre of the selection's perspective box.
+    // A saved step without the choice was recorded when a selected member of any compound path moved the
+    // whole compound path, in paint order.
+    let whole = switch_or(p, "wholeCompounds", plays_saved_step(s), C)?;
+    s.note_journal("wholeCompounds", json!(whole));
+    refuse_symbol_part(s)?;
+    let roots = if whole { Some(selected_roots(s)?) } else { None };
+    // Measure the step on the page at the centre of the selection's perspective box. The objects
+    // at the plane and depth of the box come first so Transform Again repeats the move on its plane.
     let st = s.doc()?;
     let g = grid_of(&st.doc);
+    let mut ids = roots.unwrap_or_else(|| g.selection_targets(&st.doc, &st.selection.objects));
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
+    if !whole {
+        ids.sort_by_key(|id| g.attachment_of(&st.doc, *id) != Some((plane, depth)));
+    }
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
     let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
     // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,
@@ -770,9 +872,19 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
         s.note_journal("params", noted);
     }
     let id = r.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| EngineError::Other(format!("{command} didn't create an object")))?;
-    // A line or an arc keeps its two ends, which need not be the top-left and bottom-right corners
-    // of its box, as a drag up or to the left shows.
-    let map = match (map, drawn_ends(&s.doc()?.doc, id, &command)) {
+    // A shape drawn with `select: false` is not in the selection the edit checks, so the edit
+    // checks its projected geometry itself.
+    let unselected = !s.doc()?.selection.objects.contains(&id);
+    let before = s.doc()?.doc.clone();
+    let symbols = before.symbol_boxes();
+    // The plane lies on the canvas: a shape in a blend key that the blend turns goes on it where the
+    // canvas shows it, and then back to where the key stores it. With `parent` or `memberOf` the
+    // coordinates are stored ones, and the plane takes the shape there.
+    let named = ["parent", "memberOf"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    let shown = if named { Affine::IDENTITY } else { drawn_transform(&before, id) };
+    // A line or an arc keeps its two ends where the plane takes it, which need not be the top-left and
+    // bottom-right corners of its box, as a drag up or to the left shows.
+    let map = match (map, drawn_ends(&before, id, &command)) {
         (None, Some(ends)) => {
             let run = if command == "shape.line" {
                 DrawnRun::Line
@@ -780,31 +892,37 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
                 // The turn of the axes the arc was drawn along (Constrain Angle).
                 DrawnRun::Arc { rotation: params.get("rotation").and_then(Value::as_f64).unwrap_or(0.0) }
             };
-            Some(g.attach_ends_homography(plane, ends, run, snap).ok_or_else(object_beyond_horizon)?)
+            Some(g.attach_ends_homography(plane, ends.map(|p| shown * p), run, snap).ok_or_else(object_beyond_horizon)?)
         }
         (map, _) => map,
     };
-    // A shape drawn with `select: false` is not in the selection the edit checks, so the edit
-    // checks its projected geometry itself.
-    let unselected = !s.doc()?.selection.objects.contains(&id);
-    let before = s.doc()?.doc.clone();
-    let symbols = before.symbol_boxes();
-    let res = s.edit_with_unselected_geometry(
-        "Draw in Perspective",
-        |d, _| {
-            // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
-            // within a quarter cell of a gridline moves onto it, unless the other corner is as near
-            // the same one: then the shape keeps its size.
-            let map = match map {
-                Some(m) => m,
-                None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
-            };
-            attach_in(d, &symbols, &mut g, id, plane, Some(map))?;
-            store_grid(d, &g);
-            Ok(())
-        },
-        |_| unselected.then_some(id),
-    );
+    let place = |d: &mut Document, m: Affine| {
+        if m != Affine::IDENTITY
+            && let Some(n) = d.node_mut(id)
+        {
+            n.transform(m, false);
+        }
+    };
+    let res = holding(s, (!named).then_some(id), |s| {
+        s.edit_with_unselected_geometry(
+            "Draw in Perspective",
+            |d, _| {
+                place(d, shown);
+                // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
+                // within a quarter cell of a gridline moves onto it, unless the other corner is as near
+                // the same one: then the shape keeps its size.
+                let map = match map {
+                    Some(m) => m,
+                    None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
+                };
+                attach_in(d, &symbols, &mut g, id, plane, Some(map))?;
+                place(d, shown.inverse());
+                store_grid(d, &g);
+                Ok(())
+            },
+            |_| unselected.then_some(id),
+        )
+    });
     // One undo step for the whole gesture.
     let st = s.doc_mut()?;
     if st.interaction.is_none() && st.history.undo.len() > undo_before + 1 {
@@ -856,12 +974,13 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Edit Text", |d, _| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         let h = n.projection().ok_or_else(|| EngineError::Other("select type in perspective".into()))?;
+        let drawn = n.projected_type_box();
         let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::Other("select type in perspective".into())) };
         // Shown flat where it is drawn: the type moves there and the projection moves the other
         // way, so the picture stays.
         let Some(flat) = t.bounds() else { return Ok(()) };
         let cross = || EngineError::Other("the object would cross the horizon of the perspective plane".into());
-        let drawn = h.map_rect_bbox(flat).ok_or_else(cross)?;
+        let drawn = drawn.ok_or_else(cross)?;
         let shift = craft_geom::Affine::translate(drawn.center() - flat.center());
         let moved = h.checked_then_after(&Homography::from_affine(shift.inverse())).ok_or_else(cross)?;
         t.transform(shift);

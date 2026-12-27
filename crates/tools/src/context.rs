@@ -1,3 +1,5 @@
+use craft_geom::Rect;
+
 use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
@@ -203,14 +205,22 @@ pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
 /// Selection & Anchor Display › Size make it: VectorCraft's own limit.
 const MIN_BOX_HANDLE_SIDE: f64 = 1.0;
 
+/// Points added to (or subtracted from) the default mark size at `anchor_size` (Selection & Anchor
+/// Display › Size, 1 to 7; default 3): steps down by 1.5 pt per step below Size 3 (`-3.0` at
+/// Size 1, `-1.5` at Size 2) and up by 1.0 pt per step above (`+1.0`..`+4.0`).
+pub fn anchor_size_delta(anchor_size: u32) -> f64 {
+    let step = f64::from(anchor_size.clamp(1, 7)) - 3.0;
+    if step < 0.0 { step * 1.5 } else { step }
+}
+
 /// The side (screen points) the canvas draws the selection's bounding-box handles at:
 /// `theme_side` (the theme's `size.handle.md`) at the default Selection & Anchor Display › Size 3,
-/// one point bigger or smaller per step of `anchor_size` (1 to 7), as the anchors grow, and never
-/// less than 1 point. A `theme_side` that is not a positive finite number counts as
+/// stepped by [`anchor_size_delta`] for `anchor_size` (1 to 7) as the anchors grow, and never less
+/// than 1 point. A `theme_side` that is not a positive finite number counts as
 /// [`DEFAULT_THEME_HANDLE_SIDE`], as the canvas's handles fall back to the theme's own side.
 pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     let theme_side = if theme_side.is_finite() && theme_side > 0.0 { theme_side } else { DEFAULT_THEME_HANDLE_SIDE };
-    (theme_side + f64::from(anchor_size.clamp(1, 7)) - 3.0).max(MIN_BOX_HANDLE_SIDE)
+    (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
 /// Read-only context a tool sees.
@@ -230,6 +240,10 @@ pub struct ToolContext<'a> {
     /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
     /// began with, without the guides and slices locked or hidden since. None while none is open.
     pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
+    /// The bounds Fit to Selected Art fits an artboard to for one object, with its brush art and
+    /// effects: what a click of the Artboard tool on it fits. Without it the tool goes by the
+    /// object's visual bounds.
+    pub fit_bounds: Option<&'a dyn Fn(NodeId) -> Option<Rect>>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -332,6 +346,12 @@ pub struct ToolContext<'a> {
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
     pub glyph_bounds: bool,
+    /// General → Keep Bounding Box Square to the Page: the bounding box, its handles and the axes
+    /// of the tools that follow it are square to the page, also for objects that keep an angle
+    /// after a rotation ([`vectorcraft_doc::Node::bbox_angle`]).
+    pub square_box: bool,
+    /// The selection box measured from the pending preview for the tool's overlays.
+    pub deferred_box: Option<vectorcraft_doc::OrientedBox>,
     /// The session's memo of the selection tools' measurements for the document as it is
     /// ([`select::PreviewMemo`]); without one they measure on every call.
     pub preview_memo: Option<&'a select::PreviewMemo>,
@@ -365,7 +385,7 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
-    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Control bar with the Width tool → Start Arrow (off by default): on, the
     /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
     /// width profile, which drags where the profile starts.
     pub width_start_arrow: bool,
@@ -395,7 +415,7 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
-    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// Paintbrush Tool Options → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
@@ -671,8 +691,8 @@ impl ToolContext<'_> {
     /// selection tolerance, but at least 2 px past the drawn point, so a point is easy to catch
     /// and wins over the segments through it, which are tested after it (#593).
     pub fn point_tol(&self) -> f64 {
-        // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
-        let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
+        // Anchors are drawn 5 px wide at the default Size 3, stepped by `anchor_size_delta`.
+        let half = (5.0 + anchor_size_delta(self.anchor_size)) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
     }
     /// Whether a tool that looks for art under its gesture may change an object: it is editable

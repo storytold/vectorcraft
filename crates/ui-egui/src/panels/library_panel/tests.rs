@@ -42,20 +42,6 @@ pub(crate) fn click(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str, m
     draw_frame(app, ctx, &draw, vec![Event::ModifiersChanged(Modifiers::NONE)]);
 }
 
-/// Set the fields of the hosted save dialog that `app` shows and press its OK.
-pub(crate) fn confirm_save(app: &mut VectorcraftApp, fields: &[(&str, Value)]) {
-    let id = open_dialogs(app).last().map(|d| d.id).expect("a save dialog is open");
-    answer_dialog(app, id, fields, true);
-}
-
-/// Answers the save pick `app` asked with the name it suggests in `/tmp`, and runs the pick's continuation.
-pub(crate) fn save_to_tmp(app: &mut VectorcraftApp, picker: &Picker) {
-    let name = picker.requests().last().and_then(|r| r.file_name.clone()).expect("a save pick is open");
-    picker.answer_saved(&format!("/tmp/{name}"), None);
-    let ctx = app.ui_ctx.clone().expect("a window context");
-    crate::tests::picks::poll(app, &ctx);
-}
-
 /// The libraries the "Open … Library" rows of a `K` panel menu open, in menu order.
 pub(crate) fn menu_library_ids<K: LibraryKind>(app: &VectorcraftApp) -> Vec<String> {
     fn ids(rows: &[PanelRow], out: &mut Vec<String>) {
@@ -454,45 +440,6 @@ fn locate_library_shows_the_import_notes_of_the_document_it_loads() {
     next.run("ui.libraryPanel.locate", json!({"panel": panel, "path": path})).unwrap();
     assert_eq!(next.ui.status, noted_status());
     let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn the_save_dialog_writes_swatch_exchange_files() {
-    let written = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let w = written.clone();
-    let services = crate::Services {
-        write: Some(Box::new(move |p: &str, b: &[u8]| {
-            w.borrow_mut().push((p.to_string(), b.to_vec()));
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    let picker = scripted(&mut app);
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
-    confirm_save(&mut app, &[("format", json!("ase")), ("name", json!("Brand Kit"))]);
-    save_to_tmp(&mut app, &picker);
-    let (path, bytes) = written.borrow()[0].clone();
-    assert_eq!(path, "/tmp/Brand Kit.ase", "the save panel suggests the name");
-    let lib = vectorcraft_color::palette_io::read_bytes(&bytes, "x").unwrap();
-    let solid = app.session.doc().unwrap().doc.swatches_iter().filter(|w| w.paint.color().is_some()).count();
-    assert_eq!(lib.len(), solid, "every solid color of the document");
-    // The web downloads the file under that name.
-    let downloads = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let dl = downloads.clone();
-    let services = crate::Services {
-        download: Some(Box::new(move |name: &str, _: &[u8]| {
-            dl.borrow_mut().push(name.to_string());
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let mut web = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    web.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    web.run("ui.saveSwatchLibrary", json!({})).unwrap();
-    confirm_save(&mut web, &[("format", json!("ase")), ("name", json!(" Brand: Kit. "))]);
-    assert_eq!(*downloads.borrow(), ["Brand- Kit.ase"], "the name made safe as a file name, as for User Defined");
 }
 
 #[test]

@@ -36,14 +36,16 @@ fn add_font(family: &str, chars: &[char]) {
 fn comparison_bounds_include_brushed_object_stroke() {
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
+    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let letters = text_in_font(doc, id, &font, false).unwrap().bounds.unwrap();
     let paint = Paint::solid(vectorcraft_color::Color::BLACK);
     crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &paint);
 
-    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
     let shown = text_in_font(doc, id, &font, false).unwrap();
-    let painted = vectorcraft_render::painted_bounds(doc, &shown.node).unwrap();
-    assert_eq!(shown.bounds, Some(painted));
+    let bounds = shown.bounds.unwrap();
+    assert_eq!(Some(bounds), vectorcraft_render::painted_extent(doc, &shown.node));
+    assert!(bounds.contains_rect(letters) && bounds.width() > letters.width(), "{bounds:?} with the brush, {letters:?} without");
 }
 
 /// Keeping a font is one undo step that changes the families and styles only; keeping it again is
@@ -102,6 +104,24 @@ fn keeping_the_current_face_preserves_its_settings_without_undo() {
     assert_eq!(kept.runs[0].style.font_family, different.font);
     assert!(kept.runs[0].style.font_axes.is_empty());
     assert_eq!(steps(&s), undo + 1);
+}
+
+/// Auto Size fits the compared copy past a standard canvas's limit too, as keeping the font does.
+#[test]
+fn a_comparison_far_out_on_an_infinite_canvas_fits_auto_size() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let area = json!({"x": 0, "y": 0, "text": "Some words on a few lines of type.", "font": "Source Sans 3", "area": {"width": 60, "height": 40}});
+    let id = NodeId(new_id(&s.execute("text.create", &area).unwrap()));
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 5e6})).unwrap();
+    let font = FontChoice { font: "JetBrains Mono".into(), style: None };
+    let shown = text_in_font(&s.doc().unwrap().doc, id, &font, false).unwrap();
+    let NodeKind::Text(shown) = &shown.node.kind else { panic!("not text") };
+    let before = text(&s, id.0);
+    s.execute("text.keepFont", &font.keep_params(id)).unwrap();
+    assert_ne!(before.area_frame(), text(&s, id.0).area_frame());
+    assert_eq!(shown.area_frame(), text(&s, id.0).area_frame());
 }
 
 #[test]

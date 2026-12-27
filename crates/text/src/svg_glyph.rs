@@ -38,12 +38,13 @@ pub(crate) fn has_document(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
 }
 
 /// Glyph `gid`'s art from its SVG document, read by the registered reader, and whether it uses
-/// the text's colours. `None` without a document, a reader, or art.
+/// the text's colours, as a document that gives no art may. `None` without a document, a reader, or art.
 pub(crate) fn svg_glyph(font: &skrifa::FontRef<'_>, gid: u32, upem: f64, fill: Color, stroke: Option<Color>) -> (Option<Arc<Node>>, bool) {
     let Some(document) = document(font, gid) else { return (None, false) };
     let Some(reader) = READER.get() else { return (None, false) };
     match reader(document, gid, upem, fill, stroke) {
         Some((art, coloured)) => (Some(Arc::new(art)), coloured),
-        None => (None, false),
+        // Art the reader leaves out for want of paint can show in other colors.
+        None => (None, true),
     }
 }

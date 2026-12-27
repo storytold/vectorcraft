@@ -32,7 +32,7 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// list the image files whose embedded CMYK profile can't be used. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
-/// any omitted draft.
+/// any omitted draft. `library.use` lists placement warnings, including when saved wrap shapes are kept.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -48,6 +48,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.revert"
             | "library.editGraphic"
             | "library.editText"
+            | "library.use"
             | "links.embed"
             | "links.relink"
             | "links.replaceEmbedded"
@@ -127,6 +128,7 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
         "dataset.prev",
         "dataset.select",
         "file.newProfiles.applyDefaults",
+        "library.use",
         "links.embed",
         "links.relink",
         "links.replaceEmbedded",
@@ -613,6 +615,7 @@ impl VectorcraftApp {
             }
             return Err(e);
         }
+        crate::shortcuts::switches::before_command(self, id, &params);
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
@@ -762,6 +765,8 @@ impl VectorcraftApp {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).
                     if v["previewMode"] == "pixel" {
+                        // A preset can supply Pixel Preview without an explicit mode in the request.
+                        crate::shortcuts::switches::end_views(self, &["view.pixelPreview"]);
                         self.ui.view.pixel_preview = true;
                     }
                 }
@@ -866,6 +871,9 @@ impl VectorcraftApp {
     }
 
     fn set_command_error(&mut self, id: &str, error: &str) {
+        if fileio::asks_about_taken() {
+            return;
+        }
         if id == "file.newProfiles.applyDefaults" {
             self.set_profile_defaults_status(error);
         } else {
@@ -1026,9 +1034,9 @@ impl VectorcraftApp {
     fn activate_tool(&mut self, id: &str, fresh: bool) -> Result<(), String> {
         let v = self.view_info();
         let before = self.session.tool_id();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         let failed = self.fail_next_tool_choice.take();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         let failed: Option<String> = None;
         let switched = match failed {
             Some(e) => Err(e),

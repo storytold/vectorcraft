@@ -1,0 +1,3 @@
+# Raster effects on type's own fills and strokes
+
+A Drop Shadow, glow, blur, Feather or other raster effect on one of type's own fills or strokes in the Appearance panel is now drawn, around the whole outline that the fill or stroke paints and in its place above or below the characters. The canvas painted that fill or stroke plain. PNG, PDF, EPS and PDF-based `.ai` files hold the effect too. Use Preview Bounds and the image of a Rasterize effect take it in at the size it is drawn. On type that holds inline graphics, a Transform effect listed after the shadow on the same fill is not drawn, so it does not change the shadow's size either.

@@ -1,5 +1,5 @@
-//! The command palette: the commands a pick runs, the tools, the panels and the Effect menu's
-//! items as the framework palette's entries, with their search index.
+//! The command palette: the commands a pick runs, the tools, the panels and their options, and the
+//! Effect menu's items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -14,9 +14,13 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
+use crate::prefs_dialog::moved::{of_command, window_command};
 use crate::{VectorcraftApp, menus};
 
+mod panel_options;
 mod settings;
+
+pub(crate) use panel_options::say_state;
 
 /// Engine commands the palette leaves out, each with the UI command of the same name that runs it
 /// the way the panels and menus do: (engine id, UI command id). The Layers panel's Delete
@@ -204,6 +208,10 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
+/// The UI commands that are no result of their own ([`drafts`] tells why).
+const UI_SKIPPED: [&str; 5] =
+    ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE, crate::shortcuts::switches::TOGGLE, crate::shortcuts::switches::WHILE_HELD];
+
 /// The palette's results before their names are made distinct: every listed engine command and
 /// plug-in command, UI command, tool, panel and Effect menu item.
 fn drafts() -> Vec<Draft> {
@@ -218,9 +226,9 @@ fn drafts() -> Vec<Draft> {
     // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
-    // A UI command that only answers when it runs with no params is no result either.
-    let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
+    // A UI command that only answers when it runs with no params is no result either, nor are the two that only a row of
+    // Keyboard Shortcuts gives their params.
+    for c in menus::UI_COMMANDS.iter().filter(|c| !UI_SKIPPED.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -601,23 +609,25 @@ fn toggle_states(app: &VectorcraftApp, toggles: &[Toggle]) -> Vec<bool> {
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
-/// command, the one its result id stands for ([`crate::keymap::command_of`]); the runner runs a
-/// command with no params as its menu item does. An entry is found by its label, its English name,
-/// its menu path, its id (and the id of the engine command a UI command wraps), its description and
-/// both labels of a [`Toggle`], and shows its home ([`home_text`]) in place of its path. The homes
-/// name places in the menu bar as it is shown now. The Preferences pages follow the commands, and
-/// the settings inside windows ([`settings`]) follow the pages with `every`, which the preference
-/// that lists them gives. The second list tells which of the entries are a [`Toggle`].
+/// command, the one its result id stands for ([`crate::keymap::command_of`]) or the one that opens a
+/// setting's window; the runner runs a command with no params as its menu item does. An entry is found
+/// by its label, its English name, its menu path, its id (and the id of the engine command a UI command
+/// wraps), its description and both labels of a [`Toggle`], and shows its home ([`home_text`]) in place
+/// of its path. The homes name places in the menu bar as it is shown now. The Preferences pages follow
+/// the commands, and the settings inside windows ([`settings`]) follow the pages with `every`, which the
+/// preference that lists them gives; without it, only the preferences that a tool's options hold do
+/// ([`settings::tool_preferences`]). The second list tells which of the entries are a [`Toggle`].
 fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry>, Vec<Toggle>) {
     let mut toggles = Vec::new();
     let homes = menu_homes(&home_bar(app));
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
+    let generate_image = (!crate::artcraft_generate::listed(app)).then(|| format!("panel:{}", crate::artcraft_generate::ID));
     let commands = drafts
         .iter()
         .zip(params)
-        .filter(|(d, _)| d.id != menus::TODO)
+        .filter(|(d, _)| d.id != menus::TODO && generate_image.as_ref() != Some(&d.id))
         .enumerate()
         .map(|(at, (d, params))| {
             let home = homes.get(&d.id);
@@ -689,10 +699,8 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
         if words.is_empty() { entry } else { entry.with_words(words) }
     });
     let mut entries: Vec<HelpEntry> = commands.into_iter().chain(pages).collect();
-    if every {
-        let settings = settings::entries(app, lang, &entries);
-        entries.extend(settings);
-    }
+    let settings = if every { settings::entries(app, lang, &entries) } else { settings::tool_preferences(lang, &entries) };
+    entries.extend(settings);
     (entries, toggles)
 }
 
@@ -731,11 +739,14 @@ pub(crate) struct Built {
     /// The entries the toolbars' command buttons read. The label of a [`Toggle`] stays the same here: a
     /// toolbar's button shows the state by looking pressed.
     entries: Vec<HelpEntry>,
-    /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state.
+    /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state, and the
+    /// `options` follow.
     rows: Vec<HelpEntry>,
     toggles: Vec<Toggle>,
     /// The states `rows` was made for ([`toggle_states`]).
     states: Vec<bool>,
+    /// The options of the panels, which a toolbar's command button cannot run.
+    options: Vec<panel_options::OptionRow>,
     // PLAN: an `Arc`, not the `SearchIndex` the decision names: `SearchIndex` is not `Clone`, and re-homing a tool entry goes through `Arc::make_mut` on `Built`
     index: Arc<SearchIndex>,
     tool_homes: Vec<String>,
@@ -764,13 +775,16 @@ fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let states = toggle_states(app, &toggles);
     let mut rows = entries.clone();
     put_toggles(&mut rows, &toggles, &states);
-    let index = index_of(ui, &rows);
     let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    let options = panel_options::rows(app, ui.ctx(), &entries, &by_id);
+    panel_options::put(&mut rows, &entries, &by_id, &[], &options);
+    let index = index_of(ui, &panel_options::search_rows(&rows, entries.len(), &by_id, &options));
     Built {
         entries,
         rows,
         toggles,
         states,
+        options,
         index: Arc::new(index),
         tool_homes: tool_homes(app),
         by_id: Arc::new(by_id),
@@ -927,13 +941,17 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// as costly as production's, so not per pass or per open), with the tool entries re-homed in
 /// place when a toolbar changes. A home is shown and never searched, so the index stays then. When
 /// the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
-/// labels are searched.
+/// labels are searched. The options of the panels are read again when the palette opens and when the
+/// menus' states change while it is open, and the index is made again only when their names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
     let mut built = match app.canvas.palette.take() {
         Some((kept, built)) if kept == key => built,
-        _ => Arc::new(build(app, ui)),
+        _ => {
+            app.canvas.palette_options = Some(app.menus.states.revision());
+            Arc::new(build(app, ui))
+        }
     };
     let homes = tool_homes(app);
     if built.tool_homes != homes {
@@ -946,12 +964,26 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         }
         b.tool_homes = homes;
     }
+    let mut renamed = false;
     let states = toggle_states(app, &built.toggles);
     if built.states != states {
         let b = Arc::make_mut(&mut built);
         put_toggles(&mut b.rows, &b.toggles, &states);
-        b.index = Arc::new(index_of(ui, &b.rows));
         b.states = states;
+        renamed = true;
+    }
+    let states_now = Some(app.menus.states.revision());
+    if app.ui.palette_open && app.canvas.palette_options != states_now {
+        app.canvas.palette_options = states_now;
+        let options = panel_options::rows(app, ui.ctx(), &built.entries, &built.by_id);
+        let b = Arc::make_mut(&mut built);
+        renamed |= !panel_options::same_names(&b.options, &options);
+        panel_options::put(&mut b.rows, &b.entries, &b.by_id, &b.options, &options);
+        b.options = options;
+    }
+    if renamed {
+        let b = Arc::make_mut(&mut built);
+        b.index = Arc::new(index_of(ui, &panel_options::search_rows(&b.rows, b.entries.len(), &b.by_id, &b.options)));
     }
     app.canvas.palette = Some((key, built.clone()));
     built
@@ -1085,15 +1117,19 @@ pub(crate) fn toggle(app: &mut VectorcraftApp) {
 /// Records a palette pick whose run did not fail, which the runner reports: its count ranks it
 /// among the results that match a query as well. The palette has already put it first in the
 /// recent picks.
-// PLAN: counted by the command's key, not its id as the sheet says: panels, effects and filters share an id (`window.panel`, `effect.dialog`, `plugin.dialog`) and differ only in params
 pub(crate) fn record_pick(app: &mut VectorcraftApp, command: &CommandRef) {
-    app.ui.command_uses.count(&command.key_text());
+    let window = window_command(command);
+    let key = panel_options::listed(&app.canvas, command)
+        .and_then(|_| panel_options::alternate_pick_key(command))
+        .map_or_else(|| window.key_text(), std::borrow::Cow::Owned);
+    app.ui.command_uses.count(&key);
 }
 
 /// Why a palette pick of `command` runs nothing now, as the status line says it, or `None` while it
 /// can run: a panel can't be shown in Presentation Mode, and any other result's menu item is dimmed
 /// (an effect's or a filter's while nothing is selected), with the engine's reason when it gives one.
-/// A tool can always be chosen; a choice that fails says so itself.
+/// The Width tool's option needs the Control bar ([`crate::toolbar::width_options_off`]). A tool can
+/// always be chosen; a choice that fails says so itself.
 pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<String> {
     let id = command.id.as_str();
     if id.starts_with("tool:") {
@@ -1101,6 +1137,12 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
     }
     if id == "window.panel" {
         return (app.ui.screen_mode >= 3).then(|| "panels can't be shown in Presentation Mode".to_string());
+    }
+    if id == "tool.options" && command.params["tool"] == crate::toolbar::WIDTH {
+        return crate::toolbar::width_options_off(app).map(str::to_string);
+    }
+    if let Some(refused) = panel_options::refusal(app, command) {
+        return refused;
     }
     let why = match crate::menus::why_off(app, id)? {
         Some(why) => Some(why),
@@ -1120,15 +1162,29 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
 /// the palette is closed.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.palette_open {
+        app.canvas.palette_options = None;
         return;
     }
     let built = kept_build(app, ui);
+    panel_options::follow(&mut app.ui.recent_commands, &built.options);
     let label = Env::of(ui).words::<PanelWords>().palette_search.clone();
     let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
     let uses: &CommandUses = command_uses;
-    let count = |command: &CommandRef| uses.count_of(&command.key_text());
+    let keys = panel_options::pick_keys(&built.options);
+    let count = |command: &CommandRef| {
+        let window = window_command(command);
+        let key = window.key_text();
+        uses.count_of(keys.get(key.as_ref()).map_or(key.as_ref(), String::as_str))
+    };
+    let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
+    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
+    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
+        let panel = window_command(setting);
+        *recent_commands = before;
+        CommandPalette::remember(recent_commands, panel);
+    }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
         if let Some(why) = refusal(app, &command) {
@@ -1143,32 +1199,11 @@ mod tests {
     use craft::ui::menu::rank;
     use craft::ui::runtime::commands::{self, FirePhase, FireSource, Fired, ResolvedCommand};
     use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
-    use craft::ui::runtime::overlay;
     use serde_json::json;
     use vectorcraft_engine::Session;
     use vectorcraft_testkit::fixtures::Fixture;
 
-    /// An app over `session` in a window of its own with its menu model built, in English.
-    pub(super) fn app_on(session: Session) -> VectorcraftApp {
-        crate::i18n::set_current(Lang::EN);
-        let mut app = crate::testing::windowed(VectorcraftApp::new(session, crate::Services::default()));
-        let ctx = app.ui_ctx.clone().unwrap();
-        crate::menus::model::refresh(&mut app, &ctx);
-        app
-    }
-
-    /// Fires `command` from `source` and runs it as the window runs a fired command.
-    pub(super) fn fire(app: &mut VectorcraftApp, ctx: &egui::Context, command: CommandRef, source: FireSource) {
-        let fired = Fired::new(command, source, FirePhase::Press, ctx.input(|i| i.time));
-        crate::shortcuts::run_fired(app, ctx, &fired);
-    }
-
-    /// A pick of result `id`: the command its entry runs ([`crate::keymap::command_of`]), fired
-    /// from the palette.
-    fn pick(app: &mut VectorcraftApp, id: &str) {
-        let ctx = app.ui_ctx.clone().unwrap();
-        fire(app, &ctx, crate::keymap::command_of(id), FireSource::Palette);
-    }
+    include!("tests/support/palette/tests.rs");
 
     /// Cancels, or confirms, every open dialog; the window's pump runs what the answer does.
     fn close_dialogs(app: &mut VectorcraftApp, confirm: bool) {
@@ -1181,14 +1216,6 @@ mod tests {
                 crate::dialogs::host::pump(app, &ctx);
             }
         }
-    }
-
-    /// Whether a dialog is open, the active document's undo depth and the status line.
-    type Outcome = (bool, Option<usize>, String);
-
-    /// The [`Outcome`] `app` shows.
-    fn outcome(app: &VectorcraftApp) -> Outcome {
-        (app.any_dialog_open(), app.session.active().map(|st| st.history.undo.len()), app.ui.status.clone())
     }
 
     /// The result id of entry `e`.
@@ -1228,7 +1255,7 @@ mod tests {
 
     /// The ids of the results `query` lists, best first, with no recent picks or pick counts.
     pub(super) fn ranked(built: &Built, query: &str) -> Vec<String> {
-        rank(&built.index, query, &[], &|_| 0).into_iter().filter_map(|i| built.entries.get(i)).map(|e| id_of(e).to_string()).collect()
+        rank(&built.index, query, &[], &|_| 0).into_iter().filter_map(|i| built.rows.get(i)).map(|e| id_of(e).to_string()).collect()
     }
 
     /// The lowercased texts a word of a query is text in: the English name, the label, the menu
@@ -1262,28 +1289,6 @@ mod tests {
         let before = app.session.prefs.use_precise_cursors;
         pick(&mut app, found.first().expect("query has a result"));
         assert_ne!(app.session.prefs.use_precise_cursors, before, "first result toggles the preference");
-    }
-
-    /// The palette lists `select.key` once, as Cancel Key Object (#541): a pick runs it with no id,
-    /// which cancels the key object. `engine.commands` gives agents the same label.
-    #[test]
-    fn the_palette_lists_cancel_key_object_once() {
-        let items = items();
-        let ids: Vec<&str> = items.iter().filter(|(label, ..)| label == "Cancel Key Object").map(|(_, id)| id.as_str()).collect();
-        assert_eq!(ids, ["select.key"]);
-        let mut app = app_on(vectorcraft_engine::Session::new());
-        let commands = crate::control::all_commands(&app);
-        let key = commands.as_array().unwrap().iter().find(|c| c["id"] == "select.key").unwrap();
-        assert_eq!(key["label"], "Cancel Key Object");
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].clone();
-        let b = app.run("shape.rectangle", json!({"x": 80, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [a, b]})).unwrap();
-        app.run("select.key", json!({"id": b})).unwrap();
-        assert!(app.session.active().unwrap().selection.key.is_some());
-        pick(&mut app, ids[0]);
-        let st = app.session.active().unwrap();
-        assert_eq!((st.selection.len(), st.selection.key), (2, None), "both objects stay selected, without a key");
     }
 
     /// An engine command that a UI command of the same name runs is listed once, as the UI command:
@@ -1349,87 +1354,6 @@ mod tests {
         }
     }
 
-    /// The Asset Export commands the palette lists.
-    const ASSET_EXPORT: [&str; 6] =
-        ["assets.export", "assets.remove", "assets.rename", "assets.settings.set", "assets.export3D", "assets.set3DFormat"];
-
-    /// #4864: a pick of an Asset Export command, which the palette runs with no params, opens the
-    /// Asset Export panel instead of failing on the missing params or exporting nowhere.
-    #[test]
-    fn a_pick_of_an_asset_export_command_opens_its_panel() {
-        let showing = |app: &VectorcraftApp| crate::panel_docking::showing(&app.ui, crate::panels::asset_export::ID);
-        for id in ASSET_EXPORT {
-            assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
-            let mut app = app_on(Session::new());
-            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            app.ui.status.clear();
-            assert!(!showing(&app), "{id}");
-            pick(&mut app, id);
-            assert!(showing(&app), "{id}: {}", app.ui.status);
-            assert!(!app.ui.status.contains("invalid parameters"), "{id}: {}", app.ui.status);
-            // A second pick leaves the open panel open, docked or floating.
-            pick(&mut app, id);
-            assert!(showing(&app), "{id}: picked twice");
-            app.run("window.panel.float", json!({"panel": crate::panels::asset_export::ID})).unwrap();
-            assert!(showing(&app), "{id}: floating");
-            pick(&mut app, id);
-            assert!(showing(&app), "{id}: floating, picked again");
-        }
-    }
-
-    /// With no document open, the Asset Export commands are dimmed, and a pick of one that reaches
-    /// the runner shows no panel and says why it can't run.
-    #[test]
-    fn a_dimmed_asset_export_command_does_not_open_its_panel() {
-        for id in ASSET_EXPORT {
-            let mut app = app_on(Session::new());
-            let state = app.menus.states.get(&CommandRef::new(id)).cloned();
-            assert!(state.is_some_and(|s| !s.is_enabled()), "{id} is dimmed with no document open");
-            app.ui.status.clear();
-            pick(&mut app, id);
-            assert!(!crate::panel_docking::showing(&app.ui, crate::panels::asset_export::ID), "{id}: {}", app.ui.status);
-            assert!(!app.ui.status.is_empty(), "{id}: the status line says why");
-        }
-    }
-
-    /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
-    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
-    /// until the dialog is confirmed.
-    #[test]
-    fn a_pick_opens_the_dialog_its_menu_item_opens() {
-        type Opened = fn(&VectorcraftApp) -> bool;
-        let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 7] = [
-            ("object.path.cleanUp", any),
-            ("object.mesh.create", any),
-            ("type.smartPunctuation", |app| {
-                app.dialogs().is_some_and(|d| {
-                    d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::smart_punctuation::COMMAND)))
-                })
-            }),
-            ("edit.findReplace", |app| app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()))),
-            ("object.path.smooth", |app| crate::dialogs::smooth_slider::showing(app)),
-            ("view.snapToPixel.options", |app| {
-                app.dialogs()
-                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
-            }),
-            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
-            ("ui.cutDialog", |app| {
-                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
-            }),
-        ];
-        for (id, opened) in expected {
-            assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
-            let mut app = app_on(Fixture::Single.session());
-            app.ui.status.clear();
-            let before = app.session.active().unwrap().history.undo.len();
-            pick(&mut app, id);
-            assert!(opened(&app), "{id} opens its dialog: {}", app.ui.status);
-            assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
-            assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
-        }
-    }
-
     /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
     /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
     /// nothing.
@@ -1462,6 +1386,31 @@ mod tests {
         crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
         assert!(!app.any_dialog_open());
         assert_eq!(in_use(&mut app), "default");
+    }
+
+    /// A pick of Construction Guide Angles opens a dialog on the set in use, and OK applies the one chosen. While
+    /// Construction Guides is off the pick opens nothing and says why.
+    #[test]
+    fn a_pick_of_construction_guide_angles_asks_for_the_set() {
+        let command = menus::smart_guides::ANGLES;
+        let mut app = app_on(Session::new());
+        app.run(command, json!({"angles": "60° Angles"})).unwrap();
+
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(app.session.prefs.construction_angles, "60° Angles", "OK with nothing changed keeps the set in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("angles", json!("90° & 45° & 30° Angles"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.session.prefs.construction_angles, "90° & 45° & 30° Angles");
+
+        app.session.prefs.construction_guides = false;
+        app.ui.status.clear();
+        pick(&mut app, command);
+        assert!(!app.any_dialog_open());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -1528,41 +1477,6 @@ mod tests {
             }
         }
         assert!(compared > 0 && dimmed > 0, "{compared} compared, {dimmed} dimmed");
-    }
-
-    /// A pick of a "…" command whose menu bar item is dimmed (Remove Background and Object Mosaic
-    /// with no image selected, Find and Replace with no document open) opens no dialog, changes
-    /// nothing and reports why the command can't run.
-    #[test]
-    fn a_pick_of_a_dimmed_command_says_why_it_cannot_run() {
-        let cases = [
-            ("addon.image.removeBackground", Fixture::Multi.session()),
-            ("object.createObjectMosaic", Fixture::Multi.session()),
-            ("edit.findReplace", Session::new()),
-        ];
-        for (id, session) in cases {
-            let mut app = app_on(session);
-            assert!(!menus::enabled(&app, id), "{id}");
-            app.ui.status.clear();
-            let before = app.session.active().map(|st| st.history.undo.len());
-            pick(&mut app, id);
-            assert!(!app.any_dialog_open(), "{id}");
-            assert_eq!(app.session.active().map(|st| st.history.undo.len()), before, "{id}");
-            assert!(app.ui.status.contains("not available"), "{id}: {}", app.ui.status);
-        }
-    }
-
-    /// A pick of a command that opens no dialog runs it at once.
-    #[test]
-    fn a_pick_of_a_command_without_a_dialog_runs_at_once() {
-        for id in ["object.group", "paint.swap"] {
-            assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
-            let mut app = app_on(Fixture::Multi.session());
-            let before = app.session.active().unwrap().history.undo.len();
-            pick(&mut app, id);
-            assert!(!app.any_dialog_open(), "{id}");
-            assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1, "{id}: {}", app.ui.status);
-        }
     }
 
     /// Pick counts for the ids `counts`, picked in that order.
@@ -1706,46 +1620,6 @@ mod tests {
         assert_eq!(window.app.ui.command_uses, uses);
     }
 
-    /// A pick says what it did: it ran, it opened a dialog, or it was refused because its menu item
-    /// is dimmed, its panel can't be shown or its tool can't be chosen.
-    #[test]
-    fn a_pick_says_whether_it_ran_opened_a_dialog_or_was_refused() {
-        let picked = |session: Session, id: &str| {
-            let mut app = app_on(session);
-            app.ui.status.clear();
-            let before = outcome(&app);
-            pick(&mut app, id);
-            (before, outcome(&app), app)
-        };
-        // Ran: one undo step and no dialog.
-        let (before, after, _) = picked(Fixture::Multi.session(), "object.group");
-        assert_eq!((after.0, after.1), (false, before.1.map(|n| n + 1)), "{}", after.2);
-        let (_, _, app) = picked(Fixture::Multi.session(), "tool:knife");
-        assert_eq!(app.session.tool_id(), "knife");
-        let (_, _, app) = picked(Fixture::Multi.session(), "panel:swatches");
-        assert!(crate::panel_docking::showing(&app.ui, "swatches"), "{}", app.ui.status);
-        // Opened a dialog, with nothing changed yet.
-        let (before, after, _) = picked(Fixture::Single.session(), "object.path.cleanUp");
-        assert_eq!((after.0, after.1), (true, before.1));
-        // Refused: nothing opens or changes, and the status line says why.
-        for id in ["edit.findReplace", "object.group"] {
-            let (before, after, _) = picked(Session::new(), id);
-            assert!(!after.0 && after.1 == before.1 && !after.2.is_empty(), "{id}: {after:?}");
-        }
-        let mut presenting = app_on(Fixture::Multi.session());
-        presenting.ui.screen_mode = 3;
-        pick(&mut presenting, "panel:swatches");
-        assert!(!presenting.ui.status.is_empty() && !crate::panel_docking::showing(&presenting.ui, "swatches"));
-        let mut stuck = app_on(Fixture::Multi.session());
-        stuck.fail_next_tool_choice = Some("no switch".into());
-        pick(&mut stuck, "tool:knife");
-        assert_eq!(stuck.ui.status, "no switch");
-        // With nothing selected, the Effect menu dims every effect.
-        let effect = crate::shortcut_editor::effect_items().first().map(|e| format!("effect:{}", e.effect)).expect("an effect");
-        let (_, after, _) = picked(Session::new(), &effect);
-        assert!(!after.0, "{effect}");
-    }
-
     /// A pick refused while its result is dimmed is not recorded in the recent picks, which keep
     /// their order, nor counted; nor is a pick whose run fails (a tool that can't be chosen now).
     #[test]
@@ -1763,6 +1637,14 @@ mod tests {
         window.pick_typed("tool:knife", 0);
         assert_eq!(window.app.ui.status, "no switch");
         assert!(window.app.ui.command_uses.is_empty(), "a failed run is not counted");
+    }
+
+    /// The Shared Points tool, hidden in the Direct Selection group, is found by its name and chosen.
+    #[test]
+    fn the_shared_points_tool_is_found_by_its_name() {
+        let mut window = Window::on(Session::new());
+        window.pick_typed("shared points", 0);
+        assert_eq!(window.app.session.tool_id(), "sharedPoints");
     }
 
     /// A pick that opens a dialog is recorded in the recent picks when the dialog opens, so it
@@ -1900,6 +1782,8 @@ mod tests {
         for e in &entries {
             if let Some(page) = id_of(e).strip_prefix("preferences:") {
                 assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else if id_of(e) == "tool:width#Start Arrow" {
+                assert_eq!(e.command(), &CommandRef::with_params("tool.options", json!({"tool": "width"})));
             } else {
                 assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
             }
@@ -2121,66 +2005,6 @@ mod tests {
         assert!(listed.contains("object.repeater.geometry.paste"));
     }
 
-    /// A pick of a query that changes the session runs it: Clear Script Console empties the Script
-    /// Console, Reset Preferences resets a changed preference, each Save … Preset command adds a
-    /// preset, Delete Gradient Preset deletes the one saved from the selection, and the edits
-    /// between Begin Undo Group and End Undo Group are one undo step.
-    #[test]
-    fn a_pick_of_a_session_command_runs_it() {
-        let ids: Vec<String> = items().into_iter().map(|(_, id)| id).collect();
-        let mut app = app_on(Fixture::Single.session());
-        let pick_listed = |app: &mut VectorcraftApp, id: &str| {
-            assert!(ids.iter().any(|i| i == id), "{id} is a result");
-            pick(app, id);
-        };
-        app.session.script_frames = true;
-        app.run("script.run", json!({"source": "$.writeln('line')", "name": "c.js"})).unwrap();
-        for _ in 0..10_000 {
-            if !app.session.script_running() {
-                break;
-            }
-            crate::script_runs::poll(&mut app);
-        }
-        assert!(!app.session.script_running() && !app.session.script_console().lines().is_empty());
-        pick_listed(&mut app, "script.console.clear");
-        assert!(app.session.script_console().lines().is_empty(), "{}", app.ui.status);
-
-        let default = app.session.prefs.use_precise_cursors;
-        app.session.prefs.use_precise_cursors = !default;
-        pick_listed(&mut app, "prefs.reset");
-        assert_eq!(app.session.prefs.use_precise_cursors, default, "{}", app.ui.status);
-
-        for (save, list) in [
-            ("imageTrace.presets.save", "imageTrace.presets"),
-            ("flattener.presets.save", "flattener.presets.list"),
-            ("pdf.preset.save", "pdf.preset.list"),
-            ("print.presets.save", "print.presets.list"),
-            ("perspective.presets.save", "perspective.presets.list"),
-        ] {
-            let count = |app: &mut VectorcraftApp| app.run(list, json!({})).unwrap()["presets"].as_array().map_or(0, Vec::len);
-            let before = count(&mut app);
-            pick_listed(&mut app, save);
-            assert_eq!(count(&mut app), before + 1, "{save}: {}", app.ui.status);
-        }
-        // Save Gradient Preset saves the selection's gradient, and Delete Gradient Preset deletes
-        // the saved preset it matches.
-        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
-        app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
-        pick_listed(&mut app, "gradient.presets.save");
-        assert_eq!(app.session.prefs.gradient_presets.len(), 1, "{}", app.ui.status);
-        pick_listed(&mut app, "gradient.presets.delete");
-        assert!(app.session.prefs.gradient_presets.is_empty(), "{}", app.ui.status);
-
-        let undo = |app: &VectorcraftApp| app.session.active().map_or(0, |st| st.history.undo.len());
-        let before = undo(&app);
-        pick_listed(&mut app, "edit.undoGroup.begin");
-        for x in [10, 200] {
-            app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
-        }
-        pick_listed(&mut app, "edit.undoGroup.end");
-        assert_eq!(undo(&app), before + 1, "{}", app.ui.status);
-    }
-
     /// UI commands that only answer without params are no results: List Tutorials, a query, and Set Workspace Units, whose
     /// dialog's command, Workspace Options…, stays one. A pick of Playback Options opens its dialog, which the command run
     /// directly does not, and a pick of AI Integrations in a window without that Preferences page says why.
@@ -2213,19 +2037,28 @@ mod tests {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
         let answers = crate::shortcut_editor::UI_ANSWERS;
-        let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c) && !answers.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3 - answers.len(), "each skipped command is a UI command");
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !UI_SKIPPED.contains(c) && !answers.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - UI_SKIPPED.len() - answers.len(), "each skipped command is a UI command");
         assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
-    /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
-    /// leaves it showing rather than hiding it as the Window menu item does.
+    /// Each panel is a result under Window › Show Panel, but for Generate Image while the app does not
+    /// use ArtCraft. A pick shows the panel, and a second pick leaves it showing rather than hiding it
+    /// as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let built = built_for(&app_on(Session::new()));
-        let panels = built.entries.iter().filter(|e| id_of(e).starts_with("panel:")).count();
-        assert_eq!(panels, crate::state::all_panels().count());
+        let app = app_on(Session::new());
+        let built = built_for(&app);
+        let panels: std::collections::HashSet<_> = built.entries.iter().filter_map(|e| id_of(e).strip_prefix("panel:").map(str::to_owned)).collect();
+        let is_listed = |id: &String| id != crate::artcraft_generate::ID || crate::artcraft_generate::listed(&app);
+        let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).filter(is_listed).collect();
+        assert_eq!(panels, listed);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut app = app_on(Session::new());
+            crate::artcraft_generate::open_sample(&mut app);
+            assert!(built_for(&app).entries.iter().any(|e| id_of(e) == format!("panel:{}", crate::artcraft_generate::ID)));
+        }
         // Many results hold "layers" in their menu path; the panel, named Layers, is shown first,
         // and "color guide" shows the Color Guide panel first too.
         for (query, want) in [("layers", "panel:layers"), ("color guide", "panel:colorGuide"), ("Layers ", "panel:layers")] {
@@ -2245,20 +2078,6 @@ mod tests {
             pick(&mut app, &format!("panel:{id}"));
             assert!(crate::panel_docking::showing(&app.ui, id), "{id}: picked twice, still showing");
         }
-    }
-
-    /// In Presentation Mode a panel's pick fails as `window.panel` does: the status line says why,
-    /// and the panel does not show when the mode ends.
-    #[test]
-    fn a_panel_pick_in_presentation_mode_changes_nothing() {
-        let mut app = app_on(Session::new());
-        let (open_panel, dock) = (app.ui.open_panel.clone(), app.ui.dock_workspace.clone());
-        app.ui.screen_mode = 3;
-        pick(&mut app, "panel:swatches");
-        assert!(app.ui.status.contains("Presentation Mode"), "{}", app.ui.status);
-        assert_eq!((app.ui.open_panel.clone(), app.ui.dock_workspace.clone()), (open_panel, dock));
-        app.ui.screen_mode = 0;
-        assert!(!crate::panel_docking::showing(&app.ui, "swatches"), "the pick did not place the panel");
     }
 
     /// Each Effect menu item is a result under its menu path. With a document open and an object
@@ -2592,45 +2411,6 @@ mod tests {
         assert_eq!(home(app, &id), "Cutting");
     }
 
-    /// Why Object › Ungroup can't run in `session`: the engine's reason.
-    fn ungroup_reason(session: &Session) -> String {
-        (vectorcraft_engine::find_command("object.ungroup").unwrap().enabled)(session).unwrap_err().to_string()
-    }
-
-    /// A Multi document with nothing selected, open in a window, and why Ungroup can't run in it.
-    fn nothing_selected() -> (Window, String) {
-        let mut session = Fixture::Multi.session();
-        session.execute("select.none", &json!({})).unwrap();
-        let why = ungroup_reason(&session);
-        (Window::on(session), why)
-    }
-
-    /// The hint result `id`'s row shows while it can't run, or `None` while it can.
-    fn hint_of(resolved: &ResolvedCommand) -> Option<String> {
-        (!resolved.enabled).then(|| resolved.hint.as_deref().unwrap_or_default().to_string())
-    }
-
-    /// With nothing selected, Ungroup is listed dimmed with the engine's reason as its hint;
-    /// selecting art shows it as available on the next frame.
-    #[test]
-    fn a_result_that_cannot_run_now_is_dimmed_and_says_why() {
-        let (mut window, why) = nothing_selected();
-        let hint = hint_of(&window.resolved("object.ungroup")).expect("Ungroup is dimmed");
-        assert!(hint.contains(&why), "{hint}");
-        window.app.run("select.all", json!({})).unwrap();
-        window.frame(vec![]);
-        assert_eq!(hint_of(&window.resolved("object.ungroup")), None, "Ungroup can run");
-    }
-
-    /// The footer of a highlighted or hovered result that can't run shows its row's hint: the
-    /// engine's reason, naming the result as the palette shows it and never by its id.
-    #[test]
-    fn hovering_a_result_that_cannot_run_now_says_why() {
-        let (window, why) = nothing_selected();
-        let hint = hint_of(&window.resolved("object.ungroup")).expect("Ungroup is dimmed");
-        assert!(hint.contains(&why) && !hint.contains("`object.ungroup`"), "{hint}");
-    }
-
     /// Under an empty search, a recent pick that can't run now is listed dimmed with its hint, as
     /// the result row of the same command is.
     #[test]
@@ -2698,51 +2478,6 @@ mod tests {
         let hint = hint_of(&window.resolved("edit.paste")).expect("Paste is dimmed");
         assert!(hint.contains(&reason), "{hint}");
         assert!(!menus::enabled(&window.app, "edit.paste"));
-    }
-
-    /// A tool can always be chosen; a panel can't be shown in Presentation Mode, and says so.
-    #[test]
-    fn tools_are_never_dimmed_and_panels_are_in_presentation_mode() {
-        let mut window = Window::new();
-        let tools: Vec<String> = items().into_iter().map(|(_, id)| id).filter(|id| id.starts_with("tool:")).collect();
-        assert!(!tools.is_empty());
-        assert!(tools.iter().all(|id| window.resolved(id).enabled), "{tools:?}");
-        assert!(window.resolved("panel:layers").enabled);
-        window.app.ui.screen_mode = 3;
-        // A command run moves the menus' state key, so the states are read again.
-        window.app.run("select.none", json!({})).unwrap();
-        window.frame(vec![]);
-        let hint = hint_of(&window.resolved("panel:layers")).expect("panels are dimmed in Presentation Mode");
-        assert!(hint.contains("Presentation Mode"), "{hint}");
-    }
-
-    /// A UI command without an engine reason says it is not available, and an effect asks about
-    /// the command its pick runs.
-    #[test]
-    fn a_result_without_an_engine_reason_says_it_is_not_available() {
-        assert!(vectorcraft_engine::find_command("ui.newBrush").is_none());
-        let effect = crate::shortcut_editor::effect_items().first().map(|e| format!("effect:{}", e.effect)).expect("an Effect menu item");
-        let window = Window::on(Session::new());
-        for id in ["ui.newBrush", effect.as_str()] {
-            let hint = hint_of(&window.resolved(id)).unwrap_or_else(|| panic!("{id} is dimmed"));
-            assert!(hint.contains("not available"), "{id}: {hint}");
-        }
-        let window = Window::on(Fixture::Multi.session());
-        for id in ["ui.newBrush", effect.as_str()] {
-            assert!(window.resolved(id).enabled, "{id}");
-        }
-    }
-
-    /// Every result's reason names it as the palette shows it: no command id appears in it.
-    #[test]
-    fn no_reason_shows_a_command_id() {
-        let window = Window::on(Session::new());
-        let reasons: Vec<(String, String)> = items().into_iter().filter_map(|(_, id)| hint_of(&window.resolved(&id)).map(|why| (id, why))).collect();
-        assert!(reasons.len() > 100, "with no document most results can't run: {}", reasons.len());
-        for (id, why) in &reasons {
-            let command = crate::keymap::command_of(id).id;
-            assert!(!why.contains(&format!("`{command}`")), "{id}: {why}");
-        }
     }
 
     /// The sixteenth result of a query, past the rows in view, is reached with the keyboard; Enter
@@ -2864,7 +2599,7 @@ mod tests {
     }
 
     /// An app over `session` with its menu model built in the current language.
-    fn app_on_current(session: Session) -> VectorcraftApp {
+    pub(super) fn app_on_current(session: Session) -> VectorcraftApp {
         let mut app = VectorcraftApp::new(session, crate::Services::default());
         crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
         app
@@ -2877,14 +2612,14 @@ mod tests {
         for code in ["en", "de", "zh-hant"] {
             crate::i18n::set_current(Lang::from_code(code).unwrap());
             let c = built_for(&app_on_current(Session::new()));
+            let entries = panel_options::search_rows(&c.rows, c.entries.len(), &c.by_id, &c.options);
             let plain = |n: &str| n.trim_end_matches('…').to_lowercase();
-            for e in &c.rows {
+            for e in &entries {
                 let english = e.english().map_or("", |l| l.as_str());
                 for query in [english, e.label().as_str()] {
                     let results = ranked(&c, query);
                     assert!(results.iter().any(|r| r == id_of(e)), "{code}: {query} finds {}", id_of(e));
-                    let named = c
-                        .rows
+                    let named = entries
                         .iter()
                         .filter(|o| plain(o.label().as_str()) == plain(query) || o.english().is_some_and(|n| plain(n.as_str()) == plain(query)))
                         .count();
@@ -2918,16 +2653,6 @@ mod tests {
         }
     }
 
-    /// The window's size in the frames of [`Window`].
-    const WINDOW: egui::Vec2 = egui::vec2(1280.0, 900.0);
-
-    /// The whole window, drawn a frame at a time in English with screen readers on.
-    pub(super) struct Window {
-        pub(super) app: VectorcraftApp,
-        ctx: egui::Context,
-        time: f64,
-    }
-
     /// A tap of `key` with no modifiers, its press and its release: a second press with no release
     /// between is a repeat.
     fn key(key: egui::Key) -> Vec<egui::Event> {
@@ -2936,46 +2661,6 @@ mod tests {
     }
 
     impl Window {
-        /// A document whose rectangle is selected.
-        pub(super) fn new() -> Window {
-            let mut window = Window::on(vectorcraft_engine::Session::new());
-            window.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-            window.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-            assert!(!window.app.session.doc().unwrap().selection.is_empty());
-            window.frame(vec![]);
-            window
-        }
-
-        /// The app over `session`, after two frames.
-        fn on(session: Session) -> Window {
-            crate::i18n::set_current(Lang::EN);
-            let app = VectorcraftApp::new(session, crate::Services::default());
-            let ctx = crate::testing::ui_context();
-            ctx.enable_accesskit();
-            let mut window = Window { app, ctx, time: 0.0 };
-            window.frame(vec![]);
-            window.frame(vec![]);
-            window
-        }
-
-        /// One frame of the whole window with `events`: its screen-reader tree.
-        pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::accesskit::Node> {
-            self.time += 0.1;
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW);
-            let input = egui::RawInput { time: Some(self.time), screen_rect: Some(screen), events, ..Default::default() };
-            let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
-            out.platform_output.accesskit_update.map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
-        }
-
-        /// A primary click at `at`, a frame for the move, the press and the release.
-        fn click(&mut self, at: egui::Pos2) {
-            let button =
-                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-            self.frame(vec![egui::Event::PointerMoved(at)]);
-            self.frame(vec![button(true)]);
-            self.frame(vec![button(false)]);
-        }
-
         /// Opens the palette afresh (closed for a frame, so no earlier query stays), types
         /// `query`, presses Down `down` times and Enter, a frame each, and draws two more frames,
         /// in which the app runs what was picked.
@@ -2994,21 +2679,9 @@ mod tests {
         }
 
         /// What the open palette was last built with.
-        fn built(&self) -> Arc<Built> {
+        pub(super) fn built(&self) -> Arc<Built> {
             self.app.canvas.palette.as_ref().map(|(_, built)| built.clone()).expect("the open palette is built")
         }
-
-        /// Result `id`'s command as the palette's row shows it after the last frame.
-        fn resolved(&self, id: &str) -> Arc<ResolvedCommand> {
-            commands::resolve(&self.ctx, crate::keymap::command_of(id))
-        }
-    }
-
-    /// The middle of the node whose screen-reader name is `name`.
-    fn node_at(nodes: &[egui::accesskit::Node], name: &str) -> egui::Pos2 {
-        let node = nodes.iter().find(|n| n.label().is_some_and(|l| l == name)).unwrap_or_else(|| panic!("a node named {name}"));
-        let b = node.bounds().unwrap();
-        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
     }
 
     /// #7906: a modal window that opens without a press (a dialog from the macOS menu bar or an
@@ -3037,40 +2710,6 @@ mod tests {
             fire(&mut window.app, &window.ctx, CommandRef::new("object.move"), FireSource::Menu);
             window.frame(vec![]);
             assert!(!window.app.ui.palette_open, "{opens}: the next dialog closes the palette");
-        }
-    }
-
-    /// Opens `overlay` ("drawer" or "menu") in a new window, then opens Move… without a press, as
-    /// the macOS menu bar or an automation command does: whether the overlay is still open.
-    fn overlay_open_after_a_dialog_opens(overlay: &str) -> bool {
-        let mut window = Window::new();
-        let popup = match overlay {
-            "drawer" => {
-                window.app.ui.tools_drawer = true;
-                None
-            }
-            _ => {
-                let nodes = window.frame(vec![]);
-                window.click(node_at(&nodes, "Object"));
-                overlay::top(&window.ctx)
-            }
-        };
-        window.frame(vec![]);
-        // A menu that took its close is closed while it animates out.
-        let open = |w: &Window| w.app.ui.tools_drawer || popup.is_some_and(|id| overlay::entry(&w.ctx, id).is_some_and(|e| !e.exiting));
-        assert!(open(&window), "the {overlay} is open");
-        fire(&mut window.app, &window.ctx, CommandRef::new("object.move"), FireSource::Menu);
-        assert!(window.app.any_dialog_open(), "Move… opens its dialog: {}", window.app.ui.status);
-        window.frame(vec![]);
-        open(&window)
-    }
-
-    /// #7906: a dialog that opens without a press closes the All Tools drawer and an open menu.
-    #[test]
-    fn a_dialog_opened_without_a_press_closes_a_flyout_the_drawer_and_a_menu() {
-        // PLAN: no flyout row: its opener is a chrome-w10 toolbar control this set cannot name; `close_overlays_for_modal` closes it with the same `close_popups` call as the menu
-        for overlay in ["drawer", "menu"] {
-            assert!(!overlay_open_after_a_dialog_opens(overlay), "the dialog closes the {overlay}");
         }
     }
 
@@ -3225,6 +2864,48 @@ mod tests {
         for query in ["metaball", "smooth bridge"] {
             let found = ranked(&built, query);
             assert_eq!(found.first().map(String::as_str), Some(crate::addons::pathtools::COMMON_TANGENTS), "{query}: {found:?}");
+        }
+    }
+
+    /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
+    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
+    /// until the dialog is confirmed.
+    #[test]
+    fn a_pick_opens_the_dialog_its_menu_item_opens() {
+        type Opened = fn(&VectorcraftApp) -> bool;
+        let any: Opened = |app| app.any_dialog_open();
+        let expected: [(&str, Opened); _] = [
+            ("object.path.cleanUp", any),
+            ("object.mesh.create", any),
+            ("type.smartPunctuation", |app| {
+                app.dialogs().is_some_and(|d| {
+                    d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::smart_punctuation::COMMAND)))
+                })
+            }),
+            ("edit.findReplace", |app| app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()))),
+            ("object.path.smooth", |app| crate::dialogs::smooth_slider::showing(app)),
+            ("view.snapToPixel.options", |app| {
+                app.dialogs()
+                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
+            }),
+            ("view.snapToGlyph.options", |app| {
+                app.dialogs()
+                    .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::glyph_snap_options::KIND))))
+            }),
+            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
+            ("ui.cutDialog", |app| {
+                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
+            }),
+        ];
+        for (id, opened) in expected {
+            assert!(items().iter().any(|(_, item)| item == id), "{id} is in the palette");
+            let mut app = app_on(Fixture::Single.session());
+            app.ui.status.clear();
+            let before = app.session.active().unwrap().history.undo.len();
+            pick(&mut app, id);
+            assert!(opened(&app), "{id} opens its dialog: {}", app.ui.status);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
+            assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
         }
     }
 }

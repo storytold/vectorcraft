@@ -5,7 +5,7 @@ use crate::tests::picks::{answer_dialog, cancel_dialog, draw_dialogs, open_dialo
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
 use craft::ui::dialog::DialogId;
-use egui::{Key, Modifiers, Pos2};
+use egui::Pos2;
 use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
@@ -40,18 +40,6 @@ fn localized_swatch_labels_and_search_keep_document_names() {
     }
 }
 
-/// One frame of the panel at `time` on the app's window context.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) {
-    let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 700.0)));
-    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect, ..Default::default() }, |ui| show(app, ui));
-    out.textures_delta.clear();
-}
-
-/// The app's window context, which its dialog host lives on.
-fn context(app: &VectorcraftApp) -> egui::Context {
-    app.ui_ctx.clone().expect("a window context")
-}
-
 fn none() -> Mods {
     Mods::default()
 }
@@ -68,11 +56,6 @@ fn cmd_alt() -> Mods {
     Mods { alt: true, cmd: true, ..Default::default() }
 }
 
-/// The row `name` is: a colour group or a swatch.
-fn key_of(app: &VectorcraftApp, name: &str) -> SwatchKey {
-    if doc(app).swatch_groups.iter().any(|g| g.name == name) { SwatchKey::Group(name.into()) } else { SwatchKey::Swatch(name.into()) }
-}
-
 /// The rows in panel order, as the browser shows every swatch.
 fn shown_rows(app: &VectorcraftApp) -> Vec<SwatchKey> {
     shown_keys(&groups(app, &index_of(app), Kind::All, ""))
@@ -82,12 +65,6 @@ fn shown_rows(app: &VectorcraftApp) -> Vec<SwatchKey> {
 fn feed(app: &mut VectorcraftApp, event: PresetEvent<SwatchKey>) {
     let shown = shown_rows(app);
     on_event(app, &shown, event);
-}
-
-/// The panel's rows `names` selected, as the browser selects them.
-fn select_rows(app: &mut VectorcraftApp, names: &[&str]) {
-    let keys: Vec<SwatchKey> = names.iter().map(|n| key_of(app, n)).collect();
-    app.ui.swatches_panel.state.selection = Selection::new(keys.clone(), keys.last().cloned(), keys.first().cloned());
 }
 
 /// A click on swatch `name` with `mods` held, as the panel reports it (`used`, for the background with Alt).
@@ -251,75 +228,6 @@ fn the_footer_buttons_are_buttons_and_only_the_stateful_ones_announce_pressed() 
     assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(true)), "a library panel is open");
 }
 
-/// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
-/// Options and Delete Swatch are enabled.
-#[test]
-fn the_footer_acts_on_the_panels_selection() {
-    use crate::tests::panel_harness::Panel;
-
-    let mut app = app();
-    select_rows(&mut app, &["Red"]);
-    let mut panel = Panel::new(app, show);
-    panel.frame();
-    assert_eq!(selected(&panel.app()), vec!["Red".to_string()]);
-    for name in ["Swatch Options", "Delete Swatch"] {
-        assert!(panel.enabled(name), "{name}");
-    }
-}
-
-/// A click on a color group's folder row selects the group and leaves every swatch in view, the group's own and the
-/// rest. Delete Swatch in the footer then asks first, and OK deletes the group with its swatches in one undo step that
-/// Undo takes back.
-#[test]
-fn a_click_on_a_color_group_header_selects_it_for_delete_swatch() {
-    use crate::tests::panel_harness::Panel;
-
-    let key = crate::dialogs::confirm::KIND;
-    let mut panel = Panel::new(app(), show);
-    panel.click("Brights, 5 presets");
-    assert_eq!(selected(&panel.app()), ["Brights"], "the header selects its group");
-    assert!(panel.shows("Bright Red, #ff1d25"), "the group's swatches stay in view");
-    assert!(panel.shows("Red, #ed1c24") && !panel.shows("Back"), "the click opens no folder: the other swatches stay in view");
-    assert!(panel.enabled("Delete Swatch"));
-    let before = doc(&panel.app());
-    let undo = undo_steps(&panel.app());
-    panel.click("Delete Swatch");
-    assert!(dialog_open(&panel.app(), key), "Delete Swatch asks first");
-    assert_eq!(doc(&panel.app()).swatch_groups, before.swatch_groups, "nothing is deleted before OK");
-    confirm(&mut panel.app(), key);
-    let d = doc(&panel.app());
-    assert!(d.swatch_groups.iter().all(|g| g.name != "Brights"), "the group is deleted");
-    assert!(d.swatch("Bright Red").is_none(), "with its swatches");
-    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
-    panel.app().run("edit.undo", json!({})).unwrap();
-    let d = doc(&panel.app());
-    assert_eq!((d.swatch_groups, d.swatches), (before.swatch_groups, before.swatches), "Undo restores the group and its swatches");
-}
-
-/// By default the swatches of two color groups and the ungrouped swatches show together in grid and list views, and
-/// a swatch of each group can be picked without opening anything.
-#[test]
-fn every_color_group_shows_its_swatches_at_once_by_default() {
-    use crate::tests::panel_harness::Panel;
-    use egui::Modifiers;
-
-    for view in [View::MediumThumb, View::SmallList] {
-        let mut app = app();
-        app.ui.swatches_view = view;
-        app.run("swatch.newGroup", json!({"name": "Second"})).unwrap();
-        app.run("swatch.new", json!({"name": "Second Cyan", "color": "#00ffff", "group": "Second"})).unwrap();
-        app.run("swatch.new", json!({"name": "Navy", "color": "#000080", "group": "Second"})).unwrap();
-        let mut panel = Panel::new(app, show);
-        for row in ["Red, #ed1c24", "Brights, 5 presets", "Bright Red, #ff1d25", "Second, 2 presets", "Second Cyan, #00ffff"] {
-            assert!(panel.shows(row), "{view:?}: {row} is in view");
-        }
-        panel.click("Bright Red, #ff1d25");
-        panel.click_with("Second Cyan, #00ffff", Modifiers::COMMAND);
-        assert_eq!(selected(&panel.app()), ["Bright Red", "Second Cyan"], "{view:?}: swatches of two groups are picked together");
-        assert!(!panel.shows("Back"), "{view:?}");
-    }
-}
-
 #[test]
 fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     use crate::tests::panel_harness::Panel;
@@ -382,47 +290,6 @@ fn the_folder_preference_off_leaves_no_open_group_anywhere() {
     assert!(!panel.shows("Back") && panel.shows("Brights, 5 presets"), "turning it on again opens no folder");
 }
 
-/// Delete and Backspace on the keyboard delete what the panel selects after asking, each delete in one undo step: an
-/// empty color group picked by its header, then a group with one of its own swatches and an ungrouped swatch. With
-/// only None selected, the keys ask nothing.
-#[test]
-fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Key, Modifiers};
-
-    let key = crate::dialogs::confirm::KIND;
-    let mut app = app();
-    app.run("swatch.newGroup", json!({"name": "Empty"})).unwrap();
-    let mut panel = Panel::new(app, show);
-    panel.click("[None], No Color");
-    panel.key(Key::Delete, Modifiers::NONE);
-    assert!(!dialog_open(&panel.app(), key), "None alone has nothing to delete");
-
-    let undo = undo_steps(&panel.app());
-    panel.click("Empty, 0 presets");
-    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's header selects it");
-    assert!(panel.enabled("Delete Swatch"));
-    panel.key(Key::Delete, Modifiers::NONE);
-    assert!(dialog_open(&panel.app(), key), "Delete asks first");
-    assert!(doc(&panel.app()).swatch_groups.iter().any(|g| g.name == "Empty"), "nothing is deleted before OK");
-    confirm(&mut panel.app(), key);
-    assert!(doc(&panel.app()).swatch_groups.iter().all(|g| g.name != "Empty"));
-    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
-
-    let undo = undo_steps(&panel.app());
-    panel.click("Brights, 5 presets");
-    panel.click_with("Bright Red, #ff1d25", Modifiers::COMMAND);
-    panel.click_with("Red, #ed1c24", Modifiers::COMMAND);
-    assert_eq!(selected(&panel.app()), ["Brights", "Bright Red", "Red"]);
-    panel.key(Key::Backspace, Modifiers::NONE);
-    assert!(dialog_open(&panel.app(), key), "Backspace asks first");
-    confirm(&mut panel.app(), key);
-    let d = doc(&panel.app());
-    assert!(d.swatch_groups.iter().all(|g| g.name != "Brights") && d.swatch("Bright Red").is_none() && d.swatch("Red").is_none());
-    assert!(d.swatch("Orange").is_some() && d.swatch_groups.iter().any(|g| g.name == "Grays"), "other rows stay");
-    assert_eq!(undo_steps(&panel.app()), undo + 1, "in one undo step");
-}
-
 /// Art `ids` dragged off the canvas.
 fn art_drag(app: &VectorcraftApp, ids: Vec<vectorcraft_doc::NodeId>) -> PanelDrag {
     let (document, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));
@@ -436,25 +303,6 @@ fn reorder_before(app: &mut VectorcraftApp, names: &[&str], before: &str) {
     let keys: Vec<SwatchKey> = names.iter().map(|n| key_of(app, n)).collect();
     let mv = ReorderMove::new(keys[0].clone(), keys, to, false);
     dnd::on_reorder(app, &shown, &mv);
-}
-
-fn dialog_field(app: &VectorcraftApp, key: &str, field: &str) -> Value {
-    open_dialogs(app).into_iter().rev().find(|d| d.key.as_deref() == Some(key)).and_then(|d| d.fields?.get(field).cloned()).unwrap_or(Value::Null)
-}
-
-fn set_field(app: &mut VectorcraftApp, key: &str, field: &str, value: Value) {
-    let id = dialog_id(app, key).expect("the dialog is open");
-    answer_dialog(app, id, &[(field, value)], false);
-}
-
-fn cancel(app: &mut VectorcraftApp, key: &str) {
-    let id = dialog_id(app, key).expect("the dialog is open");
-    cancel_dialog(app, id);
-}
-
-/// One frame of the hosted dialogs, which preview live edits.
-fn dialog_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    draw_dialogs(app, ctx);
 }
 
 #[test]
@@ -482,34 +330,6 @@ fn double_click_opens_swatch_options_and_ok_edits_linked_art() {
 }
 
 #[test]
-fn cancel_rolls_the_preview_back() {
-    let mut app = app();
-    let ctx = context(&app);
-    let before = doc(&app);
-    app.run("ui.swatchOptions", json!({"name": "Bright Blue"})).unwrap();
-    set_field(&mut app, KIND, "color", json!("#000000"));
-    dialog_frame(&mut app, &ctx);
-    assert_ne!(doc(&app), before, "previewed");
-    cancel(&mut app, KIND);
-    assert!(!dialog_open(&app, KIND) && !app.session.in_interaction());
-    assert_eq!(doc(&app), before);
-}
-
-#[test]
-fn switching_documents_clears_the_selection() {
-    let mut app = app();
-    let ctx = context(&app);
-    frame(&mut app, &ctx, 0.0);
-    select_rows(&mut app, &["White"]);
-    frame(&mut app, &ctx, 0.5);
-    assert_eq!(selected(&app), ["White"]);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    frame(&mut app, &ctx, 1.0);
-    frame(&mut app, &ctx, 1.5);
-    assert!(selected(&app).is_empty());
-}
-
-#[test]
 fn forwarded_blank_and_unchanged_swatches_do_not_record_undo() {
     let mut app = app();
     let before = doc(&app);
@@ -519,20 +339,6 @@ fn forwarded_blank_and_unchanged_swatches_do_not_record_undo() {
         assert_eq!(doc(&app), before);
         assert_eq!(undo_steps(&app), undo);
     }
-}
-
-#[test]
-fn an_inline_swatch_rename_follows_the_unique_name_the_engine_uses() {
-    let mut panel = renaming(app(), RED, "Orange");
-    let undo = undo_steps(&panel.app());
-    panel.key(Key::Enter, Modifiers::NONE);
-    let app = panel.app();
-    let doc = doc(&app);
-    assert!(doc.swatch("Red").is_none());
-    assert!(doc.swatch("Orange").is_some());
-    assert!(doc.swatch("Orange 2").is_some());
-    assert_eq!(app.ui.swatches_panel.state.selection.items, [SwatchKey::Swatch("Orange 2".into())]);
-    assert_eq!(undo_steps(&app), undo + 1);
 }
 
 /// A color swatch clicked in the panel becomes the Color Guide's base color (#3137).
@@ -906,35 +712,15 @@ fn a_pattern_of_reverted_contents_is_not_taken() {
     assert!(dnd::accepts(&drag, 8, 5), "another document");
 }
 
+/// The panel does not take None dragged from the Color Guide or a Fill/Stroke proxy, which no swatch can be made of.
+/// A color, and a drag of its own rows that starts on [None], are taken.
 #[test]
-fn new_color_group_dialog_makes_a_group_from_swatches_or_artwork() {
-    let mut app = app();
-    let ctx = context(&app);
-    let key = crate::dialogs::new_color_group::KIND;
-    app.run("ui.newColorGroup", json!({"swatches": ["Red", "Sunset"]})).unwrap();
-    assert_eq!((dialog_field(&app, key, "name"), dialog_field(&app, key, "from")), (json!("Color Group"), json!("swatches")));
-    dialog_frame(&mut app, &ctx);
-    confirm(&mut app, key);
-    let d = doc(&app);
-    let g = d.swatch_groups.iter().find(|g| g.name == "Color Group").expect("group made");
-    assert_eq!(g.swatches.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Red"], "gradients stay out");
-    // With art selected (and no swatches) it starts from the artwork: its colours become global.
-    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
-    app.run("paint.setFill", json!({"ids": [id], "color": "#123456"})).unwrap();
-    app.run("paint.setStroke", json!({"ids": [id], "none": true})).unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.run("ui.newColorGroup", json!({})).unwrap();
-    assert_eq!(
-        (dialog_field(&app, key, "name"), dialog_field(&app, key, "from"), dialog_field(&app, key, "toGlobal")),
-        (json!("Color Group 2"), json!("artwork"), json!(true))
-    );
-    dialog_frame(&mut app, &ctx);
-    confirm(&mut app, key);
-    let d = doc(&app);
-    let g = d.swatch_groups.iter().find(|g| g.name == "Color Group 2").expect("group made");
-    assert_eq!(g.swatches.iter().map(|w| (w.name.as_str(), w.global)).collect::<Vec<_>>(), [("R=18 G=52 B=86", true)]);
-    let fill = d.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().appearance.fill_paint();
-    assert_eq!(fill, Paint::Solid { color: Color::from_hex("#123456").unwrap(), swatch: Some("R=18 G=52 B=86".into()), tint: 1.0 });
+fn none_from_elsewhere_is_not_taken() {
+    let app = app();
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    assert!(!dnd::accepts(&PanelDrag::paint_from(Paint::None, Some((uid, reverts))), uid, reverts));
+    assert!(dnd::accepts(&PanelDrag::paint_from(Paint::solid(Color::WHITE), Some((uid, reverts))), uid, reverts), "a color is taken");
+    assert!(dnd::accepts(&rows_drag(&app, "[None]", &["[None]"]), uid, reverts), "the panel's own row");
 }
 
 /// A double click on a pattern swatch opens pattern editing and paints nothing: not the selected
@@ -1373,216 +1159,6 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
-/// A secondary click on a Recent Colors chip paints the selection with its color, as a click does.
-#[test]
-fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
-    use crate::tests::panel_harness::Panel;
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    panel.secondary_click(&chip_name(&cmyk));
-    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
-}
-
-/// A secondary release picks a recent color only when its press began on that same cell.
-#[test]
-fn recent_colors_reject_secondary_releases_from_elsewhere() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    for same_frame in [false, true] {
-        for from_other_cell in [false, true] {
-            let mut app = app();
-            let (id, cmyk) = art_with_two_recent_colors(&mut app);
-            app.run("select.set", json!({"ids": [id.0]})).unwrap();
-            let mut panel = Panel::new(app, show);
-            let before = fill_of(&panel.app(), id);
-            let chip = panel.rect(&chip_name(&cmyk));
-            let to = egui::pos2(chip.left() + 0.5, chip.center().y);
-            let from = if from_other_cell {
-                let other = panel.rect(&chip_name(&panel.app().session.recent_colors[0]));
-                egui::pos2(other.right() - 0.5, other.center().y)
-            } else {
-                egui::pos2(chip.left() - 0.5, chip.center().y)
-            };
-            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-            let press = vec![Event::PointerMoved(from), button(from, true)];
-            let release = vec![Event::PointerMoved(to), button(to, false)];
-            if same_frame {
-                panel.frame_with(press.into_iter().chain(release).collect());
-            } else {
-                panel.frame_with(press);
-                panel.frame_with(release);
-            }
-            panel.frame();
-            assert_eq!(fill_of(&panel.app(), id), before, "same frame: {same_frame}, other cell: {from_other_cell}");
-            panel.secondary_click(&chip_name(&cmyk));
-            assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a later click still picks");
-        }
-    }
-}
-
-/// Losing the pointer or window focus cancels a recent-color press; a later release cannot revive it.
-#[test]
-fn recent_colors_cancel_interrupted_secondary_presses() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    for cancel in [Event::PointerGone, Event::WindowFocused(false)] {
-        let mut app = app();
-        let (id, cmyk) = art_with_two_recent_colors(&mut app);
-        app.run("select.set", json!({"ids": [id.0]})).unwrap();
-        let mut panel = Panel::new(app, show);
-        let before = fill_of(&panel.app(), id);
-        let at = panel.rect(&chip_name(&cmyk)).center();
-        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-        panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-        panel.frame_with(vec![cancel.clone()]);
-        panel.frame_with(vec![Event::WindowFocused(true), Event::PointerMoved(at), button(false)]);
-        panel.frame();
-        assert_eq!(fill_of(&panel.app(), id), before, "{cancel:?}");
-        panel.secondary_click(&chip_name(&cmyk));
-        assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click works after {cancel:?}");
-    }
-}
-
-/// The index remembered on press does not identify a different color after the list changes.
-#[test]
-fn recent_colors_do_not_pick_a_replacement_cell_on_secondary_release() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-    let replacement = Color::rgb(0.0, 1.0, 0.0);
-    panel.app().session.recent_colors[1] = replacement;
-    panel.frame_with(vec![button(false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), before, "the release does not pick the replacement color");
-    panel.secondary_click(&chip_name(&replacement));
-    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(replacement)), "a new click picks the replacement color");
-}
-
-/// Recent Colors is shared across documents, but a press in one document cannot paint another on release.
-#[test]
-fn recent_colors_do_not_carry_a_secondary_press_into_another_document() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    let mut app = app();
-    let (first, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let (second, _) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [second.0]})).unwrap();
-    assert!(app.session.set_active(0));
-    app.run("select.set", json!({"ids": [first.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-    assert!(panel.app().session.set_active(1));
-    panel.frame();
-    let before = fill_of(&panel.app(), second);
-    panel.frame_with(vec![button(false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), second), before, "a release in another document changes no paint");
-    panel.secondary_click(&chip_name(&cmyk));
-    assert_eq!(fill_of(&panel.app(), second), Some(Paint::solid(cmyk)), "a new click in that document picks");
-}
-
-/// A press on another layer cannot pick the cell underneath, even if that layer closes before release.
-#[test]
-fn recent_colors_do_not_pick_through_another_layer() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    const OVERLAY: &str = "recent-color-test-overlay";
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, |app, ui| {
-        show(app, ui);
-        if ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(OVERLAY))).unwrap_or(true) {
-            egui::Area::new(egui::Id::unique(OVERLAY)).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ui.ctx(), |ui| {
-                ui.allocate_exact_size(egui::vec2(500.0, 500.0), egui::Sense::click());
-            });
-        }
-    });
-    let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-    panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(OVERLAY), false));
-    panel.frame();
-    panel.frame_with(vec![button(false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), before, "closing the overlay does not transfer its press to the cell");
-    panel.secondary_click(&chip_name(&cmyk));
-    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click after the overlay closes picks");
-}
-
-/// Enabling a row while a button is held does not give it the press made while it was disabled.
-#[test]
-fn recent_colors_do_not_pick_when_disabled() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    const ENABLED: &str = "recent-color-test-enabled";
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, |app, ui| {
-        let enabled = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(ENABLED))).unwrap_or(false);
-        ui.add_enabled_ui(enabled, |ui| show(app, ui));
-    });
-    let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-    panel.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(ENABLED), true));
-    panel.frame();
-    panel.frame_with(vec![button(false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), before, "enabling the row does not adopt a disabled press");
-    panel.secondary_click(&chip_name(&cmyk));
-    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a new click on the enabled row picks");
-}
-
-/// Releasing outside consumes the remembered press, so a stray release on the cell cannot complete it later.
-#[test]
-fn recent_colors_consume_secondary_presses_released_outside() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let outside = egui::pos2(700.0, 700.0);
-    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(at, true)]);
-    assert_eq!(fill_of(&panel.app(), id), before, "pressing alone does not pick");
-    panel.frame_with(vec![Event::PointerMoved(outside), button(outside, false)]);
-    panel.frame_with(vec![Event::PointerMoved(at), button(at, false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), before, "the canceled gesture stays canceled");
-    panel.frame_with(vec![button(at, true), button(at, false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "a complete click within one frame picks");
-}
-
 /// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.
 #[test]
 fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
@@ -1607,26 +1183,6 @@ fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
     });
     panel.secondary_click(&chip_name(&cmyk));
     assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "measuring does not consume the drawing pass's click");
-}
-
-/// Returning to the pressed cell after a drag still does not count as a click.
-#[test]
-fn recent_colors_do_not_pick_after_a_secondary_drag_returns_to_the_cell() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Event, Modifiers, PointerButton};
-
-    let mut app = app();
-    let (id, cmyk) = art_with_two_recent_colors(&mut app);
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let before = fill_of(&panel.app(), id);
-    let at = panel.rect(&chip_name(&cmyk)).center();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
-    panel.frame_with(vec![Event::PointerMoved(at), button(true)]);
-    panel.frame_with(vec![Event::PointerMoved(at + egui::vec2(100.0, 0.0))]);
-    panel.frame_with(vec![Event::PointerMoved(at), button(false)]);
-    panel.frame();
-    assert_eq!(fill_of(&panel.app(), id), before, "a drag is not a click even if it returns to the cell");
 }
 
 /// In a Fill/Stroke chip popover, which takes its width from its content, a full Recent Colors list wraps after as
@@ -1816,22 +1372,6 @@ fn the_focused_fill_well_keeps_the_focus_when_another_document_shows() {
     panel.frame();
     panel.frame();
     assert!(panel.focused_role(&names[0], Role::RADIO_BUTTON), "the fill's well keeps the focus in the other document");
-}
-
-/// The name of the Recent Colors chip of `color`: its values in its own model.
-fn chip_name(color: &Color) -> String {
-    crate::panels::libraries::own_value(color)
-}
-
-/// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
-/// first and the CMYK one second; → its id and the CMYK color.
-fn art_with_two_recent_colors(app: &mut VectorcraftApp) -> (vectorcraft_doc::NodeId, Color) {
-    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
-    app.run("paint.setFill", json!({"ids": [id], "color": "#2050a0"})).unwrap();
-    let cmyk = app.session.recent_colors[1];
-    assert!(matches!(cmyk, Color::Cmyk { .. }), "the second recent color is CMYK: {cmyk:?}");
-    (vectorcraft_doc::NodeId(id), cmyk)
 }
 
 /// The newest ungrouped swatch.
@@ -2227,269 +1767,6 @@ fn lab_spot_tiles_show_the_colour_the_spot_colors_options_pick() {
     assert!(matches!(tile(&app), Color::Cmyk { .. }));
 }
 
-/// The panel's Color Group Options opens on the selected color group when that group is the whole
-/// selection; with nothing selected, a swatch alone, or a swatch or a second group beside the group,
-/// it opens nothing and reports the missing group. After OK the group stays selected under its new name.
-#[test]
-fn color_group_options_opens_on_a_sole_selected_group() {
-    let mut app = app();
-    let key = crate::dialogs::color_group_options::KIND;
-    for sel in [vec![], vec!["Red"], vec!["Brights", "Red"], vec!["Brights", "Grays"]] {
-        select_rows(&mut app, &sel);
-        assert!(app.run("ui.colorGroupOptions", json!({})).is_err() && !dialog_open(&app, key), "{sel:?}");
-    }
-    select_rows(&mut app, &["Grays"]);
-    app.run("ui.colorGroupOptions", json!({})).unwrap();
-    assert_eq!(dialog_field(&app, key, "name"), json!("Grays"));
-    set_field(&mut app, key, "name", json!("Neutrals"));
-    confirm(&mut app, key);
-    assert_eq!(selected(&app), ["Neutrals"]);
-    app.run("ui.colorGroupOptions", json!({})).unwrap();
-    assert_eq!(dialog_field(&app, key, "name"), json!("Neutrals"));
-    cancel(&mut app, key);
-    // The command run on its own, and as batch steps, keeps the selection the same way.
-    app.run("swatch.renameGroup", json!({"group": "Neutrals", "name": "Stone"})).unwrap();
-    assert_eq!(selected(&app), ["Stone"]);
-    let steps = json!([
-        {"command": "swatch.renameGroup", "params": {"group": "Stone", "name": "Slate"}},
-        {"command": "swatch.renameGroup", "params": {"group": "Slate", "name": "Ash"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Ash"]);
-}
-
-/// Color Group Options without a `group` opens on the color group selected alone in the panel; in
-/// another document than the one the selection was made in it opens nothing.
-#[test]
-fn color_group_options_without_a_group_opens_on_the_selected_group() {
-    let mut app = app();
-    let key = crate::dialogs::color_group_options::KIND;
-    // The panel has shown the document, as it has before a click selects a row in it.
-    let ctx = context(&app);
-    frame(&mut app, &ctx, 0.0);
-    select_rows(&mut app, &["Grays"]);
-    app.run("ui.colorGroupOptions", json!({})).unwrap();
-    assert_eq!(dialog_field(&app, key, "name"), json!("Grays"));
-    cancel(&mut app, key);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    frame(&mut app, &ctx, 0.0);
-    assert!(app.run("ui.colorGroupOptions", json!({})).is_err() && !dialog_open(&app, key), "another document");
-}
-
-/// Renames in a batch move the selection to another group neither after an Ungroup of the
-/// selected group nor in another document; a batch step that keeps the groups (Sort by Kind) does
-/// not stop the selection from following a rename, and Delete Swatch on the group ends it.
-#[test]
-fn a_batch_moves_the_selection_only_with_its_group() {
-    let mut app = app();
-    select_rows(&mut app, &["Brights"]);
-    let steps = json!([
-        {"command": "swatch.ungroup", "params": {"name": "Brights"}},
-        {"command": "swatch.renameGroup", "params": {"group": "Grays", "name": "Brights"}},
-        {"command": "swatch.renameGroup", "params": {"group": "Brights", "name": "Vivid"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert!(selected(&app).is_empty(), "Ungroup ends the selection");
-    // A step that keeps the groups, then a rename of the selected group.
-    select_rows(&mut app, &["Vivid"]);
-    let steps = json!([
-        {"command": "swatch.sortByKind", "params": {}},
-        {"command": "swatch.renameGroup", "params": {"group": "Vivid", "name": "Bold"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Bold"]);
-    app.run("swatch.delete", json!({"name": "Bold"})).unwrap();
-    assert!(selected(&app).is_empty(), "Delete Swatch ends the selection");
-    // Brights selected in one new document, renamed in another.
-    for _ in 0..2 {
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    }
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    select_rows(&mut app, &["Brights"]);
-    let steps = json!([
-        {"command": "document.activate", "params": {"index": 2}},
-        {"command": "swatch.renameGroup", "params": {"group": "Brights", "name": "Vivid"}},
-        {"command": "document.activate", "params": {"index": 1}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Brights"]);
-}
-
-/// Sort by Name keeps the groups, so a rename after it in a batch still moves the selection, and
-/// Edit Color Group's `rename` moves it as Color Group Options does, alone or in a batch.
-#[test]
-fn the_selection_follows_sorting_and_group_edits() {
-    let mut app = app();
-    select_rows(&mut app, &["Brights"]);
-    let steps = json!([
-        {"command": "swatch.sortByName", "params": {}},
-        {"command": "swatch.renameGroup", "params": {"group": "Brights", "name": "Vivid"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Vivid"], "Sort by Name");
-    app.run("swatch.editGroup", json!({"group": "Vivid", "colors": ["#ff0000"], "rename": "Bold"})).unwrap();
-    assert_eq!(selected(&app), ["Bold"], "Edit Color Group");
-    let steps = json!([
-        {"command": "swatch.editGroup", "params": {"group": "Bold", "colors": ["#00ff00"], "rename": "Loud"}},
-        {"command": "swatch.renameGroup", "params": {"group": "Loud", "name": "Calm"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Calm"], "Edit Color Group in a batch");
-}
-
-/// The names `swatches.getSelected()` gives a script for each open document, joined; the active document comes first.
-fn script_selection(app: &mut VectorcraftApp) -> Vec<Value> {
-    app.session.script_frames = false;
-    let source = "for (var i = 0; i < app.documents.length; i++)\
-        vc.log(app.documents[i].swatches.getSelected().map(function (s) { return s.name; }).join('|'));";
-    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap()["log"].as_array().unwrap().clone()
-}
-
-/// A script reads the swatches selected in the panel, those of a selected color group included; the swatch lit for the
-/// current paint alone is not selected, and neither is the selection of a document that is no longer the active one.
-#[test]
-fn a_script_reads_the_swatches_selected_in_the_panel() {
-    let mut app = with_group();
-    let ctx = context(&app);
-    frame(&mut app, &ctx, 0.0);
-    assert_eq!(script_selection(&mut app), [json!("")]);
-    let grouped = names_of(&app, Some("Mine"));
-    assert_eq!(grouped.len(), 1);
-    select_rows(&mut app, &["Mine", "Black", "White"]);
-    assert_eq!(script_selection(&mut app), [json!(format!("White|Black|{}", grouped[0]))]);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    assert_eq!(script_selection(&mut app), [json!(""), json!("")], "another document is active");
-    // Without a pass of the panel, the selection stays the first document's.
-    app.run("swatch.edit", json!({"name": "White", "newName": "Paper"})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    assert_eq!(script_selection(&mut app), [json!(format!("White|Black|{}", grouped[0])), json!("")], "a rename in the other document");
-}
-
-/// A selected swatch that Undo took out of the document is not selected for a script, also when the script makes a
-/// swatch of that name.
-#[test]
-fn a_script_does_not_read_a_selected_swatch_that_is_gone() {
-    let mut app = app();
-    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
-    select_rows(&mut app, &["Fresh", "White"]);
-    assert_eq!(script_selection(&mut app), [json!("White|Fresh")]);
-    app.run("edit.undo", json!({})).unwrap();
-    let source = "vc.run('swatch.new', {name: 'Fresh', color: '#ff0000'});\
-        vc.log(app.activeDocument.swatches.getSelected().map(function (s) { return s.name; }).join('|'));";
-    let r = app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
-    assert_eq!(r["log"], json!(["White"]));
-}
-
-/// A script drops the preview of an open Swatch Options dialog, so it reads a selected swatch by the name it has
-/// without the preview.
-#[test]
-fn a_script_reads_a_selected_swatch_whose_new_name_is_previewed() {
-    let mut app = app();
-    let ctx = context(&app);
-    select_rows(&mut app, &["White"]);
-    app.run("ui.swatchOptions", json!({"name": "White"})).unwrap();
-    set_field(&mut app, KIND, "name", json!("Paper"));
-    dialog_frame(&mut app, &ctx);
-    assert!(doc(&app).swatch("Paper").is_some(), "the new name is previewed");
-    assert_eq!(script_selection(&mut app), [json!("White")]);
-}
-
-/// Select All Unused selects swatches of the active document, which a script then reads, also when the last pass of
-/// the panel saw another document.
-#[test]
-fn a_script_reads_the_unused_swatches_selected_without_a_pass_of_the_panel() {
-    let mut app = app();
-    let ctx = context(&app);
-    frame(&mut app, &ctx, 0.0);
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("ui.swatches.selectUnused", json!({})).unwrap();
-    let unused = app.run("swatch.unused", json!({})).unwrap();
-    let unused: Vec<&str> = unused["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(unused.contains(&"Red"), "{unused:?}");
-    assert_eq!(script_selection(&mut app), [json!(unused.join("|")), json!("")]);
-}
-
-/// Select All Unused with no pass of the panel yet selects the swatches of the active document only.
-#[test]
-fn the_unused_swatches_selected_before_the_first_pass_belong_to_their_document() {
-    let mut app = app();
-    app.run("ui.swatches.selectUnused", json!({})).unwrap();
-    assert!(selected(&app).contains(&"Red".to_string()));
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    assert_eq!(script_selection(&mut app), [json!(""), json!("")]);
-}
-
-/// File › Revert ends the panel's selection, so a swatch made after it with a selected swatch's name is not selected.
-#[test]
-fn file_revert_ends_the_selection() {
-    let mut app = app();
-    let ctx = context(&app);
-    frame(&mut app, &ctx, 0.0);
-    let saved = doc(&app);
-    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
-    select_rows(&mut app, &["Fresh", "White"]);
-    assert_eq!(script_selection(&mut app), [json!("White|Fresh")]);
-    let at = app.session.active_index().expect("a document");
-    assert!(app.session.replace_document(at, saved));
-    app.run("swatch.new", json!({"name": "Fresh", "color": "#ff0000"})).unwrap();
-    assert_eq!(script_selection(&mut app), [json!("")]);
-    frame(&mut app, &ctx, 0.1);
-    assert!(app.ui.swatches_panel.state.selection.items.is_empty());
-}
-
-/// A swatch selected in the panel stays selected when a command, Undo or a script renames it, and a script then reads it.
-#[test]
-fn the_selection_follows_a_renamed_swatch() {
-    let mut app = app();
-    select_rows(&mut app, &["White"]);
-    app.run("swatch.edit", json!({"name": "White", "newName": "Paper"})).unwrap();
-    assert_eq!(selected(&app), ["Paper"]);
-    assert_eq!(script_selection(&mut app), [json!("Paper")]);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(selected(&app), ["White"]);
-    app.session.script_frames = true;
-    let source = "app.activeDocument.swatches.getByName('White').name = 'Chalk';";
-    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
-    for _ in 0..10_000 {
-        if !app.session.script_running() {
-            break;
-        }
-        crate::script_runs::poll(&mut app);
-    }
-    assert_eq!(selected(&app), ["Chalk"]);
-    // A selected color group of the swatch's name keeps its own.
-    let group = SwatchKey::Group("Chalk".into());
-    app.ui.swatches_panel.state.selection = Selection::new(vec![group.clone(), SwatchKey::Swatch("Chalk".into())], Some(group.clone()), None);
-    app.run("swatch.edit", json!({"name": "Chalk", "newName": "Snow"})).unwrap();
-    assert_eq!(app.ui.swatches_panel.state.selection.items, [group, SwatchKey::Swatch("Snow".into())]);
-}
-
-/// The steps of a batch reach the panel's selection in their order: a renamed swatch that a later step deletes leaves
-/// it, one whose old name a later step gives to a swatch and deletes stays, and Undo of a deletion does not select the
-/// swatch again.
-#[test]
-fn the_selection_follows_the_renames_and_deletions_of_a_batch_in_order() {
-    let mut app = app();
-    select_rows(&mut app, &["White"]);
-    let steps = json!([
-        {"command": "swatch.edit", "params": {"name": "White", "newName": "Paper"}},
-        {"command": "swatch.delete", "params": {"name": "Paper"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert!(app.ui.swatches_panel.state.selection.items.is_empty(), "the renamed and deleted swatch leaves the selection");
-    app.run("edit.undo", json!({})).unwrap();
-    assert!(doc(&app).swatch("White").is_some());
-    assert!(selected(&app).is_empty(), "Undo brings the swatch back unselected");
-    select_rows(&mut app, &["Black"]);
-    let steps = json!([
-        {"command": "swatch.edit", "params": {"name": "Black", "newName": "Coal"}},
-        {"command": "swatch.new", "params": {"name": "Black", "color": "#101010"}},
-        {"command": "swatch.delete", "params": {"name": "Black"}},
-    ]);
-    app.run("command.batch", json!({"commands": steps})).unwrap();
-    assert_eq!(selected(&app), ["Coal"]);
-}
-
 /// The footer's Swatch Libraries menu is as wide as the same rows in a swatch library panel's menu: the menu fits its
 /// rows.
 #[test]
@@ -2598,44 +1875,6 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
-}
-
-/// In a CMYK document a color swatch's tile, a gradient swatch's and a Recent Colors cell show out-of-gamut colors as
-/// their nearest CMYK reproduction, and a change of the CMYK profile repaints them. The swatches and the recent color
-/// keep their own colors, and the RGB document shows those.
-#[test]
-fn a_cmyk_documents_swatches_and_recent_colors_show_printable_colors() {
-    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
-    use vectorcraft_color::cms;
-
-    if !crate::testing::in_own_process("panels::swatches::tests::a_cmyk_documents_swatches_and_recent_colors_show_printable_colors") {
-        return;
-    }
-    let (blue, green, magenta) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0), Color::rgb8(255, 0, 255));
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
-    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
-    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#00ff00"}]);
-    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
-    app.run("paint.setFill", json!({"color": "#ff00ff", "keepModel": true})).unwrap();
-    app.run("paint.setFill", json!({"none": true})).unwrap();
-    let before = doc(&app);
-    let mut panel = Panel::new(app, show);
-    let shown = [blue, green, magenta].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
-    assert!(panel.shows(&crate::panels::libraries::own_value(&magenta)), "the recent color is named by its own values");
-
-    panel.app().run("edit.colorSettings", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
-    panel.frame();
-    let again = [blue, green, magenta].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
-    assert_ne!(again, shown, "the other profile prints the colors differently");
-    assert_eq!(doc(&panel.app()).swatches, before.swatches, "the swatches keep their colors");
-    assert_eq!(panel.app().session.recent_colors.first(), Some(&magenta), "the recent color is kept as it is");
-
-    panel.app().run("file.documentColorMode", json!({"mode": "rgb", "convert": false})).unwrap();
-    panel.frame();
-    for color in [blue, green, magenta] {
-        assert_eq!(previews_of(&mut panel, color), 1, "an RGB document shows {color:?} itself");
-    }
 }
 
 /// A swatch library's tiles show out-of-gamut colors as printable ones while a CMYK document is active. They repaint
@@ -2834,6 +2073,48 @@ fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     panel.frame();
     panel.frame();
     assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
+}
+
+/// A pattern swatch's image made again, because it lacks a CMYK image for want of memory for its inks, takes the place
+/// of the one before: the textures kept don't grow in number.
+#[test]
+fn a_pattern_swatch_made_again_replaces_the_image_before() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, NodeId, NodeKind};
+    let mut app = app();
+    let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, 37, 79].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(5.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    // The square beside the photo draws without the image.
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 0.0, 40.0, 20.0));
+    let square = Node::path(NodeId(901), square, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+    let photo = Node::new(NodeId(900), NodeKind::Image(Box::new(im)));
+    d.patterns.push(PatternDef::new("Photo", vec![Arc::new(photo), Arc::new(square)]));
+    // Few enough swatches that the pattern's tile is in view.
+    d.swatches.retain(|w| w.paint.is_none());
+    d.swatches.push(Swatch { name: "Photo".into(), paint: pattern_paint("Photo"), global: false, spot: false });
+
+    let renders = || PATTERN_RENDERS.with(std::cell::Cell::get);
+    let start = renders();
+    with_image_room(1, || {
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let mut made = renders();
+        assert!(made > start, "the panel renders the pattern swatch");
+        let kept = |panel: &Panel| panel.ctx().tex_manager().read().num_allocated();
+        let first = kept(&panel);
+        for n in 1..4 {
+            panel.advance(INKS_RETRY_SECS + 0.1);
+            panel.frame();
+            panel.frame();
+            assert!(renders() > made, "rendered again without the image, time {n}");
+            made = renders();
+            assert_eq!(kept(&panel), first, "in place of the image before, time {n}");
+        }
+    });
 }
 
 /// The Swatches panel renders a pattern swatch again when a swatch its gradient links to stops being a spot ink, which

@@ -288,6 +288,63 @@ fn a_global_color_whose_name_is_taken_takes_the_documents_unless_it_is_added() {
     assert!(e.contains("swatchConflict must be"), "{e}");
 }
 
+/// `into` of the paste queries lists what the copied characters bring where they are pasted: not the swatches that only
+/// the rest of the type they were copied from uses, but those of their character style too.
+#[test]
+fn the_paste_queries_list_what_the_characters_bring() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    for (name, color) in [("Brand", "#3080ff"), ("Ink", "#101010")] {
+        s.execute("swatch.new", &json!({"name": name, "color": color, "global": true})).unwrap();
+    }
+    let from = text(&mut s, "Hi\nyou");
+    s.execute("paint.setFill", &json!({"ids": [from.0], "swatch": "Brand"})).unwrap();
+    let ink = serde_json::to_value(doc(&s).tint_paint("Ink", 1.0).unwrap()).unwrap();
+    s.execute("charStyle.new", &json!({"name": "Inked", "attrs": {"fill": ink}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Inked", "id": from.0, "start": 3, "end": 6})).unwrap();
+    s.execute("text.setStyle", &json!({"id": from.0, "start": 3, "end": 6, "fill": "#123456"})).unwrap();
+    let copy = |s: &mut Session, range| s.clipboard = Clipboard::of_type(s.doc().unwrap(), from, Some(range)).unwrap();
+    let copies = [0..2, 0..6, 3..6].map(|range| {
+        copy(&mut s, range);
+        s.clipboard.clone()
+    });
+    new_doc(&mut s);
+    for name in ["Brand", "Ink"] {
+        s.execute("swatch.new", &json!({"name": name, "color": "#ff0000", "global": true})).unwrap();
+    }
+    let into = text(&mut s, "ab");
+    let conflicts = |s: &mut Session, start: usize, end: usize| -> Vec<String> {
+        let at = json!({"id": into.0, "start": start, "end": end, "clear": []});
+        let found = s.execute("clipboard.conflicts", &json!({"into": at})).unwrap();
+        found["swatches"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let [word, both, second] = copies;
+    s.clipboard = word;
+    assert_eq!(conflicts(&mut s, 1, 1), ["Brand"]);
+    s.clipboard = second;
+    assert_eq!(conflicts(&mut s, 0, 2), ["Ink"], "its character style comes with it");
+    s.clipboard = both;
+    let mut names = conflicts(&mut s, 2, 2);
+    names.sort_unstable();
+    assert_eq!(names, ["Brand", "Ink"]);
+
+    let refused = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap_err().to_string();
+    for command in ["clipboard.conflicts", "clipboard.profileMismatch"] {
+        let e = refused(&mut s, command, json!({"into": into.0}));
+        assert!(e.contains("`into` must be {id, start, end, clear?}"), "{command}: {e}");
+        let e = refused(&mut s, command, json!({"into": {"id": into.0, "start": 0, "end": 0, "from": 1}}));
+        assert!(e.contains("into.from"), "{command}: {e}");
+        let e = refused(&mut s, command, json!({"into": {"id": into.0, "start": -1, "end": 0}}));
+        assert!(e.contains(command) && e.contains("start"), "{command}: {e}");
+    }
+    let e = refused(&mut s, "clipboard.profileMismatch", json!({"into": {"id": into.0, "start": 0, "end": 0}, "ids": [into.0]}));
+    assert!(e.contains("not both"), "{e}");
+    s.execute("select.set", &json!({"ids": [into.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let e = refused(&mut s, "clipboard.conflicts", json!({"into": {"id": into.0, "start": 0, "end": 0}}));
+    assert!(e.contains("no characters copied from type"), "{e}");
+}
+
 /// A symbol brings the pattern its art uses, and shows it when the pattern comes in renamed.
 #[test]
 fn a_pasted_symbol_brings_the_pattern_it_uses() {
@@ -427,6 +484,27 @@ fn the_style_of_a_paragraph_that_joins_another_is_not_added() {
     assert_ne!(styles[0].as_deref(), Some("Head"));
     let names: Vec<&str> = doc(&s).para_styles.iter().map(|x| x.name.as_str()).collect();
     assert!(names.contains(&"Body") && !names.contains(&"Head"), "{names:?}");
+}
+
+/// After a paste over the end of a paragraph, the characters that move into it follow the character
+/// attributes of that paragraph's style. The pasted ones keep their own.
+#[test]
+fn a_paste_leaves_the_rest_in_the_paragraph_style_it_joins() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = text(&mut s, "X");
+    run(&mut s, "text.setRangeStyle", json!({"id": from.0, "start": 0, "end": 1, "size": 20}));
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    let into = text(&mut s, "One\nTwo");
+    run(&mut s, "text.setRangeStyle", json!({"id": into.0, "start": 0, "end": 7, "size": 12}));
+    run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}}));
+    run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": into.0, "start": 0, "end": 3}));
+    let sizes = |s: &Session| text_of(s, into).runs.iter().map(|r| (r.text.clone(), r.style.size)).collect::<Vec<_>>();
+    let set = |text: &str, size: f64| (text.to_string(), size);
+    assert_eq!(sizes(&s), [set("One\n", 36.0), set("Two", 12.0)]);
+    run(&mut s, "text.paste", json!({"id": into.0, "start": 1, "end": 5}));
+    assert_eq!(sizes(&s), [set("O", 36.0), set("X", 20.0), set("wo", 36.0)]);
 }
 
 /// Two threaded frames, the first one line high, with the story `story`.
