@@ -10,8 +10,8 @@ description = "Dialogs of VectorCraft's egui frontend that reach the app through
 workspace = true
 
 [features]
-# The counters and readers that the interface's tests use. Only dev-dependencies turn it on, through
-# vectorcraft-ui-egui's own `testing` (enforced by `cargo xtask layers`), so no shipped app has it.
+# The counters and readers that the interface's tests use. Only dev-dependencies turn it on: this crate's,
+# and through vectorcraft-ui-egui's own `testing` (enforced by `cargo xtask layers`). No shipped app has it.
 testing = []
 
 [dependencies]
@@ -36,6 +36,10 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# The same features as in a build of the whole workspace's tests (`cargo xtask shards`).
+vectorcraft-ui-dialogs = { path = ".", features = ["testing"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The local date in a settings file's suggested name (`io::dated_settings_filename`).

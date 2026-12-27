@@ -10635,6 +10635,7 @@ dependencies = [
  "vectorcraft-text",
  "vectorcraft-three-d",
  "vectorcraft-tools",
+ "vectorcraft-ui-dialogs",
  "web-time",
 ]
 
