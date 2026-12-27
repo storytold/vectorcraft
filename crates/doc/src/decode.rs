@@ -1,6 +1,7 @@
-//! Images decoded through craft-image-codecs as the image crate gave them (#778): the renderer,
-//! File › Open and Place, SVG import, and embedded and linked images read their pixels with
-//! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
+//! Images decoded through craft-image-codecs as the image crate gave them (#778): File › Open and
+//! Place, SVG import, and embedded and linked images read their pixels with [`decode_image`] and
+//! [`decode_within`], and size them from their header with [`decoded_layout`]. The renderer reads
+//! them at 8 bits a sample with [`decode_drawn`], and sizes them with [`drawn_layout`].
 //! Code that wants craft-image-codecs's own image decodes stored bytes with [`decode_stored`].
 //! All of them refuse AVIF files ([`refused`]).
 
@@ -28,13 +29,13 @@ pub fn decode_stored(bytes: &[u8], opts: &craft_image_codecs::DecodeOptions) -> 
 }
 
 thread_local! {
-    /// Images [`decode_image`] and [`decode_tiff_with_photoshop_layers`] have decoded, or tried, on
-    /// this thread ([`decodes`]).
+    /// Images [`decode_image`], [`decode_drawn`] and [`decode_tiff_with_photoshop_layers`] have
+    /// decoded, or tried, on this thread ([`decodes`]).
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many images [`decode_image`] and [`decode_tiff_with_photoshop_layers`] have decoded on this
-/// thread so far, failed decodes included. Images other threads decode are not counted.
+/// How many images [`decode_image`], [`decode_drawn`] and [`decode_tiff_with_photoshop_layers`] have
+/// decoded on this thread so far, failed decodes included. Images other threads decode are not counted.
 pub fn decodes() -> u64 {
     DECODES.with(std::cell::Cell::get)
 }
@@ -44,10 +45,26 @@ pub type DecodedImage = (image::DynamicImage, Option<Vec<u8>>);
 
 /// `bytes` decoded as `format` within `allowance` bytes, the pixels as stored (not turned
 /// upright) and as the image crate gave them ([`dynamic`]), with the ICC profile the file embeds.
-/// The renderer, File › Open and Place, SVG import, and embedded and linked images read images
-/// with it.
+/// File › Open and Place, SVG import, and embedded and linked images read images with it.
 pub fn decode_image(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<DecodedImage, craft_image_codecs::CodecError> {
     decoded_image(decode_source(format, bytes, allowance)?)
+}
+
+/// `bytes` decoded as [`decode_image`] decodes them, for the renderer: in sRGB, converted from the
+/// gray or RGB ICC profile the file embeds ([`crate::source_icc::in_srgb`]), and with 16-bit gray and
+/// RGB samples made 8-bit in the buffer they were decoded to. [`drawn_layout`] says what that takes.
+pub fn decode_drawn(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<image::DynamicImage, craft_image_codecs::CodecError> {
+    use craft_image_codecs::{ChannelLayout as L, SampleType as S};
+    let mut img = decode_source(format, bytes, allowance)?;
+    let layout = img.layout();
+    if img.sample_type() == S::U16 && matches!(layout, L::Gray | L::GrayA | L::Rgb | L::Rgba) {
+        let (w, h) = img.dimensions();
+        let icc = img.icc.take();
+        let profile = crate::source_icc::source_profile(icc.as_deref(), matches!(layout, L::Rgb | L::Rgba));
+        let data = crate::source_icc::eight_bit_srgb(img.into_data(), layout.channels(), profile.as_ref());
+        img = craft_image_codecs::Image::from_raw(w, h, layout, S::U8, data)?;
+    }
+    decoded_image(img).map(|(img, icc)| crate::source_icc::in_srgb(img, icc.as_deref()))
 }
 
 /// The two Photoshop tags associated with a selected TIFF image containing layers.
@@ -112,8 +129,8 @@ pub(crate) fn exceeds_decode_limit(bytes: &[u8], format: craft_image_codecs::For
     Ok(pixels.saturating_mul(per_pixel) > max || pixels.saturating_mul(4) > max)
 }
 
-/// A decoded image as the image crate's: 8- and 16-bit gray, gray and alpha, RGB and RGBA as they
-/// are, 32-bit float RGB and RGBA as they are, anything else as 8-bit RGBA.
+/// Keeps 8- and 16-bit integer gray, gray with alpha, RGB and RGBA. Converts all other samples,
+/// including floats, to 8-bit RGBA.
 fn dynamic(img: craft_image_codecs::Image) -> Option<image::DynamicImage> {
     use craft_image_codecs::{ChannelLayout as L, SampleType as S};
     use image::{DynamicImage as D, ImageBuffer as B};
@@ -136,36 +153,286 @@ fn dynamic(img: craft_image_codecs::Image) -> Option<image::DynamicImage> {
     })
 }
 
-/// The image's size and the bytes a pixel of it takes decoded ([`decode_as`]), read from its
-/// header: palettes as RGB (RGBA with a transparent entry; GIF frames always RGBA), bitmaps as 8-bit
-/// gray, 16-bit samples as two bytes. A PNG whose header alone is there is read from its `IHDR`;
-/// a format whose header says only its size (TGA, ICO and the like) counts RGBA.
+/// What drawing an image takes for each of its pixels ([`drawn_layout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawnLayout {
+    /// The bytes a pixel takes decoded, as [`decoded_layout`] gives them.
+    pub samples: u64,
+    /// The most bytes a pixel takes at once while the samples [`decode_drawn`] gives become
+    /// premultiplied 8-bit RGBA: 8-bit RGBA is premultiplied in its own buffer, and samples of any
+    /// other kind count beside their RGBA.
+    pub held: u64,
+    /// The same for a shrunk image. Opaque integer gray and RGB samples can shrink before RGBA conversion.
+    pub shrunk: u64,
+}
+
+/// What the header of an image says of the alpha its decoded samples have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alpha {
+    /// None: they are gray or RGB.
+    None,
+    /// They are RGBA.
+    Rgba,
+    /// They are gray with alpha or inks, or the header doesn't say.
+    Other,
+}
+
+/// What drawing image `bytes` takes for each pixel, read from its header. An image whose header
+/// doesn't say that its samples are RGBA counts a copy of them, though it may turn out to need none.
+pub fn drawn_layout(bytes: &[u8], format: craft_image_codecs::Format) -> Option<DrawnLayout> {
+    let ((_, _, samples), alpha) = sample_layout(bytes, format)?;
+    let held = if alpha == Alpha::Rgba && samples == 4 { samples } else { samples + 4 };
+    let shrunk = if alpha == Alpha::None { samples.max(4) } else { held };
+    Some(DrawnLayout { samples, held, shrunk })
+}
+
+/// Reads the image size and bytes per pixel from its headers. Counts samples as the codec decodes
+/// them, before [`dynamic`] converts them. For a PNG that inspection cannot read, uses `IHDR` and
+/// any `tRNS` before the pixels. Formats whose headers give only the size count as RGBA.
 pub fn decoded_layout(bytes: &[u8], format: craft_image_codecs::Format) -> Option<(u32, u32, u64)> {
-    use craft_image_codecs::{Format as F, RasterColorType as T};
+    sample_layout(bytes, format).map(|(layout, _)| layout)
+}
+
+/// Whether PNG `bytes` hold a transparent color, or a palette with alpha: the decoded pixels have an
+/// alpha sample then.
+fn png_transparency(bytes: &[u8]) -> bool {
+    crate::ppi::png_chunks(bytes).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"tRNS")
+}
+
+/// Whether the TIFF has float samples and whether its only extra sample is alpha.
+fn tiff_samples(bytes: &[u8]) -> (bool, bool) {
+    use craft_image_codecs::ExtraSampleKind as E;
+    let Ok(info) = craft_image_codecs::tiff_info(bytes) else { return (false, false) };
+    info.default_page().and_then(|n| info.pages.get(n)).map_or((false, false), |p| {
+        let alpha = matches!(p.extra_samples[..], [E::AssociatedAlpha | E::UnassociatedAlpha]);
+        (p.sample_format == 3, alpha)
+    })
+}
+
+/// [`decoded_layout`], and the alpha of the samples.
+fn sample_layout(bytes: &[u8], format: craft_image_codecs::Format) -> Option<((u32, u32, u64), Alpha)> {
     if let Some(i) = craft_image_codecs::inspect_raster(bytes).ok().flatten() {
-        let deep = i.bits_per_sample > 8 && i.color_type != T::Indexed;
-        let channels = match i.color_type {
-            _ if format == F::Gif => 4,
-            T::Indexed => 3 + u64::from(i.transparent_index.is_some()),
-            T::Bitmap => 1,
-            _ => u64::from(i.channels.max(1)),
+        return Some(inspected_layout(bytes, format, &i));
+    }
+    if format != craft_image_codecs::Format::Png {
+        let (channels, alpha) = match craft_image_codecs::webp_probe::has_alpha(bytes) {
+            Ok(true) => (4, Alpha::Rgba),
+            Ok(false) => (3, Alpha::None),
+            Err(_) => (4, Alpha::Other),
         };
-        return Some((i.width, i.height, channels * if deep { 2 } else { 1 }));
+        return crate::header_size(bytes).map(|(w, h)| ((w, h, channels), alpha));
     }
-    if format != F::Png {
-        return crate::header_size(bytes).map(|(w, h)| (w, h, 4));
-    }
+    png_header_layout(bytes)
+}
+
+/// [`sample_layout`] of an image whose header reads as `i`.
+fn inspected_layout(bytes: &[u8], format: craft_image_codecs::Format, i: &craft_image_codecs::RasterInspection) -> ((u32, u32, u64), Alpha) {
+    use craft_image_codecs::{Format as F, RasterColorType as T};
+    let transparent = format == F::Png && png_transparency(bytes);
+    let (floats, extra_is_alpha) = if format == F::Tiff { tiff_samples(bytes) } else { (false, false) };
+    let sample = match i.bits_per_sample {
+        0..=8 => 1,
+        _ if floats && i.bits_per_sample > 16 => 4,
+        _ => 2,
+    };
+    let stored = u64::from(i.channels.max(1));
+    let (channels, alpha) = match i.color_type {
+        _ if format == F::Gif => (4, Alpha::Rgba),
+        T::Rgba => (stored, Alpha::Rgba),
+        T::Indexed | T::Rgb if transparent => (4, Alpha::Rgba),
+        T::Bitmap | T::Gray if transparent => (2, Alpha::Other),
+        T::Indexed if stored == 2 && i.bits_per_sample == 8 && extra_is_alpha => (4, Alpha::Rgba),
+        T::Indexed => (3, if stored == 1 { Alpha::None } else { Alpha::Other }),
+        T::Bitmap => (1, if stored == 1 { Alpha::None } else { Alpha::Other }),
+        T::Gray if stored == 1 => (1, Alpha::None),
+        T::Rgb if stored == 3 => (3, Alpha::None),
+        T::Rgb if stored == 4 && extra_is_alpha => (4, Alpha::Rgba),
+        _ => (stored, Alpha::Other),
+    };
+    let alpha = if floats { Alpha::Other } else { alpha };
+    ((i.width, i.height, channels * sample), alpha)
+}
+
+/// Reads [`sample_layout`] from the PNG's `IHDR` and any `tRNS` before the pixels.
+fn png_header_layout(bytes: &[u8]) -> Option<((u32, u32, u64), Alpha)> {
     if bytes.get(12..16)? != b"IHDR" {
         return None;
     }
     let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let (depth, color) = (*bytes.get(24)?, *bytes.get(25)?);
-    let channels: u64 = match color {
-        0 => 1,
-        2 | 3 => 3,
-        4 => 2,
-        6 => 4,
+    let (channels, alpha) = match (color, png_transparency(bytes)) {
+        (2 | 3, true) | (6, _) => (4, Alpha::Rgba),
+        (0, true) | (4, _) => (2, Alpha::Other),
+        // The file may end before its transparency chunk.
+        (0, false) => (1, Alpha::Other),
+        (2 | 3, false) => (3, Alpha::Other),
         _ => return None,
     };
-    Some((be(16)?, be(20)?, channels * if depth == 16 { 2 } else { 1 }))
+    Some(((be(16)?, be(20)?, channels * if depth == 16 { 2 } else { 1 }), alpha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    use vectorcraft_color::cms;
+
+    /// The renderer reads 16-bit samples at 8 bits: the values the 16-bit image has once it is
+    /// converted from its profile and rounded, also past the pixels converted at a time.
+    #[test]
+    fn sixteen_bit_samples_are_drawn_from_eight_bits_after_their_conversion() {
+        let (w, h) = (3_001, 3);
+        let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        for (layout, icc) in [
+            (ChannelLayout::Gray, None),
+            (ChannelLayout::GrayA, None),
+            (ChannelLayout::Rgb, Some(&wide)),
+            (ChannelLayout::Rgba, Some(&wide)),
+            (ChannelLayout::Rgba, None),
+        ] {
+            let samples: Vec<u16> = (0..w * h * layout.channels() as u32).map(|i| (i.wrapping_mul(40_503) >> 3) as u16).collect();
+            let mut image = Image::from_u16(w, h, layout, &samples).unwrap();
+            image.icc = icc.cloned();
+            let png = encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+            let (deep, profile) = decode_image(Format::Png, &png, u64::MAX).unwrap();
+            assert_eq!(profile.is_some(), icc.is_some(), "{layout:?}");
+            let stored = deep.to_rgba8();
+            let want = crate::source_icc::in_srgb(deep, profile.as_deref()).to_rgba8();
+            let got = decode_drawn(Format::Png, &png, u64::MAX).unwrap();
+            assert_eq!(got.as_bytes().len(), samples.len(), "{layout:?}: a byte a sample");
+            assert!(got.to_rgba8() == want, "{layout:?}");
+            assert_eq!(want != stored, icc.is_some(), "{layout:?}: the profile changes the colors");
+        }
+    }
+
+    /// A 3 × 2 image of one value, encoded as `format`.
+    fn plain(format: Format, layout: ChannelLayout, sample: SampleType) -> Vec<u8> {
+        let image = Image::from_raw(3, 2, layout, sample, vec![71; 6 * layout.channels() * sample.bytes()]).unwrap();
+        encode(&image, format, &EncodeOptions::default()).unwrap()
+    }
+
+    /// 8-bit RGBA is drawn from its own buffer, and other samples count beside their RGBA. An opaque
+    /// integer image can shrink before it becomes RGBA.
+    #[test]
+    fn what_drawing_a_pixel_takes_counts_the_copy_made_of_it() {
+        let layout = |format, channels, sample| {
+            let l = drawn_layout(&plain(format, channels, sample), format).unwrap();
+            [l.samples, l.held, l.shrunk]
+        };
+        assert_eq!(layout(Format::Png, ChannelLayout::Rgba, SampleType::U8), [4, 4, 4]);
+        assert_eq!(layout(Format::Png, ChannelLayout::Rgba, SampleType::U16), [8, 12, 12]);
+        assert_eq!(layout(Format::Png, ChannelLayout::GrayA, SampleType::U8), [2, 6, 6]);
+        assert_eq!(layout(Format::Jpeg, ChannelLayout::Rgb, SampleType::U8), [3, 7, 4]);
+        assert_eq!(layout(Format::Tiff, ChannelLayout::Cmyk, SampleType::U16), [8, 12, 12]);
+        // The header of a WebP image says whether it has alpha.
+        assert_eq!(layout(Format::WebP, ChannelLayout::Rgba, SampleType::U8), [4, 4, 4]);
+        assert_eq!(layout(Format::WebP, ChannelLayout::Rgb, SampleType::U8), [3, 7, 4]);
+        // A TIFF says that its fourth sample is alpha.
+        assert_eq!(layout(Format::Tiff, ChannelLayout::Rgba, SampleType::U8), [4, 4, 4]);
+    }
+
+    /// An opaque float TIFF becomes RGBA before it is shrunk.
+    #[test]
+    fn an_opaque_float_tiff_counts_rgba_when_shrunk() {
+        let float = plain(Format::Tiff, ChannelLayout::Rgb, SampleType::F32);
+        assert_eq!(decoded_layout(&float, Format::Tiff), Some((3, 2, 12)));
+        assert_eq!(drawn_layout(&float, Format::Tiff).unwrap().shrunk, 16);
+    }
+
+    /// A transparent gray value in a PNG adds an alpha sample to each pixel.
+    #[test]
+    fn a_png_header_counts_the_alpha_of_a_transparent_gray() {
+        let gray = plain(Format::Png, ChannelLayout::Gray, SampleType::U8);
+        assert_eq!(drawn_layout(&gray, Format::Png).map(|l| [l.samples, l.held, l.shrunk]), Some([1, 5, 4]));
+        let keyed = with_png_transparency(&gray, &[0, 71]);
+        let (decoded, _) = decode_image(Format::Png, &keyed, u64::MAX).unwrap();
+        assert_eq!(decoded.as_bytes().len(), 6 * 2);
+        assert_eq!(drawn_layout(&keyed, Format::Png).map(|l| [l.samples, l.held, l.shrunk]), Some([2, 6, 6]));
+    }
+
+    /// Adds a transparency chunk after the PNG header.
+    fn with_png_transparency(png: &[u8], key: &[u8]) -> Vec<u8> {
+        let mut chunk = [&b"tRNS"[..], key].concat();
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk);
+        chunk.extend(crc.sum().to_be_bytes());
+        [&png[..33], &(key.len() as u32).to_be_bytes()[..], &chunk[..], &png[33..]].concat()
+    }
+
+    /// Builds a one-pixel palette TIFF with an optional alpha sample.
+    fn palette_tiff(depth: u32, alpha: bool, pixel: &[u8]) -> Vec<u8> {
+        let entry_count = 10 + usize::from(alpha);
+        let (channels, bits_per_sample) = if alpha { (2, depth | (depth << 16)) } else { (1, depth) };
+        let color_map = (8 + 2 + entry_count * 12 + 4) as u32;
+        let color_map_samples = 3 * (1 << depth);
+        let strip = color_map + 2 * color_map_samples;
+        let entries: [(u16, u16, u32, u32); 11] = [
+            (256, 3, 1, 1),                         // ImageWidth
+            (257, 3, 1, 1),                         // ImageLength
+            (258, 3, channels, bits_per_sample),    // BitsPerSample
+            (259, 3, 1, 1),                         // Compression: none
+            (262, 3, 1, 3),                         // PhotometricInterpretation: palette
+            (273, 4, 1, strip),                     // StripOffsets
+            (277, 3, 1, channels),                  // SamplesPerPixel
+            (278, 4, 1, 1),                         // RowsPerStrip
+            (279, 4, 1, pixel.len() as u32),        // StripByteCounts
+            (320, 3, color_map_samples, color_map), // ColorMap
+            (338, 3, 1, 2),                         // ExtraSamples: unassociated alpha
+        ];
+        let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
+        tiff.extend((entry_count as u16).to_le_bytes());
+        for (tag, kind, count, value) in entries.into_iter().take(entry_count) {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(count.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend(0u32.to_le_bytes());
+        tiff.resize(strip as usize, 0);
+        tiff.extend_from_slice(pixel);
+        tiff
+    }
+
+    /// A palette TIFF with an alpha sample after each index counts the RGBA the decoder gives.
+    #[test]
+    fn an_indexed_tiff_with_alpha_counts_as_rgba8() {
+        let tiff = palette_tiff(8, true, &[0, 128]);
+        let (decoded, _) = decode_image(Format::Tiff, &tiff, u64::MAX).unwrap();
+        assert!(matches!(decoded, image::DynamicImage::ImageRgba8(_)));
+        let layout = (decoded.width(), decoded.height(), decoded.as_bytes().len() as u64);
+        assert!(matches!(sample_layout(&tiff, Format::Tiff), Some((inspected, Alpha::Rgba)) if inspected == layout));
+    }
+
+    /// A palette TIFF with 16-bit indices counts the 16-bit RGB the decoder gives.
+    #[test]
+    fn a_sixteen_bit_indexed_tiff_counts_as_rgb16() {
+        let tiff = palette_tiff(16, false, &[0, 1]);
+        let (decoded, _) = decode_image(Format::Tiff, &tiff, u64::MAX).unwrap();
+        assert!(matches!(decoded, image::DynamicImage::ImageRgb16(_)));
+        let layout = (decoded.width(), decoded.height(), decoded.as_bytes().len() as u64);
+        assert_eq!(decoded_layout(&tiff, Format::Tiff), Some(layout));
+    }
+
+    /// The PNG fallback counts alpha when an RGB transparency chunk is present.
+    #[test]
+    fn a_png_header_fallback_counts_the_alpha_of_a_transparent_rgb() {
+        let rgb = plain(Format::Png, ChannelLayout::Rgb, SampleType::U8);
+        let keyed = with_png_transparency(&rgb, &[0, 71, 0, 71, 0, 71]);
+        assert!(matches!(png_header_layout(&keyed), Some(((3, 2, 4), Alpha::Rgba))));
+        assert!(matches!(png_header_layout(&keyed[..33]), Some(((3, 2, 3), Alpha::Other))));
+    }
+
+    /// A PNG cut off after its header counts what the whole file does.
+    #[test]
+    fn a_png_header_alone_says_what_drawing_a_pixel_takes() {
+        for (channels, sample) in
+            [(ChannelLayout::Rgba, SampleType::U8), (ChannelLayout::GrayA, SampleType::U16), (ChannelLayout::Gray, SampleType::U8)]
+        {
+            let file = plain(Format::Png, channels, sample);
+            let held = |file| drawn_layout(file, Format::Png).map(|l| (l.samples, l.held));
+            let whole = held(&file[..]);
+            assert!(whole.is_some());
+            assert_eq!(held(&file[..33]), whole, "{channels:?} {sample:?}");
+        }
+    }
 }

@@ -84,7 +84,8 @@ pub(crate) struct Limits {
 }
 
 impl Default for Limits {
-    /// The pictures of one document take at most what the pixels of one placed image may.
+    /// The pictures of one document take at most what the pixels of one placed image may on
+    /// any computer.
     fn default() -> Self {
         Self { pictures: 1000, bytes: MAX_RASTER_ALLOC }
     }

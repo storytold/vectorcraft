@@ -13,10 +13,34 @@ use std::sync::Arc;
 use crate::ImageBlob;
 use crate::tiff_page::{ShownPage, later_shown_page, shown_page};
 
-/// Most pixels a CMYK image is decoded with: as many as [`crate::MAX_RASTER_ALLOC`] holds at four
-/// bytes a pixel (536,870,912 on the desktop, 134,217,728 in the web app), the most an image's
-/// pixels are decoded to as RGBA. Larger ones aren't read as inks.
+/// The pixels a CMYK image may have on any computer: as many as [`crate::MAX_RASTER_ALLOC`] holds
+/// at four bytes a pixel (536,870,912 on the desktop, 134,217,728 in the web app).
+/// [`max_cmyk_pixels`] is this computer's limit.
 pub const MAX_CMYK_PIXELS: u64 = crate::MAX_RASTER_ALLOC / 4;
+
+/// Most pixels a CMYK image is decoded with on this computer: as many as [`crate::max_ink_alloc`]
+/// holds at four bytes a pixel. Larger ones aren't read as inks.
+pub fn max_cmyk_pixels() -> u64 {
+    crate::max_ink_alloc() / 4
+}
+
+/// The most memory the readers of this module take for image file `bytes`: [`crate::file_allowance`],
+/// and [`crate::MAX_RASTER_ALLOC`] at most for a TIFF they would drop a channel of
+/// ([`reads_tiff_channels`]).
+fn channel_allowance(bytes: &[u8]) -> u64 {
+    let allowance = crate::file_allowance(bytes);
+    if allowance > crate::MAX_RASTER_ALLOC && is_tiff(bytes) && !reads_tiff_channels(bytes, allowance) {
+        return crate::MAX_RASTER_ALLOC;
+    }
+    allowance
+}
+
+/// The limits the inks of image file `bytes` are decoded within: [`channel_allowance`], and no more
+/// than [`crate::max_ink_alloc`].
+fn ink_limits(bytes: &[u8]) -> craft_image_codecs::Limits {
+    let max_alloc = channel_allowance(bytes).min(crate::max_ink_alloc());
+    craft_image_codecs::Limits { max_pixels: max_alloc / 4, max_alloc, ..craft_image_codecs::Limits::default() }
+}
 
 /// The ink amounts of a CMYK image: C, M, Y and K bytes per pixel, 0 is no ink.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,7 +55,7 @@ pub type MeshInkSample = ([f32; 4], f32);
 
 impl Inks {
     /// `data` as a `width` × `height` image; `None` when it doesn't hold that many pixels, the
-    /// image is empty or it has more than [`MAX_CMYK_PIXELS`].
+    /// image is empty or it has more than [`max_cmyk_pixels`].
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Option<Self> {
         let n = pixels(width, height)?;
         (data.len() as u64 == n * 4).then_some(Self { width, height, data })
@@ -45,10 +69,10 @@ impl Inks {
     }
 }
 
-/// `width` × `height` when it is a CMYK image's size: not empty, at most [`MAX_CMYK_PIXELS`].
+/// `width` × `height` when it is a CMYK image's size: not empty, at most [`max_cmyk_pixels`].
 fn pixels(width: u32, height: u32) -> Option<u64> {
     let n = width as u64 * height as u64;
-    (n > 0 && n <= MAX_CMYK_PIXELS).then_some(n)
+    (n > 0 && n <= max_cmyk_pixels()).then_some(n)
 }
 
 /// There isn't enough memory for the pixels of an image.
@@ -101,9 +125,17 @@ pub fn zeroed<T: bytemuck::Zeroable>(len: usize) -> Result<Vec<T>, TooLarge> {
     bytemuck::try_zeroed_vec(len).map_err(|()| TooLarge)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`reserved`] and [`zeroed`] were asked for on this thread, refused ones included.
+    static BYTES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The refusal [`with_image_room`] asks for.
 #[cfg(any(test, feature = "image-room"))]
 fn test_room<T>(len: usize) -> Result<(), TooLarge> {
+    #[cfg(test)]
+    BYTES_ASKED.set(BYTES_ASKED.get().saturating_add(len.saturating_mul(size_of::<T>()) as u64));
     if len.saturating_mul(size_of::<T>()) > IMAGE_ROOM.get() { Err(TooLarge) } else { Ok(()) }
 }
 
@@ -117,19 +149,36 @@ pub fn copied<T: Copy>(samples: &[T]) -> Result<Vec<T>, TooLarge> {
 /// 16-bit `samples` at 8 bits each, rounded to the nearest.
 fn eight_bit(samples: &[u16]) -> Result<Vec<u8>, TooLarge> {
     let mut out = reserved(samples.len())?;
-    out.extend(samples.iter().map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)));
+    out.extend(samples.iter().map(|&s| rounded(s)));
     Ok(out)
 }
 
+/// 16-bit sample `s` at 8 bits, rounded to the nearest.
+pub(crate) fn rounded(s: u16) -> u8 {
+    u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)
+}
+
+/// 16-bit samples, given as their bytes in this computer's order, at 8 bits each.
+fn rounded_pairs(samples: &[u8]) -> impl Iterator<Item = u8> {
+    samples.as_chunks::<2>().0.iter().map(|&pair| rounded(u16::from_ne_bytes(pair)))
+}
+
 /// Is there memory for the inks of an image of `size` (width, height), `sample_bytes` bytes each?
-/// Asked before a decoder that doesn't say when it has none. A size that isn't read as inks
-/// ([`MAX_CMYK_PIXELS`], [`crate::MAX_RASTER_ALLOC`]) passes: the decoder refuses it itself.
-fn room_for_inks((width, height): (u32, u32), sample_bytes: u64) -> Result<(), TooLarge> {
-    let bytes = pixels(width, height).map(|n| n * 4 * sample_bytes).filter(|&bytes| bytes <= crate::MAX_RASTER_ALLOC);
-    match bytes {
-        Some(bytes) => reserved::<u8>(usize::try_from(bytes).map_err(|_| TooLarge)?).map(drop),
-        None => Ok(()),
+/// Asked before a decoder that doesn't say when it has none. A size past `limits` ([`ink_limits`])
+/// passes: the decoder refuses it itself. `held` is the most bytes held at once for 16-bit inks
+/// ([`check_deep_inks_room`]); it isn't read for 8-bit ones.
+fn room_for_inks((width, height): (u32, u32), sample_bytes: u64, held: u64, limits: &craft_image_codecs::Limits) -> Result<(), TooLarge> {
+    let bytes = pixels(width, height).map(|n| n * 4 * sample_bytes).filter(|&bytes| bytes <= limits.max_alloc);
+    let Some(bytes) = bytes else { return Ok(()) };
+    if sample_bytes == 2 {
+        check_deep_inks_room(bytes, held)?;
     }
+    reserved::<u8>(usize::try_from(bytes).map_err(|_| TooLarge)?).map(drop)
+}
+
+/// Checks the peak `held` against the current limit when the samples `bytes` exceed the usual limit.
+fn check_deep_inks_room(bytes: u64, held: u64) -> Result<(), TooLarge> {
+    if bytes <= crate::MAX_RASTER_ALLOC || held <= crate::max_raster_alloc() { Ok(()) } else { Err(TooLarge) }
 }
 
 /// Did the codec stop because the system had no memory for a buffer? It reports that as a limit, as
@@ -712,6 +761,9 @@ fn has_legacy_cmyk_samples(d: &mut ShownDecoder<'_>, extras: &[u16]) -> bool {
 /// file's SamplesPerPixel counts them: VectorCraft's own limit.
 const MAX_EXTRA_SAMPLES_PIXEL: usize = 64;
 
+/// The bytes a pixel of the 8-bit inks and the alpha that [`extra_samples_tiff_inks`] makes.
+const INKS_AND_ALPHA: u64 = 5;
+
 /// The bytes of the row the decoder of the TIFF `d` reads takes before it reads each strip or tile
 /// of a file that stores a pixel's samples together and has more of them (its SamplesPerPixel)
 /// than the decoder gives: one row of the strip or tile, every sample of each pixel. 0 for other
@@ -756,10 +808,27 @@ fn with_room<R: std::io::Read + std::io::Seek>(
     per: usize,
     bits: u8,
 ) -> Option<tiff::decoder::Decoder<R>> {
-    with_output_room(d, file, n, per, bits, 4)
+    with_output_room(d, file, n, per, bits, 4, crate::MAX_RASTER_ALLOC)
 }
 
-/// Reserve room for decoded samples and either RGBA (four bytes) or inks plus alpha (five).
+/// The bytes reading `n` pixels of `per` samples of `bits` bits from the TIFF `d` reads holds at
+/// once: the decoded samples, the copy that puts a planar file's samples pixel by pixel, the row the
+/// decoder reads each strip or tile into ([`row_buffer`]), and `output` bytes a pixel made of them.
+/// `None` for a file that isn't read: one [`row_buffer`] gives `None` for, or one of more than
+/// [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel.
+fn bytes_held<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize, bits: u8, output: u64) -> Option<u64> {
+    if per > MAX_EXTRA_SAMPLES_PIXEL {
+        return None;
+    }
+    let row = row_buffer(d)?;
+    let n = u64::try_from(n).ok()?;
+    let copies = if per > 1 && planar(d) { 2 } else { 1 };
+    let samples = n.checked_mul(per as u64)?.checked_mul(u64::from(bits.div_ceil(8)))?.checked_mul(copies)?;
+    samples.checked_add(n.checked_mul(output)?)?.checked_add(row)
+}
+
+/// Reserve room, `most` bytes at most, for decoded samples and either RGBA (four bytes) or inks
+/// plus alpha (five).
 fn with_output_room<R: std::io::Read + std::io::Seek>(
     mut d: tiff::decoder::Decoder<R>,
     file: usize,
@@ -767,19 +836,13 @@ fn with_output_room<R: std::io::Read + std::io::Seek>(
     per: usize,
     bits: u8,
     output: u64,
+    most: u64,
 ) -> Option<tiff::decoder::Decoder<R>> {
-    if per > MAX_EXTRA_SAMPLES_PIXEL {
-        return None;
-    }
-    let row = row_buffer(&mut d)?;
-    let need = n.checked_mul(per)?.checked_mul(usize::from(bits.div_ceil(8)))?;
-    let copies = if per > 1 && planar(&mut d) { 2 } else { 1 };
-    let peak = u64::try_from(need).ok()?.checked_mul(copies)?.checked_add(u64::try_from(n).ok()?.checked_mul(output)?)?.checked_add(row)?;
-    if peak > crate::MAX_RASTER_ALLOC {
+    if bytes_held(&mut d, n, per, bits, output)? > most {
         return None;
     }
     let mut limits = tiff::decoder::Limits::default();
-    limits.decoding_buffer_size = need;
+    limits.decoding_buffer_size = n.checked_mul(per)?.checked_mul(usize::from(bits.div_ceil(8)))?;
     limits.intermediate_buffer_size = limits.intermediate_buffer_size.min(file);
     Some(d.with_limits(limits))
 }
@@ -837,14 +900,18 @@ fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(
     per: usize,
 ) -> Option<Result<Samples, TooLarge>> {
     // Checked from the tags, before anything is decoded.
+    depth_buffers(d, n, per)?;
+    decode_samples(d, n, per)
+}
+
+/// The bytes of the samples [`read_samples_at_depth`] decodes and of the decoder's row beside them
+/// ([`row_buffer`]); `None` for the files it refuses before any decoding. Reads only the file's tags.
+fn depth_buffers<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<(u64, u64)> {
     let row = row_buffer(d)?;
     let bytes = u64::from(d.colortype().ok()?.bit_depth().div_ceil(8));
     let need = u64::try_from(n).ok()?.checked_mul(u64::try_from(per).ok()?)?.checked_mul(bytes)?;
     let decoded = u64::try_from(tiff::decoder::Limits::default().decoding_buffer_size).ok()?;
-    if need > decoded || need.checked_add(row)? > crate::MAX_RASTER_ALLOC {
-        return None;
-    }
-    decode_samples(d, n, per)
+    (need <= decoded && need.checked_add(row)? <= crate::MAX_RASTER_ALLOC).then_some((need, row))
 }
 
 /// [`read_samples_at_depth`] without its checks, for a decoder that [`with_output_room`] made. Its tags
@@ -1306,11 +1373,25 @@ thread_local! {
     static CMYK_TIFF_PIXELS_STARTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The samples of CMYK TIFF `bytes` (8 or 16 bits; 32-bit and 64-bit unsigned integers at 16 bits),
-/// their inks together or one plane per ink, with the TIFF's CMYK ICC profile; `None` for other
-/// images, CMYK ones with alpha or floating-point samples, ones larger than [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
-/// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
-fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
+/// The image of a TIFF whose inks [`decoded_tiff`] and [`DeepRead`] read.
+struct CmykPage {
+    /// Its index among the pages [`craft_image_codecs::tiff_info`] lists.
+    index: usize,
+    /// The bytes a sample takes decoded and the image's width and height, when its tags give a CMYK
+    /// image ([`cmyk_bits`]).
+    inks: Option<(u64, (u32, u32))>,
+}
+
+impl CmykPage {
+    /// The width and height of an image decoded at 16 bits a sample.
+    fn deep_size(&self) -> Option<(u32, u32)> {
+        self.inks.filter(|(sample_bytes, _)| *sample_bytes == 2).map(|(_, size)| size)
+    }
+}
+
+/// The image TIFF `bytes` are shown as, unless its tags say that it isn't CMYK or its metadata is
+/// too large to read. Reads only the file's tags.
+fn cmyk_page(bytes: &[u8]) -> Option<CmykPage> {
     if !is_tiff(bytes) {
         return None;
     }
@@ -1325,34 +1406,151 @@ fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
         return None;
     }
-    if let Some(mut header) = header
-        && let (Some(bits), Ok(size)) = (cmyk_bits(bytes, &mut header), header.dimensions())
-        && let Err(e) = room_for_inks(size, u64::from(bits.min(16) / 8))
-    {
-        return Some(Err(e));
-    }
-    let limits =
-        craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
-    let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
     // The decoder takes the page's index in its own list, so that entry must be the directory
     // checked above.
     if craft_image_codecs::tiff_info(bytes).ok()?.pages.get(page.page)?.ifd_offset != page.ifd as u64 {
         return None;
     }
+    let inks = header.and_then(|mut header| {
+        let bits = cmyk_bits(bytes, &mut header)?;
+        Some((u64::from(bits.min(16) / 8), header.dimensions().ok()?))
+    });
+    Some(CmykPage { index: page.page, inks })
+}
+
+/// How the 8-bit inks of a CMYK TIFF decoded at 16 bits a sample are read.
+struct DeepRead<'a> {
+    /// Reads the image a group of rows at a time, when a group and the decoder's own buffers take no
+    /// more than the 8-bit inks. `None`: the image is decoded whole, as when it is one strip.
+    bands: Option<craft_image_codecs::TiffBands<'a>>,
+    /// The most bytes held at once while the inks are read, the 8-bit inks included.
+    held: u64,
+}
+
+/// Does CMYK TIFF `bytes` store planes besides those of its inks? [`craft_image_codecs::TiffBands`]
+/// doesn't read them.
+fn has_extra_planes(bytes: &[u8]) -> bool {
+    tiff_decoder(bytes).is_some_and(|mut d| {
+        planar(&mut d) && d.find_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel).ok().flatten().is_some_and(|count| count > 4)
+    })
+}
+
+/// The bytes of the ICC profile and the other metadata that `bands` holds. An image decoded whole
+/// holds the same.
+fn metadata_bytes(bands: &craft_image_codecs::TiffBands<'_>) -> u64 {
+    let meta = &bands.meta;
+    let blocks = [&bands.icc, &meta.exif, &meta.photoshop_resources, &meta.photoshop_layers];
+    let blocks = blocks.into_iter().flatten().map(Vec::len).sum::<usize>();
+    let text = meta.xmp.as_ref().map_or(0, String::len) + meta.text.iter().map(|(key, text)| key.len() + text.len()).sum::<usize>();
+    (blocks + text) as u64
+}
+
+/// How the inks of page `page` of TIFF `bytes`, `size` (width, height) and 16 bits a sample once
+/// decoded, are read. Reads only the file's tags.
+fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    let (inks, samples) = (pixels.saturating_mul(4), pixels.saturating_mul(8));
+    let open = |max_alloc| {
+        let limits = craft_image_codecs::Limits { max_pixels: pixels, max_alloc, ..craft_image_codecs::Limits::default() };
+        craft_image_codecs::TiffBands::open(bytes, Some(page), &limits).ok()
+    };
+    // The unlimited read finds the extra samples on 32-bit builds too.
+    let (scratch, extras, metadata) =
+        open(u64::MAX).map_or((0, 0, 0), |bands| (bands.decode_scratch_bytes(), bands.extra_samples() as u64, metadata_bytes(&bands)));
+    // A group of rows and the decoder's scratch space take no more than the inks. The limit also
+    // holds each strip or tile as the file stores it: compressing one can make it larger. A 32-bit
+    // build holds the whole image to the limit too.
+    let most = if cfg!(target_pointer_width = "32") { samples } else { inks.saturating_sub(scratch) };
+    // A file with planes that a group leaves out is read whole, so that one cut short in them is
+    // refused.
+    let stored = tiff_decoder(bytes).filter(|_| !has_extra_planes(bytes)).and_then(|mut d| tiff_chunk_bytes(&mut d, bytes.len() as u64));
+    let bands = stored.filter(|(_, largest)| *largest <= most).and_then(|_| open(most));
+    let grouped = bands.and_then(|bands| {
+        let beside = scratch.saturating_add(bands.group_bytes().ok()? as u64);
+        (beside <= inks).then_some((bands, beside))
+    });
+    if let Some((bands, beside)) = grouped {
+        // The metadata is held from opening the file until the last group is read.
+        let reading = inks.saturating_add(beside).saturating_add(metadata);
+        return DeepRead { bands: Some(bands), held: reading.max(inks.saturating_mul(2)) };
+    }
+    // Decoding holds scratch space and one copy of the extra samples.
+    // Splitting the extra samples holds two copies after the scratch space is freed.
+    // The whole-image decoder keeps extras if both copies fit beside the decoded CMYK samples.
+    let extra = pixels.saturating_mul(2).saturating_mul(extras);
+    let extra = if samples.saturating_add(extra.saturating_mul(2)) <= ink_limits(bytes).max_alloc { extra } else { 0 };
+    // The metadata is read once the samples are decoded, and is freed with the extra samples before
+    // the inks are made.
+    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2)).max(extra.saturating_add(metadata));
+    DeepRead { bands: None, held: samples.saturating_add(inks.max(beside)) }
+}
+
+/// The 8-bit inks of the 16-bit CMYK image `bands` reads; `None` when it can't be decoded or is cut
+/// short, and an error when there isn't enough memory for them.
+fn banded_inks(bands: &mut craft_image_codecs::TiffBands<'_>) -> Option<Result<Inks, TooLarge>> {
+    if bands.layout() != craft_image_codecs::ChannelLayout::Cmyk || bands.sample_type() != craft_image_codecs::SampleType::U16 {
+        return None;
+    }
+    let (width, height) = bands.dimensions();
+    let mut data = match reserved(usize::try_from(pixels(width, height)? * 4).ok()?) {
+        Ok(data) => data,
+        Err(e) => return Some(Err(e)),
+    };
     #[cfg(test)]
     CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
-    let mut img = match craft_image_codecs::decode_tiff_page(bytes, page.page, &opts) {
+    // The groups are full rows, from the top.
+    let read = bands.decode(|_, _, group| {
+        data.extend(rounded_pairs(group.data()));
+        Ok::<(), craft_image_codecs::CodecError>(())
+    });
+    match read {
+        Ok(()) if bands.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. })) => None,
+        Ok(()) => Inks::new(width, height, data).map(Ok),
+        Err(e) if refused_memory(&e) => Some(Err(TooLarge)),
+        Err(_) => None,
+    }
+}
+
+/// The CMYK image `page` of TIFF `bytes` decoded at 8 or 16 bits a sample (32-bit and 64-bit
+/// unsigned integers at 16 bits), its inks together or one plane per ink; `None` for other images,
+/// CMYK ones with alpha or floating-point samples, truncated ones, and ones past [`ink_limits`]. An
+/// error when there isn't enough memory for them. `held` is the peak for 16-bit images.
+fn decoded_tiff(bytes: &[u8], page: &CmykPage, held: u64) -> Option<Result<craft_image_codecs::Image, TooLarge>> {
+    let limits = ink_limits(bytes);
+    if let Some((sample_bytes, size)) = page.inks
+        && let Err(e) = room_for_inks(size, sample_bytes, held, &limits)
+    {
+        return Some(Err(e));
+    }
+    let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
+    #[cfg(test)]
+    CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
+    let img = match craft_image_codecs::decode_tiff_page(bytes, page.index, &opts) {
         Ok(img) => img,
         Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
         Err(_) => return None,
     };
     if img.layout() != craft_image_codecs::ChannelLayout::Cmyk
+        || !matches!(img.sample_type(), craft_image_codecs::SampleType::U8 | craft_image_codecs::SampleType::U16)
         || img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
     {
         return None;
     }
     let (width, height) = img.dimensions();
     pixels(width, height)?;
+    Some(Ok(img))
+}
+
+/// The samples of the CMYK TIFF [`decoded_tiff`] reads, with the TIFF's CMYK ICC profile.
+fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
+    let page = cmyk_page(bytes)?;
+    // The samples and their copy each use eight bytes per pixel.
+    let held = page.deep_size().map_or(0, |(w, h)| (u64::from(w) * u64::from(h)).saturating_mul(16));
+    let mut img = match decoded_tiff(bytes, &page, held)? {
+        Ok(img) => img,
+        Err(e) => return Some(Err(e)),
+    };
+    let (width, height) = img.dimensions();
     let icc = cmyk_icc(img.icc.take()).filter(|p| p.len() <= MAX_TIFF_ICC as usize);
     let samples = match img.sample_type() {
         craft_image_codecs::SampleType::U8 => Samples::Eight(img.into_data()),
@@ -1390,7 +1588,8 @@ fn write_cmyk_tiff(width: u32, height: u32, samples: Samples, ppi: Option<(f64, 
     write_described_cmyk_tiff(width, height, samples, ppi, icc, None)
 }
 
-/// [`write_cmyk_tiff`], with the ImageDescription `description`.
+/// [`write_cmyk_tiff`], with the ImageDescription `description`. `None` for samples of more bytes
+/// than a TIFF with 32-bit offsets holds, the only kind [`tiff_source`] reads.
 fn write_described_cmyk_tiff(
     width: u32,
     height: u32,
@@ -1400,6 +1599,13 @@ fn write_described_cmyk_tiff(
     description: Option<&str>,
 ) -> Option<Result<Vec<u8>, TooLarge>> {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, TiffCompression, encode};
+    let sample_bytes = match &samples {
+        Samples::Eight(data) => data.len(),
+        Samples::Sixteen(data) => data.len().checked_mul(2)?,
+    };
+    if u64::try_from(sample_bytes).ok()? > crate::raster_limit::MAX_INK_BYTES {
+        return None;
+    }
     let (depth, data) = match samples {
         Samples::Eight(data) => (SampleType::U8, data),
         Samples::Sixteen(samples) => match reserved(samples.len().checked_mul(2)?) {
@@ -1479,7 +1685,7 @@ impl ImageBlob {
     }
 
     /// The ink amounts of a CMYK image; `None` for other images, and ones that can't be decoded
-    /// or are larger than [`MAX_CMYK_PIXELS`] or than the free memory.
+    /// or are larger than [`max_cmyk_pixels`] or than the free memory.
     pub fn cmyk(&self) -> Option<Inks> {
         self.try_cmyk().ok().flatten()
     }
@@ -1491,13 +1697,49 @@ impl ImageBlob {
         if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_inks(bytes).transpose() } else { tiff_inks(bytes) }
     }
 
+    /// The most bytes held at once while [`Self::try_cmyk`] reads the inks of this CMYK image, or
+    /// [`extra_samples_tiff_inks`] those of a TIFF with alpha. `None` for an image whose size can't be
+    /// read, and for a TIFF with alpha that isn't read. Reads only the file's header.
+    pub fn inks_memory(&self) -> Option<u64> {
+        let bytes = self.bytes.as_slice();
+        if has_cmyk_alpha(bytes) {
+            let ExtraTiff { mut d, n, samples, bits, .. } = extra_tiff(bytes)?;
+            // A file past the reader's own limit is refused before anything is decoded.
+            bytes_held(&mut d, n, samples, bits, INKS_AND_ALPHA).filter(|&held| held <= channel_allowance(bytes))?;
+            let row = row_buffer(&mut d)?;
+            let n = u64::try_from(n).ok()?;
+            let decoded = n.checked_mul(samples as u64)?.checked_mul(u64::from(bits.div_ceil(8)))?;
+            return most_held(&mut d, decoded, row, n.checked_mul(INKS_AND_ALPHA)?);
+        }
+        let (width, height) = self.header_size()?;
+        let held = match cmyk_page(bytes) {
+            Some(page) => page.deep_size().map(|size| deep_read(bytes, page.index, size).held),
+            None => legacy_inks_memory(bytes),
+        };
+        Some(held.unwrap_or_else(|| (u64::from(width) * u64::from(height)).saturating_mul(4)))
+    }
+
+    /// Whether [`Self::try_cmyk`] refuses this 16-bit CMYK TIFF however much memory is free, because
+    /// its samples take more than [`crate::MAX_RASTER_ALLOC`] and reading its inks, whole or in groups
+    /// of rows, more than [`crate::max_raster_alloc`]. Reads only the file's header.
+    pub fn inks_past_limit(&self) -> bool {
+        let bytes = self.bytes.as_slice();
+        if has_cmyk_alpha(bytes) {
+            return false;
+        }
+        cmyk_page(bytes).and_then(|page| page.deep_size().map(|size| (page.index, size))).is_some_and(|(index, size)| {
+            let samples = (u64::from(size.0) * u64::from(size.1)).saturating_mul(8);
+            samples > crate::MAX_RASTER_ALLOC && check_deep_inks_room(samples, deep_read(bytes, index, size).held).is_err()
+        })
+    }
+
     /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
     /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
     /// for other images and ones whose inks can't be read.
     pub fn has_black(&self) -> Option<bool> {
         let bytes = self.bytes.as_slice();
         if has_cmyk_alpha(bytes) {
-            let image = read_extra_samples(bytes, 0, true)?.ok()?;
+            let image = read_extra_samples(bytes, u64::MAX, 0, true)?.ok()?;
             let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
             return Some((0..n).any(|i| {
                 let (first, alpha) = image.pixel(i);
@@ -1596,7 +1838,7 @@ impl ImageBlob {
         let bytes = self.bytes.as_slice();
         let normalized = |inks: [f64; 4], alpha: f64| (inks.map(|ink| (ink / 65_535.0) as f32), (alpha / 65_535.0) as f32);
         if has_cmyk_alpha(bytes) {
-            let image = read_extra_samples(bytes, 0, true).ok_or("could not decode CMYK alpha samples")?.map_err(|_| TooLarge::MESSAGE)?;
+            let image = read_extra_samples(bytes, u64::MAX, 0, true).ok_or("could not decode CMYK alpha samples")?.map_err(|_| TooLarge::MESSAGE)?;
             return Ok(crate::pixels::grid_average(
                 image.width,
                 image.height,
@@ -1700,14 +1942,13 @@ fn jpeg_inks_from(
     bytes: &[u8],
     decode: impl FnOnce(&[u8], &craft_image_codecs::Limits) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError>,
 ) -> Option<Result<Inks, TooLarge>> {
+    let limits = ink_limits(bytes);
     if jpeg_components(bytes) == Some(4)
         && let Some(size) = craft_image_codecs::jpeg_inks::jpeg_dimensions(bytes)
-        && let Err(e) = room_for_inks(size, 1)
+        && let Err(e) = room_for_inks(size, 1, 0, &limits)
     {
         return Some(Err(e));
     }
-    let limits =
-        craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
     let image = match decode(bytes, &limits) {
         Ok(image) => image,
         Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
@@ -1718,12 +1959,14 @@ fn jpeg_inks_from(
 }
 
 /// The ink amounts of a CMYK TIFF (deeper samples to 8 bits), its inks stored together or one plane
-/// per ink. `None` for other images, ones larger than [`MAX_CMYK_PIXELS`], and the files
-/// [`read_samples_at_depth`] refuses: more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, samples
-/// that aren't unsigned integers, or samples that with the decoder's row take more than
-/// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
+/// per ink. `None` for other images, ones past [`ink_limits`], and the files neither [`decoded_tiff`]
+/// nor [`read_samples_at_depth`] takes: more than [`MAX_EXTRA_SAMPLES_PIXEL`] samples a pixel, or
+/// samples that aren't unsigned integers. An error when there isn't enough memory for them.
 fn tiff_inks(bytes: &[u8]) -> Result<Option<Inks>, TooLarge> {
-    let Some(source) = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)).transpose()? else { return Ok(None) };
+    if let Some(inks) = page_inks(bytes).transpose()? {
+        return Ok(Some(inks));
+    }
+    let Some(source) = legacy_tiff_samples(bytes).transpose()? else { return Ok(None) };
     let data = match source.samples {
         Samples::Eight(v) => v,
         Samples::Sixteen(v) => eight_bit(&v)?,
@@ -1731,7 +1974,48 @@ fn tiff_inks(bytes: &[u8]) -> Result<Option<Inks>, TooLarge> {
     Ok(Inks::new(source.width, source.height, data))
 }
 
-fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
+/// The 8-bit inks of the CMYK TIFF [`cmyk_page`] and [`decoded_tiff`] take, read as [`deep_read`] says
+/// when its samples are deeper.
+fn page_inks(bytes: &[u8]) -> Option<Result<Inks, TooLarge>> {
+    let page = cmyk_page(bytes)?;
+    // An image whose samples are past the limits is refused however it is read.
+    let within = |&(w, h): &(u32, u32)| pixels(w, h).is_some_and(|n| n * 8 <= ink_limits(bytes).max_alloc);
+    let held = if let Some(size) = page.deep_size().filter(within) {
+        let DeepRead { bands, held } = deep_read(bytes, page.index, size);
+        if let Some(mut bands) = bands {
+            // The inks and a group of rows take no more than the samples, but the metadata held beside
+            // them can pass the limit.
+            let samples = (u64::from(size.0) * u64::from(size.1)).saturating_mul(8);
+            return match check_deep_inks_room(samples, held) {
+                Ok(()) => banded_inks(&mut bands),
+                Err(e) => Some(Err(e)),
+            };
+        }
+        held
+    } else {
+        0
+    };
+    let img = match decoded_tiff(bytes, &page, held)? {
+        Ok(img) => img,
+        Err(e) => return Some(Err(e)),
+    };
+    let (width, height) = img.dimensions();
+    let deep = img.sample_type() == craft_image_codecs::SampleType::U16;
+    let samples = img.into_data();
+    if !deep {
+        return Inks::new(width, height, samples).map(Ok);
+    }
+    let mut data = match reserved(samples.len() / 2) {
+        Ok(data) => data,
+        Err(e) => return Some(Err(e)),
+    };
+    data.extend(rounded_pairs(&samples));
+    Inks::new(width, height, data).map(Ok)
+}
+
+/// The decoder [`legacy_tiff_samples`] reads CMYK TIFF `bytes` with, the image's width and height, and
+/// its number of pixels; `None` for other images. Reads only the file's tags.
+fn legacy_tiff(bytes: &[u8]) -> Option<(ShownDecoder<'_>, (u32, u32), usize)> {
     // A CMYK TIFF whose alpha follows another extra sample (e.g. ExtraSamples [0, 1]) is given
     // ColorType::CMYK by the `tiff` crate, so ImageBlob::is_cmyk() is true and its inks are kept.
     let (kind, mut d) = tiff(bytes)?;
@@ -1740,8 +2024,31 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
         return None;
     }
     let n = usize::try_from(pixels(w, h)?).ok()?;
+    Some((d, (w, h), n))
+}
+
+fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
+    let (mut d, (width, height), n) = legacy_tiff(bytes)?;
     let samples = read_samples_at_depth(&mut d, n, 4)?;
-    Some(samples.map(|samples| CmykSource { width: w, height: h, samples, icc: None }))
+    Some(samples.map(|samples| CmykSource { width, height, samples, icc: None }))
+}
+
+/// The most bytes held at once while [`tiff_inks`] makes 8-bit inks of what [`legacy_tiff_samples`]
+/// reads; `None` for the files that one refuses before any decoding. Reads only the file's tags.
+fn legacy_inks_memory(bytes: &[u8]) -> Option<u64> {
+    let (mut d, _, n) = legacy_tiff(bytes)?;
+    let (samples, row) = depth_buffers(&mut d, n, 4)?;
+    let inks = u64::try_from(n).ok()?.checked_mul(4)?;
+    // 8-bit samples are the inks.
+    most_held(&mut d, samples, row, if samples > inks { inks } else { 0 })
+}
+
+/// The most bytes held at once while the TIFF `d` reads becomes `made` bytes. Beside its `samples`
+/// bytes of samples are held, one after another: the decoder's `row` ([`row_buffer`]), the copy that
+/// puts a planar file's samples pixel by pixel, and what is made of them.
+fn most_held<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, samples: u64, row: u64, made: u64) -> Option<u64> {
+    let copy = if planar(d) { samples } else { 0 };
+    samples.checked_add(row.max(copy).max(made))
 }
 
 /// The first line of a TIFF's ImageDescription whose other lines hold the clipping path of the file
@@ -1892,23 +2199,29 @@ pub fn untagged_cmyk_tiff(
 /// together or one plane per channel. A CMYK file with two or more samples past its inks and its
 /// ExtraSamples values (or with no ExtraSamples tag) is read too, opaque when none of those values
 /// names an alpha. `None` for other images, CMYK ones without alpha (their inks are read by
-/// [`ImageBlob::cmyk`]), ones larger than [`MAX_CMYK_PIXELS`], ones whose SamplesPerPixel is more
+/// [`ImageBlob::cmyk`]), ones larger than [`max_cmyk_pixels`], ones whose SamplesPerPixel is more
 /// than [`MAX_EXTRA_SAMPLES_PIXEL`], ones whose samples aren't unsigned integers (a SampleFormat
 /// other than 1) and ones whose samples, with the copy a planar file needs, the row the decoder
-/// reads each strip or tile into and the RGBA pixels, take more than [`crate::MAX_RASTER_ALLOC`];
+/// reads each strip or tile into and the RGBA pixels, take more than [`crate::file_allowance`];
 /// those are refused from the file's tags, before any decoding. An error when there isn't enough
 /// memory for the samples or the pixels.
 pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<image::RgbaImage>, TooLarge> {
-    let pixels = extra_samples_tiff_pixels(bytes, rgb, false).transpose()?;
+    extra_samples_tiff_rgba_within(bytes, u64::MAX, rgb)
+}
+
+/// [`extra_samples_tiff_rgba`] within `most` bytes when [`crate::file_allowance`] is more.
+fn extra_samples_tiff_rgba_within(bytes: &[u8], most: u64, rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<image::RgbaImage>, TooLarge> {
+    let pixels = extra_samples_tiff_pixels(bytes, most, rgb, false).transpose()?;
     Ok(pixels.and_then(|(w, h, rgba, _)| image::RgbaImage::from_raw(w, h, rgba)))
 }
 
 /// [`extra_samples_tiff_rgba`] with CMYK converted through the CMYK profile the TIFF embeds, or
-/// the active color settings when it has no usable one ([`crate::source_icc::cmyk_source`]). The
-/// profile is read only for a TIFF with CMYK pixels to convert.
-pub fn extra_samples_tiff_srgb(bytes: &[u8]) -> Result<Option<image::RgbaImage>, TooLarge> {
+/// the active color settings when it has no usable one ([`crate::source_icc::cmyk_source`]), read
+/// within `most` bytes when [`crate::file_allowance`] is more. The profile is read only for a TIFF
+/// with CMYK pixels to convert.
+pub fn extra_samples_tiff_srgb(bytes: &[u8], most: u64) -> Result<Option<image::RgbaImage>, TooLarge> {
     let cms = std::cell::LazyCell::new(|| crate::source_icc::cmyk_source(tiff_icc_profile(bytes).as_deref()));
-    extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
+    extra_samples_tiff_rgba_within(bytes, most, |c| cms.cmyk_to_srgb(c, false))
 }
 
 /// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
@@ -1919,7 +2232,7 @@ pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, 
     if !has_cmyk_alpha(bytes) {
         return Ok(None);
     }
-    let pixels = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    let pixels = extra_samples_tiff_pixels(bytes, u64::MAX, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
     let (w, h, inks, alpha) = pixels.map_err(|_| TooLarge::MESSAGE)?;
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
@@ -1969,7 +2282,24 @@ impl TiffExtraSamples {
     }
 }
 
-fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<Result<TiffExtraSamples, TooLarge>> {
+/// A TIFF whose samples after its color [`read_extra_samples`] reads, and how it reads them.
+struct ExtraTiff<'a> {
+    /// The decoder that gives `samples` samples of `bits` bits for each of the `n` pixels.
+    d: ShownDecoder<'a>,
+    width: u32,
+    height: u32,
+    n: usize,
+    samples: usize,
+    bits: u8,
+    white_is_zero: bool,
+    /// How many of a pixel's samples are its color.
+    color: usize,
+    /// The alpha's place among a pixel's extra samples, and whether it is associated.
+    alpha: Option<(usize, bool)>,
+}
+
+/// How the extra samples of TIFF `bytes` are read; `None` for other images. Reads only its tags.
+fn extra_tiff(bytes: &[u8]) -> Option<ExtraTiff<'_>> {
     use tiff::tags::Tag;
     let mut d = tiff_decoder(bytes)?;
     // The decoder gives no color type to a CMYK file that has six or more samples besides the
@@ -1988,37 +2318,65 @@ fn read_extra_samples(bytes: &[u8], output: u64, strict_alpha: bool) -> Option<R
         None if photometric == Some(5) && has_legacy_cmyk_samples(&mut d, &extras) => (4, named),
         _ => return None,
     };
-    let n = usize::try_from(pixels(w, h)?).ok()?;
+    // The inks of a CMYK image are held to what a stored image of them holds.
+    let n = if colour == 4 { pixels(w, h)? } else { u64::from(w) * u64::from(h) };
+    let n = usize::try_from(n).ok().filter(|&n| n > 0)?;
     // The decoder gives a CMYK pixel its inks and at most one extra sample, and doesn't read
     // white-is-zero gray with extra samples: those are read as black-is-zero gray, every sample.
     let given = kind.map_or(0, |k| usize::from(k.num_samples()));
-    let (data, samples) = if photometric == Some(0) || kind.is_none() || alpha.is_some_and(|(i, _)| colour + i >= given) {
+    let (d, samples, bits) = if photometric == Some(0) || kind.is_none() || alpha.is_some_and(|(i, _)| colour + i >= given) {
         let mut d = tiff::decoder::Decoder::new(as_black_is_zero(bytes)?).ok()?;
         let tiff::ColorType::Multiband { bit_depth: bits @ (8 | 16), num_samples } = d.colortype().ok()? else { return None };
-        let samples = usize::from(num_samples);
-        (decode_samples(&mut with_output_room(d, bytes.len(), n, samples, bits, output)?, n, samples)?, samples)
+        (d, usize::from(num_samples), bits)
     } else {
-        (decode_samples(&mut with_output_room(d, bytes.len(), n, given, kind?.bit_depth(), output)?, n, given)?, given)
+        (d, given, kind?.bit_depth())
     };
-    let data = match data {
+    Some(ExtraTiff { d, width: w, height: h, n, samples, bits, white_is_zero: photometric == Some(0), color: colour, alpha })
+}
+
+/// Whether the readers keep every channel of this TIFF: plain CMYK, or color plus one alpha sample
+/// when the samples and output fit within `allowance`. Reads only the file's tags.
+pub(crate) fn reads_tiff_channels(bytes: &[u8], allowance: u64) -> bool {
+    use tiff::tags::Tag;
+    if let Some(ExtraTiff { mut d, n, samples, bits, color, alpha, .. }) = extra_tiff(bytes) {
+        let declared = d.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok().map(|n| usize::from(n.unwrap_or(1)));
+        if declared != Some(color + 1) || !matches!(alpha, Some((0, _))) {
+            return false;
+        }
+        // CMYK is read as its inks and its alpha too.
+        let output = if color == 4 { INKS_AND_ALPHA } else { 4 };
+        return bytes_held(&mut d, n, samples, bits, output).is_some_and(|held| held <= allowance);
+    }
+    tiff_decoder(bytes).is_some_and(|mut d| {
+        d.find_tag_unsigned::<u16>(Tag::SamplesPerPixel).ok().map(|n| n.unwrap_or(1)) == Some(4) && cmyk_bits(bytes, &mut d).is_some()
+    })
+}
+
+/// The samples of the TIFF [`extra_tiff`] describes, within `most` bytes and
+/// [`channel_allowance`] with `output` bytes a pixel made of them. With `strict_alpha`, `None`
+/// when the pixels don't have the alpha the file names.
+fn read_extra_samples(bytes: &[u8], most: u64, output: u64, strict_alpha: bool) -> Option<Result<TiffExtraSamples, TooLarge>> {
+    let ExtraTiff { d, width, height, n, samples, bits, white_is_zero, color, alpha } = extra_tiff(bytes)?;
+    let mut d = with_output_room(d, bytes.len(), n, samples, bits, output, channel_allowance(bytes).min(most))?;
+    let data = match decode_samples(&mut d, n, samples)? {
         Ok(data) => data,
         Err(e) => return Some(Err(e)),
     };
     // (the alpha's sample in a pixel, is it associated?), when the pixel has that sample.
-    let alpha = alpha.map(|(i, associated)| (colour + i, associated));
+    let alpha = alpha.map(|(i, associated)| (color + i, associated));
     if strict_alpha && alpha.is_some_and(|(at, _)| at >= samples) {
         return None;
     }
     let alpha = alpha.filter(|(at, _)| *at < samples);
-    Some(Ok(TiffExtraSamples { width: w, height: h, data, samples, white_is_zero: photometric == Some(0), color: colour, alpha }))
+    Some(Ok(TiffExtraSamples { width, height, data, samples, white_is_zero, color, alpha }))
 }
 
-fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
-    let image = match read_extra_samples(bytes, if keep_inks { 5 } else { 4 }, keep_inks)? {
+fn extra_samples_tiff_pixels(bytes: &[u8], most: u64, rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
+    let image = match read_extra_samples(bytes, most, if keep_inks { INKS_AND_ALPHA } else { 4 }, keep_inks)? {
         Ok(image) => image,
         Err(e) => return Some(Err(e)),
     };
-    let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
+    let n = usize::try_from(u64::from(image.width) * u64::from(image.height)).ok()?;
     let (mut out, mut alphas) = match (reserved(n.checked_mul(4)?), reserved(if keep_inks { n } else { 0 })) {
         (Ok(out), Ok(alphas)) => (out, alphas),
         (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
@@ -2046,12 +2404,12 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Group3Error {
-    /// Its pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA, or than the free memory.
+    /// Its pixels would take more than [`crate::raster_allowance`] as RGBA, or than the free memory.
     #[error("an image of {w} × {h} pixels is too large to draw")]
     TooLarge { w: u32, h: u32 },
     /// A strip or tile ends before its last row or can't be decoded (it holds a code the decoder
     /// doesn't read, such as T.4's uncompressed mode, or a row of the wrong width), or a tile is
-    /// larger than [`crate::MAX_RASTER_ALLOC`] allows as RGBA, or is wider than
+    /// larger than [`crate::raster_allowance`] allows as RGBA, or is wider than
     /// [`craft_stream_codecs::MAX_CCITT_COLUMNS`].
     #[error("could not decode image: {}", damage(*.0))]
     Damaged(craft_stream_codecs::CcittErrorKind),
@@ -2076,10 +2434,16 @@ fn damage(kind: craft_stream_codecs::CcittErrorKind) -> &'static str {
 /// runs are 1 bits, as libtiff writes them, and PhotometricInterpretation 0 shows 0 bits as white
 /// and 1 shows them as black. FillOrder 2 (each byte's lowest bit first) is read too. Together, the
 /// strips and tiles are read from at most as many bytes as the file has. `None` for other images;
-/// an error when the pixels would take more than [`crate::MAX_RASTER_ALLOC`] or than the free
+/// an error when the pixels would take more than [`crate::raster_allowance`] or than the free
 /// memory as RGBA, a tile is larger than that allowance, or a strip or tile can't be decoded or
 /// ends before its last row.
 pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3Error>> {
+    group3_tiff_rgba_within(bytes, u64::MAX)
+}
+
+/// [`group3_tiff_rgba`], its image and its tiles within `most` bytes as RGBA when
+/// [`crate::raster_allowance`] is more.
+pub fn group3_tiff_rgba_within(bytes: &[u8], most: u64) -> Option<Result<image::RgbaImage, Group3Error>> {
     use craft_stream_codecs::{CcittErrorKind as DecodeError, CcittParams, decode_ccitt_raw};
     use tiff::tags::Tag;
     let (kind, mut d) = tiff(bytes)?;
@@ -2094,7 +2458,8 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
         Some(1) => 0,
         _ => return None,
     };
-    if u64::from(w) * u64::from(h) > crate::MAX_RASTER_ALLOC / 4 {
+    let most_pixels = crate::raster_allowance(bytes).min(most) / 4;
+    if u64::from(w) * u64::from(h) > most_pixels {
         return Some(Err(Group3Error::TooLarge { w, h }));
     }
     let t4_options = d.find_tag_unsigned::<u32>(Tag::Unknown(292)).ok().flatten().unwrap_or(0);
@@ -2113,7 +2478,7 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
     };
     let damaged = |e: DecodeError| Some(Err(Group3Error::Damaged(e)));
     // A tile is held to the allowance the image is held to; a strip is no larger than the image.
-    if u64::from(cw) * u64::from(ch) > crate::MAX_RASTER_ALLOC / 4 {
+    if u64::from(cw) * u64::from(ch) > most_pixels {
         return damaged(DecodeError::Overflow);
     }
     let offsets = d.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default();
@@ -2123,21 +2488,37 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
     if chunks > offsets.len().min(counts.len()) as u64 {
         return damaged(DecodeError::UnexpectedEof);
     }
-    let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
-    let Ok(mut gray) = reserved(n) else { return Some(Err(Group3Error::TooLarge { w, h })) };
-    gray.resize(n, zero);
+    let chunks = (0..chunks).zip(offsets.iter().zip(&counts));
+    let row_start = |i: u64| (i / u64::from(across)) as u32 * ch;
+    // A tile is coded whole. The last strip only has the remaining rows.
+    let chunk_rows = |y0: u32| if tiled { ch } else { ch.min(h - y0) };
+    // Past the usual limit, memory is reserved only for strips or tiles long enough for their rows.
+    if u64::from(w) * u64::from(h) > crate::MAX_RASTER_ALLOC / 4 {
+        let row_bits = least_group3_row(cw, k != 0);
+        let mut budget = bytes.len();
+        for (i, (&offset, &count)) in chunks.clone() {
+            let Some(data) = group3_chunk(bytes, offset, count, &mut budget) else {
+                return damaged(DecodeError::UnexpectedEof);
+            };
+            if (data.len() as u64).saturating_mul(8) < u64::from(chunk_rows(row_start(i))) * row_bits {
+                return damaged(DecodeError::UnexpectedEof);
+            }
+        }
+    }
+    let Ok(rgba_len) = usize::try_from(u64::from(w) * u64::from(h) * 4) else {
+        return Some(Err(Group3Error::TooLarge { w, h }));
+    };
+    let Ok(mut rgba) = reserved(rgba_len) else { return Some(Err(Group3Error::TooLarge { w, h })) };
+    let n = rgba_len / 4;
+    rgba.resize(n, zero);
     let mut budget = bytes.len();
-    for (i, (&offset, &count)) in (0..chunks).zip(offsets.iter().zip(&counts)) {
-        let (x0, y0) = (u32::try_from(i % u64::from(across)).ok()? * cw, u32::try_from(i / u64::from(across)).ok()? * ch);
-        let Some(start) = usize::try_from(offset).ok().filter(|&s| s <= bytes.len()) else {
+    for (i, (&offset, &count)) in chunks {
+        let (x0, y0) = (u32::try_from(i % u64::from(across)).ok()? * cw, row_start(i));
+        let Some(data) = group3_chunk(bytes, offset, count, &mut budget) else {
             return damaged(DecodeError::UnexpectedEof);
         };
-        let len = usize::try_from(count).unwrap_or(usize::MAX).min(bytes.len() - start).min(budget);
-        budget -= len;
-        let data = bytes.get(start..start + len)?;
         let data: std::borrow::Cow<[u8]> = if lsb_first { data.iter().map(|b| b.reverse_bits()).collect() } else { data.into() };
-        // A tile is coded whole; the last strip only has the image's remaining rows.
-        let rows = if tiled { ch } else { ch.min(h - y0) };
+        let rows = chunk_rows(y0);
         let params = CcittParams {
             k,
             columns: i64::from(cw),
@@ -2159,11 +2540,32 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
         if out.rows_decoded < rows {
             return damaged(DecodeError::UnexpectedEof);
         }
-        put_rows(&mut gray, (w, h), (x0, y0), cw, &out.data, zero);
+        put_rows(&mut rgba, (w, h), (x0, y0), cw, &out.data, zero);
     }
-    let Ok(mut rgba) = reserved(n.checked_mul(4)?) else { return Some(Err(Group3Error::TooLarge { w, h })) };
-    rgba.extend(gray.iter().flat_map(|&v| [v, v, v, u8::MAX]));
+    rgba.resize(rgba_len, 0);
+    // Expand from the end so each write leaves the unread gray levels intact.
+    for i in (0..n).rev() {
+        let v = *rgba.get(i)?;
+        let at = i * 4;
+        rgba.get_mut(at..at + 4)?.copy_from_slice(&[v, v, v, u8::MAX]);
+    }
     image::RgbaImage::from_raw(w, h, rgba).map(Ok)
+}
+
+/// The chunk bytes within the file and the remaining read budget.
+fn group3_chunk<'a>(bytes: &'a [u8], offset: u64, count: u64, budget: &mut usize) -> Option<&'a [u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let rest = bytes.get(start..)?;
+    let len = usize::try_from(count).unwrap_or(usize::MAX).min(rest.len()).min(*budget);
+    *budget -= len;
+    rest.get(..len)
+}
+
+/// The fewest bits a Group 3 row of `columns` pixels is coded in. A one-dimensional row takes at
+/// least a bit for 214 pixels: its longest run code, for 2,560 pixels, has 12 bits. A row coded
+/// against the row above can take one bit at any width.
+fn least_group3_row(columns: u32, two_dimensional: bool) -> u64 {
+    if two_dimensional { 1 } else { u64::from(columns.div_ceil(214)) }
 }
 
 /// The decoded rows `packed` of a strip or tile of a Group 3 TIFF ([`group3_tiff_rgba`]), `columns`
@@ -2303,6 +2705,321 @@ mod tests {
         let blob = ImageBlob::new("image/tiff", tiff);
         assert_eq!(with_image_room(7, || blob.cmyk()), None, "a stored image reads without its inks");
         assert!(blob.cmyk().is_some());
+    }
+
+    /// An uncompressed 16-bit CMYK TIFF 2 pixels wide of `samples`, `rows` rows to a strip; the bytes
+    /// of the last strip may be `missing` from the file's end.
+    fn deep_strips(samples: &[u16], rows: usize, missing: usize) -> Vec<u8> {
+        let strip = 16 * rows;
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let (count, height) = (bytes.len().div_ceil(strip), bytes.len() / 16);
+        // The directory comes first, so that a file cut short still has it.
+        let at = 8 + 2 + 9 * 12 + 4;
+        let (bits, offsets) = (at, at + 8);
+        let (counts, data) = (offsets + 4 * count, offsets + 8 * count);
+        let starts: Vec<usize> = (0..count).map(|i| data + i * strip).collect();
+        let sizes: Vec<usize> = (0..count).map(|i| strip.min(bytes.len() - i * strip)).collect();
+        // One value sits in the entry itself.
+        let place = |values: &[usize], at: usize| if let [one] = values { *one } else { at };
+        let entries = [
+            (256, 4, 1, 2),
+            (257, 4, 1, height),
+            (258, 3, 4, bits),
+            (259, 3, 1, 1),
+            (262, 3, 1, 5),
+            (273, 4, count, place(&starts, offsets)),
+            (277, 3, 1, 4),
+            (278, 4, 1, rows),
+            (279, 4, count, place(&sizes, counts)),
+        ];
+        let word = |v: usize| u32::try_from(v).unwrap().to_le_bytes();
+        let mut file = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        for (tag, kind, n, value) in entries {
+            file.extend([u16::to_le_bytes(tag), u16::to_le_bytes(kind)].concat());
+            file.extend([word(n), word(value)].concat());
+        }
+        file.extend([0; 4]);
+        file.extend([16, 0].repeat(4));
+        file.extend(starts.iter().chain(&sizes).flat_map(|&v| word(v)));
+        file.extend(bytes);
+        file.truncate(file.len() - missing);
+        file
+    }
+
+    /// The 8-bit inks of a 16-bit TIFF in strips are read a strip at a time: only the inks are asked
+    /// for, and reading them holds no more than the inks and the pixels shown from them, 8 bytes a
+    /// pixel. A TIFF of one strip is decoded whole, 8 bytes a pixel beside the inks.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_bit_inks_are_counted_as_they_are_read() {
+        let samples: Vec<u16> = [0, 128, 129, 385, 386, 1000, 32_768, 65_535].into_iter().cycle().take(8 * 4).collect();
+        let inks = Inks::new(2, 4, [0, 0, 1, 1, 2, 4, 128, 255].repeat(4)).unwrap();
+        for (rows, asked, held) in [(1, 8 * 4, 8 * 8), (4, 8 * (8 + 4), 8 * 12)] {
+            let blob = ImageBlob::new("image/tiff", deep_strips(&samples, rows, 0));
+            assert!(blob.is_cmyk16());
+            BYTES_ASKED.set(0);
+            assert_eq!(blob.try_cmyk(), Ok(Some(inks.clone())), "{rows} rows a strip");
+            assert_eq!(BYTES_ASKED.get(), asked, "{rows} rows a strip");
+            assert_eq!(blob.inks_memory(), Some(held), "{rows} rows a strip");
+            assert_eq!(with_image_room(8 * 4 - 1, || blob.try_cmyk()), Err(TooLarge), "{rows} rows a strip");
+        }
+        assert_eq!(ImageBlob::cmyk_tiff(&inks).unwrap().inks_memory(), Some(8 * 4), "8-bit inks");
+    }
+
+    /// Strips of 32-bit samples are decoded beside the group of rows they fill: the groups are made
+    /// small enough that both take no more than the 8-bit inks. Strips of 16-bit samples are decoded
+    /// in place.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn strips_decoded_beside_their_rows_are_read_in_smaller_groups() {
+        let rows = 4096u32;
+        let samples = [257u32, 514, 771, 1028].map(|sample| sample << 16).repeat(rows as usize);
+        let mut file = Cursor::new(Vec::new());
+        let mut enc = tiff::encoder::TiffEncoder::new(&mut file)
+            .unwrap()
+            .with_compression(tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Best));
+        let mut image = enc.new_image::<tiff::encoder::colortype::CMYK32>(1, rows).unwrap();
+        image.rows_per_strip(2).unwrap();
+        image.write_data(&samples).unwrap();
+        let file = file.into_inner();
+        let page = cmyk_page(&file).unwrap();
+        let read = deep_read(&file, page.index, page.deep_size().unwrap());
+        let bands = read.bands.expect("read in groups");
+        let (scratch, group) = (bands.decode_scratch_bytes(), bands.group_bytes().unwrap() as u64);
+        assert!(scratch > 0 && scratch + group <= u64::from(rows) * 4, "{scratch} and {group} bytes");
+        assert_eq!(read.held, u64::from(rows) * 8);
+        assert_eq!(page_inks(&file), Some(Ok(Inks::new(1, rows, [1, 2, 3, 4].repeat(rows as usize)).unwrap())));
+    }
+
+    /// Two Deflate strips of samples that don't compress take more bytes than the 8-bit inks each:
+    /// the image is decoded whole, and keeps its inks.
+    #[test]
+    fn sixteen_bit_strips_larger_than_the_inks_are_read_whole() {
+        let samples: [u16; 8] = [0x1234, 0xA7F1, 0x5E09, 0xC3B8, 0x0D62, 0x9F4B, 0x71E6, 0xE85D];
+        let mut file = Cursor::new(Vec::new());
+        let mut enc = tiff::encoder::TiffEncoder::new(&mut file)
+            .unwrap()
+            .with_compression(tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Best));
+        let mut image = enc.new_image::<tiff::encoder::colortype::CMYK16>(1, 2).unwrap();
+        image.rows_per_strip(1).unwrap();
+        image.write_data(&samples).unwrap();
+        let blob = ImageBlob::new("image/tiff", file.into_inner());
+        assert_eq!(blob.try_cmyk().unwrap().map(|inks| inks.data), eight_bit(&samples).ok());
+        assert_eq!(blob.inks_memory(), Some(2 * 12));
+    }
+
+    /// The ICC profile and the other metadata of a 16-bit CMYK TIFF are held beside its samples when
+    /// it is decoded whole, and beside the inks and a group of rows when it is read in groups. They
+    /// count when they take more than the inks made afterwards or the pixels shown from them.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_bit_inks_count_the_metadata_held_while_they_are_read() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
+        // PackBits gives each row a strip.
+        let options = EncodeOptions { tiff_compression: TiffCompression::PackBits, ..Default::default() };
+        let file = |rows: u32, icc: usize, resources: usize| {
+            let samples = [9_421, 50_387, 31_744, 61_153].repeat(100 * rows as usize);
+            let mut image = Image::from_u16(100, rows, ChannelLayout::Cmyk, &samples).unwrap();
+            image.icc = Some(vec![7; icc]);
+            image.meta.photoshop_resources = Some(vec![9; resources]);
+            encode(&image, Format::Tiff, &options).unwrap()
+        };
+        let read = |file: &[u8]| {
+            let page = cmyk_page(file).unwrap();
+            let DeepRead { bands, held } = deep_read(file, page.index, page.deep_size().unwrap());
+            assert_eq!(ImageBlob::new("image/tiff", file.to_vec()).inks_memory(), Some(held));
+            (bands.map(|bands| bands.decode_scratch_bytes() + bands.group_bytes().unwrap() as u64), held)
+        };
+        // One strip: 8 bytes a pixel decoded, and the larger of the inks and the metadata.
+        assert_eq!(read(&file(1, 300, 100)), (None, 100 * 12));
+        assert_eq!(read(&file(1, 300, 101)), (None, 100 * 8 + 401));
+        assert_eq!(read(&file(1, 1 << 20, 0)), (None, 100 * 8 + (1 << 20)));
+        // Four strips: the inks, a group of rows and the metadata.
+        let (beside, held) = read(&file(4, 1 << 20, 500));
+        assert_eq!(held, 400 * 4 + beside.expect("read in groups") + (1 << 20) + 500);
+    }
+
+    /// Interleaved samples peak during decoding. Separate planes peak when the extra samples are split.
+    #[test]
+    fn sixteen_bit_inks_count_the_largest_extra_sample_phase() {
+        let samples: [u16; 7] = [0, 257, 514, 771, 1028, 1285, 1542];
+        let interleaved = extras_tiff::<Cmyk7x16>(&[0, 0, 0], &samples);
+        let planar = tiff_file(
+            false,
+            &[
+                (256, 4, vec![1]),
+                (257, 4, vec![1]),
+                (258, 3, vec![16; 7]),
+                (259, 3, vec![1]),
+                (262, 3, vec![5]),
+                (273, 4, (0..7).map(|i| 8 + 2 * i).collect()),
+                (277, 3, vec![7]),
+                (278, 4, vec![1]),
+                (279, 4, vec![2; 7]),
+                (284, 3, vec![2]),
+                (338, 3, vec![0; 3]),
+            ],
+            &samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>(),
+        );
+        for (file, held) in [(interleaved, 8 + 14 + 6), (planar, 8 + 2 * 6)] {
+            let page = cmyk_page(&file).unwrap();
+            let read = deep_read(&file, page.index, page.deep_size().unwrap());
+            assert!(read.bands.is_none());
+            assert_eq!(read.held, held);
+            assert_eq!(page_inks(&file), Some(Ok(Inks::new(1, 1, vec![0, 1, 2, 3]).unwrap())));
+        }
+    }
+
+    /// Extra samples that don't fit the limit beside the inks are dropped by the decoder, and not
+    /// counted.
+    #[test]
+    fn sixteen_bit_inks_count_only_the_extra_samples_the_decoder_keeps() {
+        let file = extras_tiff::<Cmyk7x16>(&[0, 0, 0], &[0; 7]);
+        let page = cmyk_page(&file).unwrap();
+        let size = page.deep_size().unwrap();
+        let with_extras = 8 + 2 * 6;
+        for (limit, extras, peak) in [(with_extras - 1, 0, 8 + 14), (with_extras, 3, 8 + 14 + 6)] {
+            crate::with_max_raster_alloc(limit, || {
+                let read = deep_read(&file, page.index, size);
+                assert!(read.bands.is_none());
+                let image = decoded_tiff(&file, &page, read.held).unwrap().unwrap();
+                assert_eq!(image.meta.extra_samples.len(), extras);
+                assert_eq!(read.held, peak);
+            });
+        }
+    }
+
+    /// A planar 16-bit TIFF cut short in the plane of its extra sample has no inks. Reading it in groups
+    /// of rows would leave that plane out and miss the cut, so it is read whole.
+    #[test]
+    fn a_cut_short_extra_plane_has_no_inks() {
+        let entries = |offsets: Vec<u64>| {
+            [
+                (256, 4, vec![1]),
+                (257, 4, vec![7]),
+                (258, 3, vec![16; 5]),
+                (259, 3, vec![1]),
+                (262, 3, vec![5]),
+                (273, 4, offsets),
+                (277, 3, vec![5]),
+                (278, 4, vec![2]),
+                (279, 4, [4, 4, 4, 2].repeat(5)),
+                (284, 3, vec![2]),
+                (338, 3, vec![0]),
+            ]
+        };
+        let samples: Vec<u8> = [257u16, 514, 771, 1028, 1285].into_iter().flat_map(|sample| sample.to_le_bytes().repeat(7)).collect();
+        let (data, last_strip) = samples.split_last_chunk::<2>().unwrap();
+        let mut offsets: Vec<u64> = (0..5).flat_map(|plane| (0..4).map(move |strip| 8 + 14 * plane + 4 * strip)).collect();
+        // The final strip follows the directory so cutting it short leaves the tags intact.
+        *offsets.last_mut().unwrap() = tiff_file(false, &entries(offsets.clone()), data).len() as u64;
+        let mut file = tiff_file(false, &entries(offsets), data);
+        file.extend(last_strip);
+        let inks = Inks::new(1, 7, [1, 2, 3, 4].repeat(7)).unwrap();
+        assert_eq!(page_inks(&file), Some(Ok(inks.clone())));
+        file.pop().unwrap();
+        assert_eq!(page_inks(&file), None);
+
+        let page = cmyk_page(&file).unwrap();
+        let mut bands = craft_image_codecs::TiffBands::open(&file, Some(page.index), &Default::default()).unwrap();
+        assert_eq!(banded_inks(&mut bands), Some(Ok(inks)), "the cut is missed in groups of rows");
+        assert!(has_extra_planes(&file));
+        assert!(!has_extra_planes(&extras_tiff::<Cmyk7x16>(&[0, 0, 0], &[0; 7])), "its samples are together");
+        assert!(!has_extra_planes(&planar_inks()), "a plane for each ink");
+    }
+
+    /// A 16-bit TIFF whose last strip is cut short has no inks, however it is read. One whose samples
+    /// are past the limit isn't decoded.
+    #[test]
+    fn a_cut_short_sixteen_bit_tiff_has_no_inks() {
+        let samples = [1000; 8 * 4];
+        for rows in [1, 4] {
+            assert_eq!(ImageBlob::new("image/tiff", deep_strips(&samples, rows, 1)).try_cmyk(), Ok(None), "{rows} rows a strip");
+            let whole = deep_strips(&samples, rows, 0);
+            let read = |max| crate::with_max_raster_alloc(max, || page_inks(&whole).map(|inks| inks.is_ok()));
+            assert_eq!(read(8 * 8), Some(true), "{rows} rows a strip");
+            assert_eq!(read(8 * 8 - 1), None, "{rows} rows a strip");
+        }
+    }
+
+    /// A CMYK TIFF with alpha holds its samples, its inks and its alpha: 12 bytes and 5 a pixel for six
+    /// 16-bit samples. One past the reader's limit isn't decoded, so it counts nothing.
+    #[test]
+    fn inks_with_alpha_are_counted_with_their_samples() {
+        let blob = |extra: [u16; 2]| ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x16>(&extra, &[0; 6]));
+        assert!(blob([0, 1]).is_cmyk() && blob([0, 0]).is_cmyk());
+        let held = |max| crate::with_max_raster_alloc(max, || blob([0, 1]).inks_memory());
+        assert_eq!([held(12 + 5), held(12 + 5 - 1)], [Some(12 + 5), None]);
+        let read = |max| crate::with_max_raster_alloc(max, || super::extra_samples_tiff_inks(&blob([0, 1]).bytes).is_ok());
+        assert_eq!([read(12 + 5), read(12 + 5 - 1)], [true, false]);
+        assert!(blob([0, 0]).inks_memory().is_some());
+
+        // One plane for each 16-bit sample: the planes are freed before the inks are made.
+        let entries = [
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![16; 5]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8, 10, 12, 14, 16]),
+            (277, 3, vec![5]),
+            (278, 4, vec![1]),
+            (279, 4, vec![2; 5]),
+            (284, 3, vec![2]),
+            (338, 3, vec![2]),
+        ];
+        let planar = ImageBlob::new("image/tiff", tiff_file(false, &entries, &[1, 1, 2, 2, 3, 3, 4, 4, 255, 255]));
+        assert_eq!(super::extra_samples_tiff_inks(&planar.bytes), Ok(Some((Inks::new(1, 1, vec![1, 2, 3, 4]).unwrap(), vec![255]))));
+        assert_eq!(planar.inks_memory(), Some(10 + 10));
+    }
+
+    /// A TIFF of `entries` and `data` whose ICC profile is declared larger than one is read, so that
+    /// only [`legacy_tiff_samples`] reads its inks: it reads the pixel tags alone.
+    fn oversized_icc_tiff(entries: &[(u16, u16, Vec<u64>)], data: &[u8]) -> Vec<u8> {
+        let entries = [entries, &[(34675, 7, vec![0; 5])]].concat();
+        let mut tiff = tiff_file(false, &entries, data);
+        let count_at = 8 + data.len() + 2 + (entries.len() - 1) * 12 + 4;
+        tiff[count_at..count_at + 4].copy_from_slice(&u32::try_from(MAX_TIFF_ICC + 1).unwrap().to_le_bytes());
+        assert!(oversized_shown_metadata(&tiff));
+        assert!(tiff_source(&tiff).is_none());
+        tiff
+    }
+
+    /// The TIFFs only the older reader takes count its samples, with what is held beside them: the
+    /// copy that puts planes together, or the 8-bit inks of 16-bit samples. Samples past that
+    /// reader's limit of 256 MiB are not read, and count as the inks alone.
+    #[test]
+    fn inks_read_by_the_older_reader_are_counted_with_its_samples() {
+        let entries = |width: u64, height: u64, bits: u64, planar: bool| {
+            let strip = width * height * bits / 8 * if planar { 1 } else { 4 };
+            let strips = if planar { 4 } else { 1 };
+            vec![
+                (256, 4, vec![width]),
+                (257, 4, vec![height]),
+                (258, 3, vec![bits; 4]),
+                (259, 3, vec![1]),
+                (262, 3, vec![5]),
+                (273, 4, (0..strips).map(|i| 8 + i * strip).collect()),
+                (277, 3, vec![4]),
+                (278, 4, vec![height]),
+                (279, 4, vec![strip; strips as usize]),
+                (284, 3, vec![if planar { 2 } else { 1 }]),
+            ]
+        };
+        // Three pixels of the same inks, 1, 2, 3 and 4 as 8-bit ones.
+        let together = [1u8, 2, 3, 4].repeat(3);
+        let planes: Vec<u8> = [1u8, 2, 3, 4].into_iter().flat_map(|v| [v; 3]).collect();
+        for (bits, planar, held) in [(16, false, 8 + 4), (16, true, 8 + 8), (8, false, 4), (8, true, 4 + 4)] {
+            let samples = if planar { &planes } else { &together };
+            // A 16-bit sample is 257 times the 8-bit one: the same byte twice.
+            let data: Vec<u8> = samples.iter().flat_map(|&v| vec![v; bits as usize / 8]).collect();
+            let blob = ImageBlob::new("image/tiff", oversized_icc_tiff(&entries(3, 1, bits, planar), &data));
+            assert_eq!(blob.try_cmyk(), Ok(Some(Inks::new(3, 1, together.clone()).unwrap())), "{bits} bits, planar: {planar}");
+            assert_eq!(blob.inks_memory(), Some(3 * held), "{bits} bits, planar: {planar}");
+        }
+        let declared = |height: u64| ImageBlob::new("image/tiff", oversized_icc_tiff(&entries(8192, height, 16, false), &[])).inks_memory();
+        assert_eq!(declared(4096), Some(8192 * 4096 * 12));
+        assert_eq!(declared(4097), Some(8192 * 4097 * 4));
     }
 
     /// A TIFF with alpha is an error with one byte less than the memory for its samples or its
@@ -2889,9 +3606,252 @@ mod tests {
         let bytes = cmyk_header(width, 7, 8, &[0, 2, 0]);
         let decoder = || tiff::decoder::Decoder::new(as_black_is_zero(&bytes).unwrap()).unwrap();
         let n = width as usize;
-        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 4).is_some(), "samples and four output channels fit");
-        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 5).is_none(), "the additional alpha plane crosses the allowance");
+        let most = crate::MAX_RASTER_ALLOC;
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 4, most).is_some(), "samples and four output channels fit");
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 5, most).is_none(), "the additional alpha plane crosses the allowance");
         assert!(extra_samples_tiff_inks(&bytes).is_err(), "refused from the header without allocating the declared samples");
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 5, 2 * most).is_some(), "a larger allowance holds it");
+        assert!(!reads_tiff_channels(&bytes, u64::MAX));
+    }
+
+    #[test]
+    fn cmyk_with_only_alpha_counts_samples_and_output() {
+        let width = 2;
+        let entries = [
+            (256, 4, vec![width]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8; 5]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8]),
+            (277, 3, vec![5]),
+            (278, 4, vec![1]),
+            (279, 4, vec![5 * width]),
+            (338, 3, vec![2]),
+        ];
+        let bytes = tiff_file(false, &entries, &[0; 10]);
+        let need = (5 + 5) * width;
+        assert!(reads_tiff_channels(&bytes, need));
+        assert!(!reads_tiff_channels(&bytes, need - 1));
+    }
+
+    /// A caller's own limit holds for a TIFF's extra samples: four pixels of gray and one extra
+    /// sample take 8 bytes decoded and 16 as RGBA.
+    #[test]
+    fn extra_samples_are_read_within_the_callers_limit() {
+        let bytes = tall_gray_tiff(2, 2, 2);
+        let px = extra_samples_tiff_srgb(&bytes, 24).unwrap().expect("fits");
+        assert_eq!(px.into_raw(), [255, 255, 255, 128].repeat(4));
+        assert!(extra_samples_tiff_srgb(&bytes, 23).unwrap().is_none());
+    }
+
+    /// Gray with an extra sample isn't stored as inks: 65,536 × 16,640 pixels, more than inks can
+    /// have, are read when their samples and RGBA pixels fit, 6 bytes a pixel.
+    #[test]
+    fn gray_with_an_extra_sample_is_not_held_to_the_size_of_inks() {
+        let bytes = tall_gray_tiff(65_536, 16_640, 2);
+        let need = 6 * 65_536 * 16_640;
+        crate::with_max_raster_alloc(16 << 30, || {
+            assert_eq!(pixels(65_536, 16_640), None, "past the size of inks");
+            assert!(reads_tiff_channels(&bytes, need));
+            assert!(!reads_tiff_channels(&bytes, need - 1));
+        });
+    }
+
+    /// A CMYK TIFF or BigTIFF of `width` × 1 pixels without alpha, all its ink bytes 1.
+    fn plain_cmyk(big: bool, width: u16) -> Vec<u8> {
+        let bytes = 4 * u64::from(width);
+        let entries = [
+            (256, 3, vec![u64::from(width)]),
+            (257, 3, vec![1]),
+            (258, 3, vec![8; 4]),
+            (259, 3, vec![1]),
+            (262, 3, vec![5]),
+            (273, 4, vec![if big { 16 } else { 8 }]),
+            (277, 3, vec![4]),
+            (278, 4, vec![1]),
+            (279, 4, vec![bytes]),
+        ];
+        tiff_file(big, &entries, &vec![1; usize::try_from(bytes).unwrap()])
+    }
+
+    /// The inks of a CMYK image are read within the limit one image has now. Its TIFF with 32-bit
+    /// offsets is read as inks; a BigTIFF isn't.
+    #[test]
+    fn a_cmyk_tiff_is_read_as_inks_within_the_current_limit() {
+        let file = plain_cmyk(false, 1000);
+        assert!(reads_tiff_channels(&file, 1 << 20));
+        assert!(!reads_tiff_channels(&plain_cmyk(true, 1000), 1 << 20));
+        let blob = ImageBlob::new("image/tiff", file);
+        let inks = |max: u64| crate::with_max_raster_alloc(max, || blob.cmyk().map(|i| i.data.len()));
+        assert_eq!(inks(1 << 20), Some(4000));
+        assert_eq!(inks(3999), None);
+    }
+
+    /// A CMYK image has as many pixels as the limit one image has now holds at four bytes each, and
+    /// no more than a TIFF with 32-bit offsets holds. A short file is decoded within the usual limit.
+    #[test]
+    fn cmyk_pixels_follow_the_current_limit_up_to_4_gib() {
+        let held = |max: u64, w: u32, h: u32| crate::with_max_raster_alloc(max, || pixels(w, h));
+        assert_eq!(held(3 << 30, 32_768, 24_576), Some(3 << 28), "at the limit");
+        assert_eq!(held(3 << 30, 32_768, 24_577), None);
+        assert!(held(16 << 30, 32_768, 32_000).is_some(), "3.9 GiB");
+        assert_eq!(held(16 << 30, 32_768, 32_768), None, "4 GiB");
+        crate::with_max_raster_alloc(16 << 30, || {
+            assert_eq!(ink_limits(&[0; 100]).max_alloc, crate::MAX_RASTER_ALLOC);
+            assert_eq!(ink_limits(&vec![0; 1 << 22]).max_alloc, crate::max_ink_alloc());
+        });
+    }
+
+    /// Past the usual limit, the samples and their copy must fit together.
+    #[test]
+    fn sixteen_bit_inks_past_the_usual_limit_fit_with_their_copy() {
+        crate::with_max_raster_alloc(6 << 30, || {
+            assert_eq!(check_deep_inks_room(3 << 30, 6 << 30), Ok(()));
+            assert_eq!(check_deep_inks_room((3 << 30) + 1, (6 << 30) + 2), Err(TooLarge));
+            let size = (32_768, 13_000);
+            let limits = craft_image_codecs::Limits { max_alloc: crate::max_ink_alloc(), ..Default::default() };
+            let samples = u64::from(size.0) * u64::from(size.1) * 8;
+            // Refuse the reservation so the test can see whether it was attempted.
+            let asked = |held| {
+                BYTES_ASKED.set(0);
+                assert_eq!(with_image_room(0, || room_for_inks(size, 2, held, &limits)), Err(TooLarge));
+                BYTES_ASKED.get()
+            };
+            assert_eq!(asked(samples * 2), 0);
+            assert_eq!(asked(samples + samples / 2), samples);
+        });
+        crate::with_max_raster_alloc(crate::MAX_RASTER_ALLOC, || {
+            assert_eq!(check_deep_inks_room(crate::MAX_RASTER_ALLOC, crate::MAX_RASTER_ALLOC * 2), Ok(()));
+        });
+    }
+
+    /// The whole-image check used by page_inks rejects a peak above the limit before decoding.
+    #[test]
+    fn whole_page_inks_refuse_a_peak_past_the_limit() {
+        let samples = 3 << 30;
+        let limit = 6 << 30;
+        crate::with_max_raster_alloc(limit, || {
+            assert_eq!(check_deep_inks_room(samples, samples + samples / 2), Ok(()));
+            assert_eq!(check_deep_inks_room(samples, limit), Ok(()));
+            assert_eq!(check_deep_inks_room(samples, limit + 1), Err(TooLarge));
+        });
+    }
+
+    /// Past the usual limit, the metadata counts for a 16-bit CMYK TIFF read in groups of rows too: the
+    /// inks, a group and the profile must fit one image's limit before memory for the inks is asked for.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn inks_read_in_groups_past_the_limit_with_their_metadata_are_refused() {
+        // Three Deflate strips, the first two just short of half of the rows. Their data isn't decoded: they
+        // point at the profile, which is long enough for that many samples.
+        let (width, height, rows, profile) = (32_768u64, 8193u64, 4096u64, 1u64 << 20);
+        let entries = [
+            (256, 4, vec![width]),
+            (257, 4, vec![height]),
+            (258, 3, vec![16; 4]),
+            (259, 3, vec![8]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8; 3]),
+            (277, 3, vec![4]),
+            (278, 4, vec![rows]),
+            (279, 4, vec![profile; 3]),
+            (34675, 7, vec![7; 1 << 20]),
+        ];
+        let blob = ImageBlob::new("image/tiff", tiff_file(false, &entries, &[0; 8]));
+        let samples = width * height * 8;
+        let held = width * height * 4 + width * rows * 8 + profile;
+        assert!(samples > crate::MAX_RASTER_ALLOC && held > samples);
+        let page = cmyk_page(&blob.bytes).unwrap();
+        let read = deep_read(&blob.bytes, page.index, page.deep_size().unwrap());
+        assert!(read.bands.is_some(), "read in groups");
+        assert_eq!(read.held, held);
+        // Without memory for the inks, the bytes asked for show whether the read got that far.
+        let asked = |max| {
+            crate::with_max_raster_alloc(max, || {
+                BYTES_ASKED.set(0);
+                assert_eq!(with_image_room(0, || blob.try_cmyk()), Err(TooLarge));
+                (blob.inks_past_limit(), BYTES_ASKED.get())
+            })
+        };
+        assert_eq!(asked(held - 1), (true, 0));
+        assert_eq!(asked(held), (false, samples / 2));
+    }
+
+    /// A TIFF with an extra channel that isn't read is decoded within the usual limit, one with alpha
+    /// alone within the larger one.
+    #[test]
+    fn a_tiff_that_would_lose_a_channel_is_decoded_within_the_usual_limit() {
+        crate::with_max_raster_alloc(16 << 30, || {
+            let alpha = tall_gray_tiff(1 << 20, 2, 2);
+            assert!(channel_allowance(&alpha) > crate::MAX_RASTER_ALLOC);
+            let three = tall_gray_tiff(1 << 20, 2, 3);
+            assert_eq!(channel_allowance(&three), crate::MAX_RASTER_ALLOC);
+        });
+    }
+
+    #[test]
+    fn group3_tiff_reads_with_four_bytes_per_pixel() {
+        // One T.4 row: four fill bits, EOL (000000000001), white (000111), black (010).
+        let strip = [0x00, 0x01, 0x1d, 0x00];
+        let entries = [
+            (256, 4, vec![2]),
+            (257, 4, vec![1]),
+            (258, 3, vec![1]),
+            (259, 3, vec![3]),
+            (262, 3, vec![0]),
+            (273, 4, vec![8]),
+            (277, 3, vec![1]),
+            (278, 4, vec![1]),
+            (279, 4, vec![strip.len() as u64]),
+            (292, 4, vec![4]),
+        ];
+        let file = tiff_file(false, &entries, &strip);
+        let read = |room| with_image_room(room, || group3_tiff_rgba(&file)).unwrap();
+        assert_eq!(read(8).unwrap().into_raw(), [255, 255, 255, 255, 0, 0, 0, 255]);
+        assert_eq!(read(7).unwrap_err(), Group3Error::TooLarge { w: 2, h: 1 });
+    }
+
+    /// A 30,000 by 30,000 Group 3 TIFF with one strip at `offset` claiming `len` bytes.
+    fn large_group3(len: usize, t4_options: u64, offset: u64) -> Vec<u8> {
+        let entries = [
+            (256, 4, vec![30_000]),
+            (257, 4, vec![30_000]),
+            (258, 3, vec![1]),
+            (259, 3, vec![3]),
+            (262, 3, vec![0]),
+            (273, 4, vec![offset]),
+            (277, 3, vec![1]),
+            (278, 4, vec![30_000]),
+            (279, 4, vec![len as u64]),
+            (292, 4, vec![t4_options]),
+        ];
+        tiff_file(false, &entries, &vec![0; len])
+    }
+
+    /// A Group 3 TIFF of 3.6 billion bytes as RGBA is read when one image may take 4 GiB. Its strip is
+    /// checked before memory is reserved: 30,000 one-dimensional rows of 30,000 pixels have at least
+    /// 141 bits each, 528,750 bytes, and two-dimensional ones a bit each.
+    #[test]
+    fn a_large_group3_tiff_reserves_no_memory_for_a_strip_too_short_for_its_rows() {
+        let read = |max: u64, len: usize, t4_options: u64, offset: u64| {
+            let file = large_group3(len, t4_options, offset);
+            crate::with_max_raster_alloc(max, || with_image_room(0, || group3_tiff_rgba(&file))).unwrap().unwrap_err()
+        };
+        let too_large = |e: Group3Error| matches!(e, Group3Error::TooLarge { w: 30_000, h: 30_000 });
+        assert!(too_large(read(2 << 30, 600_000, 0, 8)), "past the limit");
+        let short = read(4 << 30, 528_748, 0, 8);
+        assert!(matches!(short, Group3Error::Damaged(craft_stream_codecs::CcittErrorKind::UnexpectedEof)), "{short:?}");
+        // The count is long enough, but the offset leaves too few bytes.
+        let short = read(4 << 30, 528_750, 0, 1024);
+        assert_eq!(short, Group3Error::Damaged(craft_stream_codecs::CcittErrorKind::UnexpectedEof));
+        // Refused only for want of memory, of which there is none here.
+        assert!(too_large(read(4 << 30, 528_750, 0, 8)), "long enough");
+        assert!(too_large(read(4 << 30, 200_000, 1, 8)), "two-dimensional rows");
+        let file = large_group3(200_000, 0, 8);
+        let within = |most: u64| crate::with_max_raster_alloc(4 << 30, || with_image_room(0, || group3_tiff_rgba_within(&file, most)));
+        assert!(matches!(within(2 << 30), Some(Err(Group3Error::TooLarge { .. }))), "past the caller's limit");
+        assert!(matches!(within(4 << 30), Some(Err(Group3Error::Damaged(_)))), "within it: the strip is too short");
     }
 
     /// Patched bytes read the same whole, a byte at a time and after a seek into a patch.
@@ -4129,15 +5089,8 @@ mod tests {
             (277, 3, vec![4]),
             (278, 4, vec![1]),
             (279, 4, vec![32]),
-            (34675, 7, vec![0; 5]),
         ];
-        let mut tiff = tiff_file(false, &entries, &data);
-        // Declare an oversized ICC payload. The legacy decoder only reads the pixel tags.
-        let count_at = 8 + data.len() + 2 + (entries.len() - 1) * 12 + 4;
-        tiff[count_at..count_at + 4].copy_from_slice(&((MAX_TIFF_ICC + 1) as u32).to_le_bytes());
-        assert!(oversized_shown_metadata(&tiff));
-        assert!(tiff_source(&tiff).is_none());
-        let fallback = ImageBlob::new("image/tiff", tiff);
+        let fallback = ImageBlob::new("image/tiff", oversized_icc_tiff(&entries, &data));
         assert_eq!(fallback.grid_cmyk_samples(1, 2).unwrap().unwrap(), grid);
 
         let samples_with_alpha: Vec<_> = cyan.into_iter().flat_map(|c| [c, 0, 0, 0, 65_535]).collect();

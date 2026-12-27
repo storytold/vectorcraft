@@ -181,7 +181,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
     }
     let allowance = raster_allowance(bytes).min(most);
     if psdread::is_psd(bytes) {
-        return match psd_spot_image(bytes, ppi, &cms::active()) {
+        return match psd_spot_image_within(bytes, ppi, &cms::active(), allowance) {
             Ok(Some(img)) => Ok(img),
             Ok(None) => psd_composite_within(bytes, ppi, allowance),
             Err(error) => psd_composite_within(bytes, ppi, allowance).map(|mut img| {
@@ -254,12 +254,12 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
         // A TIFF kept here is a CMYK one.
         return Ok(if kind == F::Tiff { cmyk_written_again(img, bytes) } else { img });
     }
-    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, most);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
     let mut img = match (kind == F::Tiff).then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
-        None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba(bytes)).flatten() {
+        None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba_within(bytes, most)).flatten() {
             Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
             None => {
                 // The allowance counts the decoded samples and the RGBA pixels they become (#1717).
@@ -588,7 +588,17 @@ pub fn psd_comp_spot_note(bytes: &[u8]) -> Option<String> {
 
 /// A PSD's merged image with its named printing channels.
 pub fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, SpotError> {
-    let Some(psdread::SpotImage { plates, icc, profile_note }) = psdread::decode_spots(bytes, MAX_RASTER_ALLOC, cms)? else {
+    psd_spot_image_within(bytes, ppi, cms, raster_allowance(bytes))
+}
+
+/// [`psd_spot_image`] within `allowance` bytes.
+fn psd_spot_image_within(
+    bytes: &[u8],
+    ppi: Option<(f64, f64)>,
+    cms: &cms::Cms,
+    allowance: u64,
+) -> std::result::Result<Option<RasterImage>, SpotError> {
+    let Some(psdread::SpotImage { plates, icc, profile_note }) = psdread::decode_spots(bytes, allowance, cms)? else {
         return Ok(None);
     };
     let path = psdread::clipping_path(bytes);
@@ -616,8 +626,11 @@ pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImag
     psd_composite_within(bytes, ppi, u64::MAX)
 }
 
+/// [`psd_composite`] within `most` bytes when [`raster_allowance`] is more. Opaque CMYK whose inks
+/// don't fit is read in RGB within [`MAX_RASTER_ALLOC`] at most.
 fn psd_composite_within(bytes: &[u8], ppi: Option<(f64, f64)>, most: u64) -> Result<RasterImage> {
-    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+    let allowance = raster_allowance(bytes).min(most);
+    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, allowance).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
         let clip = psdread::clipping_path(bytes).and_then(|path| {
             let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
@@ -631,7 +644,8 @@ fn psd_composite_within(bytes: &[u8], ppi: Option<(f64, f64)>, most: u64) -> Res
         img.note = note;
         return Ok(img);
     }
-    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, raster_allowance(bytes).min(most)).map_err(err)?;
+    let allowance = if psdread::opaque_cmyk(bytes) { allowance.min(MAX_RASTER_ALLOC) } else { allowance };
+    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, allowance).map_err(err)?;
     let mut img = samples_png(img, icc, ppi)?;
     img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
     Ok(png_with_clip(img, psdread::clipping_path(bytes)))
