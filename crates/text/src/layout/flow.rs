@@ -1875,6 +1875,17 @@ fn widened_space(glyph: &SGlyph, scale: f64, extra: f64) -> Option<SGlyph> {
     Some(widened)
 }
 
+/// The fitted scale of a mark in turned cluster `cluster`, and the center it turns about once its base
+/// is drawn. A cluster that `turned` doesn't hold yet takes the scale `ahead` finds and is noted there.
+fn mark_scale(turned: &mut Option<TurnedScale>, cluster: (usize, usize), ahead: impl FnOnce() -> f64) -> (f64, Option<f64>) {
+    if let Some((_, scale, center)) = turned.filter(|(key, ..)| *key == cluster) {
+        return (scale, center);
+    }
+    let scale = ahead();
+    *turned = Some((cluster, scale, None));
+    (scale, None)
+}
+
 /// Where the pen of `glyph`, turned by `turn` and drawn at `scale`, starts, for a pen at `x`. A base
 /// is noted in `turned`. A mark of a scaled base starts at its own pen but turns around the base's
 /// center.
@@ -1962,23 +1973,15 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let mut base_center = None;
         if glyph.turn.is_some_and(|turn| turn.width == 0.0) && !is_word_space(glyph) {
             let cluster = (glyph.byte, glyph.len);
-            scale = match turned_scale {
-                Some((key, factor, center)) if key == cluster => {
-                    base_center = center;
-                    factor
-                }
-                _ => {
-                    let factor = order[order_index + 1..]
-                        .iter()
-                        .map(|&offset| index + offset)
-                        .take_while(|&j| sg.get(j).is_some_and(|g| (g.byte, g.len) == cluster))
-                        .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| t.width != 0.0))
-                        .filter(|&j| can_scale(j))
-                        .map_or(1.0, |j| justification.fit.glyph_scale(&flex_at(j).1));
-                    turned_scale = Some((cluster, factor, None));
-                    factor
-                }
-            };
+            (scale, base_center) = mark_scale(&mut turned_scale, cluster, || {
+                order[order_index + 1..]
+                    .iter()
+                    .map(|&offset| index + offset)
+                    .take_while(|&j| sg.get(j).is_some_and(|g| (g.byte, g.len) == cluster))
+                    .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| t.width != 0.0))
+                    .filter(|&j| can_scale(j))
+                    .map_or(1.0, |j| justification.fit.glyph_scale(&flex_at(j).1))
+            });
         }
         // The kashida before a cluster in the text is drawn at the cluster's right, between
         // it and the letter before it, and the cluster's last glyph advances over it: the
