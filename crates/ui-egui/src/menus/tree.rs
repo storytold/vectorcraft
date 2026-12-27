@@ -569,6 +569,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
+                c("Mojikumi Settings…", crate::dialogs::mojikumi_sets::COMMAND),
                 sub(
                     "Change Case",
                     crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),

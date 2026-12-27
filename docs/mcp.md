@@ -25939,6 +25939,20 @@ the document's sets after the built-in ones, and adds "(custom)" to the name of 
 set's label. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a space leaves the space out of
 the line's width.
 
+In the window, Type › Mojikumi Settings… (with the East Asian options) and the last row of the Paragraph panel's Mojikumi
+Set open the Mojikumi Settings dialog (`key` `type.mojikumiSets.set` in `ui.inspect`), which creates, duplicates,
+renames, edits and deletes the sets. Each row of its table edits the pairs of two kinds of character together, in percent
+of an em. A row is blank when its pairs have different spacing or the preset has no range for them. The table lists a
+pair that none of its usual rows covers, such as two middle dots, only when a set has a rule for it, so the first rule of
+such a pair comes from the command. OK runs `type.mojikumiSets.set`. It is refused, with the dialog left open, when the
+document's sets changed or the document was reverted since the dialog opened. A new set cannot take the name of a set
+that the document has until OK, including one renamed or deleted in the dialog.
+
+`ui.menuDialog {command: "type.mojikumiSets.set"}` opens the dialog. `ui.dialog.set` (with the dialog's `id` from
+`ui.inspect`, or `top`) takes `sets` (as the command does), `selected` (the index of the set picked), `name` (renames it)
+and `base` (what New starts from: a value listed above, or the name of a set of the dialog, in uppercase when a value
+above is spelled the same).
+
 ```json
 {"name":"run_command","arguments":{"command":"type.mojikumiSets.set","params":{"sets":[{"name":"Editorial","base":"yakumonoHankaku","rules":{"ideographic":{"westernLetter":{"minimum":125,"desired":250,"maximum":500,"priority":1}}}}]}}}
 ```

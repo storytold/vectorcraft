@@ -122,6 +122,7 @@ pub mod kinsoku_sets;
 pub mod layer_options;
 pub mod layers_panel_options;
 pub mod liquify;
+pub mod mojikumi_sets;
 pub mod live_paint_gaps {
     pub use vectorcraft_ui_dialogs::live_paint_gaps::*;
 

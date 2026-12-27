@@ -59,6 +59,10 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),
         crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
+        // These three open on the document's own fonts or sets, to edit before OK sets them.
+        crate::dialogs::composite_fonts::COMMAND => crate::dialogs::composite_fonts::open(app),
+        crate::dialogs::kinsoku_sets::COMMAND => crate::dialogs::kinsoku_sets::open(app),
+        crate::dialogs::mojikumi_sets::COMMAND => crate::dialogs::mojikumi_sets::open(app),
         // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
         crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
         // Create Font shows the progress of the run and its result.
@@ -435,20 +439,6 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     if id == "view.saved.new" && p.as_object().is_none_or(|o| o.is_empty()) {
         let name = app.session.active().map(|d| vectorcraft_engine::doc::SavedView::default_name(&d.doc.views)).unwrap_or_default();
         let _ = app.run("ui.paramDialog", json!({"command": id, "label": "New View", "params": {"name": name}}));
-        return true;
-    }
-    // Composite Fonts…: the document's composite fonts, to edit before OK sets them.
-    if id == crate::dialogs::composite_fonts::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
-        if let Err(e) = crate::dialogs::composite_fonts::open(app) {
-            app.status(e);
-        }
-        return true;
-    }
-    // Kinsoku Shori Settings…: the document's custom Kinsoku sets, to edit before OK sets them.
-    if id == crate::dialogs::kinsoku_sets::COMMAND && p.as_object().is_none_or(|o| o.is_empty()) {
-        if let Err(e) = crate::dialogs::kinsoku_sets::open(app) {
-            app.status(e);
-        }
         return true;
     }
     // Edit Custom Dictionary…: the custom dictionary's words in a list, to add, delete or change.
