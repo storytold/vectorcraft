@@ -194,6 +194,24 @@ class ArchivePolicy(unittest.TestCase):
                 ARCHIVE.linux_archive(self.stage, self.output)
         self.assertFalse(self.output.exists())
 
+    def test_stage_sizes_are_accepted_up_to_the_limits(self):
+        mebibyte = 1024 * 1024
+
+        def check(**sizes):
+            # Sparse files: only their lengths are looked at.
+            for name, size in sizes.items():
+                with (self.stage / f"OFL-{name}.txt").open("wb") as stream:
+                    stream.truncate(size)
+            with ARCHIVE.OwnedBuildRoot() as root:
+                return {entry.name for entry in ARCHIVE.checked_entries(root, self.stage)}
+
+        self.assertIn("OFL-First.txt", check(First=1024 * mebibyte))
+        with self.assertRaisesRegex(ValueError, "within its read bound"):
+            check(First=1024 * mebibyte + 1)
+        self.assertIn("OFL-Second.txt", check(First=1000 * mebibyte, Second=1000 * mebibyte))
+        with self.assertRaisesRegex(ValueError, "stage exceeds its read bound"):
+            check(First=1024 * mebibyte, Second=1024 * mebibyte)
+
     def test_member_growth_is_rechecked_before_copy_and_output_is_cleaned(self):
         growing = self.stage / "OFL-Growing.txt"
         growing.write_bytes(b"x" * 32)

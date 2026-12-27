@@ -298,6 +298,38 @@ fn replacing_a_file_that_opening_left_things_out_of_asks_first() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The OK about the path of a save allows that file alone: a file per artboard that the document was
+/// read from too is still refused, and no file of the set is written.
+#[test]
+fn the_answer_about_the_path_of_a_save_keeps_the_files_beside_it() {
+    let d = dir("lossy-beside-both");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let mut app = app();
+    checks_files_there(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    let _ = app.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut app);
+    let siblings = artboard_files(&d);
+    assert_eq!(siblings.len(), 2, "{siblings:?}");
+    let sibling = siblings[0].clone();
+    let saved = [&path, &sibling].map(|file| std::fs::read(file).unwrap());
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": sibling, "losses": ["a filter"]}]})).unwrap();
+    rect(&mut app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], confirm::KIND);
+    let (_, detail, _) = confirm::open_question(&app).expect("the save asks first");
+    assert!(detail.contains("“hidden type”"), "{detail}");
+    answer_top(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert_eq!([&path, &sibling].map(|file| std::fs::read(file).unwrap()), saved);
+    assert!(app.session.active().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_save_does_not_replace_the_file_read_from_through_a_file_written_beside_the_path() {
     let d = dir("lossy-beside");
@@ -464,6 +496,65 @@ fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
     }
     assert!(there.iter().chain([&path]).all(|f| std::fs::read(f).unwrap().starts_with(b"%!PS")));
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// A file beside the picked one that comes so late that only its writer finds it is asked about too, with
+/// either writer a save can have. Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_save_asks_about_a_file_beside_it_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for typed in [false, true] {
+        let d = dir(&format!("eps-artboards-writer-{typed}"));
+        let path = d.join("Art.eps").to_string_lossy().to_string();
+        let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+        // The names of the artboard files, from another document's save.
+        let mut other = app();
+        other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+        let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+        crate::background::wait_all(&mut other);
+        let there = artboard_files(&d);
+        assert_eq!(there.len(), 2, "{there:?}");
+        let mut app = app();
+        checks_files_there(&mut app);
+        let late = there[1].clone();
+        let arrives = move |p: &str| {
+            if p == late && !std::path::Path::new(p).exists() {
+                std::fs::write(p, b"other").unwrap();
+            }
+        };
+        if typed {
+            app.services.save_write = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+                arrives(p);
+                fileio::write_save_file(p, b)
+            }));
+        } else {
+            app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+                arrives(p);
+                fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+            }));
+        }
+        app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+        rect(&mut app);
+        for proceed in [false, true] {
+            for f in there.iter().chain([&path]) {
+                let _ = std::fs::remove_file(f);
+            }
+            let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+            crate::background::wait_all(&mut app);
+            assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "typed: {typed}, {r}");
+            assert_eq!(std::fs::read(&there[1]).unwrap(), b"other", "it is not replaced while it asks");
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(!app.any_dialog_open(), "the answer asks nothing more");
+            assert_eq!(std::fs::read(&there[1]).unwrap() == b"other", !proceed, "typed: {typed}");
+            assert_eq!(app.session.active().unwrap().is_dirty(), !proceed, "typed: {typed}");
+        }
+        for f in there.iter().chain([&path]) {
+            assert!(std::fs::read(f).unwrap().starts_with(b"%!PS"), "{f}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
 
 /// A finished file that changes after the OK, while the save writes the files before it again, is asked

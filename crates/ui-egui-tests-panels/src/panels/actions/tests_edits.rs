@@ -440,7 +440,9 @@ fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
     let _view = crate::testing::DefaultProofView::new();
     // A new app for each item, all in one window.
     let window = crate::testing::window_context();
-    for item in crate::menus::insertable_items(false, &crate::menus::Listed::default()) {
+    // The app has no ArtCraft account page, so its Window menu leaves Generate Image out.
+    let listed = crate::menus::Listed { hide_generate_image: true, ..Default::default() };
+    for item in crate::menus::insertable_items(false, &listed) {
         let (mut app, _) = three_moves_in(new_app_in(&window));
         app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
         let held = steps(&app, 0, 0)[3].1.clone();

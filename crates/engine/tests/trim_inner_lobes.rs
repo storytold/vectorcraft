@@ -171,6 +171,17 @@ fn the_preference_shapes_every_stroke_outline_and_redraws_the_canvas() {
     assert_eq!(hit_at(&s, lobe()), Some(HitKind::Stroke), "off again, the lobe takes clicks");
     assert_eq!(hit_at(&s, Point::from(CENTER)), Some(HitKind::Stroke), "off again, the arc's center hits the stroke");
 
+    // A failed batch puts the process setting back, also when another session set it: `s` still has its own copy off.
+    set(&mut other, true);
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "trimInnerStrokeLobes", "value": false}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert!(trims_inner_lobes_globally(), "a failed batch keeps the setting from before it");
+    assert!(!s.prefs.trim_inner_stroke_lobes, "and leaves the session's own copy, which a script's end compares with, as it was");
+    set(&mut other, false);
+
     // Replaying either setting uses the recorded geometry even with the opposite preference.
     let replay_outline = |s: &mut Session, cmd: &str, trim: bool| {
         set(s, trim);
