@@ -50,7 +50,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .map(|(at, keeper, (name, copy))| {
             let note = format!("`{keeper}::new` gets a copy of all of `{name}`, which the caller still holds");
             // The copy can be on a line below the `new`, and an allow comment can be above either.
-            Hit { first: file.lines.of(at), ..file.hit(copy, Rule::CopiedFile, "", note) }
+            Hit { first: file.lines.of(at), column: file.lines.column(copy), ..file.hit(copy, Rule::CopiedFile, "", note) }
         })
         .collect()
 }

@@ -811,6 +811,9 @@ pub struct Hit {
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
     pub report_only: bool,
+    /// For `copied-file`, the byte offset of the hit on `line`, which tells two hits on one line apart;
+    /// 0 for the other rules.
+    pub column: usize,
 }
 
 impl Hit {
@@ -870,8 +873,8 @@ fn route_gate_changed(
 /// module, an allow comment left it out, or a parameter that is copied had another type. The file at
 /// `base` is read under `base_ctx`. A loop is known by the line of its hit, which the diff follows to the
 /// base, so a module that gets another name keeps its loops, and an equal loop elsewhere in the file does
-/// not stand in for one. A copied file is also known by its note, which names the parameter, since a line
-/// can copy two of them, and each one at the base stands for one now: two parameters can have one name.
+/// not stand in for one. A copied file is also known by its [`Hit::column`], since a line can copy two of
+/// them, and by its note, which names what is copied: the name can be on a line below the hit.
 fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::CopiedFile);
     if !hits.iter().any(slow) {
@@ -879,16 +882,10 @@ fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx)
     }
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let key = |h: &Hit, line: usize| (h.rule, line, if h.rule == Rule::CopiedFile { h.note.clone() } else { String::new() });
-    let mut known: Vec<_> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| key(h, h.line)).collect();
+    let key = |h: &Hit, line: usize| (h.rule, line, (h.rule == Rule::CopiedFile).then(|| (h.column, h.note.clone())));
+    let known: HashSet<_> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| key(h, h.line)).collect();
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
-    let mut is_known = |h: &Hit| {
-        let at = base_line(&diff, h.line).and_then(|line| known.iter().position(|k| *k == key(h, line)));
-        if let Some(at) = at.filter(|_| h.rule == Rule::CopiedFile) {
-            known.swap_remove(at);
-        }
-        at.is_some()
-    };
+    let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&key(h, line)));
     Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
 }
 
@@ -1013,11 +1010,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let mut slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
+        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            // Two copies on one line can be equal hits, of which one is new.
-            let mut is_slow = || slow.iter().position(|h| *h == hit).map(|at| slow.swap_remove(at)).is_some();
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || is_slow() {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -2659,6 +2654,11 @@ impl Lines {
     fn of(&self, pos: usize) -> usize {
         self.0.partition_point(|&s| s <= pos)
     }
+
+    /// The byte offset of `pos` on its line.
+    fn column(&self, pos: usize) -> usize {
+        pos - self.0[self.of(pos) - 1]
+    }
 }
 
 // ---- Tests and calls ----
@@ -3264,7 +3264,8 @@ impl<'a> File<'a> {
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
+        let (path, test) = (self.path.to_owned(), test.to_owned());
+        Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -22275,6 +22276,29 @@ mod tests {
             std::fs::write(repo.join(path), same).unwrap();
             assert_eq!(newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap().len(), count, "{case}");
         }
+        // The change edits the closure's copy on line 2, and makes the other copy on line 3 one of bytes.
+        let split = "fn keep(bytes: &[u8]) {\n    let own = |bytes: &[u8]| Arc::new(\n        bytes.to_vec()); keep_both(own, Arc::new(bytes.to_vec()));\n}\n";
+        let hits = lint_file(path, split, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3), (3, 3)]);
+        let base = split.replace("keep(bytes: &[u8])", "keep(bytes: &Page)").replace("| Arc::new(\n", "| std::sync::Arc::new(\n");
+        assert_eq!(lint_file(path, &base, &ctx()).iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(2, 3)]);
+        std::fs::write(repo.join(path), base).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), split).unwrap();
+        let changed: BTreeSet<usize> = [1, 2].into();
+        let untouched: Vec<Hit> = hits.into_iter().filter(|h| !touches(h, Some(&changed))).collect();
+        assert_eq!(untouched.iter().map(|h| (h.first, h.line)).collect::<Vec<_>>(), [(3, 3)]);
+        assert_eq!(newly_slow(&repo, &tree, path, &untouched, &ctx()).unwrap(), untouched);
+        // The line below the reported one names another parameter.
+        let below = "fn keep(icon: &[u8], file: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(Vec::from(\n        file,\n    ))\n}\n";
+        let hits = lint_file(path, below, &ctx());
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        std::fs::write(repo.join(path), below.replace("        file,", "        icon,")).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let tree = git(&repo, &["write-tree"]).unwrap();
+        std::fs::write(repo.join(path), below).unwrap();
+        assert_eq!(newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap(), hits);
     }
 
     #[test]
