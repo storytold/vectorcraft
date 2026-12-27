@@ -23,10 +23,11 @@
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes; with
-//! `path` set to another file, OK reads that one.
+//! `path` set to another file, OK reads that one, and a locked place then shows that file's pages.
 //!
-//! OK is held: the dialog files its values, the pump opens or places the file and answers, and a
-//! refusal keeps the dialog open with the reason.
+//! OK is held: the dialog files its values, the pump unlocks, opens or places the file and answers,
+//! and a refusal keeps the dialog open with the reason. An OK that only unlocked a file is accepted
+//! too, and the dialog goes on to its pages.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,7 +110,7 @@ pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match (s("path"), s("dataBase64")) {
         (Some(path), _) if wanted(&fileio::extension(path)) => {
-            let (bytes, stamp) = crate::placing::read_to_ask(app, path)?;
+            let (bytes, stamp) = crate::placing::read_to_ask(app, path).ok()?;
             Some(PlaceSource { name: path.to_string(), bytes, path: Some(path.to_string()), stamp })
         }
         (None, Some(b64)) => {
@@ -265,12 +266,17 @@ impl State {
     /// goes straight on to open or place it.
     fn unlock(&mut self) -> Result<bool, String> {
         let opened = vectorcraft_pdf::open_shared_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
+        Ok(self.unlocked(&opened))
+    }
+
+    /// Takes in the file, read as `opened`: whether it has pages to pick ([`Self::unlock`]).
+    fn unlocked(&mut self, opened: &vectorcraft_pdf::Opened) -> bool {
         self.locked = false;
         self.page_count = opened.page_count();
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
         // apart: the Import PDF Text As preference does not apply to it, so a choice the preference started
         // goes back to Editable.
-        if (self.pdf || self.ai_default && self.place.is_none()) && fileio::carries_copy(&opened) {
+        if (self.pdf || self.ai_default && self.place.is_none()) && fileio::carries_copy(opened) {
             self.pdf = false;
             self.ai_default = false;
             if !self.text_as_given && !self.text_as_picked {
@@ -279,13 +285,37 @@ impl State {
         }
         if self.place.is_none() {
             let editor_document = fileio::detect(&self.name, &self.file.bytes).is_some_and(|f| matches!(f.id, "ai" | "ait"));
-            let start_crop = opening_crop(Some(&opened), editor_document);
+            let start_crop = opening_crop(Some(opened), editor_document);
             if self.crop == self.start_crop {
                 self.crop = start_crop;
             }
             self.start_crop = start_crop;
         }
-        Ok(self.page_count > 1 && !self.password_only)
+        self.page_count > 1 && !self.password_only
+    }
+
+    /// Starts the Text choice for a file of format id `format`, read as `opened` (`None`: it is locked
+    /// or can't be read as a PDF); a choice given with the place or picked in the dialog stays.
+    ///
+    /// The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
+    /// VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
+    /// or are placed without the dialog. An encrypted file is told apart once it is unlocked
+    /// ([`Self::unlocked`]).
+    fn start_text_as(&mut self, app: &VectorcraftApp, format: &str, opened: Option<&vectorcraft_pdf::Opened>) {
+        let copy = opened.is_some_and(fileio::carries_copy);
+        let place = self.place.as_ref();
+        let given = |k: &str| place.and_then(|p| p.get(k));
+        self.pdf = format == "pdf" && !copy;
+        self.ai_preference =
+            format == "ai" && given("textAsDefaultForAi").map_or(app.session.prefs.pdf_text_as_for_ai, |value| value.as_bool().unwrap_or(false));
+        self.ai_default = self.ai_preference && (place.is_some() || !copy);
+        if self.text_as_given || self.text_as_picked {
+            return;
+        }
+        // Without `textAs`, a `textAsDefault` the place gives starts the choice for a PDF in place
+        // of the preference, as `file.place` reads it.
+        let default = given("textAsDefault").and_then(Value::as_str).filter(|id| is_text_as(id)).map(text_as_of);
+        self.text_as = if self.pdf || self.ai_default { default.unwrap_or_else(|| preferred_text_as(app)) } else { TextAs::Text };
     }
 
     /// The Text choice the preview renders with (a linked place: as editable text).
@@ -349,7 +379,7 @@ impl State {
             }
             "textAs" => {
                 let id = text()?;
-                if !TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)) {
+                if !is_text_as(id) {
                     return Err("textAs is not a text choice".into());
                 }
                 // A pick that changes the choice, as the dropdown counts one.
@@ -377,10 +407,10 @@ pub(super) struct ImportPdfDialog {
     pending_preview: Option<(Revision, std::sync::mpsc::Receiver<Option<Arc<egui::ColorImage>>>)>,
     /// The password being edited, kept out of dialog inspection until submitted.
     password_input: String,
-    /// Why the last password did not open the file.
-    password_error: Option<String>,
     /// The OK the pump has not answered.
     held: HeldAnswer<State>,
+    /// The accepted OK only unlocked the file: the dialog goes on to its pages instead of closing.
+    asks_pages: bool,
     /// The files that wait their turn ([`crate::opening::files_wait`]) can be canceled without
     /// confirming this one.
     cancel_batch_available: bool,
@@ -396,8 +426,8 @@ impl ImportPdfDialog {
             preview: None,
             pending_preview: None,
             password_input,
-            password_error: None,
             held: HeldAnswer::new(),
+            asks_pages: false,
             cancel_batch_available,
             cancel_batch: false,
         }
@@ -422,46 +452,43 @@ impl ImportPdfDialog {
         self.held.take()
     }
 
-    /// The pump's answer to the held OK.
-    fn answer_ok(&mut self, answer: Result<(), Label>) {
-        self.held.answer(answer);
+    /// Takes the values `s` of the file the pump unlocked for the held OK, which the OK then stands for.
+    fn take_unlocked(&mut self, s: State) {
+        self.held.file(s.clone());
+        self.held.take();
+        self.s = s;
     }
 
-    /// Unlocks the original file or holds the values for the pump to open or place the file.
+    /// The pump's answer to the held OK.
+    fn answer_ok(&mut self, answer: Result<Next, Label>) {
+        self.asks_pages = answer == Ok(Next::Pages);
+        self.held.answer(answer.map(|_| ()));
+    }
+
+    /// Goes on to the pages once an accepted OK has only unlocked the file; whether it did.
+    fn turn_to_pages(&mut self) -> bool {
+        let turns = std::mem::take(&mut self.asks_pages);
+        if turns {
+            self.held.withdraw();
+        }
+        turns
+    }
+
+    /// Holds the values for the pump to unlock, open or place the file.
     fn ok(&mut self) {
         if self.s.locked {
             self.s.password.clone_from(&self.password_input);
             self.password_input.clear();
-            if self.s.place.is_none() && self.s.other_path().is_some() {
-                // The password is for the file named now, which the pump reads.
-                self.password_error = None;
-                self.held.file(self.s.clone());
-                return;
-            }
-            match self.s.unlock() {
-                Err(e) => {
-                    self.password_error = Some(e);
-                    return;
-                }
-                Ok(asks_pages) => {
-                    self.password_error = None;
-                    if asks_pages {
-                        return;
-                    }
-                }
-            }
         }
         self.held.file(self.s.clone());
     }
 
     fn show_locked(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
-        let name = if self.s.place.is_none() { self.s.other_path().unwrap_or(&self.s.name) } else { &self.s.name };
-        let file_name = fileio::file_name(name);
+        let file_name = fileio::file_name(self.s.other_path().unwrap_or(&self.s.name));
         let env = Env::of(ui);
         let words = env.words::<PasswordWords>();
         let message = words.open_message.fill(&[("name", file_name.as_str())]);
-        let refusal = || self.held.refusal().map(|(reason, _)| reason.clone());
-        let error = self.password_error.clone().map(Label::from).or_else(refusal);
+        let error = self.held.refusal().map(|(reason, _)| reason.clone());
         let waiting = self.held.is_waiting();
         let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
         let out = FormDialog::new(words.open_title.clone(), Bind::bound(&mut self.password_input))
@@ -479,7 +506,7 @@ impl ImportPdfDialog {
             return Some(DialogResult::Cancel);
         }
         match out.picked {
-            Some(0) => self.ok(),
+            Some(0) if !waiting => self.ok(),
             Some(2) => self.cancel_batch = true,
             _ => {}
         }
@@ -530,13 +557,16 @@ impl StackDialog for ImportPdfDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        if self.held.finish().is_some() {
+        if !self.turn_to_pages() && self.held.finish().is_some() {
             return Some(DialogResult::Ok(()));
         }
         if self.s.locked { self.show_locked(ui) } else { self.show_pages(ui) }
     }
 
     fn confirm(&mut self, _: &egui::Context) -> Option<()> {
+        if self.turn_to_pages() {
+            return None;
+        }
         if self.held.finish().is_some() {
             return Some(());
         }
@@ -557,6 +587,10 @@ impl StackDialog for ImportPdfDialog {
     super::batch::sets_all_or_none!(s, password_input);
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
+        // The held OK stands for the values it was given with.
+        if self.held.is_waiting() {
+            return Err("the dialog's OK waits for the app's answer".into());
+        }
         self.s.set_field(field, value)?;
         if field == "password" {
             self.password_input.clone_from(&self.s.password);
@@ -642,6 +676,12 @@ fn pick_pages(ui: &mut egui::Ui, s: &mut State, count: usize, current: usize) {
     }
 }
 
+/// Whether the pages of the file `bytes` can open linked. A linked page is read from its file again,
+/// which the web can't do.
+fn can_link_pages(app: &VectorcraftApp, name: &str, bytes: &[u8]) -> bool {
+    fileio::pages_can_link(name, bytes) && !io::is_web(app)
+}
+
 /// The box Crop To starts on, using the same default as `document.open`. A file awaiting its
 /// password starts on Crop Box until its editing data can be inspected.
 fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool) -> CropTo {
@@ -669,7 +709,7 @@ fn opens_as_document(format: &str, opened: &vectorcraft_pdf::Opened) -> bool {
 /// The question [`offer`] asks about `file`, to place the file (`placing`) or to open it; `None`
 /// when there is none.
 fn question(name: &str, file: FileBytes<'_>, placing: bool) -> Option<Question> {
-    let format = fileio::detect(name, file.bytes()).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
+    let format = pdf_format(name, file.bytes())?;
     // Placing still asks about a file that opens as a document, since a place takes one page. The file is
     // read once for both checks.
     let opened = file.open_pdf(None);
@@ -710,14 +750,6 @@ fn offer_with(
 ) -> bool {
     let Some(Question { format, opened, pages, locked }) = question(name, file, place.is_some()) else { return false };
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
-    // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
-    // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
-    // or are placed without the dialog. An encrypted file is told apart once it is unlocked
-    // ([`State::unlock`]).
-    let pdf = format == "pdf" && !opened.as_ref().is_ok_and(fileio::carries_copy);
-    let ai_preference = format == "ai"
-        && place.and_then(|p| p.get("textAsDefaultForAi")).map_or(app.session.prefs.pdf_text_as_for_ai, |value| value.as_bool().unwrap_or(false));
-    let ai_default = ai_preference && (place.is_some() || !opened.as_ref().is_ok_and(fileio::carries_copy));
     let Some(dialogs) = app.dialogs() else { return false };
     let mut state = State {
         place: None,
@@ -733,34 +765,19 @@ fn offer_with(
         link_pages: None,
         crop,
         start_crop: crop,
-        text_as: if pdf || ai_default { preferred_text_as(app) } else { TextAs::Text },
-        pdf,
-        ai_default,
-        ai_preference,
-        password: String::new(),
         locked,
         password_only: password_only && place.is_some(),
-        // A linked page is read from its file again, which the web can't do.
-        linkable: fileio::pages_can_link(name, file.bytes()) && !crate::io::is_web(app),
-        text_as_given: false,
-        text_as_picked: false,
+        linkable: can_link_pages(app, name, file.bytes()),
+        // The Text choice and what it starts from follow in `start_text_as`.
+        ..Default::default()
     };
     if let Some(p) = place {
         // A `textAs` the place gives starts the Text choice; one that isn't a choice stays with
         // the other params, for `file.place` to refuse.
-        let given = p.get("textAs").and_then(Value::as_str).filter(|id| TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)));
+        let given = p.get("textAs").and_then(Value::as_str).filter(|id| is_text_as(id));
         if let Some(id) = given {
             state.text_as = text_as_of(id);
             state.text_as_given = true;
-        }
-        // Without `textAs`, a `textAsDefault` the place gives starts the choice for a PDF in place
-        // of the preference, as `file.place` reads it.
-        let default = p.get("textAsDefault").and_then(Value::as_str).filter(|id| TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)));
-        if given.is_none()
-            && (state.pdf || state.ai_default)
-            && let Some(id) = default
-        {
-            state.text_as = text_as_of(id);
         }
         let taken: &[&str] = if given.is_some() { &["page", "crop", "password", "textAs"] } else { &["page", "crop", "password"] };
         let mut rest = other_place_params(p, taken);
@@ -774,6 +791,7 @@ fn offer_with(
         }
         state.place = Some(rest);
     }
+    state.start_text_as(app, format, opened.as_ref().ok());
     let cancel_batch_available = state.place.is_none() && crate::opening::files_wait(app);
     dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
     true
@@ -815,6 +833,11 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
 /// valid or not, goes to the command as it is.
 fn gives_text_choice(p: &Value) -> bool {
     ["textAs", "textAsDefault"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Is `id` a `textAs` choice (any case)?
+fn is_text_as(id: &str) -> bool {
+    TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id))
 }
 
 /// The `textAs` choice `id` (any case); anything else is editable text.
@@ -880,6 +903,80 @@ fn keep_text_as(app: &mut VectorcraftApp, text_as: TextAs) {
     }
 }
 
+/// What an accepted OK does with the dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    /// The file opened or was placed: the dialog closes.
+    Close,
+    /// The file is unlocked: the dialog asks for its pages.
+    Pages,
+}
+
+/// Judges the held OK `s`: unlocks a locked file, which `s` then holds, and opens or places the file
+/// unless its pages are asked for first. A file to open that `path` was set to is unlocked as it
+/// opens ([`confirm`]).
+fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
+    if s.locked {
+        let asks_pages = match (s.other_path().map(str::to_string), s.place.clone()) {
+            (None, _) => s.unlock()?,
+            (Some(path), Some(place)) => unlock_other(app, s, &place, path)?,
+            (Some(_), None) => false,
+        };
+        if asks_pages {
+            return Ok(Next::Pages);
+        }
+    }
+    confirm(app, s).map(|()| Next::Close)
+}
+
+/// Reads the file at `path`, which a locked dialog's `path` was set to, with the typed password, and
+/// puts it in `s` in place of the file the dialog read; `place` are the place's params. Whether it has
+/// pages to pick ([`State::unlock`]). `s` keeps its file when this one can't be read or unlocked.
+fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
+    let (bytes, stamp) = crate::place::within_asked_roots(app, place, |app| {
+        vectorcraft_engine::file_access::check_read(&path)?;
+        if let Some(read_head) = &app.services.read_head {
+            let head = read_head(&path, FORMAT_HEAD)?;
+            // The format check can fall back to the extension.
+            let has_header = vectorcraft_pdf::is_postscript(&head) || head.windows(4).any(|bytes| bytes == b"%PDF");
+            if !has_header || pdf_format(&path, &head).is_none() {
+                return Err(NOT_A_PDF.into());
+            }
+        }
+        crate::placing::read_to_ask(app, &path)
+    })?;
+    let format = pdf_format(&path, &bytes).ok_or(NOT_A_PDF)?;
+    let mut password = s.password.clone();
+    let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, None) {
+        Err(PdfError::NeedsPassword) => Some(vectorcraft_pdf::open_shared_pdf(&bytes, s.password().as_deref()).map_err(|e| e.to_string())?),
+        // The file needs no password, and one given would embed its page. A PostScript `.ai` file has
+        // no pages to pick.
+        opened @ (Ok(_) | Err(PdfError::PostScript)) => {
+            password.clear();
+            opened.ok()
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    s.linkable = can_link_pages(app, &path, &bytes);
+    s.file = DialogFile::read_when(bytes, stamp);
+    s.name.clone_from(&path);
+    s.read_path = Some(path);
+    s.password = password;
+    s.locked = false;
+    s.start_text_as(app, format, opened.as_ref());
+    Ok(opened.is_some_and(|opened| s.unlocked(&opened)))
+}
+
+/// The format id of the file `bytes` named `name` when it is a PDF, `.ai` or `.ait` file.
+fn pdf_format(name: &str, bytes: &[u8]) -> Option<&'static str> {
+    fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))
+}
+
+/// Maximum bytes to scan for a PDF or PostScript header.
+const FORMAT_HEAD: usize = 4096;
+
+const NOT_A_PDF: &str = "the file is not a PDF or .ai file";
+
 /// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
 /// after the document opens, including any profile question and remaining background read.
 fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
@@ -937,9 +1034,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         let (mut name, mut file, mut links) = (s.name.as_str(), Arc::clone(&s.file.bytes), s.links_on());
         if let Some(path) = other_path {
             let Some(bytes) = io::read_other(app, path, &p)? else { return Ok(()) };
-            let Some(format) = fileio::detect(path, &bytes).filter(|f| matches!(f.id, "pdf" | "ai" | "ait")) else {
-                return Err("the file is not a PDF or .ai file".into());
-            };
+            let format = pdf_format(path, &bytes).ok_or(NOT_A_PDF)?;
             links = match vectorcraft_pdf::open_shared_pdf(&bytes, s.password().as_deref()) {
                 Ok(opened) => {
                     // A range selects PDF pages even when the file carries editing data.
@@ -953,11 +1048,11 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
                             text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
                             ..Default::default()
                         }
-                        .text_as_for(format.id, fileio::carries_copy(&opened))
+                        .text_as_for(format, fileio::carries_copy(&opened))
                             == TextAs::Outlines;
-                    links && !prefers_outlines && fileio::pages_can_link(path, &bytes) && !opens_as_document(format.id, &opened)
+                    links && !prefers_outlines && fileio::pages_can_link(path, &bytes) && !opens_as_document(format, &opened)
                 }
-                Err(e) if format.id == "pdf" || matches!(e, PdfError::NeedsPassword | PdfError::WrongPassword) => return Err(e.to_string()),
+                Err(e) if format == "pdf" || matches!(e, PdfError::NeedsPassword | PdfError::WrongPassword) => return Err(e.to_string()),
                 Err(_) => false,
             };
             (name, file) = (path, bytes);
@@ -1010,8 +1105,16 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
 }
 
-/// The host pump: judges the OK the dialog holds (opening or placing the file; a refusal keeps the dialog open with
-/// the reason) and renders the preview the dialog wants.
+/// Goes on to the pages of a PDF whose OK was accepted for unlocking it ([`Next::Pages`]). Called once the accepted OK is
+/// reported to the `ui.dialog.confirm` that gave it, so the next request reaches the dialog.
+pub(crate) fn turn_to_pages(app: &VectorcraftApp) {
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.get_mut::<ImportPdfDialog>().map(ImportPdfDialog::turn_to_pages));
+    }
+}
+
+/// The host pump: judges the OK the dialog holds (unlocking, opening or placing the file; a refusal keeps the dialog
+/// open with the reason) and renders the preview the dialog wants.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // PLAN: wg.A17's `open_held` / `HoldsOk` are not visible; the dialog's own `take_ok` / `answer_ok` through the
     // host stand in for them.
@@ -1030,12 +1133,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
-        let answer = confirm(app, &held).map_err(Label::from);
+        let mut s = held.clone();
+        let answer = judge(app, &mut s).map_err(Label::from);
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
+                // An unlocked file stays unlocked when it could not be opened or placed.
+                if s != held {
+                    dialog.take_unlocked(s);
+                }
                 dialog.answer_ok(answer);
             }
         });
+        ctx.request_repaint();
         return;
     }
     let wanted = dialogs.with(|host| {

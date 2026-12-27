@@ -332,6 +332,8 @@ impl VectorcraftApp {
         {
             dialogs.with(|host| channel.poll_held(host));
         }
+        // An accepted OK that only unlocked a PDF keeps its dialog, which the next request can reach.
+        crate::dialogs::import_pdf::turn_to_pages(self);
         if self.held_confirms.is_empty() {
             return;
         }

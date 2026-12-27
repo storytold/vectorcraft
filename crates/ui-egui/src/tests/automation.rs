@@ -97,6 +97,40 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A request's OK that unlocks a PDF being placed succeeds, and the next request reaches the pages the dialog then shows.
+/// A `path` set outside the read root is refused before the file is read.
+#[test]
+fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("unlock-pdf");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(200.0, 100.0, "0 g 0 0 30 30 re f")];
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for (path, password) in [(&read, "first"), (&other, "second"), (&outside, "second")] {
+        std::fs::write(path, pdf(&pages, Some(password))).unwrap();
+    }
+    crate::place::run_for_user(&mut app, &json!({"path": read})).unwrap();
+    let before = objects(&app);
+    let unlock = |app: &mut VectorcraftApp, path: &str| {
+        let fields = json!([{"field": "path", "value": path}, {"field": "password", "value": "second"}]);
+        assert_eq!(request(app, &tx, "ui.dialog.set", json!({ "fields": fields }))["ok"], true);
+        request(app, &tx, "ui.dialog.confirm", json!({}))
+    };
+    let r = unlock(&mut app, &outside);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["__locked"], true);
+
+    let r = unlock(&mut app, &other);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before, "the dialog asks for the page first");
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "page", "value": 2}));
+    assert_eq!(r["result"]["fields"]["page"], 2, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before + 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
 /// request sent by its file name only, as a reply sent at once does.
 #[test]
