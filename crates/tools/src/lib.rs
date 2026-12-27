@@ -27,6 +27,7 @@ pub mod drawn;
 pub mod extra;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;

@@ -30,7 +30,8 @@ use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
-    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, view_hides,
+    walk_drawn,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -258,13 +259,13 @@ fn hidden(app: &VectorcraftApp, st: &DocState) -> bool {
 
 /// Whether the selection has too many points to outline and cross in `app`'s view: its bounds stand for it.
 fn too_big(app: &VectorcraftApp, st: &DocState) -> bool {
-    too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+    too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), view_hides(app))
 }
 
 /// Whether the selection has too many points for all its anchors and handles to be marked in `app`'s view: its outlines
 /// still show, and so do the anchors of [`dense_anchors`].
 fn too_many_to_mark(app: &VectorcraftApp, st: &DocState) -> bool {
-    too_many_to_mark_anchors(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+    too_many_to_mark_anchors(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), view_hides(app))
 }
 
 /// The rectangle of `bounds` as a path.
@@ -289,7 +290,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     if hidden(app, st) {
         return out;
     }
-    let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), ViewHides::of(app));
+    let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), view_hides(app));
     let color_of = |id: NodeId| c32(st.doc.layer_color(id));
     if too_big(app, st) {
         // The cache is warmed by `show`; a test or a miss measures again.
@@ -434,7 +435,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         (out.paths, out.selection) = dense_anchors(st, drags_handles, shows_handles);
         return out;
     }
-    let (sel, hides) = (&st.selection, ViewHides::of(app));
+    let (sel, hides) = (&st.selection, view_hides(app));
     // The selected anchors by path, and the selected segment with its path.
     let mut chosen: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut plain: Vec<(u64, Vec<KnotRef>)> = vec![];
@@ -573,7 +574,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, view_hides(app))
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
@@ -623,7 +624,7 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
     }
     let info = app.view_info();
     let target = hover_object_at(app, at, mods, info)?;
-    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, view_hides(app))?;
     Some((outline, target.arrow))
 }
 
@@ -646,7 +647,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
-    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app))
 }
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
@@ -1700,7 +1701,7 @@ fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool)
 /// and the Selection & Anchor Display preferences.
 fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    let hides = ViewHides::of(app);
+    let hides = view_hides(app);
     (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);

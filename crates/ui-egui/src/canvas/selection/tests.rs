@@ -619,7 +619,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, view_hides(app)).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -652,7 +652,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, view_hides(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -2356,7 +2356,7 @@ fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
     assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
     let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
     assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
-    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, view_hides(&app)).unwrap();
     assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
 
     app.run("select.set", json!({"ids": [blend.0]})).unwrap();
