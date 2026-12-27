@@ -889,6 +889,43 @@ fn a_rendered_effect_on_a_stroke_draws_its_shadow_plane_behind_the_fill() {
     }
 }
 
+/// The art for painted bounds has as many objects as the drawn art, in the same box, when the drawing
+/// takes several images, so a limit on the objects gives both builds the same result.
+#[test]
+fn painted_bounds_count_the_objects_the_drawing_has() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [crate::REVOLVE, super::super::EXTRUDE] {
+        for (on_stroke, background) in [(false, "transparent"), (false, "white"), (true, "transparent"), (true, "white")] {
+            let what = format!("{id}, on the stroke: {on_stroke}, {background}");
+            let mut n = Node::path(
+                NodeId(11),
+                square(100.0, 100.0, 100.0),
+                Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 4.0),
+            );
+            for item in &mut n.appearance.items {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.opacity = 0.5,
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.opacity = 0.5,
+                }
+            }
+            let render = json!({"mode": "rendered", "quality": "low", "background": background});
+            let fx = crate::new_effect(id, &json!({"shadow": true, "render": render})).unwrap();
+            if on_stroke {
+                n.appearance.items[1].effects_mut().push(fx);
+            } else {
+                n.appearance.effects.push(fx);
+            }
+            let art = three_d_art(Some(&doc), &n, super::super::Build::Draw).unwrap();
+            assert!(images(&art).len() > 1, "{what}: the shadow plane and the solid draw an image each");
+            let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+            assert_eq!(images(&measured).len(), images(&art).len(), "{what}");
+            assert_eq!(measured.count_with_masks(), art.count_with_masks(), "{what}");
+            assert_eq!(measured.visual_bounds(), art.visual_bounds(), "{what}");
+            assert!(images(&measured).iter().all(|i| i.pixels.is_none()), "{what}: no pixels for measurement");
+        }
+    }
+}
+
 /// A member at 0% opacity, which draws nothing, does not widen the image of the members that draw.
 #[test]
 fn a_solid_at_zero_opacity_does_not_widen_the_image() {
@@ -952,7 +989,15 @@ fn solids_at_zero_opacity_measure_nothing() {
 /// a pixel the shaded faces are drawn.
 #[test]
 fn layered_images_share_the_pixel_limit() {
-    let lighting = Lighting { lights: vec![], diffusion: vec![], ambient: 1.0, shade: true, shadows: false, receiver: None };
+    let lighting = Lighting {
+        lights: vec![],
+        diffusion: vec![],
+        ambient: 1.0,
+        environment: vectorcraft_three_d::Environment::DEFAULT,
+        shade: true,
+        shadows: false,
+        receiver: None,
+    };
     let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
     let (meshes, _) = scene_of(&n);
     let m = measure(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).unwrap();
@@ -1722,6 +1767,139 @@ fn a_lit_face_matches_the_shading_formula() {
     }
 }
 
+/// A polished white metal plane turned by `x` and `y` degrees about the page's axes, under Ambient
+/// Light 100% alone, with the environment settings `environment`.
+fn mirror(x: f64, y: f64, environment: &Value) -> Node {
+    let mut params = json!({"rotationX": x, "rotationY": y, "rotationZ": 0, "lightIntensity": 0, "ambient": 100,
+        "material": {"roughness": 0, "metallic": 1}});
+    for (key, value) in environment.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    solid_square(super::super::ROTATE, Color::WHITE, params)
+}
+
+/// The linear radiance of `environment` in direction `d` (x right, y down, z toward the viewer),
+/// read from its smoothest level between the four texels nearest it.
+fn radiance(environment: vectorcraft_three_d::Environment, d: [f64; 3]) -> f64 {
+    let level = &environment.levels().unwrap()[0];
+    let (w, h) = (f64::from(level.width), f64::from(level.height));
+    let azimuth = d[0].atan2(d[2]).to_degrees() - environment.rotation();
+    let x = (0.5 + azimuth / 360.0).rem_euclid(1.0) * w - 0.5;
+    let y = (-d[1]).acos() / std::f64::consts::PI * h - 0.5;
+    let texel = |x: f64, y: f64| {
+        let at = y.clamp(0.0, h - 1.0) * w + x.rem_euclid(w);
+        f64::from(level.radiance[at as usize][0])
+    };
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = (x - x0, y - y0);
+    let row = |y: f64| texel(x0, y) * (1.0 - tx) + texel(x0 + 1.0, y) * tx;
+    (row(y0) * (1.0 - ty) + row(y0 + 1.0) * ty) * environment.intensity()
+}
+
+/// The rendered image reflects the chosen environment from the side the plane faces, turned and
+/// scaled as set: of four planes turned to different sides, one mirrors Studio Contrast's key light
+/// and one does not, and each has the environment's light in the direction it mirrors.
+#[test]
+fn a_mirror_plane_renders_the_environment_it_faces() {
+    for (rotation, intensity) in [(0.0, 100.0), (-110.0, 50.0)] {
+        let settings = json!({"environment": "studioContrast", "environmentRotation": rotation, "environmentIntensity": intensity});
+        let mut mirrored = vec![];
+        for (x, y) in [(17.6, 24.8), (17.6, -24.8), (-17.6, 24.8), (-17.6, -24.8)] {
+            let (meshes, lighting) = scene_of(&mirror(x, y, &settings));
+            let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+            let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
+            super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+            assert_eq!(scene.materials[0].ambient_k, 0.0, "a metal takes no ambient light besides the reflections");
+            // The plane's normal toward the viewer, and the direction it mirrors straight-on sight to.
+            let n = scene.vertices[0].normal.map(f64::from);
+            let n = if n[2] < 0.0 { n.map(|c| -c) } else { n };
+            let d = [2.0 * n[2] * n[0], 2.0 * n[2] * n[1], 2.0 * n[2] * n[2] - 1.0];
+            let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+            let got = f64::from(target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize][0]);
+            let want = radiance(lighting.environment, d);
+            assert!((got - want).abs() <= 0.03 * want.max(0.1), "turned {rotation}, plane {x}, {y}: {got} against {want}");
+            mirrored.push(got / (intensity / 100.0));
+        }
+        let (dim, bright) = mirrored.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(bright > 5.0 && dim < 1.0, "turned {rotation}: {mirrored:?}");
+    }
+}
+
+/// At Environment Intensity 0% the ambient light on the paint is the studio's, also on a plane seen
+/// at a grazing angle, and Metallic takes its share away.
+#[test]
+fn the_ambient_light_on_the_paint_is_even_in_every_environment() {
+    let center = |metallic: f64, environment: Value| {
+        let mut n = mirror(0.0, 80.0, &environment);
+        n.appearance.effects[0].params["material"] = json!({"roughness": 0.3, "metallic": metallic});
+        let (meshes, lighting) = scene_of(&n);
+        let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+        let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
+        super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+        let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+        target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize]
+    };
+    for source in ["studioSoft", "overcast", "night"] {
+        let unlit = json!({"environment": source, "environmentIntensity": 0});
+        assert_eq!(center(0.0, unlit.clone()), center(0.0, json!({})), "{source}");
+        let half = center(0.5, unlit);
+        assert!((half[0] - 0.5).abs() < 1e-6, "{source}, Metallic 0.5: {half:?}");
+    }
+}
+
+/// With a metallic map, a point the map makes a dielectric keeps ambient light on its paint, and a
+/// metal point takes none. A roughness map alone, whose texture has 1 for Metallic, and a white
+/// metallic map rounded to just under 1 leave the ambient light as it is without a map.
+#[test]
+fn a_metallic_map_shares_out_the_ambient_light() {
+    let (meshes, lighting) = scene_of(&mirror(0.0, 80.0, &json!({"environment": "overcast", "environmentIntensity": 0})));
+    let m = measure(&meshes, &lighting, RenderSettings { quality: 0, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+    // A solid of Metallic `metallic` with a map of one texel, which scales it by `map`.
+    let center = |metallic: f32, map: f32| {
+        let mut scene = scene(&meshes, &lighting, Layer::All, &m, &Textures::default()).unwrap();
+        scene.textures.push(craft_raster3d::TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 });
+        scene.texels.push([1.0, 1.0, map, 1.0]);
+        scene.materials[0].metallic = metallic;
+        scene.materials[0].tex_mr = 0;
+        super::super::environment::reflect(&mut scene, lighting.environment).unwrap();
+        let target = craft_raster3d::try_render(&scene, &Limits::default()).unwrap();
+        target.color[(m.rows / 2 * m.cols + m.cols / 2) as usize][0]
+    };
+    let dielectric = center(1.0, 0.0);
+    assert!(dielectric > 0.1 && dielectric < 1.0, "a dielectric point: {dielectric}");
+    assert_eq!(center(1.0, 1.0), 0.0, "a metal point");
+    for white in [1.0, 1.0 - f32::EPSILON] {
+        let half = center(0.5, white);
+        assert!((half - 0.5).abs() < 1e-6, "a map of {white}: {half}");
+    }
+}
+
+/// The studio, given or left out and however it is turned and scaled, draws the same image, and an
+/// environment without Shading draws the studio's. Another environment, and a change of its intensity
+/// or rotation, draws a new image.
+#[test]
+fn a_rendered_image_follows_the_environment() {
+    let image = |environment: &Value| {
+        let mut n = mirror(0.0, 0.0, environment);
+        n.appearance.effects[0].params["render"] = json!({"mode": "rendered", "quality": "low"});
+        let art = drawn(&n);
+        assert_eq!(images(&art).len(), 1, "{environment}");
+        art
+    };
+    let plain = image(&json!({}));
+    for (rotation, intensity) in [(0, 100), (45, 100), (0, 150)] {
+        let studio = json!({"environment": "studio", "environmentRotation": rotation, "environmentIntensity": intensity});
+        assert_eq!(image(&studio), plain, "{studio}");
+    }
+    assert_eq!(image(&json!({"environment": "night", "shade": false})), image(&json!({"shade": false})), "without Shading");
+    let night = image(&json!({"environment": "night"}));
+    assert_ne!(night, plain, "the environment");
+    assert_ne!(image(&json!({"environment": "night", "environmentIntensity": 200})), night, "the intensity");
+    // The plane mirrors the light behind the viewer, where Warehouse has its bright window.
+    let turned = image(&json!({"environment": "warehouse", "environmentRotation": 90}));
+    assert_ne!(turned, image(&json!({"environment": "warehouse"})), "the rotation");
+}
+
 /// With the default light, Ambient 0, the default material and Softness 0, a face square to the
 /// light has the color of the same shaded face within 3 levels.
 #[test]
@@ -1948,12 +2126,12 @@ fn zero_opacity_solids_do_not_spend_the_rendered_mesh_budget() {
         let mut group = Node::group(NodeId(10), vec![member(1, 100.0, 1.0), member(2, 160.0, 0.0)]);
         let fx = crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
         let shapes: Vec<Profile> = members(&group, "3D").unwrap();
-        let exported = meshes_for(&fx, &shapes, &mut 0, usize::MAX, false).unwrap();
+        let exported = meshes_for(None, &fx, &shapes, &mut 0, usize::MAX, false).unwrap();
         assert_eq!(exported.len(), 2);
         let limit = exported[0].mesh.triangles.len();
-        assert!(meshes_for(&fx, &shapes, &mut 0, limit, false).is_err());
+        assert!(meshes_for(None, &fx, &shapes, &mut 0, limit, false).is_err());
         let mut total = 0;
-        let rendered = meshes_for(&fx, &shapes, &mut total, limit, true).unwrap();
+        let rendered = meshes_for(None, &fx, &shapes, &mut total, limit, true).unwrap();
         assert_eq!(rendered.len(), 1);
         assert_eq!(total, limit);
         assert_eq!(rendered[0].projection, exported[0].projection);

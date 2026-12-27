@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use craft_geom::{FillRule, PathData, Point, Rect};
 
-use crate::solid::{Attrs, Face3, Keep, extrude_faces, inflate_faces, plane_faces};
+use crate::solid::{Attrs, Face3, Keep, extrude_faces, extrude_surface_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Facet, Inflate, Revolve, V3, View};
 
 /// Most steps the triangulation of one solid may take: a face's ears and bridges each test the
@@ -182,13 +182,17 @@ pub struct MeshedSolid {
     pub facets: Vec<Facet>,
     /// The faces before projection, or the error the mesh alone gives when there are too many.
     faces: Result<Vec<Face3>, String>,
+    /// Where the corners of the faces of Extrude & Bevel's side lie on it unrolled, and on its
+    /// numbered surfaces; empty for a solid built without [`Extrude::map_surface`] and
+    /// [`Extrude::map_surfaces`].
+    surface: crate::LaidOut,
     projection: Option<MeshProjection>,
 }
 
 /// A solid with no facets and an empty mesh.
 impl Default for MeshedSolid {
     fn default() -> Self {
-        Self { facets: vec![], faces: Ok(vec![]), projection: None }
+        Self { facets: vec![], faces: Ok(vec![]), surface: crate::LaidOut::default(), projection: None }
     }
 }
 
@@ -196,6 +200,27 @@ impl MeshedSolid {
     /// The solid as a mesh. The faces are cut into triangles on each call.
     pub fn mesh(&self) -> Result<Mesh, String> {
         mesh(self.faces.as_ref().map_err(String::clone)?)
+    }
+
+    /// [`MeshedSolid::mesh`], with where each corner of each triangle of Extrude & Bevel's side lies
+    /// on the side unrolled ([`crate::SurfaceCell`]), as the effect places a graphic mapped onto the
+    /// side: one entry for each triangle, in order, `None` for a triangle of a cap or of a contour
+    /// other than the longest. The list is empty for a solid that lays out no side: one built
+    /// without [`Extrude::map_surface`] or with a depth of 0, and Inflate's.
+    pub fn mesh_surface(&self) -> Result<SurfaceMesh, String> {
+        let surface = Some(self.surface.side.as_slice()).filter(|s| !s.is_empty());
+        mesh_on(self.faces.as_ref().map_err(String::clone)?, surface)
+    }
+
+    /// [`MeshedSolid::mesh`], with the numbered wall or bevel each triangle lies on and where its
+    /// corners lie on that surface laid out flat ([`crate::MapCell`]), as the effect places a symbol
+    /// mapped onto it: one entry for each triangle, in order, `None` for a triangle of a cap or of a
+    /// side that is not numbered. The list is empty for a solid with no numbered walls or bevels:
+    /// one built without [`Extrude::map_surfaces`], with a depth of 0, a twist or a taper, and
+    /// Inflate's.
+    pub fn mesh_numbered(&self) -> Result<NumberedMesh, String> {
+        let listed = Some(self.surface.numbered.as_slice()).filter(|s| !s.is_empty());
+        numbered_mesh(self.faces.as_ref().map_err(String::clone)?, listed, &self.surface.surfaces)
     }
 
     /// The projection the solid's facets are drawn with, which takes its mesh's points to the page;
@@ -208,11 +233,9 @@ impl MeshedSolid {
 /// Extrude & Bevel's solid ([`crate::extrude`]) and its mesh ([`extrude_mesh`]) from one build. An
 /// error where [`crate::extrude`] gives one.
 pub fn extrude_meshed(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View) -> Result<MeshedSolid, String> {
-    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, projection)| MeshedSolid {
-        facets,
-        faces,
-        projection: projection.map(MeshProjection::of),
-    })
+    let mut surface = crate::LaidOut::default();
+    let (facets, faces, projection) = extrude_surface_faces(path, rule, bounds, options, view, Keep::Both, Some(&mut surface))?;
+    Ok(MeshedSolid { facets, faces, surface, projection: projection.map(MeshProjection::of) })
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_each`]) and their meshes
@@ -224,8 +247,12 @@ pub fn inflate_meshed(
     options: Inflate,
     view: View,
 ) -> impl Iterator<Item = Result<MeshedSolid, String>> + use<> {
-    inflate_faces(shapes, bounds, options, view, Keep::Both)
-        .map(|r| r.map(|(facets, faces, projection)| MeshedSolid { facets, faces, projection: projection.map(MeshProjection::of) }))
+    inflate_faces(shapes, bounds, options, view, Keep::Both).map(|r| {
+        r.map(|(facets, faces, projection)| {
+            let (surface, projection) = (crate::LaidOut::default(), projection.map(MeshProjection::of));
+            MeshedSolid { facets, faces, surface, projection }
+        })
+    })
 }
 
 /// Revolve's surface ([`crate::revolve`]) as a mesh. As the effect draws it, a sweep of less than
@@ -233,9 +260,7 @@ pub fn inflate_meshed(
 /// The walls of holes under `rule`, such as the counter of an O, face into the hole, and the cut
 /// sides leave those holes open.
 pub fn revolve_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Mesh, String> {
-    let mut faces = vec![];
-    crate::revolve_faces(path, rule, bounds, options, Some(&mut faces))?;
-    mesh(&faces)
+    crate::RevolveBudget::default().mesh(path, rule, bounds, options)
 }
 
 /// [`revolve_mesh`], with where each corner of each triangle of the side lies on the side surface
@@ -244,14 +269,60 @@ pub fn revolve_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Revo
 /// contour other than the one that carries the graphics. Only a sweep with
 /// [`Revolve::map_surface`] lays out its side; without it every entry is `None`.
 pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<SurfaceMesh, String> {
-    let (mut faces, mut surface) = (vec![], vec![]);
-    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface)?;
-    mesh_on(&faces, Some(&surface))
+    let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
+    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface, &mut crate::RevolveBudget::default())?;
+    mesh_on(&faces, Some(&surface.side))
+}
+
+/// [`revolve_mesh`], with the numbered run of the profile each triangle of the side lies on and where
+/// its corners lie on that run laid out flat ([`crate::revolve_surfaces`]), as the effect places a
+/// symbol mapped onto it: one entry for each triangle, in order, `None` for a triangle of an end cap
+/// or of a cut face. Only a sweep with [`Revolve::map_runs`] numbers its side; without it every entry
+/// is `None`.
+pub fn revolve_mesh_numbered(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<NumberedMesh, String> {
+    crate::RevolveBudget::default().mesh_numbered(path, rule, bounds, options)
+}
+
+impl crate::RevolveBudget {
+    /// Build a profile's mesh against the shared budget.
+    pub fn mesh(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Mesh, String> {
+        mesh(&self.mesh_faces(path, rule, bounds, options)?)
+    }
+
+    /// Charge a profile's mesh faces to the shared budget without triangulating them.
+    pub fn charge_mesh(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<(), String> {
+        self.mesh_faces(path, rule, bounds, options).map(drop)
+    }
+
+    fn mesh_faces(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Vec<Face3>, String> {
+        let mut faces = vec![];
+        crate::revolve_sweep(path, rule, bounds, options, (false, self), Some(&mut faces), None)?;
+        Ok(faces)
+    }
+
+    /// Build a profile's numbered mesh against the shared budget.
+    pub fn mesh_numbered(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<NumberedMesh, String> {
+        let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
+        crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface, self)?;
+        numbered_mesh(&faces, Some(&surface.numbered), &surface.surfaces)
+    }
+}
+
+/// `faces` as a mesh, with the surface of each triangle: `listed` as [`mesh_listed`] takes it, and
+/// `surfaces` the surface each of its entries lies on.
+fn numbered_mesh(faces: &[Face3], listed: Option<&[(usize, [Point; 4])]>, surfaces: &[usize]) -> Result<NumberedMesh, String> {
+    let (mesh, on) = mesh_listed(faces, listed)?;
+    let numbered = |(entry, points): (usize, [Point; 3])| Some((*surfaces.get(entry)?, points));
+    Ok((mesh, on.into_iter().map(|at| at.and_then(numbered)).collect()))
 }
 
 /// A mesh with, for each of its triangles, the surface point of each corner, or `None`
-/// ([`revolve_mesh_surface`]).
+/// ([`revolve_mesh_surface`], [`MeshedSolid::mesh_surface`]).
 pub type SurfaceMesh = (Mesh, Vec<Option<[Point; 3]>>);
+
+/// A mesh with, for each of its triangles, the numbered surface it lies on and the point of that
+/// surface at each corner, or `None` ([`MeshedSolid::mesh_numbered`], [`revolve_mesh_numbered`]).
+pub type NumberedMesh = (Mesh, Vec<Option<(usize, [Point; 3])>>);
 
 /// The area-weighted normal of `contours` (Newell's method).
 pub(crate) fn newell(contours: &[Vec<V3>]) -> V3 {
@@ -286,20 +357,26 @@ fn mesh(faces: &[Face3]) -> Result<Mesh, String> {
 /// one contour, and a triangle of such a face takes its corners' points. `None` for a triangle of
 /// any other face. Without `surface` the list is empty.
 fn mesh_on(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<SurfaceMesh, String> {
+    let (mesh, on) = mesh_listed(faces, surface)?;
+    Ok((mesh, on.into_iter().map(|at| at.map(|(_, points)| points)).collect()))
+}
+
+/// [`mesh_on`], with the index in `surface` of the entry of each triangle's face.
+fn mesh_listed(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<NumberedMesh, String> {
     let track = surface.is_some();
     let surface = surface.unwrap_or_default();
     let mut out = Mesh::default();
     let mut on = vec![];
     let mut work = 0usize;
-    let mut cells = surface.iter().peekable();
+    let mut cells = surface.iter().enumerate().peekable();
     for (k, face) in faces.iter().enumerate() {
         let (contours, normal) = (&face.contours, &face.normal);
-        while cells.next_if(|(i, _)| *i < k).is_some() {}
-        let cell = cells.next_if(|(i, _)| *i == k).map(|(_, uv)| uv);
+        while cells.next_if(|(_, (i, _))| *i < k).is_some() {}
+        let cell = cells.next_if(|(_, (i, _))| *i == k).map(|(entry, (_, uv))| (entry, uv));
         // The surface point of a corner of a triangle: the point of the face's corner it is.
         let point = |v: V3| {
             let corners = contours.first()?;
-            corners.iter().zip(cell?).find(|(c, _)| c.0 == v.0 && c.1 == v.1 && c.2 == v.2).map(|(_, p)| *p)
+            corners.iter().zip(cell?.1).find(|(c, _)| c.0 == v.0 && c.1 == v.1 && c.2 == v.2).map(|(_, p)| *p)
         };
         let geometric = newell(contours);
         let given = normal.unit();
@@ -357,7 +434,8 @@ fn mesh_on(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<S
             out.triangles.push([base, base + 1, base + 2]);
             out.parts.push(face.part);
             if track {
-                on.push(point(a).zip(point(b)).zip(point(c)).map(|((a, b), c)| [a, b, c]));
+                let points = point(a).zip(point(b)).zip(point(c)).map(|((a, b), c)| [a, b, c]);
+                on.push(cell.map(|(entry, _)| entry).zip(points));
             }
         }
     }

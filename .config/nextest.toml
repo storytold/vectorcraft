@@ -3,6 +3,6 @@
 nextest-version = "0.9.150"
 
 # Runs every test and then lists all that failed; the default profile stops at the first failure.
-# windows-tests.yml selects it with NEXTEST_PROFILE.
+# windows-tests.yml selects it with NEXTEST_PROFILE, and so does ci.yml outside pull requests.
 [profile.all-failures]
 fail-fast = false

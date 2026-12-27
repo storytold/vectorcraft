@@ -68,6 +68,7 @@ impl<'a, F: FnMut() -> bool> Ink<'a, F> {
             return None;
         }
         let mut inside = 0.0;
+        #[allow(clippy::while_float, reason = "each pass takes from the budget in `on`, which ends the loop")]
         while inside < limit {
             let mut outside = (inside + 0.5_f64).min(limit);
             if self.on(p + direction * outside)? {

@@ -6,7 +6,8 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::appearance::stroke_paint_bounds;
+use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -19,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. This and the other paint.freeform edits change only the characters selected by the Type tool when paint.editGradient does. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -105,7 +106,56 @@ fn frame_freeform_source(doc: &Document, stroke: bool, mut rows: impl Iterator<I
     })
 }
 
+/// [`Node::proxy_freeform`] for the first of the characters `scope` ([`Session::proxy_text_selection`]) selects.
+pub(super) fn characters_freeform(doc: &Document, scope: (NodeId, usize, usize, bool), stroke: bool) -> Option<(Freeform, f64)> {
+    let (_, _, text, style) = super::paint::selected_character_styles(doc, scope).into_iter().next()?;
+    character_freeform(text, style, stroke)
+}
+
+pub(super) fn character_freeform(text: &TextObject, style: &CharStyle, stroke: bool) -> Option<(Freeform, f64)> {
+    let paint = if stroke { &style.stroke } else { &style.fill };
+    let Paint::Gradient(g) = paint else { return None };
+    if g.gradient.kind != GradientKind::Freeform {
+        return None;
+    }
+    let b = text.local_bounds();
+    let b = if stroke { stroke_paint_bounds(b, style.stroke_width) } else { b };
+    let mut f = g.freeform_on(b).into_owned();
+    f.transform(text.xf);
+    Some((f, spread_scale(b) * text.xf.determinant().abs().sqrt()))
+}
+
 impl Session {
+    /// Each selected run's freeform gradient in document coordinates, keyed by frame and start byte.
+    pub fn proxy_character_freeforms(&self, stroke: bool) -> Vec<(NodeId, usize, Option<Freeform>)> {
+        let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return vec![] };
+        super::paint::selected_character_styles(&st.doc, scope)
+            .into_iter()
+            .map(|(id, byte, text, style)| (id, byte, character_freeform(text, style, stroke).map(|(f, _)| f)))
+            .collect()
+    }
+
+    /// Each selected type path's freeform gradient in document coordinates.
+    pub fn proxy_type_path_freeforms(&self, stroke: bool) -> Vec<(NodeId, Option<Freeform>)> {
+        let Some(st) = self.active().filter(|st| st.selection.is_type_paths()) else { return vec![] };
+        let row = if self.tool_id() == "gradient" {
+            self.proxy_source(stroke).map(|(_, item)| item)
+        } else {
+            let params = json!({});
+            super::typepath::gradient_targets(self, &params)
+                .ok()
+                .and_then(|ids| super::typepath::item(self, &params, &ids, !stroke, "paint.freeform.get").ok())
+        };
+        st.selection
+            .objects
+            .iter()
+            .map(|&id| {
+                let freeform = row.and_then(|item| st.doc.node(id).and_then(super::typepath::shape_of)?.proxy_freeform(stroke, item));
+                (id, freeform.map(|(f, _)| f))
+            })
+            .collect()
+    }
+
     fn frame_freeform_proxy(&self, stroke: bool) -> Option<(Node, Option<usize>)> {
         if self.tool_id() == "gradient" {
             let (frame, item) = self.proxy_source(stroke)?;
@@ -149,6 +199,9 @@ impl Session {
             let (frame, item) = self.frame_freeform_proxy(stroke)?;
             return frame.proxy_freeform(stroke, item);
         }
+        if let Some(scope) = self.proxy_text_selection().filter(|_| !self.tool_paints(stroke)) {
+            return characters_freeform(&self.active()?.doc, scope, stroke);
+        }
         let (n, item) = self.proxy_source(stroke)?;
         n.proxy_freeform(stroke, item)
     }
@@ -188,7 +241,8 @@ fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwne
             .ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         return Ok(StopOwner::type_path(s, id, item, fill));
     }
-    Ok(StopOwner::for_paint(s, fill, p.get("item").map(|v| v.as_u64().map(index))))
+    let on_characters = super::gradient::characters_edit_stroke(s, p, cmd)?.is_some();
+    Ok(StopOwner::for_paint(s, fill, p.get("item").map(|v| v.as_u64().map(index)), on_characters))
 }
 
 /// Where an edited paint lives: the map from the document to its space and the length its spreads
@@ -286,14 +340,17 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     let item = super::gradient::gradient_item_target(s, p, cmd)?;
     let stroke = super::gradient::gradient_edits_stroke_with_replay_targets(s, p, item, cmd, recorded.as_deref().unwrap_or_default())?;
     let item = item.of_kind(s, !stroke);
+    let on_characters = super::gradient::characters_edit_stroke(s, p, cmd)?.is_some();
     // The art of a graph design in a series keeps the design's gradient; a Live Paint group's fill is on its faces and its
     // stroke on its edges.
-    let ids = if type_paths.is_empty() {
+    let ids = if on_characters {
+        vec![]
+    } else if type_paths.is_empty() {
         super::appearance::without_design_art(&s.doc()?.doc, item.targets_for(s, p, !stroke)?, cmd)?
     } else {
         type_paths.clone()
     };
-    if ids.is_empty() {
+    if ids.is_empty() && !on_characters {
         return Err(bad(cmd, "select an object with a freeform gradient"));
     }
     let mut first = None;
@@ -313,6 +370,17 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         first.get_or_insert(r);
         Ok(())
     };
+    if on_characters {
+        super::gradient::edit_characters(s, stroke, false, |paint, b, xf| {
+            if xf.determinant().abs() < 1e-12 {
+                return Err(bad(cmd, "the type object is flattened to nothing"));
+            }
+            apply(paint, b, xf).map(|()| true)
+        })?;
+        let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+        super::gradient::remember_character_paint(s, stroke);
+        return Ok(result);
+    }
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, cmd)?;
         let first_index = type_paths.first().and_then(|id| rows.get(id).copied()).flatten();

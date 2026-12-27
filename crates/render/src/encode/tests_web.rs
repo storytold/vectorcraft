@@ -106,6 +106,7 @@ fn sorting_keeps_every_pixel_colour() {
     let mut s = ix.clone();
     sort(&mut s, ColorSort::Luminance);
     let luma = |c: &[u8; 3]| 299 * c[0] as u32 + 587 * c[1] as u32 + 114 * c[2] as u32;
+    assert!(s.palette.len() > 2, "the transparent entry and at least two colours");
     assert!(s.palette[1..].windows(2).all(|w| luma(&w[0]) <= luma(&w[1])));
     assert_eq!(ColorSort::from_id("popularity"), Some(ColorSort::Popularity));
 }

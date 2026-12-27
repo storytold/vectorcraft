@@ -1,0 +1,1 @@
+EPS and PostScript art and images in an `Indexed` color space over `Separation` or `DeviceN` inks open in the colors of the inks' tint transform instead of black, and a single ink links to its spot swatch at the tint.

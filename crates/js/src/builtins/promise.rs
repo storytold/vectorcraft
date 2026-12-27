@@ -482,7 +482,8 @@ fn reject_promise(interp: &mut Interp, p: ObjId, reason: Value, site: Option<Sit
 
 /// A resolve function's steps after its first-call check (section 25.6.1.3.2): `resolution`
 /// fulfills `p`, unless it is `p` itself (a `TypeError` rejects it) or an object whose `then` is
-/// callable (a job adopts its state), and an exception reading `then` rejects it.
+/// callable (a job adopts its state), and an exception reading `then` rejects it. The indexer of an
+/// object of a host class is not asked for a `then` the object and its prototypes lack.
 fn resolve_promise(interp: &mut Interp, p: ObjId, resolution: Value) -> JsResult<()> {
     scoped(interp, |interp| {
         root(interp, &Value::Object(p));
@@ -493,7 +494,7 @@ fn resolve_promise(interp: &mut Interp, p: ObjId, resolution: Value) -> JsResult
             let site = here(interp);
             return reject_promise(interp, p, e, site);
         }
-        let then = match interp.get_from(o, &key("then"), &resolution) {
+        let then = match interp.get_property_only(o, &key("then"), &resolution) {
             Ok(t) => t,
             Err(Abrupt::Throw(e)) => {
                 let site = caught(interp);
@@ -748,6 +749,7 @@ impl Interp {
             let Some(job) = self.promises.queue.pop_front() else { break };
             self.start_job(job)?;
         }
+        self.pay_owed_fuel()?;
         Ok(self.promises.completion.take().unwrap_or(Value::Undefined))
     }
 
@@ -761,6 +763,7 @@ impl Interp {
                     self.promises.draining = false;
                     // A pause asked for in the run's last step ends with the run.
                     self.pause.set(false);
+                    self.pay_owed_fuel()?;
                     return Ok(Some(self.promises.completion.take().unwrap_or(Value::Undefined)));
                 };
                 self.start_job(job)?;
@@ -775,6 +778,7 @@ impl Interp {
                     // The script's own code ended.
                     if self.promises.queue.is_empty() {
                         self.pause.set(false);
+                        self.pay_owed_fuel()?;
                         return Ok(Some(v));
                     }
                     self.promises.completion = Some(v);

@@ -150,6 +150,7 @@ fn svg_trace(svg: &str) -> TraceResult {
             color: [0; 3],
             pixels: 0,
             stroke: None,
+            widths: vec![],
             shape: None,
             gradient: None,
             square_caps: false,
@@ -360,9 +361,11 @@ fn report() -> String {
 fn quality_report() {
     // One ignored test owns the allocator's cost measurements. Selecting this class
     // here avoids a second ignored test allocating concurrently with those measurements.
+    // test-lint: allow env-gate-unset a report run by hand, which picks the class to measure with it
     if std::env::var("TRACE_QUALITY_CLASS").as_deref() == Ok("centre-lines") {
         let md = centre_lines::report();
         println!("{md}");
+        // test-lint: allow env-gate-unset a report run by hand; the variable names the file to write it to
         if let Ok(path) = std::env::var("TRACE_QUALITY_REPORT") {
             std::fs::write(path, md).unwrap();
         }
@@ -379,6 +382,7 @@ fn quality_report() {
             assert_eq!(found, 0, "{name} with Gradients on {} at {size} px, {variant:?}", input.name);
         }
     }
+    // test-lint: allow env-gate-unset a report run by hand; the variable names the file to write it to
     if let Ok(path) = std::env::var("TRACE_QUALITY_REPORT") {
         std::fs::write(path, md).unwrap();
     }

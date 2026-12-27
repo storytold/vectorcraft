@@ -77,6 +77,8 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// the one the menus show for it ([`crate::menus::item_shortcut`]), else its command's chord in the keymap, the user's
 /// set included, as the in-window bar's rows show it. It is also the item's key equivalent. The model's own shortcuts
 /// (Window rows, Settings' first page) are read again here: the model built before the window's first keymap has none.
+/// While the Type tool types, an item has no shortcut that the user gave to one of the tool's own commands: AppKit would
+/// take the key for the item before the tool reads it.
 fn stated(app: &VectorcraftApp) -> MenuBar {
     fn walk(app: &VectorcraftApp, lang: crate::i18n::Lang, chord: &dyn Fn(&CommandRef) -> Option<Chord>, nodes: &mut [Node]) {
         for node in nodes {
@@ -104,7 +106,13 @@ fn stated(app: &VectorcraftApp) -> MenuBar {
     }
     let mut bar = app.menus.bar.clone();
     let lang = crate::i18n::current();
-    let chord = command_shortcuts(app);
+    let shortcuts = command_shortcuts(app);
+    let platform = crate::keymap::platform();
+    let typing = if crate::type_editing::keeps_own_keys(app) { crate::type_editing::own_keys(&app.shortcut_overrides) } else { Default::default() };
+    // The menu bar would take both presses of a double press, so its item gives up the chord too. The keymap then runs the
+    // item's command on the first press and the tool's on the second.
+    let typed: Vec<Chord> = typing.iter().filter_map(|trigger| trigger.chord()).collect();
+    let chord = |command: &CommandRef| shortcuts(command).filter(|chord| !typed.contains(&chord.effective(platform)));
     for menu in &mut bar.menus {
         walk(app, lang, &chord, &mut menu.children);
     }

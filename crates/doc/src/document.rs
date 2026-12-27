@@ -39,8 +39,9 @@ pub fn owns_members_appearance(n: &Node) -> bool {
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
-    /// (symbols, patterns, graph designs) compares by identity, which an edit keeps for what it
-    /// doesn't change: quick for every frame of an animation.
+    /// (symbols, patterns, graph designs, the art given to placed files by [`Self::set_placed_art`])
+    /// compares by identity, which an edit keeps for what it doesn't change: quick for every frame of
+    /// an animation.
     pub fn same_outside_layers(&self, other: &Self) -> bool {
         let same_art = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_pattern = |a: &PatternDef, b: &PatternDef| {
@@ -113,14 +114,19 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            unresolved_fonts: _,
             plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
             checked_templates: _,
             guide_cache: _,
+            open_fill_cache: _,
+            open_fills_hidden: _,
             inline_cycles: _,
+            kept_inline_sizes: _,
             mounted_art: _,
+            link_given: _,
             prepared_placed: _,
             editable_read: _,
             placed_preview_keys: _,
@@ -209,6 +215,7 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+            && self.same_replaced_placed_art(other)
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.
@@ -268,8 +275,7 @@ impl Document {
         }
         let Some(ab) = self.artboards.get(index).or_else(|| self.artboards.first()) else { return self.ruler_origin_or_zero() };
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
-        let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
-        let origin = corner + offset;
+        let origin = self.stored_ruler_origin_for(index);
         if self.within_limit(origin) {
             origin
         } else if self.within_limit(corner) {
@@ -277,6 +283,14 @@ impl Document {
         } else {
             Point::ZERO
         }
+    }
+
+    /// The zero point the document stores for artboard `index`, also one out of the supported range, where
+    /// [`Self::ruler_origin_for`] gives another point.
+    pub fn stored_ruler_origin_for(&self, index: usize) -> Point {
+        let artboard = if self.rulers == RulerMode::Global { None } else { self.artboards.get(index).or_else(|| self.artboards.first()) };
+        let Some(ab) = artboard else { return self.ruler_origin };
+        Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
@@ -366,14 +380,19 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            unresolved_fonts: Default::default(),
             plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
             checked_templates: Default::default(),
             guide_cache: Default::default(),
+            open_fill_cache: Default::default(),
+            open_fills_hidden: false,
             inline_cycles: Default::default(),
+            kept_inline_sizes: Default::default(),
             mounted_art: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
             placed_preview_keys: Default::default(),
@@ -396,6 +415,20 @@ impl Document {
         id
     }
 
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
+    }
+
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
     }
@@ -405,9 +438,17 @@ impl Document {
         self.next_id = self.next_id.max(id);
     }
 
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
+    }
+
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
-    /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
-    /// whose id is missing or already taken a new one, so each stored object has an id of its own.
+    /// the objects whose id is missing or already taken a new one, so each stored object has an id
+    /// of its own. The objects in the layer tree keep theirs before the art outside it
+    /// (opacity-mask art, symbols, graph designs and patterns), and the document's own objects before
+    /// the art of placed documents that a file saved for an older version holds as groups.
     pub fn fix_next_id(&mut self) {
         // Ids from [`MAX_NEXT_ID`] up (a damaged or hand-made file: #1718) are left out, as is a
         // counter up there: new ids start under them and never reach them, where counting on from
@@ -419,17 +460,27 @@ impl Document {
             }
         };
         let mut has_art_outside_layers = false;
+        let mut layer_ids = vec![];
         self.visit_stored(|n, place| {
             see(n.id.0);
-            has_art_outside_layers |= !place.in_layers();
+            if place.in_layers() {
+                layer_ids.push(n.id.0);
+            } else {
+                has_art_outside_layers = true;
+            }
         });
         self.slices.iter().for_each(|s| see(s.id.0));
+        self.saved_guides.iter().filter_map(|g| g.id).for_each(|id| see(id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        // The duplicate repair keeps ordinary layer IDs. With no other stored artwork
-        // there is nothing to repair, so avoid collecting and visiting every layer ID again.
-        if has_art_outside_layers {
+        // With no other stored artwork and a different ID on every layer object there is nothing to
+        // repair, so avoid visiting every object again.
+        let mut repeated = || {
+            layer_ids.sort_unstable();
+            layer_ids.first() == Some(&0) || layer_ids.windows(2).any(|ids| ids[0] == ids[1])
+        };
+        if has_art_outside_layers || repeated() {
             self.renumber_stored_duplicates();
         }
     }

@@ -56,6 +56,15 @@ impl Node {
     pub fn is_compound_shape(&self) -> bool {
         matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().compound_shape
     }
+
+    /// Give this object, the art that stands for `n`, the shape mode that `n` has in a compound
+    /// shape ([`crate::NodeExtras::shape_mode`]).
+    pub fn take_shape_mode(&mut self, n: &Node) {
+        let mode = n.extras().shape_mode;
+        if self.extras().shape_mode != mode {
+            self.extras_mut().shape_mode = mode;
+        }
+    }
 }
 
 #[cfg(test)]

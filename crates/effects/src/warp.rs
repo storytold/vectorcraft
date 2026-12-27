@@ -12,7 +12,13 @@ use crate::util::{map_nonlinear_within, num, text};
 
 pub use vectorcraft_doc::live::{WARP_NET, WarpNet, WarpStyle, uses_net, warp_point, warp_version};
 
-/// The map version warp params `p` ask for: their `version`, 0 (the first map) when absent.
+/// Does effect `id` take a map `version`, 0 or [`WARP_NET`]: a Warp or Free Distort?
+pub fn takes_map_version(id: &str) -> bool {
+    id.starts_with("warp.") || id == "distort.freeDistort"
+}
+
+/// The map version params `p` of an effect that takes one ([`takes_map_version`]) ask for: their
+/// `version`, 0 (the first map) when absent.
 pub fn map_version(p: &Value) -> u32 {
     let v = num(p, "version", 0.0);
     if v.is_finite() && v >= 0.0 { v.min(f64::from(u32::MAX)) as u32 } else { 0 }
@@ -60,7 +66,7 @@ pub(crate) fn warp_map(b: Rect, style: WarpStyle, p: &Value) -> Box<dyn Fn(Point
 /// none: the threshold must match the one in [`warp_point`]'s Arc case
 /// (`warp_bends_when_the_warp_moves_the_outline` tests both sides of it). With [`WarpNet`] any
 /// bend moves the outline.
-pub(crate) fn bends(id: &str, p: &Value) -> bool {
+pub fn bends(id: &str, p: &Value) -> bool {
     let share = |key: &str, default: f64| num(p, key, default).clamp(-100.0, 100.0) / 100.0;
     let bend = share("bend", 50.0);
     let bent = if id == "warp.arc" && !uses_net(map_version(p)) { bend.abs() >= 1e-6 } else { bend != 0.0 };

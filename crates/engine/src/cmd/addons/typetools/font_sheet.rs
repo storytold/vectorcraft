@@ -18,16 +18,10 @@ use super::super::super::typecmd::refresh_bounds;
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or};
 use crate::{Result, Session};
 
-/// The command.
-pub const COMMAND: &str = "addon.type.fontSheet";
-/// The sample text when none is given.
-pub const DEFAULT_TEXT: &str = "The quick brown fox jumps over the lazy dog";
+use vectorcraft_addons::typetools::font_sheet::{COMMAND, number, sample_sizes, sample_text};
+
 /// Most sample entries one sheet sets.
 pub const MAX_FONTS: usize = 5000;
-/// Most characters the sample text has.
-pub const MAX_CHARS: usize = 1000;
-/// Most distinct point sizes in a sheet.
-const MAX_SIZES: usize = 8;
 /// The largest size a label is set at; a smaller sample's label is set at the sample's size.
 const LABEL_SIZE: f64 = 9.0;
 /// The space between the artboards the sheet adds, as `artboard.new` leaves it.
@@ -45,51 +39,6 @@ pub fn specs() -> Vec<CommandSpec> {
         has_doc,
         font_sheet
     )]
-}
-
-/// `key` of `p`: `default` when omitted, else a number in `range`.
-fn number(p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v
-            .as_f64()
-            .filter(|n| n.is_finite() && range.contains(n))
-            .ok_or_else(|| bad(COMMAND, format!("`{key}` must be a number {}..{}", range.start(), range.end()))),
-    }
-}
-
-fn sample_sizes(p: &Value) -> Result<Vec<f64>> {
-    let Some(listed) = p.get("sizes").filter(|value| !value.is_null()) else {
-        return Ok(vec![number(p, "size", 12.0, 1.0..=1296.0)?]);
-    };
-    let invalid = || bad(COMMAND, format!("`sizes` must contain 1..{MAX_SIZES} distinct point sizes from 1 to 1296"));
-    let listed = listed.as_array().filter(|values| (1..=MAX_SIZES).contains(&values.len())).ok_or_else(invalid)?;
-    let mut sizes = Vec::with_capacity(listed.len());
-    for value in listed {
-        let size = value.as_f64().filter(|n| (1.0..=1296.0).contains(n) && !sizes.contains(n)).ok_or_else(invalid)?;
-        sizes.push(size);
-    }
-    Ok(sizes)
-}
-
-/// The sample text of `p`: one line, not empty, at most [`MAX_CHARS`] characters.
-fn sample_text(p: &Value) -> Result<String> {
-    let text = match p.get("text") {
-        None | Some(Value::Null) => return Ok(DEFAULT_TEXT.into()),
-        Some(Value::String(t)) => t.clone(),
-        Some(_) => return Err(bad(COMMAND, "`text` must be a string")),
-    };
-    if text.trim().is_empty() {
-        return Err(bad(COMMAND, "`text` must not be empty"));
-    }
-    // The line and paragraph separators break a line too.
-    if text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
-        return Err(bad(COMMAND, "`text` must be one line, without line breaks or other control characters"));
-    }
-    if text.chars().count() > MAX_CHARS {
-        return Err(bad(COMMAND, format!("`text` must be at most {MAX_CHARS} characters")));
-    }
-    Ok(text)
 }
 
 /// The families the sheet sets, in order: those `families` names, else those the font menus of

@@ -22,14 +22,28 @@ pub fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
 }
 
 /// Is `paint` a gradient with a stop or a freeform point below 100% opacity, which shows what lies
-/// below it in some part of what it paints?
+/// below it in some part of what it paints, or a freeform one that clears where it is paper white
+/// ([`GradientPaint::clears_paper`])?
 pub fn paint_shows_below(paint: &Paint) -> bool {
-    matches!(paint, Paint::Gradient(g) if any_opacity(g, |opacity| opacity < 1.0))
+    matches!(paint, Paint::Gradient(g) if g.clears_paper() || any_opacity(g, |opacity| opacity < 1.0))
 }
 
 /// Does `mesh` have a point below 100% opacity, which shows what lies below it around that point?
 pub fn mesh_shows_below(mesh: &GradientMesh) -> bool {
     mesh.points.iter().any(|p| p.opacity < 1.0)
+}
+
+/// Whether `p` draws a color. A gradient draws if any stop has positive opacity, or if it has no
+/// stops. For a freeform gradient with explicit points, only their opacity determines whether it draws.
+pub fn draws_color(p: &Paint) -> bool {
+    match p {
+        Paint::None => false,
+        Paint::Gradient(g) => {
+            gradient_has_positive_opacity(g)
+                || (g.gradient.stops.is_empty() && (g.gradient.kind != GradientKind::Freeform || !g.has_freeform_points()))
+        }
+        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+    }
 }
 
 /// Give every stop and point full opacity when a gradient has any visible color.
@@ -41,6 +55,7 @@ pub fn normalize_paint(paint: &mut Paint) {
             stop.opacity = 1.0;
         }
         if let Some(freeform) = &mut g.freeform {
+            freeform.clears_paper = false;
             for point in &mut freeform.points {
                 point.opacity = 1.0;
             }

@@ -5,7 +5,7 @@
 
 use craft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
 use vectorcraft_testkit::raster::render_artboard;
 
 use crate::*;
@@ -125,6 +125,7 @@ fn a_sharp_step_in_a_shading_reads_back_sharp() {
     for (x, want) in [(73.0, red), (72.0, red), (75.0, blue), (76.0, blue)] {
         let t = geom.param_at(GradientKind::Linear, Point::new(x, 100.0));
         let got = g.gradient.sample(t as f32).0.to_rgb();
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(got.iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 0.02), "x {x}: {got:?}");
     }
 }
@@ -152,6 +153,7 @@ fn many_runs_read_back_as_runs() {
             let x = 20.0 + 0.4 * (run + u);
             let t = geom.param_at(GradientKind::Linear, Point::new(x, 100.0));
             let got = g.gradient.sample(t as f32).0.to_rgb();
+            // test-lint: allow all-unguarded got and want are [f32; 3]
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.05), "run {run} at {u}: {got:?}");
         }
     }
@@ -183,8 +185,8 @@ fn a_run_too_long_for_pdf_is_an_image() {
 }
 
 /// A Perceptual gradient of a spot ink stays Separation shadings in that ink while its repeated
-/// stops' ink curve fits, and is an image (rather than tints mixed the Classic way) once it no
-/// longer does, for a linear and a diamond gradient.
+/// stops' ink curve fits, and is an image in that ink (rather than tints mixed the Classic way)
+/// once it no longer does, for a linear and a diamond gradient.
 #[test]
 fn a_perceptual_spot_gradient_too_long_once_repeated_is_an_image() {
     let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
@@ -231,7 +233,9 @@ fn a_perceptual_spot_gradient_too_long_once_repeated_is_an_image() {
             d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), ap)).unwrap();
             let text = uncompressed(&d, &PdfOptions::uncompressed());
             assert_eq!(image(&text), image_wanted, "{kind:?} {repeats}");
-            assert_eq!(text.contains("[/Separation/Gold"), !image_wanted, "{kind:?} {repeats}");
+            assert_eq!(text.contains("/ShadingType"), !image_wanted, "{kind:?} {repeats}");
+            assert_eq!(text.contains("/DeviceN[/Gold]"), image_wanted, "{kind:?} {repeats}: the image's color space");
+            assert!(text.contains("[/Separation/Gold"), "{kind:?} {repeats}: the ink");
         }
     }
 }
@@ -261,4 +265,48 @@ fn far_repeats_are_capped_with_a_warning() {
     let geom = GradientGeom { start: Point::new(20.0, 20.0), end: Point::new(20.5, 20.0), aspect: 1.0, focal: None };
     let report = export_with_report(&doc(GradientKind::Linear, GradientSpread::Repeat, geom, false), &PdfOptions::uncompressed()).unwrap();
     assert!(report.warnings.iter().any(|w| w.contains("at most 256 runs")), "{:?}", report.warnings);
+}
+
+/// A fill with 500 runs or more, of which the page shows the 395th on, past the 256 a gradient is
+/// written with from its start: the runs the page shows are written, without a warning.
+#[test]
+fn a_fill_larger_than_the_page_repeats_the_stops_the_page_shows() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let geom = GradientGeom { start: Point::new(-3950.0, 100.0), end: Point::new(-3940.0, 100.0), aspect: 1.0, focal: None };
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Diamond] {
+        let mut d = doc_n(kind, GradientSpread::Repeat, geom, false, 1);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = shapes::rectangle(Rect::new(-3950.0, -1900.0, 1050.0, 2100.0));
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("at most 256 runs")), "{kind:?}: {:?}", report.warnings);
+        if kind == GradientKind::Linear {
+            let (a, b) = (render_artboard(&import(&report.bytes).unwrap()), render_artboard(&d));
+            vectorcraft_testkit::raster::assert_similar(&a, &b, 12.0, 0.05);
+        } else {
+            // The page shows levels 395 to 415 of the radial and 395 to 425 of the diamond. Each run has
+            // two stops, and 256 runs have more than 500 bounds. The bounds are fractions of the
+            // outermost level, and the first one is where the runs start, just inside the page's nearest edge.
+            let shading = if kind == GradientKind::Radial { "/ShadingType 3" } else { "/ShadingType 2" };
+            let text = String::from_utf8_lossy(&report.bytes);
+            assert!(text.contains(shading) && !image(&text), "{kind:?}: expected a vector shading");
+            let numbers = |key: &str| -> Vec<f64> {
+                let list = text.split(key).nth(1).and_then(|s| s.split(']').next()).unwrap();
+                list.split_whitespace().map(|v| v.parse().unwrap()).collect()
+            };
+            let bounds = numbers("/Bounds[");
+            let outermost = if kind == GradientKind::Radial { 416.0 } else { 425.0 };
+            assert!((40..70).contains(&bounds.len()) && (393.5..395.5).contains(&(bounds[0] * outermost)), "{kind:?}: {bounds:?}");
+            // The radial's outer radius is 4160 points. A side of the diamond's outer level is
+            // 4250 / sqrt(2), 3005 points, from the center.
+            let coords = numbers("/Coords[");
+            let reach = match coords[..] {
+                [x0, y0, x1, y1] => (x1 - x0).hypot(y1 - y0),
+                [.., radius] => radius,
+                [] => 0.0,
+            };
+            let wanted = if kind == GradientKind::Radial { 4160.0 } else { 3005.0 };
+            assert!((reach - wanted).abs() < 20.0, "{kind:?}: {coords:?}");
+        }
+    }
 }

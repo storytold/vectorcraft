@@ -18,6 +18,8 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
+use vectorcraft_ui_dialogs::panels::opentype::extra_bit;
+pub(crate) use vectorcraft_ui_dialogs::panels::opentype::{FIGURES, POSITION_TAGS, POSITIONS, figure, position};
 
 use super::character::{char_style, command_text_doc, each_style, sets_new_type, shared, shared_styles, text_editing, text_editing_kept};
 use crate::VectorcraftApp;
@@ -38,18 +40,6 @@ enum Flag {
 
 /// A checkbox row: label and the feature it toggles.
 type Toggle = (&'static str, Flag);
-
-pub(crate) const FIGURES: [&str; 5] = ["Default Figure", "Tabular Lining", "Proportional Lining", "Proportional Oldstyle", "Tabular Oldstyle"];
-
-pub(crate) const POSITIONS: [&str; 5] = ["Default Position", "Superscript", "Subscript", "Numerator", "Denominator"];
-
-/// The features the Position menu's entries after Default Position turn on, in menu order.
-pub(crate) const POSITION_TAGS: [&str; 4] = ["sups", "subs", "numr", "dnom"];
-
-/// The bit of [`OtFeatures::extra`] that turns `tag` on (0 for a tag outside [`EXTRA_FEATURES`]).
-fn extra_bit(tag: &str) -> u32 {
-    EXTRA_FEATURES.iter().position(|t| *t == tag).map_or(0, |i| 1 << i)
-}
 
 impl Flag {
     fn get(self, f: &OtFeatures) -> bool {
@@ -75,19 +65,6 @@ impl Flag {
     }
 }
 
-/// The Figure menu entry `f` shows: Default Figure, Tabular Lining, Proportional Lining
-/// (`pnum` and `lnum`), Proportional Oldstyle or Tabular Oldstyle.
-pub(crate) fn figure(f: &OtFeatures) -> usize {
-    let proportional_lining = extra_bit("pnum") | extra_bit("lnum");
-    match (f.tabular_figures, f.oldstyle_figures) {
-        (false, false) if f.extra & proportional_lining == proportional_lining => 2,
-        (false, false) => 0,
-        (true, false) => 1,
-        (false, true) => 3,
-        (true, true) => 4,
-    }
-}
-
 /// `f` with Figure menu entry `i` chosen: the entry's features on, the other figure features off.
 /// Tabular Lining keeps an `lnum` the type already has and clears `pnum`; Proportional Oldstyle
 /// keeps a `pnum` and clears `lnum`; Default Figure and Tabular Oldstyle clear both.
@@ -104,18 +81,6 @@ fn set_figure(f: &mut OtFeatures, i: usize) {
     );
     if i == 2 {
         f.set_extra(extra_bit("pnum") | extra_bit("lnum"), true);
-    }
-}
-
-/// The Position menu entry `f` shows: Superscript (`sups`), Subscript (`subs`), Numerator
-/// (`numr`) or Denominator (`dnom`) when `f` turns that one on, Default Position when it turns
-/// none of them on, and `None` when it turns on more than one.
-pub(crate) fn position(f: &OtFeatures) -> Option<usize> {
-    let mut on = POSITION_TAGS.iter().enumerate().filter(|(_, t)| f.extra & extra_bit(t) != 0).map(|(i, _)| i + 1);
-    match (on.next(), on.next()) {
-        (None, _) => Some(0),
-        (Some(i), None) => Some(i),
-        (Some(_), Some(_)) => None,
     }
 }
 
@@ -160,7 +125,7 @@ fn feature_reader() -> impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool) {
                     && font.style == style.font_style
                     && text.file_fonts.as_ref().and_then(|f| f.face(&font.key)).is_some()
             })
-            && FontDb::global().resolve(&style.font_family, &style.font_style).is_none_or(|(_, m)| m != vectorcraft_text::FontMatch::Exact);
+            && !FontDb::global().overrides_file_font(&style.font_family, &style.font_style);
         OtFeatures::for_style(style, retained)
     }
 }
@@ -718,6 +683,35 @@ mod tests {
 
     fn features(app: &VectorcraftApp) -> OtFeatures {
         OtFeatures::from_tags(text_style(app).unwrap().0.features.iter().map(String::as_str))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_document_folder_font_does_not_hide_embedded_ligature_settings() {
+        use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+        use vectorcraft_text::{FILE_NO_LIGATURE, FileFontInfo, FileGlyph, build_file_font};
+
+        let family = "Embedded Ligature Panel Fixture";
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let bytes = build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 500.0 }]).unwrap();
+        let dir = crate::tests_folder::Folder::adopt(vectorcraft_testkit::temp_dir("embedded-ligature-panel"));
+        let path = dir.join("Folder.ttf");
+        std::fs::write(&path, &bytes).unwrap();
+        let db = FontDb::global();
+        // Open documents count their font users from 1.
+        let user = u64::MAX;
+        assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces));
+
+        let style = CharStyle { font_family: family.into(), features: vec![FILE_NO_LIGATURE.into()], ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "x", style);
+        text.file_fonts =
+            Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "carried".into() }], "x")));
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        assert!(db.bind_file_fonts(&mut text, |_| Some(&blob)));
+        let (features, _) = feature_reader()(&text, &text.runs[0].style);
+        db.release_document_fonts(user);
+        assert!(!features.ligatures);
     }
 
     /// Every row of the panel, and every Figure and Position entry, changes the selected text's

@@ -119,6 +119,7 @@ fn export_with_a_range_writes_one_file_per_artboard() {
         let decoded = craft_image_codecs::decode(&std::fs::read(p).unwrap()).unwrap();
         let img = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
         assert_eq!(img.dimensions(), (100, 60), "144 ppi");
+        // test-lint: allow all-unguarded the image has the 100 by 60 pixels asserted above
         assert!(img.pixels().all(|px| px[3] == 255), "white background");
     }
     // Without a path the files come back as bytes.

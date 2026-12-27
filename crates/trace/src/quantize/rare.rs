@@ -36,6 +36,8 @@ const CUT_EDGE_MIX_FROM: f64 = 0.45;
 /// bin; and drawn, some 4-connected region of its own (not blended) pixels of at least
 /// [`RARE_REGION`] pixels, or [`RARE_ISLANDS`] regions of at least [`RARE_ISLAND`]. At most [`RARE_BUDGET`] are kept, those with the largest regions first.
 ///
+/// In an enlarged image these sizes count pixels of the original, each `pixel_area` of this one's.
+///
 /// `own` marks the pixels that count, and `choose` the pixels that choose the palette (see
 /// [`choosing_pixels`]). A color with pixels beside a pixel that `choose` leaves out, and without an
 /// inside, is not kept when it lies between two colors, one a palette color or another kept rare
@@ -66,6 +68,8 @@ struct RasterGroups<'a> {
     choose: &'a [bool],
     hk: &'a HistKey,
     group_of: &'a [u16],
+    /// How many of its pixels are one of the original's ([`TraceParams::enlarged_by`](crate::TraceParams::enlarged_by)).
+    pixel_area: usize,
 }
 
 struct RegionMetrics {
@@ -73,6 +77,9 @@ struct RegionMetrics {
     islands: Vec<usize>,
     inner: Vec<usize>,
     beside_left_out: Vec<bool>,
+    /// [`RARE_REGION`] and [`RARE_ISLAND`] in pixels of this image.
+    least_region: usize,
+    least_island: usize,
 }
 
 struct BlendContext {
@@ -83,7 +90,14 @@ struct BlendContext {
     counts_as: Vec<Option<usize>>,
 }
 
-pub(super) fn rare_colours(img: &Raster, own: &[bool], choose: &[bool], hk: &HistKey, centers: &[[f64; 3]]) -> (Vec<[f64; 3]>, Vec<TracedAs>) {
+pub(super) fn rare_colours(
+    img: &Raster,
+    own: &[bool],
+    choose: &[bool],
+    hk: &HistKey,
+    centers: &[[f64; 3]],
+    pixel_area: usize,
+) -> (Vec<[f64; 3]>, Vec<TracedAs>) {
     let pixels = img.rgba.as_chunks::<4>().0;
     if centers.is_empty() || own.len() != pixels.len() {
         return (vec![], vec![]);
@@ -94,7 +108,7 @@ pub(super) fn rare_colours(img: &Raster, own: &[bool], choose: &[bool], hk: &His
         return (vec![], vec![]);
     }
     let (width, height) = (img.width as usize, img.height as usize);
-    let raster = RasterGroups { width, height, pixels, own, choose, hk, group_of: &groups.group_of };
+    let raster = RasterGroups { width, height, pixels, own, choose, hk, group_of: &groups.group_of, pixel_area };
     let metrics = region_metrics(&raster, groups.groups.len());
     let chosen = choose_rare_groups(&groups.groups, &groups.used, centers, &metrics);
     if chosen.is_empty() {
@@ -160,13 +174,16 @@ fn group_at(pixels: &[[u8; 4]], own: &[bool], hk: &HistKey, group_of: &[u16], in
 }
 
 fn region_metrics(raster: &RasterGroups<'_>, group_count: usize) -> RegionMetrics {
-    let RasterGroups { width, height, pixels, own, choose, hk, group_of } = *raster;
+    let RasterGroups { width, height, pixels, own, choose, hk, group_of, pixel_area } = *raster;
     let mut metrics = RegionMetrics {
         largest: vec![0; group_count],
         islands: vec![0; group_count],
         inner: vec![0; group_count],
         beside_left_out: vec![false; group_count],
+        least_region: RARE_REGION.saturating_mul(pixel_area),
+        least_island: RARE_ISLAND.saturating_mul(pixel_area),
     };
+    let least_island = metrics.least_island;
     let left_out = |index: usize| pixels.get(index).is_some_and(|pixel| pixel[3] >= 128) && !choose.get(index).copied().unwrap_or(true);
     let mut seen = vec![false; width * height];
     let mut stack = vec![];
@@ -209,7 +226,7 @@ fn region_metrics(raster: &RasterGroups<'_>, group_count: usize) -> RegionMetric
         if let Some(largest) = metrics.largest.get_mut(group as usize) {
             *largest = (*largest).max(size);
         }
-        if let Some(islands) = metrics.islands.get_mut(group as usize).filter(|_| size >= RARE_ISLAND) {
+        if let Some(islands) = metrics.islands.get_mut(group as usize).filter(|_| size >= least_island) {
             *islands += 1;
         }
     }
@@ -222,7 +239,7 @@ fn choose_rare_groups(groups: &[Vec<usize>], used: &[(usize, [f64; 3], f64)], ce
         let weight: f64 = members.iter().filter_map(|&index| used.get(index)).map(|entry| entry.2).sum();
         let heaviest = members.first().and_then(|&index| used.get(index)).map_or(0.0, |entry| entry.2);
         let region = metrics.largest.get(group).copied().unwrap_or(0);
-        let coherent = region >= RARE_REGION || metrics.islands.get(group).is_some_and(|&count| count >= RARE_ISLANDS);
+        let coherent = region >= metrics.least_region || metrics.islands.get(group).is_some_and(|&count| count >= RARE_ISLANDS);
         if !coherent || heaviest < 0.5 * weight || weight <= 0.0 {
             continue;
         }
@@ -233,7 +250,7 @@ fn choose_rare_groups(groups: &[Vec<usize>], used: &[(usize, [f64; 3], f64)], ce
             }
         }
         // A color lying between two others needs a solid inside, not just a thin blended rim.
-        if is_mix(mean, centers) && metrics.inner.get(group).is_none_or(|&count| count < RARE_ISLAND) {
+        if is_mix(mean, centers) && metrics.inner.get(group).is_none_or(|&count| count < metrics.least_island) {
             continue;
         }
         chosen.push((region, weight, mean, group));
@@ -248,10 +265,10 @@ fn trace_edge_blends(
     centers: &[[f64; 3]],
     metrics: &RegionMetrics,
 ) -> (Vec<Option<[f64; 3]>>, Vec<Option<usize>>) {
-    let RasterGroups { width, height, pixels, own, choose, hk, group_of } = *raster;
+    let RasterGroups { width, height, pixels, own, choose, hk, group_of, .. } = *raster;
     let group_count = metrics.largest.len();
     let tested = |group: usize| {
-        metrics.beside_left_out.get(group).copied().unwrap_or(false) && metrics.inner.get(group).is_none_or(|&count| count < RARE_ISLAND)
+        metrics.beside_left_out.get(group).copied().unwrap_or(false) && metrics.inner.get(group).is_none_or(|&count| count < metrics.least_island)
     };
     let wanted: Vec<bool> = (0..group_count).map(|group| tested(group) && chosen.iter().any(|candidate| candidate.3 == group)).collect();
     let mut pixels_of = vec![vec![]; group_count];
@@ -401,7 +418,7 @@ fn best_blend_target(
                     .from
                     .get(edge)
                     .and_then(|&source| chosen.get(source.checked_sub(centers.len())?))
-                    .is_some_and(|rare| rare.0 >= RARE_REGION && metrics.beside_left_out.get(rare.3).copied().unwrap_or(false));
+                    .is_some_and(|rare| rare.0 >= metrics.least_region && metrics.beside_left_out.get(rare.3).copied().unwrap_or(false));
                 best = Some((separation, edge_color, context.from.get(other).copied().filter(|_| has_body)));
             }
         }

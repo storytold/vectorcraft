@@ -3,6 +3,7 @@
 //! export where the canvas draws the text.
 
 use craft_svg::tree::usvg;
+use skrifa::raw::TableProvider;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
@@ -76,6 +77,10 @@ fn assert_run_decorations(on_path: bool) {
                 let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
                 d.insert(Some(d.layers[0].id), 0, n).unwrap();
                 let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+                // The canvas draws no line on a path to give the thickness and place of.
+                let (under, lined) = (first.0 || second.0, first != (false, false) || second != (false, false));
+                assert_eq!(svg.contains("text-decoration-thickness"), lined && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
+                assert_eq!(svg.contains("text-underline-offset"), under && !on_path, "path={on_path}, fewer={fewer_tspans}: {svg}");
                 let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
                 for (content, (underline, strike)) in [("A", first), ("B", second)] {
                     let text = xml
@@ -582,6 +587,403 @@ fn feature_values_write_their_number() {
     assert!(!tags[1].contains("salt=x") && !tags[0].contains("salt"), "{svg}");
 }
 
+/// The SVG of one line of `text` in style `st`.
+fn line_svg(text: &str, st: CharStyle) -> String {
+    export(&area_doc(vec![run(text, st)], 280.0, Justify::Left), &ExportOptions::default())
+}
+
+/// 12 pt type in the Regular style of `family`, tracked by `tracking`.
+fn tracked(family: &str, tracking: f64) -> CharStyle {
+    CharStyle { font_family: family.into(), tracking, ..style(12.0) }
+}
+
+/// Type that sets nothing of its own is written without the settings the tests below look for.
+#[test]
+fn plain_type_writes_no_settings_of_its_own() {
+    for svg in [line_svg("fi Own", style(12.0)), line_svg("Own", tracked("Inter", 0.0))] {
+        assert!(svg.contains("<text"), "{svg}");
+        for property in ["font-feature-settings", "font-optical-sizing", "font-variation-settings", "text-decoration", " dy="] {
+            assert!(!svg.contains(property), "{property}: {svg}");
+        }
+    }
+}
+
+/// The layout draws All Caps with the font's capital forms (`case`), which a reader draws when asked.
+#[test]
+fn all_caps_write_their_capital_forms() {
+    let svg = line_svg("Own", CharStyle { all_caps: true, ..style(12.0) });
+    assert!(svg.contains("OWN") && svg.contains("font-feature-settings:&quot;case&quot; 1"), "{svg}");
+}
+
+/// The capital forms are also written for a font that has them as positions alone (`GPOS`), as one that
+/// only raises its hyphens and parentheses.
+#[test]
+fn all_caps_write_capital_forms_a_font_only_positions() {
+    // The pair kerning test font under a name of its own, its substitutions for capitals under a tag
+    // that nothing asks for and its kerning as its capital forms.
+    let mut font = vectorcraft_text::test_fonts::pair_kerning_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let swaps = [(b"case".to_vec(), b"zzzz".to_vec()), (b"kern".to_vec(), b"case".to_vec()), (utf16("Pairtest"), utf16("Casetest"))];
+    for (from, to) in &swaps {
+        let found: Vec<usize> = (0..font.len()).filter(|&i| font[i..].starts_with(from)).collect();
+        assert!(!found.is_empty(), "{from:?}");
+        for at in found {
+            font[at..at + to.len()].copy_from_slice(to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(font), 1);
+    let st = tracked("Casetest Sans", 0.0);
+    let face = db.style_face(&st).unwrap();
+    assert!(!face.has_substitution_feature(*b"case") && face.has_positioning_feature(*b"case"));
+    let svg = line_svg("a-b", CharStyle { all_caps: true, ..st });
+    assert!(svg.contains("font-feature-settings:&quot;case&quot; 1"), "{svg}");
+}
+
+/// A reader leaves the ligatures and contextual alternates out of letter-spaced type, and the layout
+/// leaves out ligatures alone, from a tracking of its own. The file says which are drawn where the
+/// two differ.
+#[test]
+fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
+    const SERIF: &str = "Source Serif 4";
+    // Drawn as a ligature and as letters, as a reader draws them.
+    for tracking in [0.0, 100.0] {
+        let svg = line_svg("fi", tracked(SERIF, tracking));
+        assert!(svg.contains("<text") && !svg.contains("font-feature-settings"), "{tracking}: {svg}");
+    }
+    let svg = line_svg("fi", tracked(SERIF, 20.0));
+    assert!(svg.contains("font-feature-settings:&quot;liga&quot; 1"), "drawn as a ligature: {svg}");
+    // Tracking that the kerning takes back is no letter spacing, and still keeps the letters apart.
+    let svg = line_svg("fi", CharStyle { kerning: Some(-100.0), ..tracked(SERIF, 100.0) });
+    assert!(svg.contains("font-feature-settings:&quot;liga&quot; 0"), "{svg}");
+    let svg = line_svg("fi", tracked("Inter", 100.0));
+    assert!(svg.contains("font-feature-settings:&quot;calt&quot; 1"), "{svg}");
+    // A setting of the style's own that says the same is written once.
+    let svg = line_svg("fi", CharStyle { features: vec!["liga".into()], ..tracked(SERIF, 20.0) });
+    assert_eq!(svg.matches("liga").count(), 1, "{svg}");
+}
+
+/// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it
+/// was saved with. In a font that also has standard ones, a setting for `clig` alone leaves those.
+#[test]
+fn contextual_ligatures_open_as_they_were_saved() {
+    // The optical size test font under a name of its own, with its ligatures as contextual ones.
+    let mut font = vectorcraft_text::test_fonts::optical_size_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(b"liga".to_vec(), b"clig".to_vec()), (utf16("Opsztest"), utf16("Kligtest"))] {
+        let found: Vec<usize> = (0..font.len()).filter(|&i| font[i..].starts_with(&from)).collect();
+        assert!(!found.is_empty(), "{from:?}");
+        for at in found {
+            font[at..at + to.len()].copy_from_slice(&to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.add_font(font) > 0);
+    let family = "Kligtest Sans";
+    let face = db.style_face(&tracked(family, 0.0)).unwrap();
+    assert!(face.has_substitution_feature(*b"clig") && !face.has_substitution_feature(*b"liga"));
+    let opened = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.clone();
+    // The kerning takes the tracking back, and the other way around: the letter spacing alone doesn't say
+    // whether the type has ligatures.
+    for (tracking, kerning, written, features) in [(100.0, -100.0, "clig&quot; 0", ["-liga"]), (0.0, 100.0, "clig&quot; 1", ["liga"])] {
+        let svg = line_svg("fi", CharStyle { kerning: Some(kerning), ..tracked(family, tracking) });
+        assert!(svg.contains(written) && !svg.contains("liga"), "{svg}");
+        assert_eq!(opened(&svg).features, features, "{svg}");
+    }
+    let with = |family: &str, style: &str| {
+        opened(&format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><text x="20" y="20" font-size="12" font-family="{family}" style="{style}">fi</text></svg>"#
+        ))
+    };
+    for (style, features) in [("font-feature-settings: 'clig' 0", "-liga"), ("letter-spacing: 3px; font-feature-settings: 'clig'", "liga")] {
+        assert_eq!(with(family, style).features, [features], "{style}");
+        assert!(with("Source Sans 3", style).features.is_empty(), "{style}");
+        // A setting for the standard ligatures, which the font doesn't have, changes nothing.
+        assert_eq!(with(family, &format!("{style}, 'liga' {}", u8::from(features == "-liga"))).features, [features], "{style}");
+    }
+}
+
+/// Type in a font with an optical size axis is drawn at the font's default optical size, or at the
+/// one its named instance or the style sets, and the file asks for that one.
+#[test]
+fn the_optical_size_type_is_drawn_at_is_written() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    vectorcraft_text::FontDb::global().add_font(optical_size_font().unwrap());
+    let written = |st: CharStyle| {
+        let svg = line_svg("Own", st);
+        (svg.contains("font-optical-sizing:none"), svg.matches("opsz").count(), svg)
+    };
+    let regular = tracked(OPTICAL_SIZE_FAMILY, 0.0);
+    // The style's own size is no setting of the type once the file is open, and neither is the font size.
+    let settings = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.font_axes.clone();
+    let (off, sizes, svg) = written(CharStyle { size: 40.0, ..regular.clone() });
+    assert_eq!((off, sizes), (true, 0), "{svg}");
+    assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
+    let (off, sizes, svg) = written(CharStyle { font_style: "10pt Bold".into(), ..regular.clone() });
+    assert_eq!((off, sizes), (true, 1), "{svg}");
+    assert!(svg.contains("&quot;opsz&quot; 10"), "{svg}");
+    assert!(settings(&svg).is_empty(), "{:?}", settings(&svg));
+    let variable = svg.replace("font-optical-sizing:none", "font-optical-sizing:var(--o, none)");
+    assert!(variable != svg && settings(&variable).is_empty(), "{:?}", settings(&variable));
+    // One set on the type stays a setting, also when it is the size the style has.
+    for (font_style, size) in [("Regular", 20.0), ("Regular", 12.0), ("10pt Bold", 10.0)] {
+        let st = CharStyle { font_style: font_style.into(), font_axes: [("opsz".to_string(), size)].into(), ..regular.clone() };
+        let (off, sizes, svg) = written(st);
+        assert_eq!((off, sizes), (false, 1), "{svg}");
+        assert!(svg.contains(&format!("&quot;opsz&quot; {size}")), "{svg}");
+        assert_eq!(settings(&svg).get("opsz"), Some(&size), "{font_style}: {svg}");
+    }
+}
+
+/// An underline is drawn through the letters that cross it, and the file asks for that beside the
+/// underline alone.
+#[test]
+fn underlined_type_writes_an_unbroken_line() {
+    for (underline, strikethrough) in [(true, false), (true, true), (false, true)] {
+        let svg = line_svg("gypsy", CharStyle { underline, strikethrough, ..style(12.0) });
+        assert!(svg.contains("text-decoration="), "{svg}");
+        assert_eq!(svg.contains("text-decoration-skip-ink:none"), underline, "{svg}");
+    }
+    // The `<text>` around the runs has neither, so the runs that aren't underlined don't either.
+    let runs = vec![run("gyp", CharStyle { underline: true, ..style(12.0) }), run("sy", style(12.0))];
+    let svg = export(&area_doc(runs, 280.0, Justify::Left), &ExportOptions::default());
+    let tags = tspans(&svg);
+    assert_eq!(tags.len(), 2, "{svg}");
+    assert!(tags[0].contains("skip-ink") && !tags[1].contains("skip-ink") && svg.matches("skip-ink").count() == 1, "{svg}");
+}
+
+/// The length in ems that the CSS in `tag` gives `property` as a percentage (`5%`, or
+/// `max(5%, 0.5px)`).
+fn ems(tag: &str, property: &str) -> Option<f64> {
+    let (_, value) = tag.split_once(&format!("{property}:"))?;
+    let (percent, _) = value.strip_prefix("max(").unwrap_or(value).split_once('%')?;
+    percent.parse::<f64>().ok().map(|v| v / 100.0)
+}
+
+/// Asserts that the SVG of `d`, a line of underlined runs, gives each run the underline that the
+/// canvas draws: as thick, and as far below the baseline.
+#[track_caller]
+fn assert_underlines_written(name: &str, d: &Document) {
+    let t = the_text(d);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    let svg = export(d, &ExportOptions::default());
+    let tags: Vec<&str> = tspans(&svg).into_iter().filter(|tag| tag.contains("underline")).collect();
+    assert!(!bars.is_empty() && tags.len() == bars.len(), "{name}: {} bars: {svg}", bars.len());
+    for ((run, bar), tag) in bars.iter().zip(tags) {
+        let bar = craft_geom::kurbo::Shape::bounding_box(bar);
+        let first = lay.glyphs.iter().find(|g| g.run == *run).unwrap();
+        let st = &t.runs[*run].style;
+        let em = st.size * st.v_scale / 100.0;
+        let points = |property: &str| em * ems(tag, property).unwrap_or_else(|| panic!("{name}, {property}: {svg}"));
+        let written = [points("text-decoration-thickness"), points("text-underline-offset")];
+        let drawn = [bar.height(), bar.y0 - (first.xf * Point::ZERO).y];
+        assert!(written.iter().zip(drawn).all(|(a, b)| (a - b).abs() < 1e-4), "{name}: {written:?} for {drawn:?}: {svg}");
+    }
+    let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(back.runs.iter().any(|r| r.style.underline), "{name}: {svg}");
+}
+
+/// A reader draws an underline by its own choice of thickness and place unless the file gives them,
+/// as shares of the run's height, which its Vertical Scale is part of.
+#[test]
+fn underlined_type_writes_the_thickness_and_place_of_its_line() {
+    let lined = |st: CharStyle| CharStyle { underline: true, ..st };
+    for (name, runs) in [
+        ("plain", vec![run("gypsy", lined(style(12.0)))]),
+        ("scaled", vec![run("gypsy", lined(CharStyle { h_scale: 150.0, v_scale: 80.0, ..style(20.0) }))]),
+        ("raised", vec![run("gypsy", lined(CharStyle { baseline_shift: 4.0, ..style(20.0) }))]),
+        ("two sizes and fonts", vec![run("Own ", lined(style(24.0))), run("gypsy", lined(tracked("Inter", 0.0)))]),
+    ] {
+        assert_underlines_written(name, &area_doc(runs, 280.0, Justify::Left));
+    }
+    let hebrew = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc", |t| t.runs[0].style.underline = true);
+    assert!(text_tag(&export(&hebrew, &ExportOptions::default())).contains(" direction=\"rtl\""));
+    assert_underlines_written("right to left", &hebrew);
+    let turned = line_svg("gypsy", lined(CharStyle { rotation: 30.0, ..style(20.0) }));
+    let given = ["text-decoration=\"underline\"", "thickness", "underline-offset"].map(|part| turned.contains(part));
+    assert_eq!(given, [true, false, false], "turned characters: {turned}");
+}
+
+/// Every styling writes the lines' thickness and place as CSS, which SVG has no attributes for. SVG
+/// Tiny 1.2 has no CSS: they are left out, with a warning.
+#[test]
+fn the_thickness_and_place_of_lines_are_css() {
+    use vectorcraft_svg::{Profile, Styling, export_full};
+    let d = area_doc(vec![run("gypsy", CharStyle { underline: true, ..style(12.0) })], 280.0, Justify::Left);
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        // An entity's value has `%` as a reference.
+        let svg = export(&d, &ExportOptions { styling, ..Default::default() }).replace("&#37;", "%");
+        for property in ["text-decoration-thickness", "text-underline-offset"] {
+            assert_eq!(ems(&svg, property), Some(0.05), "{styling:?}, {property}: {svg}");
+            assert!(!svg.contains(&format!(" {property}=")), "{styling:?}, {property}: {svg}");
+        }
+    }
+    let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+    let svg = &tiny.svg;
+    assert!(svg.contains("text-decoration=\"underline\"") && !svg.contains("thickness") && !svg.contains("underline-offset"), "{svg}");
+    assert!(tiny.warnings.iter().any(|w| w.contains("thickness and place of underlines")), "{:?}", tiny.warnings);
+}
+
+/// One thickness goes for every line of a style: where the font's underline and strikethrough differ
+/// in thickness, type with both leaves it to the reader. A strikethrough has no place to give.
+#[test]
+fn a_thickness_is_written_where_it_is_that_of_every_line() {
+    const FAMILY: &str = "SVGUnequalLines";
+    let mut font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "1.0", FAMILY)).unwrap();
+    // Twice the thickness of the strikethrough (`yStrikeoutSize` in the font's OS/2 table).
+    let table = font[12..].chunks(16).find(|r| r.starts_with(b"OS/2")).map(|r| u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as usize).unwrap();
+    font[table + 26..table + 28].copy_from_slice(&100u16.to_be_bytes());
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    for (family, underline, strikethrough, thickness) in [
+        ("Source Sans 3", true, true, Some(0.05)),
+        ("Source Sans 3", false, true, Some(0.05)),
+        (FAMILY, true, false, Some(0.05)),
+        (FAMILY, false, true, Some(0.1)),
+        (FAMILY, true, true, None),
+    ] {
+        let svg = line_svg("Own", CharStyle { underline, strikethrough, ..tracked(family, 0.0) });
+        let written = (ems(&svg, "text-decoration-thickness"), ems(&svg, "text-underline-offset"));
+        assert_eq!(written, (thickness, underline.then_some(0.05)), "{family}, {underline}, {strikethrough}: {svg}");
+    }
+}
+
+/// A file whose lines have another thickness and place opens with the lines, drawn as the font's.
+#[test]
+fn a_file_with_lines_of_its_own_thickness_opens() {
+    let style = "text-decoration:underline;text-decoration-thickness:3px;text-underline-offset:9px";
+    let text = format!("<text x=\"5\" y=\"30\" style=\"{style}\">Own</text>");
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\">{text}</svg>");
+    let t = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert!(t.runs[0].style.underline && !t.runs[0].style.strikethrough, "{:?}", t.runs[0].style);
+}
+
+/// Smaller characters that Character Alignment moves off the baseline are written where they are
+/// drawn: at a `y` of their own where each run is placed, and with a `dy`, their baseline shift
+/// included, in a line that is placed once.
+#[test]
+fn character_alignment_moves_smaller_characters_in_every_line() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, baseline_shift: 3.0, ..style(12.0) };
+    let runs = || vec![run("A", style(24.0)), run("b", small.clone()), run("C", style(24.0))];
+    for (name, justify, fewer_tspans) in [("placed", Justify::Left, false), ("anchored", Justify::Center, false), ("fewer", Justify::Left, true)] {
+        let d = area_doc(runs(), 200.0, justify);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &the_text(&d));
+        assert_eq!(lay.glyphs.len(), 3, "{name}");
+        let [a, b, c] = [0, 1, 2].map(|i| lay.glyphs[i].origin.y);
+        assert!((b - a).abs() > 1.0 && (c - a).abs() < 1e-9, "{name}: the small character is off the baseline: {a}, {b}");
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let shifts: Vec<f64> = tspans(&svg).iter().filter_map(|tag| attr(tag, "dy")).collect();
+        let expected = if name == "placed" { vec![-3.0] } else { vec![b - a - 3.0, a - b + 3.0] };
+        assert_eq!(shifts.len(), expected.len(), "{name}: {svg}");
+        assert!(shifts.iter().zip(&expected).all(|(at, to)| (at - to).abs() < 0.02), "{name}: {shifts:?} for {expected:?}: {svg}");
+    }
+}
+
+/// The hyphen where a line breaks stands on the baseline, beside smaller characters that Character
+/// Alignment moves off it, and the file writes it there.
+#[test]
+fn a_line_break_hyphen_stays_on_the_baseline_beside_aligned_characters() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, ..style(12.0) };
+    let d = area_doc(vec![run("A ", style(24.0)), run("hyphen\u{ad}ation", small)], 70.0, Justify::Left);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &the_text(&d));
+    assert_eq!(lay.lines.len(), 2, "the word breaks once");
+    let svg = export(&d, &ExportOptions { fewer_tspans: true, ..Default::default() });
+    let pieces: Vec<(&str, &str)> = svg.split("<tspan").skip(1).filter_map(|p| p.split_once('>')).collect();
+    let shift = |text: &str| pieces.iter().find(|(_, t)| t.starts_with(text)).and_then(|(tag, _)| attr(tag, "dy"));
+    let moved = shift("hyphen<").unwrap_or_else(|| panic!("the word is moved: {svg}"));
+    assert!(moved.abs() > 1.0, "{svg}");
+    assert_eq!(shift("-<"), Some(-moved), "{svg}");
+}
+
+/// The underline of a run whose characters stand at two heights is one straight line on the canvas,
+/// and each piece of the run in the file gives it at the same height.
+#[test]
+fn the_underline_of_a_run_at_two_heights_is_one_line() {
+    let small = CharStyle { char_align: vectorcraft_doc::CharAlign::EmBoxCenter, underline: true, ..style(12.0) };
+    let svg = export(&area_doc(vec![run("A ", style(24.0)), run("hyphen\u{ad}ation", small)], 70.0, Justify::Left), &ExportOptions::default());
+    let pieces: Vec<(&str, &str)> = svg.split("<tspan").skip(1).filter_map(|p| p.split_once('>')).collect();
+    let place = |text: &str| {
+        let (tag, _) = pieces.iter().find(|(_, t)| t.starts_with(text)).unwrap_or_else(|| panic!("{text}: {svg}"));
+        let y = attr(tag, "y").unwrap_or_else(|| panic!("{text} is placed: {svg}"));
+        (y, y + 12.0 * ems(tag, "text-underline-offset").unwrap_or_else(|| panic!("{text} is underlined: {svg}")))
+    };
+    let ((word, line), (hyphen, beside)) = (place("hyphen<"), place("-<"));
+    assert!((word - hyphen).abs() > 1.0, "the word is off the hyphen's baseline: {svg}");
+    assert!((line - beside).abs() < 0.02, "{line} and {beside}: {svg}");
+}
+
+/// The font features a file has open as the settings they were written from.
+#[test]
+fn font_features_open_as_the_settings_they_were_written_from() {
+    use vectorcraft_doc::GlyphForm;
+    const SERIF: &str = "Source Serif 4";
+    let listed = |tag: &str, tracking: f64| CharStyle { features: vec![tag.into()], ..tracked(SERIF, tracking) };
+    for (name, st) in [
+        ("All Caps", CharStyle { all_caps: true, ..style(12.0) }),
+        ("Proportional Metrics", CharStyle { proportional_metrics: true, ..style(12.0) }),
+        ("a glyph form", CharStyle { glyph_form: GlyphForm::Jis78, ..style(12.0) }),
+        ("no ligatures", listed("-liga", 0.0)),
+        ("ligatures in widely spaced type", listed("liga", 100.0)),
+        ("a drawn ligature in letter-spaced type", tracked(SERIF, 20.0)),
+        ("no contextual alternates", CharStyle { features: vec!["-calt".into()], ..tracked("Inter", 0.0) }),
+        ("contextual alternates in letter-spaced type", tracked("Inter", 100.0)),
+        ("discretionary ligatures", listed("dlig", 0.0)),
+        ("an alternate by number", listed("salt=2", 0.0)),
+    ] {
+        let svg = line_svg("OFFICE", st.clone());
+        assert!(svg.contains("font-feature-settings"), "{name}: {svg}");
+        let back = the_text(&vectorcraft_svg::import(&svg).unwrap()).runs.remove(0);
+        assert_eq!(back.text, "OFFICE", "{name}");
+        let settings = |st: &CharStyle| (st.all_caps, st.proportional_metrics, st.glyph_form, st.features.clone());
+        assert_eq!(settings(&back.style), settings(&st), "{name}: {svg}");
+        assert!((back.style.tracking - st.tracking).abs() < 0.1, "{name}: {}", back.style.tracking);
+    }
+}
+
+/// The ligature setting of a font that has its ligatures under `clig` alone is written as `clig`, and
+/// opens as the ligature setting of the type. Another font keeps its own ligatures without it.
+#[test]
+fn the_ligature_setting_of_a_font_with_only_clig_opens_again() {
+    // The pair kerning test font under a name of its own, its ligatures under `clig`.
+    let mut font = vectorcraft_text::test_fonts::pair_kerning_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(b"liga".to_vec(), b"clig".to_vec()), (utf16("Pairtest"), utf16("Cligtest"))] {
+        while let Some(at) = font.windows(from.len()).position(|w| w == from) {
+            font[at..at + to.len()].copy_from_slice(&to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.style_face(&tracked("Cligtest Sans", 0.0)).unwrap();
+    assert!(face.has_substitution_feature(*b"clig") && !face.has_substitution_feature(*b"liga"));
+
+    let features = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.features.join(" ");
+    // Tracking and manual kerning open as one letter spacing.
+    for (tracking, kerning, clig, opened) in [(20.0, None, 1, ""), (0.0, Some(100.0), 1, "liga"), (100.0, Some(-100.0), 0, "-liga")] {
+        let svg = line_svg("fi", CharStyle { kerning, ..tracked("Cligtest Sans", tracking) });
+        assert!(svg.contains(&format!("font-feature-settings:&quot;clig&quot; {clig}")), "{tracking} {kerning:?}: {svg}");
+        assert_eq!(features(&svg), opened, "{tracking} {kerning:?}: {svg}");
+    }
+    for (family, settings, opened) in [
+        ("Cligtest Sans", "'clig' 0", "-liga"),
+        ("Cligtest Sans", "'clig' 0, 'liga' 0", "-liga"),
+        ("Cligtest Sans", "'clig' 0, 'liga' 1", "-liga"),
+        ("Cligtest Sans", "'clig' 1, 'liga' 0", ""),
+        ("Source Serif 4", "'clig' 0", ""),
+        ("Source Serif 4", "'clig' 0, 'liga' 1", ""),
+        ("Source Serif 4", "'clig' 1, 'liga' 0", "-liga"),
+        // Without the font, `liga` alone decides.
+        ("Missingclig Sans", "'clig' 0", ""),
+        ("Missingclig Sans", "'clig' 1, 'liga' 0", "-liga"),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text y="20" style="font-family: '{family}'; font-feature-settings: {settings}">fi</text></svg>"#
+        );
+        assert_eq!(features(&svg), opened, "{family}: {settings}");
+    }
+}
+
 /// Identically styled runs retain their own language, even when SVG export uses fewer spans.
 #[test]
 fn live_text_keeps_run_languages() {
@@ -621,8 +1023,37 @@ fn live_text_keeps_run_languages() {
     }
 }
 
-/// Character Direction: live text writes each run set Left to Right as a bidi embedding
-/// (`direction` and `unicode-bidi`). Type with a run set Right to Left is written as outlines.
+/// Runs keep their languages when their SVG is opened again, in area type and on a path, also a
+/// language the list lacks; a run in the default language stays without one.
+#[test]
+fn run_languages_read_back() {
+    let languages = [("Grün ", Some("de")), ("colour ", Some("en-GB")), ("other ", Some("x-unknown")), ("default", None)];
+    let runs: Vec<_> = languages.iter().map(|&(text, l)| run(text, CharStyle { language: l.map(Into::into), ..style(12.0) })).collect();
+    let area = area_doc(runs.clone(), 280.0, Justify::Left);
+    let mut line = BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((280.0, 100.0));
+    let mut text = TextObject::point(Point::ZERO, "", style(12.0));
+    text.runs = runs;
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    let mut on_path = Document::new(300.0, 200.0);
+    let node = Node::new(on_path.alloc_id(), NodeKind::Text(Box::new(text)));
+    on_path.insert(Some(on_path.layers[0].id), 0, node).unwrap();
+
+    for (name, doc) in [("area", &area), ("path", &on_path)] {
+        for fewer_tspans in [false, true] {
+            let svg = export(doc, &ExportOptions { fewer_tspans, ..Default::default() });
+            let back = the_text(&vectorcraft_svg::import(&svg).unwrap_or_else(|e| panic!("{name}: {e}\n{svg}")));
+            for (part, language) in languages {
+                let read = back.runs.iter().find(|r| r.text.contains(part.trim())).map(|r| r.style.language.as_deref());
+                assert_eq!(read, Some(language), "{name}, fewer tspans {fewer_tspans}, {part}: {:?}\n{svg}", back.runs);
+            }
+        }
+    }
+}
+
+/// Character Direction: live text writes each run set Left to Right or Right to Left as a bidi
+/// embedding (`direction` and `unicode-bidi`).
 #[test]
 fn character_direction_is_written_on_its_runs() {
     use vectorcraft_doc::ParaDirection;
@@ -648,13 +1079,211 @@ fn character_direction_is_written_on_its_runs() {
     let tags = tspans(&svg);
     assert!(svg.contains("<textPath") && tags.len() == 2, "{svg}");
     assert!(!tags[0].contains("direction") && tags[1].contains(" direction=\"ltr\" unicode-bidi=\"embed\""), "{svg}");
-    // A run set Right to Left is written as outlines, also when its characters are drawn left to
-    // right (digits inside an embedding stay left to right).
+    // A run set Right to Left, nested in its line's `<tspan>`, also when its characters are drawn
+    // left to right (digits inside an embedding stay left to right).
     let rtl = CharStyle { char_direction: Some(ParaDirection::RightToLeft), ..style(12.0) };
     for date in ["21 10 2026", "2026"] {
         let d = area_doc(vec![run("Due ", style(12.0)), run(date, rtl.clone())], 280.0, Justify::Left);
         let svg = export(&d, &ExportOptions::default());
-        assert!(!svg.contains("<text"), "{date}: {svg}");
+        let tags = tspans(&svg);
+        assert_eq!(tags.len(), 3, "{date}: {svg}");
+        assert!(attr(tags[0], "x").is_some() && !tags[1].contains("direction"), "{date}: {svg}");
+        assert!(tags[2].contains(" direction=\"rtl\" unicode-bidi=\"embed\"") && attr(tags[2], "x").is_none(), "{date}: {svg}");
+        assert_reads_back(&d, &svg);
+    }
+}
+
+/// The one type object of `d`.
+fn only_text(d: &Document) -> TextObject {
+    let mut texts = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            texts.push((**t).clone());
+        }
+    });
+    assert_eq!(texts.len(), 1);
+    texts.remove(0)
+}
+
+/// `svg` opens as one type object with the characters, runs' directions and places of the type of `d`.
+#[track_caller]
+fn assert_reads_back(d: &Document, svg: &str) {
+    let (was, now) = (only_text(d), only_text(&vectorcraft_svg::import(svg).unwrap()));
+    assert_eq!(now.plain_text(), was.plain_text(), "{svg}");
+    let directions = |t: &TextObject| t.runs.iter().map(|r| r.style.char_direction).collect::<Vec<_>>();
+    assert_eq!(directions(&now), directions(&was), "{svg}");
+    let places = |t: &TextObject| {
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.glyphs.iter().map(|g| (g.byte, g.rtl, t.xf * g.origin)).collect::<Vec<_>>()
+    };
+    let (was, now) = (places(&was), places(&now));
+    assert_eq!(now.len(), was.len(), "{svg}");
+    for (a, b) in was.iter().zip(&now) {
+        assert!((a.0, a.1) == (b.0, b.1) && (a.2 - b.2).hypot() < 0.02, "{a:?} {b:?}: {svg}");
+    }
+}
+
+/// Point type `text` at (150, 50) in a 300 × 200 document, changed by `edit`.
+fn bidi_doc(text: &str, edit: impl FnOnce(&mut TextObject)) -> Document {
+    let mut t = TextObject::point(Point::new(150.0, 50.0), text, style(12.0));
+    edit(&mut t);
+    let mut d = Document::new(300.0, 200.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// The start tag of the `<text>` of `svg`.
+fn text_tag(svg: &str) -> &str {
+    let from = svg.find("<text").unwrap_or_else(|| panic!("no live text: {svg}"));
+    &svg[from..from + svg[from..].find('>').unwrap()]
+}
+
+/// Right-to-left type is live text in logical order with its base direction, anchored where the
+/// paragraph is aligned (`start` is the right end of right-to-left text), and opens again as the
+/// same type in the same place.
+#[test]
+fn right_to_left_type_is_written_as_live_text() {
+    let text = "\u{5D0}\u{5D1}\u{5D2} abc 12.";
+    for (justify, anchor) in [(Justify::Auto, None), (Justify::Left, Some("end")), (Justify::Center, Some("middle")), (Justify::Right, None)] {
+        for fewer_tspans in [false, true] {
+            let d = bidi_doc(text, |t| t.para.justify = justify);
+            let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+            let tag = text_tag(&svg);
+            assert!(tag.contains(" direction=\"rtl\""), "{justify:?}: {svg}");
+            match anchor {
+                Some(anchor) => assert!(tag.contains(&format!(" text-anchor=\"{anchor}\"")), "{justify:?}: {svg}"),
+                None => assert!(!svg.contains("text-anchor"), "{justify:?}: {svg}"),
+            }
+            assert!(svg.contains(&format!("<tspan>{text}</tspan>")), "{justify:?}: {svg}");
+            assert_reads_back(&d, &svg);
+        }
+    }
+    // Spaces typed at the end are drawn left of the line and are not part of its alignment: the
+    // line is anchored at its right end.
+    for justify in [Justify::Auto, Justify::Left, Justify::Center, Justify::Right] {
+        let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2}  ", |t| t.para.justify = justify);
+        let svg = export(&d, &ExportOptions::default());
+        assert!(text_tag(&svg).contains(" direction=\"rtl\"") && !svg.contains("text-anchor"), "{justify:?}: {svg}");
+        assert_reads_back(&d, &svg);
+    }
+    // A right-to-left word in left-to-right type.
+    let d = bidi_doc("abc \u{5D0}\u{5D1}\u{5D2} def", |_| {});
+    let svg = export(&d, &ExportOptions::default());
+    assert!(!text_tag(&svg).contains("direction") && svg.contains("<tspan>abc \u{5D0}\u{5D1}\u{5D2} def</tspan>"), "{svg}");
+    assert_reads_back(&d, &svg);
+}
+
+/// Lines aligned to different sides carry their own `text-anchor`. Lines whose order needs
+/// different base directions keep their look as outlines, since a `<text>` has one.
+#[test]
+fn lines_of_bidirectional_type_share_one_base_direction() {
+    let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2}\nabc", |t| t.para.justify = Justify::Auto);
+    let svg = export(&d, &ExportOptions::default());
+    let lines: Vec<&str> = tspans(&svg).into_iter().filter(|t| attr(t, "x").is_some()).collect();
+    assert_eq!(lines.len(), 2, "{svg}");
+    assert!(text_tag(&svg).contains(" direction=\"rtl\""), "{svg}");
+    assert!(lines[0].contains(" text-anchor=\"start\"") && lines[1].contains(" text-anchor=\"end\""), "{svg}");
+    assert_reads_back(&d, &svg);
+
+    // So do lines whose right-to-left words a reader that orders the whole `<text>` as one line
+    // joins across the line break, which leaves the room of one line's word empty in the other.
+    for text in ["\u{5D0}\u{5D1}\u{5D2} abc\nabc \u{5D0}\u{5D1}\u{5D2}", "abc \u{5D0}\u{5D1}\u{5D2}\n\u{5D3}\u{5D4}\u{5D5} def"] {
+        let d = bidi_doc(text, |t| t.para.direction = Some(vectorcraft_doc::ParaDirection::LeftToRight));
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let live = out.svg.contains("<text");
+        // Both lines of the first text read left to right here, and no word meets another.
+        assert_eq!(live, text.starts_with('\u{5D0}'), "{text}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{text}: {:?}", out.warnings);
+    }
+    let d = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc\nabc \u{5D0}\u{5D1}\u{5D2}", |t| t.para.justify = Justify::Auto);
+    let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+    assert!(!out.svg.contains("<text") && out.warnings.iter().any(|w| w.contains("bidirectional")), "{:?}: {}", out.warnings, out.svg);
+}
+
+/// Bidirectional type that a reader would draw differently keeps its look as outlines: a tab, letter
+/// spacing on right-to-left characters, optical kerning, whole-point widths, a path, a Standard
+/// composer.
+#[test]
+fn bidirectional_type_readers_draw_differently_is_outlined() {
+    let hebrew = "\u{5D0}\u{5D1}\u{5D2}";
+    let outlined = |name: &str, d: Document| {
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("<text"), "{name}: {svg}");
+    };
+    outlined("tab", bidi_doc(&format!("{hebrew}\tabc"), |_| {}));
+    outlined("tracking", bidi_doc(hebrew, |t| t.runs[0].style.tracking = 100.0));
+    let cancel = |t: &mut TextObject| (t.runs[0].style.tracking, t.runs[0].style.kerning) = (100.0, Some(-100.0));
+    outlined("tracking and kerning that cancel out", bidi_doc(hebrew, cancel));
+    outlined("optical kerning", bidi_doc(hebrew, |t| t.runs[0].style.optical_kerning = true));
+    outlined("whole-point widths", bidi_doc(hebrew, |t| t.fractional_widths = false));
+    outlined("system layout", bidi_doc(hebrew, |t| t.system_layout = true));
+    // On a straight path, where the characters stand as on a line, and one character on a slope.
+    for (text, end) in [(hebrew, (280.0, 100.0)), ("\u{5D0}", (280.0, 180.0))] {
+        let mut line = BezPath::new();
+        line.move_to((20.0, 100.0));
+        line.line_to(end);
+        let path = PathData::from_bezpath(&line);
+        outlined("on a path", bidi_doc(text, |t| t.kind = TextKind::OnPath { path, start: 0.0, end: None }));
+    }
+    outlined("composer", bidi_doc(hebrew, |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine));
+}
+
+/// A word wider than its area frame wraps between two letters. Arabic letters keep the joined forms
+/// there that a reader, which draws each line on its own, doesn't give them, so the type keeps its look
+/// as outlines, also when the letter before the wrap has a mark. Hebrew letters don't join and stay live.
+#[test]
+fn an_arabic_word_wrapped_between_its_letters_is_outlined() {
+    for (letter, live) in [("\u{628}", false), ("\u{628}\u{64E}", false), ("\u{5D0}", true)] {
+        let d = area_doc(vec![run(&letter.repeat(24), style(12.0))], 60.0, Justify::Auto);
+        let text = only_text(&d);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(lay.lines.len() > 1, "{letter}: the word doesn't wrap: {:?}", lay.lines);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{letter}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{letter}: {:?}", out.warnings);
+    }
+}
+
+/// An Arabic word with a style change between two of its letters keeps its look as outlines: some
+/// readers don't join letters across a `<tspan>`. A change at a space or between Hebrew letters stays
+/// live.
+#[test]
+fn an_arabic_word_with_a_style_change_between_its_letters_is_outlined() {
+    let underlined = || CharStyle { underline: true, ..style(12.0) };
+    for (first, second, live) in
+        [("\u{628}\u{628}", "\u{628}\u{628}", false), ("\u{628}\u{628} ", "\u{628}\u{628}", true), ("\u{5D0}\u{5D1}", "\u{5D2}\u{5D3}", true)]
+    {
+        let d = bidi_doc("", |t| t.runs = vec![run(first, style(12.0)), run(second, underlined())]);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{first} {second}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{first} {second}: {:?}", out.warnings);
+    }
+}
+
+/// An embedded subset holds no mirrored forms and no kerning: a bracket drawn right to left, and a
+/// left-to-right pair the font kerns (A followed by V), keep their look as outlines when fonts are
+/// embedded, and are live text when they are not. A full stop is its own mirror image and stays live.
+#[test]
+fn embedded_fonts_keep_the_mirrored_forms_and_kerning_of_bidirectional_type() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    vectorcraft_text::FontDb::global().add_font(pair_kerning_font().unwrap());
+    let rtl = |text: &str| {
+        bidi_doc(text, |t| {
+            t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+            t.runs[0].style.font_family = PAIR_KERNING_FAMILY.into();
+        })
+    };
+    for (text, embed_fonts, live) in
+        [("(abc", false, true), ("(abc", true, false), ("abc.", true, true), ("AV.", false, true), ("AV.", true, false), ("VA.", true, true)]
+    {
+        let d = rtl(text);
+        let svg = export(&d, &ExportOptions { embed_fonts, ..Default::default() });
+        assert_eq!(svg.contains("<text"), live, "{text} {embed_fonts}: {svg}");
+        if live && !embed_fonts {
+            assert_reads_back(&d, &svg);
+        }
     }
 }
 
@@ -1429,4 +2058,51 @@ fn a_repeat_mark_starting_a_frame_on_a_path_is_outlined() {
             assert!(out.svg.contains(">々龘々<") && !warned, "{:?}: {}", out.warnings, out.svg);
         }
     }
+}
+
+/// A line that ends at a soft hyphen, in a font that draws U+00AD with its tatweel's glyph and has no
+/// printable hyphen, is written as outlines.
+#[test]
+fn a_line_break_hyphen_with_the_tatweels_glyph_is_written_as_outlines() {
+    let family = "Svg Broken Tatweel Dash";
+    let text = "internation\u{ad}alization";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::one_glyph_font(family, "SvgBrokenTatweelDash-Regular", &format!("{text}\u{640}")).unwrap());
+    let st = CharStyle { font_family: family.into(), size: 20.0, ..style(20.0) };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), text, st);
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 105.0, 160.0)) };
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.glyphs.iter().any(|g| g.len == 0 && g.gid != 0), "the line ends in a drawn hyphen");
+    let mut d = Document::new(300.0, 200.0);
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(d.layers[0].id), 0, node).unwrap();
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.iter().any(|w| w.contains("a hyphen without a printable character")), "{warnings:?}");
+    assert!(svg.contains("<path") && !svg.contains("<text"), "{svg}");
+}
+
+#[test]
+fn live_unicode_hyphens_read_back_like_literal_dashes() {
+    let family = "Svg Word Dash";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgWordDash-Regular", "internatolz \u{2010}").unwrap());
+    let st = CharStyle { font_family: family.into(), size: 20.0, ..style(20.0) };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "internationalization", st);
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 105.0, 160.0)) };
+    t.para.hyphenate = true;
+    let mut d = Document::new(300.0, 200.0);
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    d.insert(Some(d.layers[0].id), 0, node).unwrap();
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.glyphs.iter().any(|g| g.len == 0));
+    let svg = export(&d, &ExportOptions { embed_fonts: true, ..ExportOptions::default() });
+    assert!(svg.contains('\u{2010}'), "{svg}");
+    let data = svg.split("base64,").nth(1).unwrap().split(')').next().unwrap();
+    let font = vectorcraft_testkit::format::base64_decode(data).unwrap();
+    let cmap = skrifa::FontRef::new(&font).unwrap().cmap().unwrap();
+    assert!(cmap.map_codepoint('\u{2010}').is_some(), "the embedded subset covers the drawn hyphen");
+    let dashed = svg.replace('\u{2010}', "-");
+    let expected = only_text(&vectorcraft_svg::import(&dashed).unwrap()).plain_text().replace('-', "\u{2010}");
+    assert!(expected.contains('\u{2010}') && expected.contains('\n'), "{expected}");
+    assert_eq!(only_text(&vectorcraft_svg::import(&svg).unwrap()).plain_text(), expected);
 }

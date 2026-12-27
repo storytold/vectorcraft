@@ -12,9 +12,10 @@ use std::borrow::Cow;
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
-use craft_geom::bez::{segments, subpaths, tangent, unit};
-use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
+use craft_geom::bez::{segments, subpaths, unit};
+use kurbo::{Affine, BezPath, ParamCurve, PathSeg, Point, Shape, Vec2};
 
+use crate::segment_length::{direction, segment_length, segment_param, segment_part, segment_point, segment_tangent};
 use crate::{ArrowAlign, Arrowhead, LineCap, StrokeLayer};
 
 const ARCLEN_ACCURACY: f64 = 1e-6;
@@ -104,7 +105,7 @@ fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
         let (end_pt, outward) = end_of(&segs, at_start);
         let (tip, dir) = if tip_mode {
             // Point along the chord from where the stroke now ends to the end point.
-            let dir = cut_point(&segs, at_start, inset).map(|p| end_pt - p).filter(|v| v.hypot() > 1e-9).map(unit).unwrap_or(outward);
+            let dir = cut_point(&segs, at_start, inset).map(|p| end_pt - p).filter(|v| v.hypot() > 1e-9).map(direction).unwrap_or(outward);
             (end_pt, dir)
         } else {
             (end_pt + outward * inset, outward)
@@ -147,14 +148,14 @@ fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
 
 /// The end point of a subpath and the unit direction pointing out of it there.
 fn end_of(segs: &[PathSeg], at_start: bool) -> (Point, Vec2) {
-    let long = |s: &&PathSeg| s.arclen(ARCLEN_ACCURACY) > 1e-9;
+    let long = |s: &&PathSeg| segment_length(s, ARCLEN_ACCURACY) > 1e-9;
     if at_start {
         let p = segs.first().map_or(Point::ORIGIN, |s| s.start());
-        let d = segs.iter().find(long).map_or(Vec2::new(-1.0, 0.0), |s| -tangent(s, 0.0));
+        let d = segs.iter().find(long).map_or(Vec2::new(-1.0, 0.0), |s| -segment_tangent(s, 0.0));
         (p, d)
     } else {
         let p = segs.last().map_or(Point::ORIGIN, |s| s.end());
-        let d = segs.iter().rev().find(long).map_or(Vec2::new(1.0, 0.0), |s| tangent(s, 1.0));
+        let d = segs.iter().rev().find(long).map_or(Vec2::new(1.0, 0.0), |s| segment_tangent(s, 1.0));
         (p, d)
     }
 }
@@ -162,16 +163,16 @@ fn end_of(segs: &[PathSeg], at_start: bool) -> (Point, Vec2) {
 /// The point `dist` along the subpath from its start (or back from its end), if it is that long.
 fn cut_point(segs: &[PathSeg], from_start: bool, dist: f64) -> Option<Point> {
     let (i, t) = if from_start { cut_from_start(segs, dist)? } else { cut_from_end(segs, dist)? };
-    Some(segs[i].eval(t))
+    Some(segment_point(&segs[i], t))
 }
 
 /// (segment, parameter) at arc length `dist` from the start.
 fn cut_from_start(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
     let mut acc = 0.0;
     for (i, s) in segs.iter().enumerate() {
-        let len = s.arclen(ARCLEN_ACCURACY);
+        let len = segment_length(s, ARCLEN_ACCURACY);
         if acc + len >= dist {
-            return Some((i, if len > 0.0 { s.inv_arclen(dist - acc, ARCLEN_ACCURACY) } else { 0.0 }));
+            return Some((i, if len > 0.0 { segment_param(s, len, dist - acc, ARCLEN_ACCURACY) } else { 0.0 }));
         }
         acc += len;
     }
@@ -182,9 +183,9 @@ fn cut_from_start(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
 fn cut_from_end(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
     let mut acc = 0.0;
     for (i, s) in segs.iter().enumerate().rev() {
-        let len = s.arclen(ARCLEN_ACCURACY);
+        let len = segment_length(s, ARCLEN_ACCURACY);
         if acc + len >= dist {
-            return Some((i, if len > 0.0 { s.inv_arclen(len - (dist - acc), ARCLEN_ACCURACY) } else { 1.0 }));
+            return Some((i, if len > 0.0 { segment_param(s, len, len - (dist - acc), ARCLEN_ACCURACY) } else { 1.0 }));
         }
         acc += len;
     }
@@ -205,12 +206,12 @@ fn trim(segs: &[PathSeg], s0: f64, s1: f64) -> Vec<PathSeg> {
         return vec![];
     }
     if i0 == i1 {
-        return vec![segs[i0].subsegment(t0..t1)];
+        return vec![segment_part(&segs[i0], t0..t1)];
     }
     let mut out = Vec::with_capacity(i1 - i0 + 1);
-    out.push(segs[i0].subsegment(t0..1.0));
+    out.push(segment_part(&segs[i0], t0..1.0));
     out.extend_from_slice(&segs[i0 + 1..i1]);
-    out.push(segs[i1].subsegment(0.0..t1));
+    out.push(segment_part(&segs[i1], 0.0..t1));
     out
 }
 

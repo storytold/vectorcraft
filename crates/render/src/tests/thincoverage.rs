@@ -321,6 +321,86 @@ fn thin_strokes_take_corners_from_their_own_subpath() {
     assert_eq!(two.elements().get(..one.elements().len()), Some(one.elements()), "the second subpath changed the first one's outline");
 }
 
+/// Two curves that meet at (0, 0), from the right and back to it, each leaving it `rise` down or up
+/// for every 20 to the right and bending by `bend` over 40: toward the other curve and across it when
+/// positive, away from it when negative.
+fn curves_to_a_corner(rise: f64, bend: f64) -> BezPath {
+    let end = bend - 2.0 * rise;
+    let mut path = BezPath::new();
+    path.move_to((40.0, end));
+    path.curve_to((40.0, end), (20.0, -rise), (0.0, 0.0));
+    path.curve_to((20.0, rise), (40.0, -end), (40.0, -end));
+    path
+}
+
+/// A thin stroke has the miter at a corner of curves that a wider one has on the screen, and none
+/// where that one is beveled. The lines the thin one's curves are drawn with meet there at another
+/// angle than the curves: their miter would be longer or shorter, and could be on the other side of
+/// the limit.
+#[test]
+fn a_thin_strokes_miter_follows_the_curves_that_meet_at_the_corner() {
+    let w = 0.5;
+    // The miter ends 0.25 / sin(atan(rise / 20)) left of the corner: 12.5 for 0.4.
+    for (what, rise, bend, limit, reach) in [
+        ("curves that touch", 0.0, 8.0, 500.0, 0.0),
+        ("curves that cross", 0.4, 8.0, 500.0, 12.5),
+        ("a limit past the curves' miter alone", 0.4, 8.0, 60.0, 12.5),
+        ("a limit past the lines' miter alone", 0.4, -8.0, 40.0, 0.0),
+    ] {
+        let path = curves_to_a_corner(rise, bend);
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+        (st.join, st.miter_limit) = (LineJoin::Miter, limit);
+        let (thin, wide) = (raster_stroke_outline(&path, &st, w, 0.25), raster_stroke_outline(&path, &st, w, 0.0625));
+        assert!(lines_only(&thin), "{what}: the thin stroke is drawn as lines");
+        for (width, outline) in [("thin", thin), ("wide", wide)] {
+            let left = -outline.bounding_box().x0;
+            // A bevel across the corner reaches up to 0.0081 left of it.
+            assert!((left - reach).abs() < 0.02, "{what}: the {width} stroke reaches {left} left of the corner");
+        }
+    }
+}
+
+/// Corners of one subpath at the same point each have their own miter.
+#[test]
+fn a_thin_strokes_corners_at_one_point_have_a_miter_each() {
+    let w = 0.5;
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    (st.join, st.miter_limit) = (LineJoin::Miter, 500.0);
+    // A corner pointing left, whose miter is 12.5 long, and then one pointing up, 5 long.
+    let mut path = curves_to_a_corner(0.4, 8.0);
+    path.line_to((60.0, 0.0));
+    path.line_to((60.0, 60.0));
+    path.line_to((6.0, 40.0));
+    path.curve_to((6.0, 40.0), (-1.0, 20.0), (0.0, 0.0));
+    path.curve_to((1.0, 20.0), (-6.0, 40.0), (-6.0, 40.0));
+    let o = raster_stroke_outline(&path, &st, w, 0.25);
+    for (x, y, inside) in [(-10.0, 0.0, true), (-14.0, 0.0, false), (0.0, -4.0, true), (0.0, -5.5, false)] {
+        assert_eq!(o.winding(kurbo::Point::new(x, y)) != 0, inside, "({x}, {y})");
+    }
+}
+
+/// A line that runs on into a curve, which turns back right after, is no corner: a thin stroke is
+/// round there, also when the subpath has a corner at the same point or two anchors on it.
+#[test]
+fn a_thin_stroke_has_no_miter_where_its_path_runs_on_smoothly() {
+    let w = 0.5;
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    (st.join, st.miter_limit) = (LineJoin::Miter, 500.0);
+    for (what, start) in [
+        ("one anchor", "M20 60 L60 60"),
+        ("a corner there before", "M20 80 L60 60 L100 100 L20 100 L20 60 L60 60"),
+        ("two anchors", "M20 60 L60 60 L60 60"),
+        ("a curve without length", "M20 60 L60 60 C60 60 60 60 60 60"),
+    ] {
+        let path = BezPath::from_svg(&format!("{start} C60.000001 60 20 50 20 50")).unwrap();
+        let o = raster_stroke_outline(&path, &st, w, 0.25);
+        assert!(lines_only(&o), "{what}: lines only");
+        assert_ne!(o.winding(kurbo::Point::new(50.0, 60.0)), 0, "{what}: the line is drawn");
+        // On the axis of the miter that the line and the way back would have, half way to its tip.
+        assert_eq!(o.winding(kurbo::Point::new(60.99, 60.12)), 0, "{what}: no miter");
+    }
+}
+
 /// Independently integrate coverage in radial/angle bins of an original notched ring. Checking
 /// only the outline geometry misses raster flattening that cancels its two nearby contours.
 #[test]

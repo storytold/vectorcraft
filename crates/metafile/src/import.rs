@@ -6,6 +6,7 @@
 //! same pen join into one path. Clips become clipping groups around what they clip. Images keep
 //! their pixels (as PNG), text becomes point type in the font the file names.
 
+mod cut;
 mod picture;
 
 use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
@@ -13,8 +14,9 @@ use vectorcraft_color::{Color, Paint};
 
 /// Most objects an import makes (a hostile file can't exhaust memory with them).
 const MAX_NODES: usize = 1 << 20;
-/// Objects and clips reaching further than this from the origin (points, well inside the canvas)
-/// are left out: they come from damaged or hostile coordinates.
+/// Objects reaching further than this from the origin (points, well inside the canvas) are left
+/// out: they come from damaged or hostile coordinates. Clips reaching further are cut to what they
+/// clip.
 const LIMIT: f64 = 1e6;
 /// Width of a cosmetic pen (one pixel of a 96 ppi screen), points.
 const HAIRLINE: f64 = 0.75;

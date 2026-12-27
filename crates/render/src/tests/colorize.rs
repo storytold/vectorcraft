@@ -225,6 +225,7 @@ fn shrunk_copies_are_kept_per_color() {
         let px = r.render(&d, 16, 16, view, &opts).pixel(8, 8);
         assert!(px[2] >= 250 && px[0] <= 5 && px[1] <= 5, "blue, got {px:?}");
         let px = r.render(&plain, 16, 16, view, &opts).pixel(8, 8);
+        // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(px[..3].iter().all(|v| *v <= 5), "black, got {px:?}");
     }
 }
@@ -293,6 +294,7 @@ fn ink_planes_keep_the_colors_own_inks() {
         let opts = RenderOptions { smooth_images: false, ..Default::default() };
         let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 40.0, 20.0), 1.0, &opts);
         let at = |x: usize| inks[(10 * 40 + x) * 4..][..4].to_vec();
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(at(10).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{color:?}: the black pixel, got {:?}", at(10));
         assert_eq!(at(30), [0, 0, 0, 0], "{color:?}: the white pixel has no ink");
     }
@@ -378,8 +380,10 @@ fn separations_preview_shows_the_image_on_its_spot_plate() {
     let shown = |plates: &[&str]| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(plates)).pixel(10, 10);
     let on = shown(&["Ink"]);
     // One plate shows as black ink.
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     let off = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(off[..3].iter().all(|v| *v >= 250), "the process plates show paper, got {off:?}");
 }
 
@@ -412,10 +416,13 @@ fn an_overprinting_colorized_image_keeps_the_ink_below_in_the_previews() {
         Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10)
     };
     let knocked = shown(false, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(knocked[..3].iter().all(|v| *v >= 250), "knocking out, the Cyan plate is paper under the image, got {knocked:?}");
     let kept = shown(true, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(kept[..3].iter().all(|v| *v < 128), "overprinting, the Cyan plate keeps the square, got {kept:?}");
     let on = shown(true, Some(&["Ink"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     // Overprint Preview alone: the red ink over cyan darkens to near black where it knocked out
     // to red.
@@ -447,9 +454,11 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     };
     let (left, right) = shown(&["Ink"]);
     assert!(left[..3].iter().all(|v| *v < 20), "the Ink plate shows the spot plate as solid ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v >= 250), "and nothing of cyan, got {right:?}");
     let (left, right) = shown(&["Cyan"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the Cyan plate shows nothing of the spot ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v < 20), "and the cyan plate as solid ink, got {right:?}");
     let (left, _) = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the process plates show paper where only the spot ink prints, got {left:?}");
@@ -463,6 +472,7 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     let process = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Cyan", "Magenta", "Yellow", "Black"])).pixel(10, 10);
     assert!(process[0] > 150 && process[1] < 100 && process[2] < 100, "the ink's magenta and yellow show, got {process:?}");
     let magenta = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Magenta"])).pixel(10, 10);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(magenta[..3].iter().all(|v| *v < 20), "the Magenta plate alone shows it as solid ink, got {magenta:?}");
 }
 
@@ -527,6 +537,7 @@ fn separations_preview_keeps_a_reduced_dcs_plates_coverage() {
     d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     let opts = RenderOptions { image_mips: true, ..separations(&["Ink"]) };
     let p = Renderer::new().render(&d, 16, 16, Affine::scale(0.25), &opts).pixel(8, 8);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(p[..3].iter().all(|v| (100..=160).contains(v)), "half the ink, got {p:?}");
 }
 
@@ -2081,18 +2092,19 @@ fn solo_plate_marks_in_a_blended_pattern_paint_keep_their_color() {
     }
 }
 
-/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too,
-/// also in the fill of an area type frame in the pattern's tile.
+/// The gray that stands for a missing pattern, or for one nested past the most tiles whose art gives
+/// no color, is a mark too, also in the fill of an area type frame in the pattern's tile.
 #[test]
 fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
-    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, PatternDef, pattern_paint};
     use vectorcraft_doc::text::{CharStyle, TextObject};
     let square = Rect::new(0.0, 0.0, 20.0, 20.0);
     for name in ["Missing", "Nested 0", "Framed"] {
         let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
-        // Each pattern's tile is filled with the next pattern, and the last with white.
-        for depth in 0..=crate::pattern::MAX_TILE_DEPTH {
-            let last = depth == crate::pattern::MAX_TILE_DEPTH;
+        // Each pattern's tile is filled with the next pattern, and the last with white. The one
+        // inside the most tiles is filled with another pattern, which gives no color.
+        for depth in 0..=MAX_TILE_DEPTH + 1 {
+            let last = depth == MAX_TILE_DEPTH + 1;
             let paint = if last { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)) } else { pattern_paint(&format!("Nested {}", depth + 1)) };
             let art = Node::path(doc.alloc_id(), shapes::rectangle(square), Appearance::basic(paint, Paint::None, 0.0));
             let mut pattern = PatternDef::new(&format!("Nested {depth}"), vec![Arc::new(art)]);
@@ -2928,6 +2940,68 @@ fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() 
     }
 }
 
+/// Colorized images marked pixelated keep hard pixels magnified, a grey one too, and drawn reduced
+/// they are drawn as images that aren't marked: from a mip or smoothed, so a dither shows its
+/// tone, and stacked on their grid with the others of it. With hard image masks off (the import's
+/// page checks) the mark changes nothing.
+#[test]
+fn a_colorized_image_marked_pixelated_draws_reduced_as_one_that_is_not() {
+    let checker = |odd: usize, dark: u8| (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == odd { dark } else { 255 }).collect::<Vec<u8>>();
+    let two = |dark: u8, marked: bool| {
+        let mut d = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker(0, dark))), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+        // The other pixels of the grid in another ink: no gaps show between the two.
+        d.images.insert("other".into(), ImageBlob::new("image/png", gray_png_of(64, 64, checker(1, dark))));
+        let last = d.layers[0].children().unwrap().last().unwrap().clone();
+        let NodeKind::Image(im) = &last.kind else { panic!("the image is on top") };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key: "other".into(), ..(**im).clone() })));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        let other = d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+        for id in [last.id, other] {
+            d.node_mut(id).unwrap().extras_mut().pixelated = marked;
+        }
+        d
+    };
+    let draw = |dark: u8, marked: bool, view: Affine, opts: &RenderOptions| Renderer::new().render(&two(dark, marked), 40, 20, view, opts).pixels;
+    for image_mips in [false, true] {
+        let opts = RenderOptions { image_mips, ..Default::default() };
+        for scale in [0.25, 0.6] {
+            let view = Affine::scale(scale);
+            assert!(draw(0, true, view, &opts) == draw(0, false, view, &opts), "reduced to {scale}, mips {image_mips}: as unmarked");
+        }
+        let (large, soft) = (Affine::scale(3.0), RenderOptions { hard_image_masks: false, ..opts.clone() });
+        let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+        assert!(draw(64, false, large, &opts) != draw(64, false, large, &nearest), "grey plates, not marked: smoothed");
+        assert!(draw(64, true, large, &opts) == draw(64, true, large, &nearest), "grey plates, marked: hard");
+        assert!(draw(64, true, large, &soft) == draw(64, false, large, &soft), "page checks: the mark changes nothing");
+        assert!(draw(0, true, large, &soft) == draw(0, false, large, &soft), "page checks of stencils: the mark changes nothing");
+    }
+}
+
+/// The pieces of a colorized image warped with Anti-Alias off keep hard pixels drawn reduced too:
+/// each piece has its own scale, and some would be smoothed beside others that aren't.
+#[test]
+fn the_pieces_of_a_pixelated_colorized_warp_keep_hard_pixels_drawn_reduced() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 64 } else { 255 }).collect();
+    let flat = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker)), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+    let warped = |pixelated: bool, masked: bool| {
+        let mut d = flat.clone();
+        let n = d.layers[0].children().unwrap()[1].clone();
+        let NodeKind::Image(im) = &n.kind else { panic!("the image is on top") };
+        let pieces = vectorcraft_doc::live::mesh_warp_image(&n, im, &|p| p, 2, pixelated, masked);
+        d.remove(n.id).unwrap();
+        d.insert(Some(d.layers[0].id), 1, pieces).unwrap();
+        d
+    };
+    let opts = RenderOptions::default();
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |d: &Document, opts: &RenderOptions| Renderer::new().render(d, 40, 20, Affine::scale(0.6), opts).pixels;
+    for masked in [false, true] {
+        let (marked, plain) = (warped(true, masked), warped(false, masked));
+        assert!(draw(&marked, &opts) == draw(&marked, &nearest), "masked {masked}: hard pixels");
+        assert!(draw(&plain, &opts) != draw(&plain, &nearest), "masked {masked}: smoothed with Anti-Alias on");
+    }
+}
+
 /// Whether an image is drawn magnified holds however much more one way is stretched than the
 /// other: the smaller stretch decides.
 #[test]
@@ -3050,4 +3124,205 @@ fn a_black_and_white_plate_in_a_stack_with_a_grey_one_is_smoothed() {
     // Drawn alone, the same plate keeps hard pixels.
     let alone = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
     assert_eq!(blended(&Renderer::new().render(&alone, 40, 20, Affine::IDENTITY, &RenderOptions::default())), 0);
+}
+
+/// A `w` × `h` gray wave of crests about 60 px apart, black and white with `bilevel`.
+fn wave(w: u32, h: u32, bilevel: bool) -> Vec<u8> {
+    let at = |x: u32, y: u32| 127.5 + 127.5 * (f64::from(x) / 9.0).sin() * (f64::from(y) / 11.0).cos();
+    let shade = |v: f64| if bilevel { if v < 127.5 { 0 } else { 255 } } else { v as u8 };
+    (0..w * h).map(|i| shade(at(i % w, i / w))).collect()
+}
+
+/// How a test bends an image: 8 × 8 cells through `map`, as masked and as pixelated pieces when asked.
+#[derive(Clone, Copy)]
+struct Bend {
+    map: fn(craft_geom::Point) -> craft_geom::Point,
+    masked: bool,
+    pixelated: bool,
+}
+
+/// `pic` (`w` × `h` pixels, a quarter of a point each, from (-150, -120)) bent by `bend` on a
+/// page of 300 × 300 pt, colorized with black when `colorize` says so: `Some(true)` makes it opaque.
+fn bent(pic: image::DynamicImage, bend: Bend, colorize: Option<bool>) -> Document {
+    let (width, height) = (pic.width(), pic.height());
+    let mut png = Vec::new();
+    pic.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new(300.0, 300.0);
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let xf = Affine::translate((-150.0, -120.0)) * Affine::scale(0.25);
+    let im = ImageObject { key: "pic".into(), width, height, xf, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    if let Some(opaque) = colorize {
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::BLACK)));
+        n.extras_mut().colorize_opaque = opaque;
+    }
+    let pieces = vectorcraft_doc::live::mesh_warp_image(&n, &im, &bend.map, 8, bend.pixelated, bend.masked);
+    d.insert(Some(d.layers[0].id), 0, pieces).unwrap();
+    d
+}
+
+/// How many pixels of `a` are more than 4 off `b`'s in some channel.
+fn unlike(a: &Rendered, b: impl Fn(u32, u32) -> [u8; 4]) -> usize {
+    let near = |x, y| near(a.pixel(x, y), b(x, y), 4);
+    (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y))).filter(|&(x, y)| !near(x, y)).count()
+}
+
+/// The most pixels of a page that may be [`unlike`]: a sample on the edge of a 1-bit pixel can fall
+/// to either side. A seam or a shifted piece is many more.
+const ON_EDGES: usize = 20;
+
+/// A colorized image an envelope bends, partly off the page, holds no more pixels for all its
+/// pieces than a few times the image's own, and looks as the same image saved in its colors does.
+#[test]
+fn the_pieces_of_a_bent_colorized_image_hold_only_their_own_pixels() {
+    // GUARDS: each piece of a bent image held a copy of all the image's pixels in view until the
+    // frame was painted, gigabytes for a large texture.
+    use crate::images::WINDOW_PIXELS;
+    use craft_geom::Point;
+    let (w, h) = (2500, 2100);
+    let arc: fn(Point) -> Point = |p| Point::new(p.x, p.y + (p.x - 150.0).powi(2) / 2000.0);
+    let turned: fn(Point) -> Point = |p| Affine::rotate_about(0.6, (150.0, 150.0)) * Point::new(300.0 - p.x, p.y + p.x * p.x / 3000.0);
+    let edges: fn(Point) -> Point = |p| Point::new(p.x + 200.0, p.y + 150.0 + p.x * p.x / 3000.0);
+    let zoomed = Affine::translate((-700.3, -420.7)) * Affine::scale(9.0);
+    let cases = [
+        // (what, bend, masked, black and white, opaque, view, mips, supersampled)
+        ("export", arc, false, false, false, Affine::IDENTITY, false, false),
+        ("edges on the page", edges, false, false, false, Affine::IDENTITY, false, false),
+        ("masked pieces", arc, true, false, false, Affine::IDENTITY, false, false),
+        ("turned and mirrored", turned, false, false, false, Affine::IDENTITY, false, false),
+        ("supersampled", arc, false, false, false, Affine::IDENTITY, false, true),
+        ("opaque", turned, false, false, true, Affine::IDENTITY, false, false),
+        ("canvas, shrunk", arc, false, false, false, Affine::scale(1.9), true, false),
+        ("canvas, shrunk and opaque", arc, false, false, true, Affine::scale(1.9), true, false),
+        ("canvas, zoomed in on 1-bit pixels", turned, false, true, false, zoomed, true, false),
+    ];
+    for (what, map, masked, bilevel, opaque, view, image_mips, supersample) in cases {
+        let gray = wave(w, h, bilevel);
+        // Black where the image is dark, clear or white where it is light.
+        let shown = gray.iter().flat_map(|&g| if opaque { [g, g, g, 255] } else { [0, 0, 0, 255 - g] }).collect();
+        let (gray, shown) = (image::GrayImage::from_raw(w, h, gray).unwrap(), image::RgbaImage::from_raw(w, h, shown).unwrap());
+        let bend = Bend { map, masked, pixelated: false };
+        let d = bent(gray.into(), bend, Some(opaque));
+        // 1-bit pixels drawn larger keep hard edges, as an image without smoothing does.
+        let reference = bent(shown.into(), Bend { pixelated: bilevel, ..bend }, None);
+        let opts = RenderOptions { image_mips, supersample, hard_image_masks: true, ..Default::default() };
+        WINDOW_PIXELS.with(|n| n.set(0));
+        let r = Renderer::new().render(&d, 300, 300, view, &opts);
+        let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+        assert!(held > 0, "{what}: drawn from tiles");
+        assert!(held < 3 * (w * h) as usize, "{what}: {held} pixels");
+        let want = Renderer::new().render(&reference, 300, 300, view, &opts);
+        let off = unlike(&r, |x, y| want.pixel(x, y));
+        assert!(off < ON_EDGES, "{what}: {off} pixels differ");
+    }
+}
+
+/// The inks of a bent image in a CMYK document are made only under its pieces too: what shows
+/// looks as it does with all of the image in view.
+#[test]
+fn the_pieces_of_a_bent_image_on_ink_planes_hold_only_their_own_pixels() {
+    // GUARDS: an image separated into inks took the same copy of the view for each piece.
+    use crate::images::WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let pixels = wave(w, h, false).iter().flat_map(|&g| [g, 255 - g, 90]).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x, p.y + p.x / 9.0), masked: false, pixelated: false };
+    let mut d = bent(image::RgbImage::from_raw(w, h, pixels).unwrap().into(), bend, None);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let opts = separations(&["Cyan", "Magenta"]);
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &opts);
+    let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > 0, "drawn from tiles");
+    assert!(held < 3 * (w * h) as usize, "{held} pixels");
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let all = Renderer::new().render(&d, 640, 640, Affine::translate((160.0, 150.0)), &opts);
+    assert_eq!(WINDOW_PIXELS.with(std::cell::Cell::get), 0, "all in view: drawn whole");
+    let off = unlike(&r, |x, y| all.pixel(x + 160, y + 150));
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}
+
+/// Pieces flattened or shrunk to a few pixels across share the whole image, since a pixel of the page
+/// reaches over many of them.
+#[test]
+fn tiny_pieces_of_a_bent_image_share_its_pixels() {
+    // GUARDS: each tiny piece held a copy of the image's pixels in view.
+    use crate::images::WINDOW_PIXELS;
+    use craft_geom::Point;
+    let (w, h) = (2500, 2100);
+    let flat: fn(Point) -> Point = |p| Point::new(p.x, 150.3 + p.y * 0.005);
+    let tiny: fn(Point) -> Point = |p| Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0);
+    for (what, map) in [("flat", flat), ("tiny", tiny)] {
+        let gray = wave(w, h, false);
+        let shown = gray.iter().flat_map(|&g| [0, 0, 0, 255 - g]).collect();
+        let bend = Bend { map, masked: false, pixelated: false };
+        let d = bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false));
+        let reference = bent(image::RgbaImage::from_raw(w, h, shown).unwrap().into(), bend, None);
+        WINDOW_PIXELS.with(|n| n.set(0));
+        let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(WINDOW_PIXELS.with(std::cell::Cell::get), 0, "{what}");
+        let want = Renderer::new().render(&reference, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+        let off = unlike(&r, |x, y| want.pixel(x, y));
+        assert!(off < ON_EDGES, "{what}: {off} pixels differ");
+        let page = r.pixel(299, 0);
+        assert!(unlike(&r, |_, _| page) > ON_EDGES, "{what}: the image shows");
+    }
+}
+
+/// A bent image of 2500 × 2100 pixels that its 8 × 8 cells draw a few pixels across, from (-10.5,
+/// 146.4) to (8.25, 162.15). `shade` makes its pixels its own, so that no other test keeps them.
+fn tiny_bent(shade: fn(u8) -> u8) -> Document {
+    let (w, h) = (2500, 2100);
+    let gray = wave(w, h, false).into_iter().map(shade).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0), masked: false, pixelated: false };
+    bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false))
+}
+
+/// Zoomed far out from a view that made only the tiles in it, a frame of kept images draws the pieces
+/// over those tiles from one picture of them, whatever other tiles are missing.
+#[test]
+fn tiny_pieces_of_a_bent_image_draw_from_its_kept_tiles() {
+    // GUARDS: the canvas showed a gray box for a tiny piece until its image was made whole.
+    use crate::images::WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let d = tiny_bent(|g| 255 - g);
+    // Neither the first column of tiles nor the last row: the image ends at 162 pt, this view at 156.
+    let zoomed = Affine::scale(40.0) * Affine::translate((0.0, -146.0));
+    WINDOW_PIXELS.with(|n| n.set(0));
+    Renderer::new().render(&d, 640, 400, zoomed, &RenderOptions::default());
+    assert!(WINDOW_PIXELS.with(std::cell::Cell::get) > 0, "only tiles are made");
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let kept = RenderOptions { kept_images_only: true, image_mips: true, ..Default::default() };
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &kept);
+    let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > 0, "drawn from tiles");
+    assert!(held <= (w * h) as usize, "{held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The pieces below reach the last row of tiles.
+    let off = unlike(&r, |x, y| if y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}
+
+/// Pieces that find their kept tiles at different levels share one picture for each level, however
+/// often the drawing switches between them.
+#[test]
+fn tiny_pieces_of_a_bent_image_share_the_kept_tiles_of_each_level() {
+    // GUARDS: each switch of level put the tiles together again, and the frame held every copy.
+    use crate::images::KEPT_WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let d = tiny_bent(|g| 255 - g / 2);
+    // Full size tiles, then half size ones only under the last column of cells. Each row of cells is
+    // drawn from left to right.
+    let zoomed = |scale: f64, x: f64| Affine::scale(scale) * Affine::translate((-x, -146.0));
+    Renderer::new().render(&d, 640, 400, zoomed(40.0, 0.0), &RenderOptions::default());
+    let mips = RenderOptions { image_mips: true, ..Default::default() };
+    Renderer::new().render(&d, 200, 740, zoomed(53.0, 5.0), &mips);
+    KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..mips });
+    let held = KEPT_WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > (w - 1024) * h, "both levels are drawn: {held} pixels");
+    assert!(held <= w * h, "each level once: {held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The cells drawn from the full size tiles, above the last row.
+    let off = unlike(&r, |x, y| if x < 5 && y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
 }
