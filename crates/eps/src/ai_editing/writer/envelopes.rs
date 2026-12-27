@@ -474,10 +474,10 @@ impl Writer<'_> {
         // wrap options stay in the art's dictionary.
         self.state(n.locked, !n.visible);
         // Linked images are embedded in the contents, their pixels in the document's RGB profile when
-        // the data has it. The reader compares the two, so the drawn ones are written the same way.
-        let was = std::mem::replace(&mut self.links_embedded, self.images_in_profile);
+        // the data has it. The reader compares the two, so the drawn ones have the same numbers.
+        let was = std::mem::replace(&mut self.envelope_look, true);
         self.drawn_art(n, xy, None, false);
-        self.links_embedded = was;
+        self.envelope_look = was;
         self.flat_gradients = flat;
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
             let lines = self.body.split_off(start);

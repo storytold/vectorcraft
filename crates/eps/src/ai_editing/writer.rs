@@ -620,9 +620,10 @@ pub(super) struct Writer<'a> {
     /// The editing copy holds the RGB profile assigned to the document, so the RGB samples of its
     /// images are written as numbers in it ([`Self::image`]).
     pub(super) images_in_profile: bool,
-    /// The art being written is what an envelope with its RGB images in that profile draws: its
-    /// linked images are embedded, as they are in the envelope's contents ([`Self::envelope`]).
-    links_embedded: bool,
+    /// The art being written is what an envelope draws, which the reader compares with the envelope's
+    /// contents ([`Self::envelope`]): with [`Self::images_in_profile`] its linked images are embedded,
+    /// as they are there, and else their previews keep the numbers they have there.
+    envelope_look: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
@@ -1012,7 +1013,7 @@ impl<'a> Writer<'a> {
             outlined: 0,
             placed: false,
             images_in_profile: false,
-            links_embedded: false,
+            envelope_look: false,
             styled_copy: false,
             images_fit: false,
             in_piece: false,

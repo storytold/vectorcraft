@@ -82,6 +82,26 @@ impl<'a> ProfileRead<'a> {
 /// ([`vectorcraft_pdf::ImportReport::srgb_but`]).
 pub(super) type ForeignColors = Option<Arc<RgbNumbers>>;
 
+/// What of an object of the art read is non-native art, with that art's colors.
+#[derive(Clone)]
+pub(super) enum Foreign {
+    /// The objects in it: it is the group they came in as.
+    Members(ForeignColors),
+    /// All of it: an object taken out of its group ([`super::Reader::note_ungrouped`]).
+    Whole(ForeignColors),
+    /// Its paint only: a compound path painted as an object of such art in it is.
+    Paint(ForeignColors),
+}
+
+impl Foreign {
+    /// The colors of the art.
+    pub(super) fn colors(&self) -> &ForeignColors {
+        match self {
+            Self::Members(colors) | Self::Whole(colors) | Self::Paint(colors) => colors,
+        }
+    }
+}
+
 /// The most bytes that the profile takes in the images of a document, each of which holds a copy.
 const MAX_TAGS: usize = 256 << 20;
 /// The images would take more than that.
@@ -96,8 +116,8 @@ pub(super) struct IntoProfile<'a> {
     /// `None` for a document whose art needs no conversion: the colors of non-native art go back to
     /// the numbers they came in with ([`RgbNumbers::move_back`]).
     profile: Option<RgbProfile>,
-    /// The groups of non-native art, by their ids.
-    foreign: &'a HashMap<NodeId, ForeignColors>,
+    /// The objects that hold non-native art or are some, by their ids.
+    foreign: &'a HashMap<NodeId, Foreign>,
     /// The objects that are non-native art themselves, by their ids: those in the tiles of its
     /// patterns.
     tiles: Option<&'a HashMap<NodeId, ForeignColors>>,
@@ -110,20 +130,20 @@ pub(super) struct IntoProfile<'a> {
 
 impl<'a> IntoProfile<'a> {
     /// For `doc`, tagged, whose images of keys `images` have samples in its profile and whose
-    /// groups `foreign` are non-native art: `None` when nothing in it changes. The
+    /// objects `foreign` hold non-native art or are some: `None` when nothing in it changes. The
     /// images with the profile, or converted to sRGB ([`Self::within`]), are added to `doc`'s.
-    pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, ForeignColors>) -> Option<Self> {
+    pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>) -> Option<Self> {
         Self::within(doc, images, foreign, MAX_TAGS)
     }
 
     /// [`Self::new`], with at most `limit` bytes of the profile in the images: when they would take
     /// more, none takes it and their pixels are converted to sRGB.
-    fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, ForeignColors>, limit: usize) -> Option<Self> {
-        if images.is_empty() && foreign.values().all(Option::is_none) {
+    fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>, limit: usize) -> Option<Self> {
+        if images.is_empty() && foreign.values().all(|art| art.colors().is_none()) {
             return None;
         }
         let profile = RgbProfile::of(doc);
-        if profile.is_none() && !foreign.values().flatten().any(|numbers| numbers.any_moved()) {
+        if profile.is_none() && !foreign.values().filter_map(|art| art.colors().as_ref()).any(|numbers| numbers.any_moved()) {
             return None;
         }
         let mut keys = HashMap::new();
@@ -155,6 +175,12 @@ impl<'a> IntoProfile<'a> {
         if let Some(colors) = self.tiles.and_then(|tiles| tiles.get(&node.id)) {
             return self.foreign(node, colors);
         }
+        let foreign = self.foreign.get(&node.id);
+        match foreign {
+            Some(Foreign::Whole(colors)) => return self.foreign(node, colors),
+            Some(Foreign::Paint(colors)) => self.foreign_paint(node, colors),
+            Some(Foreign::Members(_)) | None => {}
+        }
         if let NodeKind::Image(image) = &mut node.kind
             && let Some(key) = self.keys.get(&image.key)
         {
@@ -163,13 +189,26 @@ impl<'a> IntoProfile<'a> {
         if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
             self.node(Arc::make_mut(&mut mask.art));
         }
-        let foreign = self.foreign.get(&node.id);
         for child in node.children_mut().into_iter().flatten() {
             let child = Arc::make_mut(child);
             match foreign {
-                Some(colors) => self.foreign(child, colors),
-                None => self.node(child),
+                Some(Foreign::Members(colors)) => self.foreign(child, colors),
+                _ => self.node(child),
             }
+        }
+    }
+
+    /// Put the paint of `node` into the profile as that of non-native art of the colors `colors`, not the
+    /// objects in it nor its opacity mask's art.
+    fn foreign_paint(&mut self, node: &mut Node, colors: &ForeignColors) {
+        let children = node.children_mut().map(std::mem::take);
+        let mask = node.extras_if_any().and_then(|e| e.mask.take());
+        self.foreign(node, colors);
+        if let Some((held, children)) = node.children_mut().zip(children) {
+            *held = children;
+        }
+        if mask.is_some() {
+            node.extras_mut().mask = mask;
         }
     }
 
@@ -310,14 +349,18 @@ mod tests {
     }
 
     /// Another file of the sRGB profile is the built-in sRGB: the document isn't in a space of its own
-    /// that only looks the same.
+    /// that only looks the same. So is one with bytes past the size its header gives, or fewer than it.
     #[test]
     fn another_file_of_srgb_tags_the_document_with_the_built_in_one() {
         let srgb = icc(cms::SRGB);
         assert!(srgb != cms::icc_bytes(cms::SRGB).unwrap().to_vec());
+        let padded = [&srgb[..], &[0; 3]].concat();
+        let larger = [&u32::try_from(srgb.len() + 3).unwrap().to_be_bytes()[..], &srgb[4..]].concat();
         let [before, _, after] = program(ColorMode::Rgb, &icc(DISPLAY_P3));
-        let (doc, notes) = open(&format!("{before}{}{after}", lines(&srgb, &srgb.len().to_string())));
-        assert_eq!((doc.color_profiles.rgb.as_deref(), notes), (Some(cms::SRGB), vec![]));
+        for (what, srgb) in [("another date", srgb), ("padded", padded), ("a larger size", larger)] {
+            let (doc, notes) = open(&format!("{before}{}{after}", lines(&srgb, &srgb.len().to_string())));
+            assert_eq!((doc.color_profiles.rgb.as_deref(), notes), (Some(cms::SRGB), vec![]), "{what}");
+        }
     }
 
     /// The profile's lines under the same key in a dictionary before the `/Document` dictionary aren't
@@ -503,7 +546,7 @@ mod tests {
         };
         let (mut own, shown) = (image(&mut doc), image(&mut doc));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
-        let foreign = HashMap::from([(group.id, None)]);
+        let foreign = HashMap::from([(group.id, Foreign::Members(None))]);
         let mut into = IntoProfile::new(&mut doc, &HashSet::from([key.clone()]), &foreign).unwrap();
         into.node(&mut own);
         into.node(&mut group);
@@ -536,7 +579,7 @@ mod tests {
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
         let tile = Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(group.clone())]);
         assert_eq!(tile_object(&tile), Some(group.id));
-        let foreign = HashMap::from([(group.id, Some(Arc::new(RgbNumbers::default())))]);
+        let foreign = HashMap::from([(group.id, Foreign::Members(Some(Arc::new(RgbNumbers::default()))))]);
         group.id = tile.id;
         let brush = |kind| Brush { name: "Post".into(), kind };
         let mut lib = [

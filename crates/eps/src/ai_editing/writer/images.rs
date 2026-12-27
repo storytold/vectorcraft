@@ -13,7 +13,7 @@ use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::cmyk::{Inks, TooLarge};
-use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
+use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb, source_profile};
 use vectorcraft_doc::{Document, FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
@@ -286,6 +286,9 @@ pub(super) struct Samples {
     /// ([`Self::shown`]): neither sRGB nor the working RGB space. Colorized samples and those read
     /// into the document's RGB profile have none.
     profile: Option<Arc<IccProfile>>,
+    /// The profile the file embeds, when it is the working RGB space and not sRGB: the samples are
+    /// written as they are, and a preview, which carries no profile, in sRGB ([`preview`]).
+    working: Option<Arc<IccProfile>>,
 }
 
 /// What an image's samples stand for in the data.
@@ -362,7 +365,17 @@ impl Samples {
         if blob.is_cmyk() && blob.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS) {
             match blob.try_cmyk() {
                 Ok(Some(Inks { width, height, data })) if u64::from(width) * u64::from(height) <= MAX_PIXELS => {
-                    let s = Samples { space: "/DeviceCMYK", kind: 4, width, height, color: data, alpha: None, form: Form::Plain, profile: None };
+                    let s = Samples {
+                        space: "/DeviceCMYK",
+                        kind: 4,
+                        width,
+                        height,
+                        color: data,
+                        alpha: None,
+                        form: Form::Plain,
+                        profile: None,
+                        working: None,
+                    };
                     return Some((s, Lost { depth: blob.is_cmyk16(), ..lost }));
                 }
                 Ok(_) => {}
@@ -394,13 +407,15 @@ impl Samples {
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
         let icc = super::icc_profile(&blob.bytes);
         let own = SampleProfile::resolve(icc.as_deref(), img.color().has_color());
+        // Only a placed file has a preview, and its pixels aren't read into the document's profile.
+        let working = if own.uses_working_rgb() && !in_profile { source_profile(icc.as_deref(), true).map(Arc::new) } else { None };
         let profile = if in_profile && !gray {
             own.convert_to_working_rgb(color.as_chunks_mut::<3>().0);
             None
         } else {
             own.into_source().map(Arc::new)
         };
-        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, profile }, lost))
+        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, profile, working }, lost))
     }
 
     /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
@@ -421,7 +436,7 @@ impl Samples {
         let (width, height) = (self.width, self.height);
         let tint = tint.clamp(0.0, 1.0);
         let color = self.dark(|_, dark| dark * tint);
-        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink), profile: None }
+        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink), profile: None, working: None }
     }
 
     /// These pixels colorized with `color`. When each pixel shows all of the color or none of it, an
@@ -430,29 +445,34 @@ impl Samples {
     /// at each pixel's darkness, over white, and the image's own alpha channel. `in_profile`: RGB
     /// samples of the color are numbers in the document's RGB profile ([`color_samples`]).
     fn flat(&self, color: Color, opaque: bool, in_profile: bool) -> Samples {
-        let (width, height) = (self.width, self.height);
+        let (width, height, profile, working) = (self.width, self.height, None, None);
         let (space, kind, pixel) = color_samples(color, in_profile);
         if opaque {
             let dark = self.dark(|_, dark| dark);
             // Each darkness's color, made once.
             let levels: Vec<_> = (0..=255u8).map(|d| color_samples(color.tinted(f32::from(d) / 255.0), in_profile).2).collect();
             let color = dark.iter().filter_map(|d| levels.get(usize::from(*d))).flatten().copied().collect();
-            return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain, profile: None };
+            return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain, profile, working };
         }
         let alpha = |i: usize| self.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255);
         let cover = self.dark(|i, dark| dark * f32::from(alpha(i)) / 255.0);
         if cover.iter().all(|c| matches!(c, 0 | 255)) {
             let color = cover.into_iter().map(|c| 255 - c).collect();
-            return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask, profile: None };
+            return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask, profile, working };
         }
-        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain, profile: None }
+        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain, profile, working }
     }
 
     /// The color samples in the colors the image shows: converted from [`Self::profile`] to sRGB.
-    /// They stay as they are when the profile can't convert them, as the canvas draws them.
     fn shown(&self) -> Cow<'_, [u8]> {
+        self.in_srgb(self.profile.as_deref())
+    }
+
+    /// The color samples converted from `profile` to sRGB. They stay as they are without one, and when
+    /// it can't convert them, as the canvas draws them.
+    fn in_srgb(&self, profile: Option<&IccProfile>) -> Cow<'_, [u8]> {
         const RUN: usize = 4096;
-        let Some(profile) = &self.profile else { return (&self.color).into() };
+        let Some(profile) = profile else { return (&self.color).into() };
         let n = usize::from(channels(self.kind));
         let mut color = self.color.clone();
         let (mut run, mut scratch) = (Vec::with_capacity(RUN), Scratch::default());
@@ -520,6 +540,7 @@ impl Samples {
             alpha: self.alpha.as_ref().map(|a| ai_ops::window_samples(a, self.width, 1, window)),
             form: self.form.clone(),
             profile: self.profile.clone(),
+            working: self.working.clone(),
         }
     }
 
@@ -534,6 +555,7 @@ impl Samples {
             alpha: self.alpha.as_ref().map(|_| vec![]),
             form: self.form.clone(),
             profile: self.profile.clone(),
+            working: self.working.clone(),
         }
     }
 
@@ -559,15 +581,16 @@ impl Writer<'_> {
     }
 
     /// Whether the pixels of image `blob` of node `n` are written as numbers in the document's RGB
-    /// profile, when they are RGB: not those of one `placed` as a file, whose preview shows the file's
-    /// own, nor those a color covers by how dark they are.
+    /// profile, when they are RGB: not those of one `placed` as a file, whose preview is in sRGB
+    /// ([`preview`]), nor those a color covers by how dark they are.
     pub(super) fn image_in_profile(&self, n: &Node, blob: &ImageBlob, placed: bool) -> bool {
         self.images_in_profile && !placed && colorize(n, blob).is_none()
     }
 
     /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
     pub(super) fn places_links(&self) -> bool {
-        self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol && !self.links_embedded
+        let embedded = self.in_symbol || (self.envelope_look && self.images_in_profile);
+        self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !embedded
     }
 
     /// Whether image `im` is linked and written as a placed file where the art is being written.
@@ -925,7 +948,7 @@ impl Writer<'_> {
                 ps::bytes(folder.replace('\\', "/").as_bytes())
             );
         }
-        let (pw, ph, rows) = preview(s);
+        let (pw, ph, rows) = preview(s, !self.envelope_look);
         let mark = self.payload(rows);
         let _ = writeln!(
             self.body,
@@ -1063,12 +1086,14 @@ fn preview_bytes(s: &Samples) -> usize {
 
 /// A placed file's preview of `s`: its width, height and rows of premultiplied ARGB, the top one
 /// first; the image's own pixels when neither side is longer than [`PREVIEW_SIDE`], else scaled
-/// down to it, each preview pixel the average of the premultiplied pixels it covers.
-fn preview(s: &Samples) -> (u32, u32, Vec<u8>) {
+/// down to it, each preview pixel the average of the premultiplied pixels it covers. With `srgb`, pixels
+/// in the working RGB space are converted to sRGB, as those of other profiles always are: a preview has
+/// no profile, and opens as sRGB.
+fn preview(s: &Samples, srgb: bool) -> (u32, u32, Vec<u8>) {
     let (w, h) = (u64::from(s.width), u64::from(s.height));
     let (pw, ph) = preview_size(s);
     let n = usize::from(channels(s.kind));
-    let color = s.shown();
+    let color = s.in_srgb(s.profile.as_deref().or(s.working.as_deref().filter(|_| srgb)));
     let cmyk_memo = std::cell::RefCell::new(HashMap::new());
     // Pixel `i` premultiplied: r, g, b, a.
     let pixel = |i: usize| -> [u64; 4] {

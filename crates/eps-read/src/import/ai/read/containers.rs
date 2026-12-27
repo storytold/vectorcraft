@@ -4,6 +4,7 @@ use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_lega
 use super::legacy_text::{MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, PluginEnded,
     SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
@@ -1163,6 +1164,7 @@ impl<'a> Reader<'a> {
         // dropped opacity masks leave the symbol incomplete immediately.
         let mut slots = self.symbol_look_slots(&kids);
         // A group in a compound path (`*u u … U *U`) only holds its paths.
+        self.note_ungrouped(&kids);
         let mut kids = ungrouped(kids);
         // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
         // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
@@ -1911,6 +1913,26 @@ impl<'a> Reader<'a> {
         slots
     }
 
+    /// Note each object that [`ungrouped`] takes out of a group of non-native art in `kids` as such art
+    /// itself, since the group it is known by goes.
+    fn note_ungrouped(&mut self, kids: &[Node]) {
+        fn note(n: &Node, held: Option<&ForeignColors>, known: &mut HashMap<NodeId, Foreign>) {
+            let own = match known.get(&n.id) {
+                Some(Foreign::Members(colors)) => Some(colors.clone()),
+                _ => None,
+            };
+            let held = own.as_ref().or(held);
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                children.iter().for_each(|c| note(c, held, known));
+            } else if let Some(colors) = held {
+                known.insert(n.id, Foreign::Whole(colors.clone()));
+            }
+        }
+        if !self.foreign_groups.is_empty() {
+            kids.iter().for_each(|n| note(n, None, &mut self.foreign_groups));
+        }
+    }
+
     /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
     /// is itself on `%_` lines. It paints its subpaths, so [`Self::take_parts_look`] takes the drawn looks
     /// kept for them first.
@@ -1924,6 +1946,10 @@ impl<'a> Reader<'a> {
         let shown = drawn.or_else(|| kids.iter().rev().find(painted)).or(kids.last())?;
         let (appearance, opacity, blend, shape, rule) =
             (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
+        let foreign = match self.foreign_groups.get(&shown.id) {
+            Some(Foreign::Whole(colors) | Foreign::Paint(colors)) => Some(Foreign::Paint(colors.clone())),
+            Some(Foreign::Members(_)) | None => None,
+        };
         for k in &mut kids {
             k.opacity = 1.0;
             k.blend = BlendMode::Normal;
@@ -1936,6 +1962,7 @@ impl<'a> Reader<'a> {
         n.opacity = opacity;
         n.blend = blend;
         n.knockout_shape = shape;
+        self.foreign_groups.extend(foreign.map(|art| (n.id, art)));
         Some(n)
     }
 

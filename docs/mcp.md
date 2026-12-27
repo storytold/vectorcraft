@@ -23119,7 +23119,7 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   too. A document without one gets none, and a profile that isn't available or whose color space isn't the document's is
   left out with a warning. The pixels of embedded RGB images are converted to an RGB profile carried there, except in an
   image whose pixels are all gray and in a colorized one, which is written in the color, by how dark its own pixels are.
-  Images of 16 bits a channel are written at 8 bits a channel, with a warning.
+  The preview of a linked image is in sRGB. Images of 16 bits a channel are written at 8 bits a channel, with a warning.
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
   (default true) with false write blank pages around the native document (smaller; other apps show empty pages).
