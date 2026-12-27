@@ -842,7 +842,7 @@ impl Renderer {
     /// Draw the evaluated content of a live node (no transparency group).
     pub(crate) fn draw_live_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
         match &a.kind {
-            NodeKind::PlacedDocument(p) => self.draw_placed(ctx, f, p),
+            NodeKind::PlacedDocument(p) => self.draw_placed(ctx, f, a, p),
             NodeKind::Mesh(m) => self.draw_mesh(ctx, f, a, m, cache),
             // Outline mode draws a distorted image's frame through its corners, not the pieces it
             // is drawn with.

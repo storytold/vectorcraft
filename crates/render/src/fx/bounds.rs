@@ -1,4 +1,6 @@
-use super::brush_reach::{PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, made_brush_art_bounds, path_brush_bounds, stroke_outline};
+use super::brush_reach::{
+    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, images_around, made_brush_art_bounds, path_brush_bounds, stroke_outline,
+};
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
@@ -9,7 +11,7 @@ use crate::view_items::ViewItems;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::symbol_overrides::{
-    SymbolOverride, art_to_measure, changed_parts, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
+    SymbolOverride, art_to_measure, changed_parts, count_images_around, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
 use vectorcraft_effects::{glyphs_box, past_box};
 
@@ -22,6 +24,8 @@ struct PlacedExtentKey {
     // Selects the prepared resource prefix, including nested placed-file reads.
     placement: String,
     depth: usize,
+    /// How often the images around the placed document draw it, and how many there are ([`images_around`]).
+    images_around: (usize, usize),
     after_reshape: bool,
     brush: bool,
     letters: bool,
@@ -2174,14 +2178,16 @@ fn measured_cull_bounds_in(
             work.remaining.set(left);
             symbols
                 .measure_art(symbol, |source| {
-                    // The canvas outlines the type in the art of an instance with effects, and draws
-                    // the art of other instances as it is, with its type under Rasterize live.
-                    if work.letters.get() && !has_object_fx(n) {
+                    let has_effects = has_object_fx(n);
+                    // An instance without effects draws the symbol's art as it is.
+                    if work.letters.get() && !has_effects {
                         let Some(mut art) = symbols.document().place_symbol_art(symbol, &dynamic_art(source, n), *xf) else { return fallback() };
                         art.visible = true;
                         return inner(&art);
                     }
-                    effects::measuring_three_d_members(|| effects::instance_as_art(Some(symbols.document()), n, Some(&dynamic_art(source, n))))
+                    // Effects that draw the symbol's members keep type that places its own image live.
+                    let make = if has_effects { effects::instance_as_drawn } else { effects::instance_as_art };
+                    effects::measuring_three_d_members(|| make(Some(symbols.document()), n, Some(&dynamic_art(source, n))))
                         .map(|mut art| {
                             crate::bounds::retain_painted_results(symbols.document(), source, &mut art);
                             inner(&art)
@@ -2346,6 +2352,7 @@ fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::Tex
         work.remaining.set(left);
         let mut art = Node::clone(&symbol.art);
         art.visible = true;
+        count_images_around(&mut art, n);
         doc.inline_placement(name, resolved.xf * placed.xf).place(&mut art);
         work.inline_depth.set(depth + 1);
         let b = cull_bounds_in(symbols, &art, after_reshape, false, true, work);
@@ -2464,8 +2471,9 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     Some(with_own_raster_reach(symbols, n, b))
 }
 
-/// Conservative loaded-file bounds shared by exhausted output placements. The cache lives only
-/// for this measurement, so later reads, font changes and plug-in changes measure afresh.
+/// Conservative loaded-file bounds shared by exhausted output placements with the same images around
+/// them. The cache lives only for this measurement, so later reads, font changes and plug-in changes
+/// measure afresh.
 fn placed_fallback_bounds(
     symbols: &SymbolBoxes,
     n: &Node,
@@ -2493,7 +2501,8 @@ fn placed_fallback_bounds(
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
     let letters = work.letters.get();
     let bare = crate::brush_fx::leaves_brush_art_out();
-    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters, bare };
+    let (source, placement) = (Arc::as_ptr(&read) as usize, prepared.key.clone());
+    let key = PlacedExtentKey { source, placement, depth, images_around: images_around(n), after_reshape, brush, letters, bare };
     let cached = work.placed.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, &read)).map(|entry| entry.bounds);
     let extent = cached.unwrap_or_else(|| {
         work.depth.set(depth + 1);
@@ -2507,9 +2516,11 @@ fn placed_fallback_bounds(
             None => format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key),
         };
         let previous = work.placed_prefix.replace(prefix);
+        let counted = vectorcraft_doc::symbol_overrides::shared_art_in_images(read.shown_art(), n);
+        let art = counted.as_ref().unwrap_or_else(|| read.shown_art());
         let b = match replaced {
-            Some(art) => cull_bounds_in(symbols, art, after_reshape, brush, false, work),
-            None => cull_bounds_in(&read.doc.symbol_boxes(), &read.art, after_reshape, brush, false, work),
+            Some(_) => cull_bounds_in(symbols, art, after_reshape, brush, false, work),
+            None => cull_bounds_in(&read.doc.symbol_boxes(), art, after_reshape, brush, false, work),
         };
         work.placed_prefix.replace(previous);
         work.depth.set(depth);
@@ -2519,6 +2530,14 @@ fn placed_fallback_bounds(
     let loaded = extent.map(|b| map.transform_rect_bbox(b));
     let bounds = craft_geom::union_opt(frame, loaded)?;
     placement_extent_bounds(symbols, n, bounds, after_reshape, work)
+}
+
+/// [`vectorcraft_doc::symbol_overrides::counts_images`] of the art of the symbol named `symbol`, shown
+/// by `n`. The art is searched once for `symbols`.
+pub(super) fn symbol_counts_images(symbols: &SymbolBoxes, symbol: &str, n: &Node) -> bool {
+    use vectorcraft_doc::symbol_overrides::{counts_images_when, holds_image_places};
+    let found = || symbols.measure_art(symbol, |art| if holds_image_places(art) { 1.0 } else { 0.0 });
+    counts_images_when(n, || symbols.measured_width("image places", symbol, found).is_some_and(|w| w > 0.0))
 }
 
 /// Symbol fallback keeps loaded placements in its art too. Unmodified instances share native
@@ -2535,7 +2554,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         .and_then(|(guides, art)| vectorcraft_doc::NineSliceMap::new(guides, art, symbols.document().symbol_natural_xf(symbol), *xf));
     let extent = symbols
         .measure_art(symbol, |source| {
-            let counts = vectorcraft_doc::symbol_overrides::counts_images(source, n);
+            let counts = symbol_counts_images(symbols, symbol, n);
             let changed = !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::scales_art_strokes(n) || counts;
             let extras = n.extras();
             let (draws, images) = extras.image_marks.as_deref().filter(|_| counts).map_or((1, 0), |marks| (marks.draws, marks.images));
@@ -5041,7 +5060,9 @@ mod tests {
         let mut doc = Document::new(200.0, 200.0);
         doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Stroked".into(), art: Arc::new(art.clone()) });
         art.appearance.effects.push(shadow(20.0));
-        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shadowed".into(), art: Arc::new(art) });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shadowed".into(), art: Arc::new(art.clone()) });
+        art.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Rasterized".into(), art: Arc::new(art) });
         let symbols = doc.symbol_boxes();
         let instance = |symbol: &str| Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
 
@@ -5057,13 +5078,84 @@ mod tests {
         assert_eq!(narrow, alone);
         assert!(narrow.width() < wide.width(), "{narrow:?} {wide:?}");
 
-        let work = OutputWork::new(0);
-        for (draws, images) in [(2, 1), (4, 1), (4, 2)] {
-            let mut n = instance("Shadowed");
-            n.extras_mut().image_marks = Some(Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
-            assert!(symbol_fallback_bounds(&symbols, &n, false, false, &work).is_some());
+        // The number of images around an instance counts only for art that can place images of its own.
+        for (symbol, measured) in [("Rasterized", 3), ("Shadowed", 1)] {
+            let work = OutputWork::new(0);
+            for (draws, images) in [(2, 1), (4, 1), (4, 2)] {
+                let mut n = instance(symbol);
+                n.extras_mut().image_marks = Some(Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
+                assert!(symbol_fallback_bounds(&symbols, &n, false, false, &work).is_some(), "{symbol}");
+            }
+            assert_eq!(work.symbols.borrow().len(), measured, "{symbol}");
         }
-        assert_eq!(work.symbols.borrow().len(), 3);
+    }
+
+    /// The type in the art of an inline graphic places its Rasterize image within the limits with the
+    /// images around the type that shows the graphic. With eight around it, a Transform effect enlarges
+    /// the image and the room in it. With nine, it enlarges the art, and the room keeps its size.
+    #[test]
+    fn the_bounds_of_an_inline_graphics_image_count_the_images_around_its_type() {
+        let mut doc = Document::new(400.0, 400.0);
+        let mut badge = plain_type(1, "A");
+        badge.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({"addAround": 100}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"scaleH": 300, "scaleV": 300}), visible: true },
+        ];
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(badge) });
+        let mut shown = plain_type(2, "B");
+        let NodeKind::Text(t) = &mut shown.kind else { panic!("type") };
+        let style = t.runs[0].style.clone();
+        t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Badge"), style)];
+        t.cached_bounds = None;
+
+        let symbols = doc.symbol_boxes();
+        let measured = |images: usize| {
+            let mut n = shown.clone();
+            n.extras_mut().image_marks = (images > 0).then(|| Box::new(vectorcraft_doc::ImageMarks { draws: 1, images, ..Default::default() }));
+            let NodeKind::Text(t) = &n.kind else { panic!("type") };
+            inline_image_bounds(&symbols, &n, t, true, &OutputWork::measuring(false)).expect("the graphic is drawn")
+        };
+        let [none, eight, nine] = with_fonts_unchanged(|| [0, 8, 9].map(measured));
+        assert_eq!(eight, none);
+        assert!(eight.width() > nine.width() + 1.0, "the room is enlarged with the image: {eight:?}, {nine:?}");
+    }
+
+    /// Past the placement limit, the image in a placed file is measured within the limits with the images
+    /// around the placed document, once for each number of them. With eight around it, a Transform effect
+    /// enlarges the image and the room in it. With nine, it enlarges the art, and the room keeps its size.
+    #[test]
+    fn the_fallback_bounds_of_a_placed_file_count_the_images_around_the_placed_document() {
+        let page = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(page), Appearance::basic(black, vectorcraft_color::Paint::None, 0.0));
+        art.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({"addAround": 100}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"scaleH": 300, "scaleV": 300}), visible: true },
+        ];
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("images-around-bounds.vectorcraft"),
+            key: "images-around-bounds".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 50.0,
+            height: 50.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(400.0, 400.0);
+        doc.keep_placed_read(&placed, Arc::new(b"images around".to_vec()), (Document::new(50.0, 50.0), art, page));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let work = OutputWork::new(0);
+        let measured = |images: usize| {
+            let mut n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            n.extras_mut().image_marks = (images > 0).then(|| Box::new(vectorcraft_doc::ImageMarks { draws: 1, images, ..Default::default() }));
+            placed_fallback_bounds(&symbols, &n, &placed, false, false, &work).expect("the file is drawn")
+        };
+        let [none, eight, nine, again] = [0, 8, 9, 8].map(measured);
+        assert_eq!([eight, again], [none, none]);
+        assert!(eight.width() > nine.width() + 1.0, "the room is enlarged with the image: {eight:?}, {nine:?}");
+        assert_eq!(work.placed.borrow().len(), 3);
     }
 
     /// The box of what a live object draws takes in the art that a layer in it whose Preview is off
@@ -7380,5 +7472,34 @@ mod tests {
                 assert!(culled.contains_rect(drawn), "clipped {clipped}, id {id}: {culled:?} holds the drawn art's {drawn:?}");
             }
         }
+    }
+
+    #[test]
+    fn export_bounds_hold_the_scaled_image_of_type_in_a_shadowed_symbol_instance() {
+        if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Jpan")) {
+            eprintln!("skipped: built without Japanese craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout)");
+            return;
+        }
+        let _fonts = fonts_steady();
+        with_fonts_unchanged(|| {
+            let mut doc = Document::new(800.0, 800.0);
+            doc.raster_effects_ppi = 72.0;
+            let mut lettering = plain_type(1, "日");
+            lettering.appearance.effects = vec![
+                Effect { id: "rasterize".into(), params: json!({"background": "white", "addAround": 100}), visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"scaleH": 300, "scaleV": 300}), visible: true },
+            ];
+            let lettering = Arc::new(lettering);
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Letter".into(), dynamic: false, art: lettering.clone() });
+            let mut group = Node::group(NodeId(2), vec![lettering]);
+            let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
+            group.appearance.effects.push(shadow(20.0));
+            instance.appearance.effects.push(shadow(20.0));
+
+            let symbols = doc.symbol_boxes();
+            let expected = export_cull_bounds(&symbols, &group).expect("the group draws the padded image");
+            let actual = export_cull_bounds(&symbols, &instance).expect("the instance draws the padded image");
+            assert!(near(actual, expected), "the same image and shadow have the same export bounds: {actual:?}, {expected:?}");
+        });
     }
 }

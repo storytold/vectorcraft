@@ -1843,7 +1843,7 @@ impl Renderer {
                     steps = true;
                     group
                 }
-                None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
+                None => effects::canvas_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
             },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);

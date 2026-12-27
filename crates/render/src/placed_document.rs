@@ -99,6 +99,8 @@ struct Inputs {
     /// Drawn without a CMYK image, for want of memory for its inks
     /// ([`DecodeFailures::no_memory_for_inks`](crate::DecodeFailures::no_memory_for_inks)).
     no_inks: bool,
+    /// Drawn from art that holds objects that can place images ([`ReadDocument::holds_image_places`]).
+    image_places: bool,
 }
 
 impl Inputs {
@@ -624,7 +626,8 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks }))
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks, image_places: e.holds_image_places() };
+    Some((Pixmap::from_parts(data, w, h), inputs))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -1308,6 +1311,60 @@ fn draft_changes(f: &Frame, p: &PlacedDocument) -> bool {
     f.doc.images.get(&p.key).and_then(|blob| read_placed(p, blob)).is_some_and(|e| draft_sensitive(&p.key, &e))
 }
 
+/// Whether the images that Transform effects place around `n`, which shows placed document `p`, count
+/// for the images that objects in the file place. The bitmaps are made without such images, so `n` is
+/// then drawn exactly. False while the file is not at hand ([`ask_for_let_go_file`]).
+fn counts_images_in_file(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
+    let places = || read_at_hand(f, p).is_some_and(|read| read.holds_image_places());
+    vectorcraft_doc::symbol_overrides::counts_images_when(n, places)
+}
+
+/// `p`'s file as read already from the bytes that `f` can show now, without reading or parsing it.
+fn read_at_hand(f: &Frame, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_file};
+    read_cached_file(p, &full_bytes_cached(p, f.doc.images.get(&p.key)?)?)
+}
+
+/// The key of the bitmap that `f` shows `p` from in the working spaces of `cms`, and its zoom step.
+fn bitmap_key(f: &Frame, p: &PlacedDocument, cms: &vectorcraft_color::cms::Cms) -> Option<(BitmapKey, f64)> {
+    let step = step(mean_scale(f.view * p.xf))?;
+    let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks);
+    Some(((p.key.clone(), step.to_bits(), images, crate::color_settings_key(cms), trims_inner_lobes()), step))
+}
+
+/// Have the file of `p` read again in the background when images are around `n`, which `f` just drew
+/// from a bitmap of `p`, the bitmap at this zoom step shows objects that can place images, and the file
+/// is no longer at hand. The next frame then draws it exactly ([`counts_images_in_file`]). After
+/// [`MOST_READS`] reads the bitmap stays, so that files too large to be kept read together are not read
+/// without end.
+fn ask_for_let_go_file(f: &Frame, n: &Node, p: &PlacedDocument) {
+    let places = || {
+        let key = bitmap_key(f, p, &vectorcraft_color::cms::active());
+        key.is_some_and(|(key, _)| lock(&BITMAPS).map.get(&key).is_some_and(|b| b.inputs.image_places))
+    };
+    if vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
+        ask_for_file(f, p.clone(), |p| {
+            let times = lock(&FILE_READS).get(&unread_key(p)).map_or(0, |known| known.times);
+            times < MOST_READS && read_at_hand(f, p).is_none()
+        });
+    }
+}
+
+/// Have the file of `p` read in the background ([`read_file`]) when `wanted` holds of it, unless it is
+/// being read or could not be read.
+fn ask_for_file(f: &Frame, p: PlacedDocument, wanted: impl Fn(&PlacedDocument) -> bool) {
+    let key = read_key(&p);
+    // Found first: a file that something else reads from here on is told of.
+    let keep = reads_state(&p);
+    // A read that ended since it was found unread is not asked for again.
+    if lock(&PENDING).contains(&key) || lock(&FAILED).contains(&key) || !wanted(&p) {
+        return;
+    }
+    let Some(blob) = f.doc.images.get(&p.key).cloned() else { return };
+    let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
+    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+}
+
 /// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
 /// first reads a file, so that later drafts do not walk or read it again.
 static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
@@ -1466,16 +1523,7 @@ impl Renderer {
             });
         }
         for p in unread {
-            let key = read_key(&p);
-            // Found first: a file that something else reads from here on is told of.
-            let keep = reads_state(&p);
-            // A read that ended since it was found unread is not asked for again.
-            if lock(&PENDING).contains(&key) || lock(&FAILED).contains(&key) || !wants_read(&p, true) {
-                continue;
-            }
-            let Some(blob) = f.doc.images.get(&p.key).cloned() else { continue };
-            let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
-            schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+            ask_for_file(f, p, |p| wants_read(p, true));
         }
     }
 
@@ -1490,10 +1538,11 @@ impl Renderer {
         }
     }
 
-    /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
-    /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
-    /// corner to corner ([`Self::draw_crossed_box`]) and none of its art.
-    pub(crate) fn draw_placed(&mut self, ctx: &mut RenderContext, f: &Frame, p: &PlacedDocument) {
+    /// Draw placed document `p`, which `n` shows, in frame `f`: from a cached bitmap on screen, else
+    /// exactly; in Outline mode without Document Setup → Show Images in Outline Mode, its box crossed
+    /// from corner to corner ([`Self::draw_crossed_box`]) and none of its art. The images that the art
+    /// places count those around `n` ([`vectorcraft_doc::symbol_overrides::shared_art_in_images`]).
+    pub(crate) fn draw_placed(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, p: &PlacedDocument) {
         if self.crosses_placed(f) {
             return self.draw_crossed_placed(ctx, f, p);
         }
@@ -1501,8 +1550,9 @@ impl Renderer {
             forget_unread(p);
         }
         let mounted = f.doc.mounted_placement(p);
-        if mounted.is_none() && progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
-            return;
+        let bitmaps = mounted.is_none() && progressive_bitmaps(f) && depth() == 0 && !counts_images_in_file(f, n, p) && !draft_changes(f, p);
+        if bitmaps && self.draw_placed_bitmap(ctx, f, p) {
+            return ask_for_let_go_file(f, n, p);
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
         // A draft draws the file exactly, read again now when it is no longer kept read, rather
@@ -1540,7 +1590,7 @@ impl Renderer {
             let source = source.map(|art| crate::frame::SourceArt::new(art));
             let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
             let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
-            return self.draw_art_inside(ctx, f, &inner, art);
+            return self.draw_art_inside(ctx, f, &inner, n, art);
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
@@ -1610,18 +1660,22 @@ impl Renderer {
         // can be replaced between draws in a frame, so clear new input addresses after its draw
         // while keeping the inputs for comparison in later frames.
         let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
-        self.draw_art_inside(ctx, f, &inner, art);
+        self.draw_art_inside(ctx, f, &inner, n, art);
         self.clear_placed_input_addresses(input_keys);
     }
 
-    /// Draw `art`, that of a placed document of frame `f`, in frame `inner`.
-    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, art: &Arc<Node>) {
+    /// Draw `art`, that of the placed document `n` of frame `f`, in frame `inner`. The images that it
+    /// places count those around `n`.
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, n: &Node, art: &Arc<Node>) {
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
         // The placed document has its own node IDs. Save the host's image hash too.
         let (stage_instance, images) = (self.fx_stage_instance.take(), self.live.images.take());
-        self.draw_arc(ctx, inner, art);
+        match vectorcraft_doc::symbol_overrides::shared_art_in_images(art, n) {
+            Some(counted) => self.draw_placed_art(ctx, inner, &Arc::new(counted), false),
+            None => self.draw_arc(ctx, inner, art),
+        }
         (self.fx_stage_instance, self.live.images) = (stage_instance, images);
         self.host_outline_images = host;
     }
@@ -1648,16 +1702,12 @@ impl Renderer {
     /// longer kept.
     fn draw_placed_bitmap(&mut self, ctx: &mut RenderContext, f: &Frame, p: &PlacedDocument) -> bool {
         let m = f.view * p.xf;
-        let Some(step) = step(mean_scale(m)) else { return false };
+        let cms = vectorcraft_color::cms::active();
+        let Some((key, step)) = bitmap_key(f, p, &cms) else { return false };
         if p.width * step > MAX_SIDE || p.height * step > MAX_SIDE {
             return false;
         }
         let Some(blob) = f.doc.images.get(&p.key).cloned() else { return true };
-        let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks);
-        let cms = vectorcraft_color::cms::active();
-        let colors = crate::color_settings_key(&cms);
-        let trim = trims_inner_lobes();
-        let key = (p.key.clone(), step.to_bits(), images, colors, trim);
         // Not kept past [`MAX_BYTES`]: drawn exactly.
         if lock(&UNKEPT).contains(&key) {
             return false;

@@ -15,6 +15,9 @@ pub use layers::{
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
+/// The Rasterize effect ID.
+pub const RASTERIZE: &str = "rasterize";
+
 /// Source inks of a transient generated paint, retained only for export diagnostics.
 pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
 

@@ -1550,9 +1550,9 @@ impl Renderer {
         self.wide_layers_dropped += 1;
     }
 
-    /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic
-    /// (`kept`: kept between frames, see [`Self::draw_kept_node`]).
-    pub(super) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
+    /// Draw symbol art `art` as [`Self::placed_art`] placed it for an instance or an inline graphic, or a
+    /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
+    pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
         if kept {
             self.draw_kept_node(ctx, f, art);

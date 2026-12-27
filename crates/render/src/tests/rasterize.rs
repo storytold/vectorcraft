@@ -2540,6 +2540,145 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
     assert!(art(&path).is_some());
 }
 
+/// The images in the art of an inline graphic count those around its type, the type's own or those of a
+/// symbol instance that shows it. Eight images around the type leave room for one more: a Transform
+/// effect turns the white image in the graphic. With nine, it turns the art, and the image is upright.
+#[test]
+fn an_image_in_an_inline_graphic_counts_the_images_around_its_type() {
+    use vectorcraft_doc::{InlineArt, NodeKind, Symbol, TextObject, TextRun};
+
+    let list = |fx: &[(&str, Value)]| -> Vec<Effect> {
+        fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect()
+    };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let inside = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"rotate": 45}))];
+    for in_instance in [false, true] {
+        for (images, upright) in [(8, false), (9, true)] {
+            let mut d = Document::new(200.0, 200.0);
+            d.raster_effects_ppi = 72.0;
+            let square = shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let mut mark = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            mark.appearance.effects = list(&inside);
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let style = CharStyle { size: 60.0, ..Default::default() };
+            let mut text = TextObject::point(Point::new(60.0, 130.0), "", style.clone());
+            text.runs = vec![TextRun::inline(InlineArt::new("Mark"), style)];
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            if in_instance {
+                d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(n) });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+            }
+            let pairs: Vec<_> = std::iter::repeat_with(around).take(images).flatten().collect();
+            n.appearance.effects = list(&pairs);
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            d.resolve_inline_art();
+
+            let shown = if in_instance { &d.symbols[1].art } else { &d.layers[0].children().unwrap()[0] };
+            let NodeKind::Text(text) = &shown.kind else { panic!("type") };
+            let geom = crate::text_geom::text_geom(text);
+            let [graphic] = &geom.inlines[..] else { panic!("one inline graphic") };
+            let placed = d.inline_placement("Mark", text.xf * graphic.xf).xf;
+            // The center of the graphic, and half the side of its square.
+            let (center, half) = (placed * Point::ZERO + Vec2::new(images as f64, 0.0), 10.0 * placed.determinant().abs().sqrt());
+            assert!(half > 10.0, "the graphic is large enough to tell the two apart: {half}");
+            let r = draw(&d, 1.0, 200);
+            let alpha = |p: Point| pixel(&r, p.x as usize, p.y as usize)[3];
+            let what = format!("{images} images around, in an instance: {in_instance}");
+            assert_eq!(alpha(center), 255, "{what}: the art is drawn");
+            // In the corner of the upright image, past the edge of the turned one.
+            let corner = alpha(center + Vec2::new(0.9 * half, 0.9 * half));
+            assert_eq!(corner, if upright { 255 } else { 0 }, "{what}");
+        }
+    }
+}
+
+/// The images in the file of a placed document count those around the symbol instance that shows the placed
+/// document, on screen and drawn exactly. Eight images around it leave room for one more: a Transform effect
+/// turns the white image in the file. With nine, it turns the art, and the image is upright.
+#[test]
+fn an_image_in_a_placed_file_counts_the_images_around_the_placed_document() {
+    use vectorcraft_doc::{LinkInfo, NodeKind, PlacedDocument, Symbol};
+
+    let effect = |(id, params): (&str, Value)| Effect { id: id.into(), params, visible: true };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let inside = || [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"rotate": 45}))];
+    for (images, upright) in [(8_u32, false), (9, true)] {
+        let mut file = Document::new(60.0, 60.0);
+        file.raster_effects_ppi = 72.0;
+        let square = shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 40.0, 40.0));
+        let mut mark = Node::path(file.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        mark.appearance.effects = inside().map(effect).to_vec();
+        let art = Node::group(file.alloc_id(), vec![Arc::new(mark)]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("images-around.vectorcraft"),
+            key: format!("images-around-{images}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: 60.0,
+            height: 60.0,
+            xf: Affine::translate((70.0, 70.0)),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (file, art, craft_geom::Rect::new(0.0, 0.0, 60.0, 60.0)));
+
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects_ppi = 72.0;
+        d.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(shown) });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        // The center of the square, and a corner of the upright image, past the edge of the turned one.
+        let center = Point::new(100.0 + f64::from(images), 100.0);
+        let corner = center + Vec2::new(9.0, 9.0);
+        for progressive_placed in [false, true] {
+            let opts = RenderOptions { background: None, artboards: false, progressive_placed, ..Default::default() };
+            let r = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+            let what = format!("{images} images around, bitmaps on screen: {progressive_placed}");
+            let alpha = |p: Point| pixel(&r, p.x as usize, p.y as usize)[3];
+            assert_eq!([alpha(center), alpha(corner)], [255, if upright { 255 } else { 0 }], "{what}");
+        }
+    }
+}
+
+/// A Transform effect after Rasterize turns the image of type in the art of a symbol instance with a
+/// raster effect, as it does in a group with that effect.
+#[test]
+fn the_turned_image_of_type_in_an_instance_with_a_raster_effect_stays_turned() {
+    let (id, params) = hard_shadow();
+    let turned = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let mut d = in_symbol(&turned);
+    first_mut(&mut d).appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    let want = grouped(turned, &[hard_shadow()]);
+    assert_same_picture(&draw(&d, 4.0, 300), &draw(&want, 4.0, 300), "a shadow");
+}
+
+/// The image of type in the art of a symbol instance counts the images around the instance. Eight leave
+/// room for one more: a Transform effect turns the white image. With nine, it turns the type, and the
+/// image is upright.
+#[test]
+fn an_image_of_type_in_a_symbol_counts_the_images_around_its_instance() {
+    let effect = |(id, params): (&str, Value)| Effect { id: id.into(), params, visible: true };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let turn = || ("distort.transform", json!({"rotate": 45}));
+    let letter = art_doc(Art::Type, &[vec![turn()]]);
+    let b = crate::drawn_bounds(&letter, &first(&letter)).unwrap();
+    let white = ("rasterize", hard(json!({"background": "white"})));
+    let typed = art_doc(Art::Type, &[vec![white, turn()]]);
+    for (images, upright) in [(8_u32, false), (9, true)] {
+        let mut d = in_symbol(&typed);
+        first_mut(&mut d).appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
+        let r = draw(&d, 1.0, 100);
+        // A corner of the box of the turned letter, which only the upright image covers.
+        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y0 + 2.0);
+        assert!(r.pixels.chunks(4).any(|p| p[3] == 255 && p[0] > p[1]), "{images} images around: the red letter is drawn");
+        assert_eq!(pixel(&r, corner.x as usize, corner.y as usize)[3], if upright { 255 } else { 0 }, "{images} images around");
+    }
+}
+
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
 /// measure; the original, which the effect leaves where it is, is still drawn and measured.
 #[test]
