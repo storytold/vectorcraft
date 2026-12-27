@@ -408,7 +408,7 @@ fn clear_held_wrap(n: &mut Node) {
 /// Set the text wrap options of `n`. The hidden image of an Image Trace object loses the ones it
 /// holds, and with none to set so do the objects of a live object or compound path
 /// ([`clear_held_wrap`]), so they do not come back after these.
-fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
+pub(super) fn set_wrap(n: &mut Node, wrap: Option<TextWrap>) {
     if wrap.is_none() {
         clear_held_wrap(n);
     }
