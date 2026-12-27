@@ -35516,6 +35516,40 @@ fn an_envelope_mapping_from_its_contents_strokes_is_read_back() {
     assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
 }
 
+/// Keep Stroke Weight survives a round trip for a warp and a mesh, including in Edit Contents
+/// and with unstroked contents. An envelope with the option off omits the key.
+#[test]
+fn an_envelope_that_keeps_its_stroke_weight_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 80.0, h: 0.0, v: 60.0, horizontal: true, version: WARP_NET };
+    let points = [(40.0, 40.0), (160.0, 40.0), (40.0, 60.0), (160.0, 60.0)].map(kurbo::Point::from).to_vec();
+    let low = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    for (kind, editing, stroked) in [(warp, false, true), (low.clone(), false, true), (low.clone(), true, true), (low.clone(), false, false)] {
+        let what = format!("{kind:?}, editing {editing}, stroked {stroked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let options = EnvelopeOptions { keep_stroke_weight: true, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, kind.clone(), 50.0, editing, options);
+        if stroked {
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+            for c in content.iter_mut() {
+                let c = Arc::make_mut(c);
+                let fill = c.appearance.fill_paint();
+                c.appearance = Appearance::basic(fill, solid(Color::BLACK), 10.0).into();
+            }
+        }
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (back, warnings, notes) = envelope_back(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{what}: {warnings:?}");
+        let NodeKind::Envelope { kind: got, editing: e, options: read, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+        assert_eq!((*e, *read), (editing, options), "{what}");
+        assert!(same_envelope_kind(&kind, got), "{what}: {got:?}");
+    }
+    let data = program(&envelope_doc(low, 50.0, false, EnvelopeOptions::NEW));
+    assert!(data.contains("(AIDeformStyle)"));
+    assert!(!data.contains(crate::import::KEEP_STROKE_WEIGHT_KEY));
+}
+
 /// A stroked straight line, with no height without its stroke, saves the size of its box with its
 /// stroke, and opens mapping from that box.
 #[test]
@@ -40413,8 +40447,45 @@ fn same_blend_spec(got: &BlendSpec, want: &BlendSpec) -> bool {
         _ => false,
     };
     spines
+        && got.even_along_curves == want.even_along_curves
         && (&got.spacing, got.orientation, &got.key_anchors, &got.ease, got.color_shift, &got.starts)
             == (&want.spacing, want.orientation, &want.key_anchors, &want.ease, want.color_shift, &want.starts)
+}
+
+/// Curve spacing survives with one step at the midpoint of a symmetric curve.
+#[test]
+fn a_blend_keeps_its_curve_spacing_when_both_layouts_match() {
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 30.0).into()),
+        kurbo::PathEl::CurveTo((30.0, 110.0).into(), (230.0, 110.0).into(), (230.0, 30.0).into()),
+    ]));
+    for even_along_curves in [false, true] {
+        let mut doc = Document::new(300.0, 150.0);
+        let keys = vec![
+            key_square(&mut doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)),
+            key_square(&mut doc, 220.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0)),
+        ];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            spine: Some(curve.clone()),
+            key_anchors: vec![0, 1],
+            even_along_curves,
+            ..Default::default()
+        };
+        let blend = blend_of(&mut doc, keys, spec.clone());
+        put(&mut doc, blend);
+        let data = program(&doc);
+        let key = crate::import::EVEN_ALONG_CURVES_KEY;
+        assert_eq!(data.contains(key), even_along_curves);
+        if even_along_curves {
+            assert!(data.contains(&format!("%_(S) /String (ShapeBlendPathType) ,\n%_1 /Bool ({key}) ,\n%_;")));
+        }
+        let (back, _) = crate::ai_alone(data.as_bytes()).unwrap();
+        let blends = blends_in(&back);
+        let [blend] = blends.as_slice() else { panic!("{:#?}", back.layers) };
+        let NodeKind::Blend { spec: got, .. } = &blend.kind else { panic!("{:?}", blend.kind) };
+        assert!(same_blend_spec(got, &spec), "{got:?} for {spec:?}");
+    }
 }
 
 /// Each blend comes back live ([`assert_blends_read_back_live`]): no spine of its own, a spine
@@ -41842,12 +41913,23 @@ fn paths_held(nodes: &[Arc<Node>]) -> usize {
 }
 
 /// On a large canvas, blends in Smooth Color, Specified Steps and Specified Distance (10 mm too,
-/// which a 32-bit float rounds), and one on a spine of its own aligned to the path, are written live
+/// which a 32-bit float rounds), one on a spine of its own aligned to the path, and one on a curved
+/// spine with its steps at even parameters of the curve, are written live
 /// at 1/10 and open at their size with the same spacing, keys and steps, from the editing data
 /// alone and beside the page; and again when saved as they opened.
 #[test]
 fn blends_on_a_large_canvas_are_read_back_live() {
     let ten_mm = 72.0 / 25.4 * 10.0;
+    // A short handle at the first key and a long one at the last.
+    let p = craft_geom::Point::new;
+    let first = craft_geom::Anchor::with_handles(p(30.0, 30.0), p(30.0, 30.0), p(30.0, 80.0));
+    let last = craft_geom::Anchor::with_handles(p(430.0, 30.0), p(430.0, 330.0), p(430.0, 30.0));
+    let curved = BlendSpec {
+        spine: Some(PathData::single(craft_geom::SubPath::new(vec![first, last], false))),
+        key_anchors: vec![0, 1],
+        even_along_curves: true,
+        ..BlendSpec::default()
+    };
     let spined = BlendSpec {
         orientation: BlendOrientation::AlignToPath,
         spine: Some(spine_through(&[20.0, 420.0], 20.0)),
@@ -41860,6 +41942,7 @@ fn blends_on_a_large_canvas_are_read_back_live() {
         ("Specified Distance", BlendSpec::default(), BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
         ("Specified Distance of 10 mm", BlendSpec::default(), BlendSpacing::Distance(ten_mm), BlendSpacing::Distance(28.346457)),
         ("on a spine", spined, BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
+        ("on a curve", curved, BlendSpacing::Steps(5), BlendSpacing::Steps(5)),
     ];
     for (what, spec, spacing, read) in cases {
         let mut doc = on_large_canvas(Document::new(400.0, 100.0));

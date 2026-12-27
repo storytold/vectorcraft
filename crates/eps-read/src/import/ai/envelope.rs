@@ -18,10 +18,11 @@
 //! of the box they map from with Distort Appearance on when it matches their bounds with strokes
 //! (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`), the contents (`X=` … `X+`, then
 //! `(AIDeformArtKey)`) and the kind (`AIDeformStyle`: 1 a warp, 2 a mesh, 3 a top object). Then the
-//! distorted art on plain lines, and the plugin's `XP`. While the contents are edited, the group
-//! holds the contents and the dictionary the mesh, which in some files lies away from the drawn art
-//! by a move, as if it hadn't followed the envelope: such a mesh or top object whose grid draws its
-//! contents as large as the drawn art but elsewhere is tried again moved onto that art. A top
+//! distorted art on plain lines, and the plugin's `XP`. VectorCraft writes Keep Stroke Weight
+//! (`VectorCraftKeepStrokeWeight`) when it is on. In files without the key, the reader recognizes
+//! the option by the drawn art. In Edit Contents, the group holds the contents and the dictionary
+//! holds the mesh. If a mesh or top object draws its contents at the right size but in a different
+//! place, the reader also tries moving its grid onto the drawn art. A top
 //! object's outline is the edge of its one-patch mesh. A warp's mesh is a grid of its shape: a warp
 //! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
 //! does. An envelope whose parts don't read, or that doesn't come out as drawn, keeps its drawn art.
@@ -43,11 +44,13 @@ use vectorcraft_doc::{
 
 use super::image_look::without_raster_effects;
 use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
-use super::obj::Obj;
+use super::obj::{Obj, V};
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
 /// The plugin that writes envelopes.
 pub const PLUGIN: &str = "Adobe Deform Plugin"; // brand-ok: the plugin name the files use
+/// The editing-data key for Keep Stroke Weight.
+pub const KEEP_STROKE_WEIGHT_KEY: &str = "VectorCraftKeepStrokeWeight";
 /// The note for an envelope that keeps its drawn art.
 pub const DRAWN: &str = "an envelope VectorCraft couldn't read as a live envelope comes in as its drawn art";
 /// The note for an envelope of type, which keeps its drawn art with its type hidden (unless the
@@ -258,6 +261,17 @@ pub(crate) const MAX_ANY: f64 = 0.1;
 /// Files hold the drawn look of a twisted stroke in whole points, so more pixels along its edges
 /// differ. The patches of differing pixels keep to [`MAX_SOLID`].
 const MAX_TWISTED: f64 = 0.2;
+/// The length of an envelope's longer side, in points, below which [`fitted_any`] allows more.
+const FITTED_SIZE: f64 = 150.0;
+
+/// The share of the inked pixels in `region` that may differ at all for an envelope that doesn't come
+/// out as drawn any other way. Files save an envelope's drawn art as curves fitted to within a
+/// fraction of a point at any size, so the edges of a small one differ in a larger share of its
+/// pixels: up to 1.6 times [`MAX_ANY`]. Whole patches may differ no more than in a large one
+/// ([`MAX_SOLID`]).
+pub(crate) fn fitted_any(region: Rect) -> f64 {
+    MAX_ANY * (FITTED_SIZE / region.width().max(region.height()).max(1.0)).clamp(1.0, 1.6)
+}
 
 /// The whole number of entry `key`: `None` when it is missing, `Some(None)` when it isn't one.
 fn whole(o: &Obj, key: &str) -> Option<Option<i64>> {
@@ -297,6 +311,7 @@ pub(super) fn options(o: &Obj) -> Option<(EnvelopeOptions, f64)> {
         distort_pattern_fills: bit(1),
         distort_linear_gradients: bit(2),
         bounds_margin: [0.0; 4],
+        keep_stroke_weight: bit(0) && matches!(o.get(KEEP_STROKE_WEIGHT_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool"),
     };
     Some((options, fidelity))
 }
@@ -750,6 +765,31 @@ fn is_warp(o: &Obj) -> bool {
 /// and distortions. `None` for an envelope that isn't a warp, or whose grid doesn't read.
 fn live_on_saved_grid(o: &Obj, before: Option<Node>, inner: Vec<Node>, scale: f64) -> Option<NodeKind> {
     envelope_as(o, before, inner, true, scale)
+}
+
+/// [`live_on_saved_grid`] from parts that [`live`] still needs.
+pub(super) fn saved_grid(o: &Obj, before: &Option<Node>, inner: &[Node], scale: f64) -> Option<NodeKind> {
+    if is_warp(o) { live_on_saved_grid(o, before.clone(), inner.to_vec(), scale) } else { None }
+}
+
+/// Envelope `kind` with the strokes of its contents' paths at their own weight
+/// ([`EnvelopeOptions::keep_stroke_weight`]), as files draw them, for an envelope with Distort
+/// Appearance that holds a path with a stroke, itself or in an opacity mask; `None` otherwise.
+pub(super) fn unbent_strokes(kind: &NodeKind) -> Option<NodeKind> {
+    let NodeKind::Envelope { content, options, .. } = kind else { return None };
+    let stroked = |c: &Arc<Node>| {
+        let mut any = false;
+        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| any |= !matches!(n.kind, NodeKind::Text(_)) && n.appearance.has_drawn_stroke());
+        any
+    };
+    if !options.distort_appearance || options.keep_stroke_weight || !content.iter().any(stroked) {
+        return None;
+    }
+    let mut kind = kind.clone();
+    if let NodeKind::Envelope { options, .. } = &mut kind {
+        options.keep_stroke_weight = true;
+    }
+    Some(kind)
 }
 
 /// [`live`], or with `on_grid` [`live_on_saved_grid`].
@@ -1606,7 +1646,7 @@ impl WarpedType {
         }
         // A warp that VectorCraft's own warp doesn't draw as its drawn art may still draw as the
         // grid the file saves for it: then it opens as a mesh envelope on that grid.
-        let on_grid = if is_warp(&obj) { live_on_saved_grid(&obj, before.clone(), inner.clone(), scale) } else { None };
+        let on_grid = saved_grid(&obj, &before, &inner, scale);
         // With Distort Appearance, a file's envelope may map its type from its glyphs grown by half
         // their strokes' weight or from the glyphs alone, and for type the size the file saves for
         // that box is often out of date (not the size of the type there now): each is checked.
@@ -1616,8 +1656,11 @@ impl WarpedType {
         if kinds.is_empty() {
             return Err(TypeKept::Read);
         }
-        let mut ways: Vec<Way> = kinds.iter().flat_map(|k| std::iter::once(Way::As(k.clone())).chain(with_strokes(k).map(Way::As))).collect();
-        ways.extend(kinds.into_iter().map(Way::Painted));
+        // The strokes of paths beside the type are checked at their own weight after that.
+        let unbent: Vec<NodeKind> = kinds.iter().filter_map(unbent_strokes).collect();
+        let each = kinds.iter().chain(&unbent);
+        let mut ways: Vec<Way> = each.flat_map(|k| std::iter::once(Way::As(k.clone())).chain(with_strokes(k).map(Way::As))).collect();
+        ways.extend(kinds.into_iter().chain(unbent).map(Way::Painted));
         // What the type paints, measured once: the kinds share their contents.
         let mut painted: Option<Option<Painted>> = None;
         let (id, layer) = (doc.alloc_id(), doc.alloc_id());
@@ -1632,7 +1675,7 @@ impl WarpedType {
         let mut plain = art.clone();
         bare(&mut plain);
         let pages: Vec<Rect> = if shown.contains(&drawn) { self.pages.clone() } else { vec![] };
-        let mut alike = None;
+        let (mut alike, mut nearest) = (None, Nearest::default());
         // In Edit Contents, a grid that draws the type elsewhere than its drawn art is tried again
         // moved onto that art ([`moved_onto`]), after every other way.
         let (mut tries, mut moved, mut again, mut i) = (ways.into_iter(), vec![], false, 0);
@@ -1664,13 +1707,29 @@ impl WarpedType {
             let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
             let mut live_one = envelope.clone();
             bare(&mut live_one);
-            if drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent) {
-                alike = Some(envelope);
-                break;
+            match drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent, MAX_ANY) {
+                Ok(()) => {
+                    alike = Some(envelope);
+                    break;
+                }
+                Err(near) => nearest.keep(near, &envelope.kind),
             }
             if !again && let Some(kind) = moved_onto(&live_one, &plain) {
                 moved.push(Way::As(kind));
             }
+        }
+        // The nearest way, where that is near enough for its size ([`fitted_any`]).
+        if alike.is_none()
+            && self.checks > waiting + self.looks.len()
+            && let Some((any, kind)) = nearest.take()
+        {
+            self.checks -= 1;
+            let mut envelope = art.clone();
+            (envelope.id, envelope.kind) = (id, kind);
+            let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
+            let mut live_one = envelope.clone();
+            bare(&mut live_one);
+            alike = drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent, any).is_ok().then_some(envelope);
         }
         let envelope = alike.ok_or(TypeKept::Differs)?;
         if doc.node(drawn).is_none() {
@@ -2561,9 +2620,39 @@ pub fn warps(appearance: &Appearance) -> bool {
 /// they are on (the pages the art may be compared with), they differ little enough that with the
 /// differences `spent` holds for that page the page check still takes the layers' art (they are
 /// added to `spent` when they do on every one). Both are drawn on `layer`, a layer id no other node
-/// has.
-pub(super) fn drawn_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
-    alike_within(live, drawn, (live.visual_bounds(), None), None, layer, shared, pages, spent)
+/// has. `most` is the share of the inked pixels that may differ at all: [`MAX_ANY`], or what an
+/// earlier call gave as its error, which it does where only that share is over `most` and no more than
+/// [`fitted_any`] allows.
+pub(super) fn drawn_alike(
+    live: &Node,
+    drawn: &Node,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+    most: f64,
+) -> Result<(), Option<f64>> {
+    compared_within(live, drawn, &Measure { reach: live.visual_bounds(), moved: None, weighed: None, most }, layer, shared, pages, spent)
+}
+
+/// The way to draw an envelope that came nearest its drawn art among those that didn't draw alike,
+/// with the share of the pixels it differs in ([`drawn_alike`]).
+#[derive(Default)]
+pub(super) struct Nearest(Option<(f64, NodeKind)>);
+
+impl Nearest {
+    /// Keep `kind`, whose comparison gave `near`, if it is nearer than the one kept.
+    pub(super) fn keep(&mut self, near: Option<f64>, kind: &NodeKind) {
+        if let Some(any) = near
+            && self.0.as_ref().is_none_or(|(least, _)| any < *least)
+        {
+            self.0 = Some((any, kind.clone()));
+        }
+    }
+
+    pub(super) fn take(self) -> Option<(f64, NodeKind)> {
+        self.0
+    }
 }
 
 /// [`drawn_alike`] for type under a Warp, compared over all that its effects draw, which can reach
@@ -2781,29 +2870,52 @@ pub(super) fn alike_within(
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
+    compared_within(live, drawn, &Measure { reach, moved, weighed, most: MAX_ANY }, layer, shared, pages, spent).is_ok()
+}
+
+/// How [`compared_within`] measures an object: over the box `reach` with its drawn art, as a `moved`
+/// one or `weighed` by a stroke where given ([`alike_within`]), with at most the share `most` of the
+/// pixels differing at all.
+struct Measure<'a> {
+    reach: Option<Rect>,
+    moved: Option<f64>,
+    weighed: Option<&'a WeighedStroke>,
+    most: f64,
+}
+
+/// [`alike_within`] as `measure` says, with the error of [`drawn_alike`].
+fn compared_within(
+    live: &Node,
+    drawn: &Node,
+    &Measure { reach, moved, weighed, most }: &Measure<'_>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+) -> Result<(), Option<f64>> {
     // Neither has any paint (type with no fill and no stroke, its drawn art the outlines unpainted):
     // both draw nothing, so they draw alike and add nothing to what the page check sees. Their
     // shapes aren't compared. Art that paints, however faintly, is compared as before.
     if !paints(live, 0) && !paints(drawn, 0) {
-        return true;
+        return Ok(());
     }
-    let Some(region) = compared_region(reach, drawn) else { return false };
+    let region = compared_region(reach, drawn).ok_or(None)?;
     let scale = compare_scale(region);
     if weighed.is_some_and(|w| !w.shows_at(scale)) {
-        return false;
+        return Err(None);
     }
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
     #[cfg(test)]
     LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
-    let Some((any, solid, inked)) = differing(&x, &y, region, scale, moved.map(|_| MOVED_LEVELS)) else { return false };
+    let (any, solid, inked) = differing(&x, &y, region, scale, moved.map(|_| MOVED_LEVELS)).ok_or(None)?;
     let inked = weighed.map_or(inked, |w| w.shown(layer, shared, region, scale));
     if inked == 0 {
-        return false;
+        return Err(None);
     }
     let part = moved.unwrap_or(1.0);
     let counted = inked as f64 * part;
     if part < 1.0 && counted < MIN_INKED {
-        return false;
+        return Err(None);
     }
     let share = |n: usize| n as f64 / counted;
     let twisted = moved.is_some()
@@ -2812,11 +2924,14 @@ pub(super) fn alike_within(
         && matches!(live.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && live.appearance.has_drawn_stroke()
         && live.appearance.effects.iter().any(|e| e.visible && e.id == "distort.twist");
-    let most = if twisted { MAX_TWISTED } else { MAX_ANY };
-    if share(solid) > MAX_SOLID || share(any) > most {
-        return false;
+    let most = if twisted { most.max(MAX_TWISTED) } else { most };
+    if share(solid) > MAX_SOLID {
+        return Err(None);
     }
-    within_share(&x, &y, region, pages, spent, false)
+    if share(any) > most {
+        return Err(Some(share(any)).filter(|any| *any <= fitted_any(region)));
+    }
+    if within_share(&x, &y, region, pages, spent, false) { Ok(()) } else { Err(None) }
 }
 
 /// Do `live`, an object of a mask that shows, and `drawn`, its drawn look, differ within what `spent`
@@ -3169,7 +3284,7 @@ mod tests {
     #[test]
     fn art_with_no_paint_draws_alike_and_faint_art_is_still_compared() {
         let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
-        let alike = |a: &Node, b: &Node| drawn_alike(a, b, NodeId(999), &shared, &[], &mut Spent::default());
+        let alike = |a: &Node, b: &Node| drawn_alike(a, b, NodeId(999), &shared, &[], &mut Spent::default(), MAX_ANY).is_ok();
         let (none, other_none) = (square_node(1, None), square_node(2, None));
         assert!(alike(&none, &other_none));
         let (faint, other_faint) = (square_node(1, Some(0.02)), square_node(2, Some(0.02)));
@@ -3200,12 +3315,68 @@ mod tests {
         let (live, drawn) = (square_node(1, Some(1.0)), square_node(2, Some(1.0)));
         let (page, other) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 60.0, 60.0));
         let mut spent = Spent { compared: MAX_PAGE_COMPARISONS - 2, ..Default::default() };
-        assert!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[page, other], &mut spent));
+        assert_eq!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[page, other], &mut spent, MAX_ANY), Ok(()));
         assert_eq!(spent.compared, MAX_PAGE_COMPARISONS);
-        assert!(!drawn_alike(&live, &drawn, NodeId(999), &shared, &[page], &mut spent));
+        assert_eq!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[page], &mut spent, MAX_ANY), Err(None));
         let off = Rect::new(500.0, 500.0, 600.0, 600.0);
-        assert!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[off], &mut spent));
+        assert_eq!(drawn_alike(&live, &drawn, NodeId(999), &shared, &[off], &mut spent, MAX_ANY), Ok(()));
         assert_eq!(spent.compared, MAX_PAGE_COMPARISONS);
+    }
+
+    /// Strokes are tried at their own weight for a stroked path in the contents and one in an opacity
+    /// mask there, not without a stroke or with Distort Appearance off.
+    #[test]
+    fn unbent_strokes_are_tried_for_stroked_paths_and_masks() {
+        let path = |weight: f64| {
+            let stroke = if weight > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+            let look = Appearance::basic(Paint::solid(Color::BLACK), stroke, weight);
+            Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look)
+        };
+        let mut masked = path(0.0);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path(4.0), true)));
+        let mut plain = envelope_of(vec![Arc::new(path(4.0))]);
+        let NodeKind::Envelope { options, .. } = &mut plain else { panic!("an envelope") };
+        options.distort_appearance = false;
+        let keeps = |kind: NodeKind| match unbent_strokes(&kind) {
+            Some(NodeKind::Envelope { options, .. }) => options.keep_stroke_weight,
+            _ => false,
+        };
+        assert!(keeps(envelope_of(vec![Arc::new(path(0.0)), Arc::new(path(4.0))])));
+        assert!(keeps(envelope_of(vec![Arc::new(masked)])));
+        assert!(!keeps(envelope_of(vec![Arc::new(path(0.0))])));
+        assert!(!keeps(plain));
+    }
+
+    /// Bars 3 wide and 10 apart whose sides the drawn art has 0.25 further out: an envelope 68 long
+    /// differs at the edges alone, in more of its pixels than [`MAX_ANY`], and draws alike when
+    /// that share is allowed. One 4 times as large that differs in as large a share doesn't, nor does a
+    /// small one with whole patches elsewhere.
+    #[test]
+    fn a_small_envelope_may_differ_along_more_of_its_edges() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        let bars = |by: f64, out: f64, aside: f64| -> Vec<Arc<Node>> {
+            let bar = |i: u32| {
+                let x = f64::from(i) * 13.0 + aside;
+                let path = Rect::new((x - out) * by, 0.0, (x + 3.0 + out) * by, 40.0 * by);
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                Arc::new(Node::path(NodeId(u64::from(i) + 1), craft_geom::shapes::rectangle(path), look))
+            };
+            (0..6).map(bar).collect()
+        };
+        let compared = |by: f64, out: f64, aside: f64| {
+            let (w, h) = (68.0 * by, 40.0 * by);
+            let mut kind = envelope_of(bars(by, 0.0, 0.0));
+            let NodeKind::Envelope { kind: shape, .. } = &mut kind else { panic!("an envelope") };
+            let points = vec![Point::new(0.0, 0.0), Point::new(w, 0.0), Point::new(0.0, h), Point::new(w, h)];
+            **shape = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+            let (live, drawn) = (Node::new(NodeId(20), kind), Node::group(NodeId(21), bars(by, out, aside)));
+            let alike = |most: f64| drawn_alike(&live, &drawn, NodeId(999), &shared, &[], &mut Spent::default(), most);
+            alike(MAX_ANY).map_err(|near| near.map(|any| (any > MAX_ANY, alike(any).is_ok())))
+        };
+        assert_eq!(compared(1.0, 0.0, 0.0), Ok(()));
+        assert_eq!(compared(1.0, 0.25, 0.0), Err(Some((true, true))));
+        assert_eq!(compared(4.0, 0.25, 0.0), Err(None));
+        assert_eq!(compared(1.0, 0.0, 2.0), Err(None));
     }
 
     /// A path that a save writes live beside an envelope, whatever the envelope differs by, opens live

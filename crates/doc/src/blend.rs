@@ -52,7 +52,8 @@
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
 //!   or replaced; then a path whose anchors the keys sit on (`key_anchors`). Steps follow it by
-//!   arc length; Align to Path turns them to its direction.
+//!   arc length, or by the curve parameter of its segments ([`BlendSpec::even_along_curves`]);
+//!   Align to Path turns them to its direction.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -6637,6 +6638,12 @@ fn blend_step_count_with_rings(a: &Node, b: &Node, spacing: BlendSpacing, len: f
     }
 }
 
+/// Does Smooth Color count the steps between keys `a` and `b` from their colors or opacities, not from
+/// the distance between them? A difference below a thousandth of a step counts as none.
+pub fn counts_by_color(a: &Node, b: &Node) -> bool {
+    color_distance(a, b, false).is_some_and(|d| d * 255.0 > 1e-3)
+}
+
 /// Smooth Color's steps between two keys whose colors or opacities differ by `distance`
 /// ([`color_distance`]).
 fn smooth_steps(a: &Node, b: &Node, distance: Option<f64>, scale: f64) -> usize {
@@ -6811,6 +6818,29 @@ impl Spine {
         }
         let i = segment_at(&self.anchors, n, s, || {});
         self.on_segment(i, s)
+    }
+
+    /// Arc length of the point at `u` segments from the start: 1.5 is the point at parameter 0.5 of
+    /// the second segment's curve. On a closed spine, `u` past the last segment goes on round it; on
+    /// an open one it is the end.
+    fn length_on_curve(&self, u: f64) -> f64 {
+        let sp = &self.subpath;
+        let n = sp.segment_count();
+        if n == 0 || !u.is_finite() {
+            return 0.0;
+        }
+        let laps = if self.closed { (u / n as f64).floor() } else { 0.0 };
+        let u = (u - laps * n as f64).clamp(0.0, n as f64);
+        let i = (u.floor() as usize).min(n - 1);
+        let t = u - i as f64;
+        let (start, end) = self.segment_span(i);
+        let share = if sp.segment_is_line(i) {
+            t
+        } else {
+            let c = sp.segment(i);
+            c.subsegment(0.0..t).arclen(1e-9) / c.arclen(1e-9).max(1e-12)
+        };
+        laps * self.length() + start + (end - start) * share
     }
 
     /// Arc length at the start and at the end of segment `i`.
@@ -7265,6 +7295,9 @@ struct Rail {
     spine: Spine,
     /// Arc length of each key.
     stops: Vec<f64>,
+    /// With [`BlendSpec::even_along_curves`], how many segments from the spine's start each key is
+    /// ([`Spine::length_on_curve`]); empty when the steps go evenly by arc length.
+    segments: Vec<f64>,
     centers: Vec<Point>,
     /// With Align to Path, where the direction of the objects between keys `i` and `i + 1` comes
     /// from; empty with Align to Page.
@@ -7324,12 +7357,14 @@ impl Rail {
         let spine = Spine::new(&path)?;
         let total = spine.length();
         let k = keys.len();
+        let mut segments = Vec::new();
         let stops = match anchors {
             Some(ka) => {
                 let mut v: Vec<f64> = Vec::with_capacity(k);
                 let mut used = HashSet::new();
                 for a in ka {
                     let mut s = spine.anchor_length(a).unwrap_or(0.0);
+                    let mut segment = a as f64;
                     let back = !used.insert(a);
                     // On a closed spine the key back at the start sits at its far end. One on an
                     // anchor of its own in the same place sits there with the key before it.
@@ -7339,8 +7374,12 @@ impl Rail {
                         && (back || s < *prev - 1e-9)
                     {
                         s += total;
+                        segment += spine.subpath.segment_count() as f64;
                     }
                     v.push(s);
+                    if spec.even_along_curves {
+                        segments.push(segment);
+                    }
                 }
                 v
             }
@@ -7352,7 +7391,7 @@ impl Rail {
                 .collect(),
         };
         let spans = if rotate { span_angles(&spine, &stops) } else { Vec::new() };
-        let mut rail = Self { spine, stops, centers: keys.iter().map(|k| center_of(k)).collect(), spans, reference: None };
+        let mut rail = Self { spine, stops, segments, centers: keys.iter().map(|k| center_of(k)).collect(), spans, reference: None };
         let nearest_start = (0..rail.stops.len()).min_by(|&a, &b| rail.stops[a].total_cmp(&rail.stops[b]));
         rail.reference = nearest_start.and_then(|i| {
             let raw = rail.stops[i];
@@ -7427,7 +7466,13 @@ impl Rail {
     fn transform(&self, n: &Node, i: usize, t: f64) -> Affine {
         let (Some(&s0), Some(&c0)) = (self.stops.get(i), self.centers.get(i)) else { return Affine::IDENTITY };
         let (raw, base) = match (self.stops.get(i + 1), self.centers.get(i + 1)) {
-            (Some(&s1), Some(&c1)) if t > 0.0 => (lerp_f64(s0, s1, t), c0.lerp(c1, t)),
+            (Some(&s1), Some(&c1)) if t > 0.0 => {
+                let raw = match (self.segments.get(i), self.segments.get(i + 1)) {
+                    (Some(&u0), Some(&u1)) => self.spine.length_on_curve(lerp_f64(u0, u1, t)),
+                    _ => lerp_f64(s0, s1, t),
+                };
+                (raw, c0.lerp(c1, t))
+            }
             _ => (s0, c0),
         };
         let s = Self::on_spine(&self.spine, raw);
@@ -13886,6 +13931,42 @@ mod tests {
         let mid = out[1].geometric_bounds().unwrap().center();
         assert!(mid.distance(Point::new(55.0, -95.0)) < 1e-6, "{mid:?}");
         assert_eq!(out[0].geometric_bounds().unwrap().center(), Point::new(5.0, 5.0), "keys stay put");
+    }
+
+    /// With [`BlendSpec::even_along_curves`], the steps are at even curve parameters of the segments between two
+    /// keys' anchors, in either direction and across the seam of a closed spine; the keys stay on
+    /// their anchors. Without it, they are at even arc lengths.
+    #[test]
+    fn steps_go_evenly_by_the_curve_parameter_when_asked() {
+        let p = Point::new;
+        // The first handle is short and the second long, so the steps crowd at the start.
+        let first = Anchor::with_handles(p(5.0, 5.0), p(5.0, 5.0), p(5.0, -5.0));
+        let last = Anchor::with_handles(p(205.0, 5.0), p(205.0, -195.0), p(205.0, 5.0));
+        let keys = vec![key(0.0), key(200.0)];
+        let centers = |keys: &[Arc<Node>], spec: &BlendSpec| -> Vec<Point> {
+            blend_expand(keys, spec).iter().filter_map(|n| n.geometric_bounds()).map(|b| b.center()).collect()
+        };
+        for (closed, anchors, start) in [(false, vec![0, 1], 0.0), (false, vec![1, 0], 1.0), (true, vec![0, 1], 0.0), (true, vec![1, 0], 1.0)] {
+            let path = SubPath::new(vec![first, last], closed);
+            let (sp, order) = (path.clone(), if start > 0.0 { vec![keys[1].clone(), keys[0].clone()] } else { keys.clone() });
+            let spine = Some(PathData::single(path));
+            let even = BlendSpec { spacing: BlendSpacing::Steps(3), spine, key_anchors: anchors, even_along_curves: true, ..Default::default() };
+            let got = centers(&order, &even);
+            assert_eq!(got.len(), 5, "closed {closed}, from {start}");
+            for (i, c) in got.iter().enumerate() {
+                let t = i as f64 / 4.0;
+                // On from the last anchor of a closed spine, the steps take its closing segment.
+                let want = match (closed, start > 0.0) {
+                    (true, true) => sp.segment(1).p0.lerp(sp.segment(1).p3, t),
+                    (false, true) => sp.segment(0).eval(1.0 - t),
+                    _ => sp.segment(0).eval(t),
+                };
+                assert!(c.distance(want) < 0.01, "closed {closed}, from {start}, step {i}: {c:?}, not {want:?}");
+            }
+            let by_length = centers(&order, &BlendSpec { even_along_curves: false, ..even });
+            let moved = got.iter().zip(&by_length).any(|(a, b)| a.distance(*b) > 5.0);
+            assert_eq!(moved, !(closed && start > 0.0), "closed {closed}, from {start}: {got:?} and {by_length:?}");
+        }
     }
 
     #[test]

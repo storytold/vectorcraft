@@ -651,6 +651,45 @@ fn a_paths_stroke_still_bends_in_a_squeezed_envelope() {
     );
 }
 
+/// With Keep Stroke Weight on, a path's stroke paints along the squeezed path at its own weight.
+/// Envelope Info reports it while it is on, and turning it off bends the stroke again.
+#[test]
+fn a_paths_stroke_keeps_its_weight_in_a_squeezed_envelope_when_asked() {
+    let plain = squeezed_ink(rect, Stroked::No);
+    let (mut s, e, middle) = squeezed(rect, Stroked::Own);
+    sel(&mut s, &[e]);
+    let info = |s: &mut Session| s.execute("object.envelope.info", &json!({})).unwrap().get("keepStrokeWeight").cloned();
+    assert_eq!(info(&mut s), None);
+    for (keep, past) in [(true, SQUEEZED_WEIGHT), (false, SQUEEZED_WEIGHT / 2.0)] {
+        s.execute("object.envelope.options", &json!({"keepStrokeWeight": keep})).unwrap();
+        let (first, last) = ink_across(&s, middle);
+        let got = last - first - plain;
+        assert!((got - past).abs() < 0.5, "keep {keep}: the stroke reaches {got} pt past the squeezed rectangle, both sides together");
+        assert_eq!(info(&mut s), keep.then(|| json!(true)));
+    }
+}
+
+/// Keep Stroke Weight goes off with Distort Appearance, and can't be set without it: a refused call
+/// changes nothing.
+#[test]
+fn keep_stroke_weight_needs_distort_appearance() {
+    let (mut s, e, _) = squeezed(rect, Stroked::Own);
+    sel(&mut s, &[e]);
+    let set = |s: &mut Session, p: Value| s.execute("object.envelope.options", &p);
+    let options = |s: &Session| {
+        let NodeKind::Envelope { options, .. } = &node(s, e).kind else { panic!("an envelope") };
+        (options.distort_appearance, options.keep_stroke_weight)
+    };
+    set(&mut s, json!({"keepStrokeWeight": true})).unwrap();
+    assert_eq!(options(&s), (true, true));
+    assert!(set(&mut s, json!({"distortAppearance": false, "keepStrokeWeight": true})).is_err());
+    assert_eq!(options(&s), (true, true));
+    set(&mut s, json!({"distortAppearance": false})).unwrap();
+    assert_eq!(options(&s), (false, false));
+    assert!(set(&mut s, json!({"keepStrokeWeight": true})).is_err());
+    assert_eq!(options(&s), (false, false));
+}
+
 /// The type's stroke paints past the envelope's grid, where the glyphs reach its edge: the
 /// envelope's visual bounds hold it (#6644).
 #[test]
