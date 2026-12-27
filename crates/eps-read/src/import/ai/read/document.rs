@@ -1497,6 +1497,34 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// What the dictionary after a symbol's art says of the symbol: its registration point, its options,
+    /// and the settings that VectorCraft writes.
+    fn symbol_dictionary(&mut self, o: &Obj) {
+        if self.frames.len() == 1
+            && let Some(head) = self.symbol.as_mut()
+            && let Some(r) = o.nums("AI13PatternRegistrationType").first()
+        {
+            head.registration = Some(*r);
+        }
+        self.symbol_options(o);
+        if self.frames.len() == 1
+            && let Some(head) = self.symbol.as_mut()
+        {
+            if o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0) {
+                head.dynamic = true;
+            }
+            // Read after the art's one object ([`Self::define_symbol`] leaves it out of art with another).
+            if self.after_object
+                && let Some(bytes) = o.text(crate::ai_editing::VARIANT_KEY).and_then(|text| crate::ai_editing::hex_decode(&text))
+            {
+                head.variant = serde_json::from_slice(&bytes).ok();
+            }
+            if o.nums(crate::ai_editing::PATTERN_SPACE_KEY).first().copied() == Some(1.0) {
+                head.pattern_space = true;
+            }
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1512,34 +1540,7 @@ impl<'a> Reader<'a> {
             f.children.pop();
             return Ok(());
         }
-        // The dictionary after a symbol's art: its registration point.
-        if self.frames.len() == 1
-            && let Some(head) = self.symbol.as_mut()
-            && let Some(r) = o.nums("AI13PatternRegistrationType").first()
-        {
-            head.registration = Some(*r);
-        }
-        self.symbol_options(o);
-        if self.frames.len() == 1
-            && let Some(head) = self.symbol.as_mut()
-            && o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0)
-        {
-            head.dynamic = true;
-        }
-        // Read after the art's one object ([`Self::define_symbol`] leaves it out of art with another).
-        if self.frames.len() == 1
-            && self.after_object
-            && let Some(head) = self.symbol.as_mut()
-            && let Some(bytes) = o.text(crate::ai_editing::VARIANT_KEY).and_then(|text| crate::ai_editing::hex_decode(&text))
-        {
-            head.variant = serde_json::from_slice(&bytes).ok();
-        }
-        if self.frames.len() == 1
-            && let Some(head) = self.symbol.as_mut()
-            && o.nums(crate::ai_editing::PATTERN_SPACE_KEY).first().copied() == Some(1.0)
-        {
-            head.pattern_space = true;
-        }
+        self.symbol_dictionary(o);
         if let Some(text) = o.text(crate::ai_editing::OVERRIDES_KEY)
             && let Some(bytes) = crate::ai_editing::hex_decode(&text)
             && let Ok(list) = serde_json::from_slice::<Vec<vectorcraft_doc::SymbolOverride>>(&bytes)

@@ -960,6 +960,33 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Take the type out of the drawn look of the text object that marker `code` follows: how many copies
+    /// of it the look had, and the object when its look draws its type.
+    ///
+    /// The type that a text object's look draws is the object's own, whatever comes of its style. The look
+    /// is on plain lines and the object on `%_` lines. Where all is on `%_` lines, as in an opacity mask, a
+    /// group can come before a text object with no look of its own: there only the `1 () XW` that ends an
+    /// object with a look says that the group is its look.
+    fn take_look_type(&mut self, code: f64, hidden: bool) -> (usize, Option<NodeId>) {
+        if (!hidden || code == 1.0)
+            && let Some(f) = self.frames.last_mut()
+            && let [.., look, object] = f.children.as_mut_slice()
+            && slot_of(object.name.as_deref()).is_some()
+            && !super::is_look_slot(object.name.as_deref())
+            && self.hidden_ids.contains(&object.id)
+            && self.hidden_ids.contains(&look.id) == hidden
+            && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
+        {
+            let copies = strip_look_type(look);
+            // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
+            // A hidden object's look, hidden with it, draws once the object is shown.
+            let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
+            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws_once_shown(look, hidden, ids, states);
+            return (copies, (copies > 0 || has_look).then_some(object.id));
+        }
+        (0, None)
+    }
+
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
     /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
     /// follows an object.
@@ -975,28 +1002,7 @@ impl<'a> Reader<'a> {
             self.layer_state = None;
         }
         self.put_compound_back(after && code == 1.0);
-        // The type that a text object's look draws is the object's own, whatever comes of its style.
-        // The look is on plain lines and the object on `%_` lines. Where all is on `%_` lines, as in an
-        // opacity mask, a group can come before a text object with no look of its own: there only the
-        // `1 () XW` that ends an object with a look says that the group is its look.
-        let (mut type_copies, mut drawn_type) = (0, None);
-        if after
-            && (!hidden || code == 1.0)
-            && let Some(f) = self.frames.last_mut()
-            && let [.., look, object] = f.children.as_mut_slice()
-            && slot_of(object.name.as_deref()).is_some()
-            && !super::is_look_slot(object.name.as_deref())
-            && self.hidden_ids.contains(&object.id)
-            && self.hidden_ids.contains(&look.id) == hidden
-            && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
-        {
-            type_copies = strip_look_type(look);
-            // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
-            // A hidden object's look, hidden with it, draws once the object is shown.
-            let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
-            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws_once_shown(look, hidden, ids, states);
-            drawn_type = (type_copies > 0 || has_look).then_some(object.id);
-        }
+        let (type_copies, drawn_type) = if after { self.take_look_type(code, hidden) } else { (0, None) };
         // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
         // only where the style takes the look's place.
         let drawn_frame = drawn_type.and_then(|id| self.painted_frames.remove(&id).map(|frame| (id, frame)));
@@ -2257,6 +2263,12 @@ fn moved_alike(
     crate::import::ai::envelope::moved_alike(live, plain, (members.len(), &mut |i| members.alone(i)), varied, layer, shared)
 }
 
+/// The objects read from `%_` lines, and the type among them that is kept.
+type LookIds<'a> = (&'a HashSet<NodeId>, &'a HashSet<NodeId>);
+
+/// Whether each object shows by its own state, and the hidden objects joined with others.
+type LookStates<'a> = (&'a HashMap<NodeId, bool>, &'a HashSet<NodeId>);
+
 /// Does `object` with `appearance`, whose effect moves more than its outline ([`moves_more`]), draw as
 /// `look`, its drawn look, as [`look_alike`] takes both (the look `hidden` when it is on `%_` lines
 /// itself, `ids` and `states` as there), on a layer id no other node has? It takes `moves`
@@ -2268,7 +2280,7 @@ fn moved_as_look(
     appearance: &Appearance,
     (look, hidden): (&Node, bool),
     centered: bool,
-    (ids, states): ((&HashSet<NodeId>, &HashSet<NodeId>), (&HashMap<NodeId, bool>, &HashSet<NodeId>)),
+    (ids, states): (LookIds<'_>, LookStates<'_>),
     (layer, shared): (NodeId, &crate::import::ai::envelope::Shared<'_>),
     (moves, copies): (&mut usize, &mut crate::import::ai::CopyChecks),
 ) -> bool {
@@ -3097,6 +3109,22 @@ fn look_placements(
     (placed, moved)
 }
 
+/// Is style `st` one that is read on an object like `object` ([`styled`])? `slot`: does the object stand
+/// for type? `stacked`: has it several fills or strokes that are read? `image_shape`: is it an image with
+/// effects that move its outline ([`image_shapes`])?
+fn takes_style(object: &Node, st: &crate::import::ai::style::ArtStyle, slot: bool, stacked: bool, image_shape: bool) -> bool {
+    let bare = st.items.is_empty();
+    // A symbol instance draws its symbol's art: fills and strokes in its style paint over that art,
+    // which its own fills and strokes stain instead, so it keeps its drawn look.
+    let stains = matches!(object.kind, NodeKind::SymbolInstance { .. }) && !bare;
+    // The caller checks a stroke with one centered width array against a look that draws.
+    let unread = !slot && !st.simple && !stacked && !image_shape && !st.uneven;
+    let on_members = object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !bare && !group_paints(object, st);
+    let joins = st.pathfinder && (slot || !bare || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. }));
+    let moves = !slot && !image_shape && st.moves_outline() && !moves_with(object, st);
+    st.plain && !stains && !unread && !on_members && !joins && !moves
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a symbol instance for fills or strokes or a group for some it doesn't take
 /// ([`group_paints`]), has Pathfinder effects on anything but a group with no fills or strokes, moves
@@ -3117,18 +3145,7 @@ fn styled(
     let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // A Warp or Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
-    // A symbol instance draws its symbol's art: fills and strokes in its style paint over that art,
-    // which its own fills and strokes stain instead, so it keeps its drawn look.
-    let instance = matches!(object.kind, NodeKind::SymbolInstance { .. });
-    if !st.plain
-        || (instance && !st.items.is_empty())
-        // The caller checks a stroke with one centered width array against a look that draws.
-        || (!slot && !st.simple && !stacked && !image_shape && !st.uneven)
-        || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty() && !group_paints(object, st))
-        || (st.pathfinder
-            && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
-        || (!slot && !image_shape && st.moves_outline() && !moves_with(object, st))
-    {
+    if !takes_style(object, st, slot, stacked, image_shape) {
         return None;
     }
     // Zig Zag shown on an object other than type. The live effect leaves a gradient where it is
