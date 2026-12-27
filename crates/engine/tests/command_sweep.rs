@@ -407,6 +407,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "alterPaths",
     "compoundPaths",
     "includeLinkedFiles",
+    "readFiles",
     "requireSavePath",
     "linksFolder",
     "typePath",
