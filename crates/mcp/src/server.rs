@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::Builder;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -301,15 +302,29 @@ impl Server {
     ///
     /// Returns when `input` ends and everything read has been answered, or when `output` fails
     /// (the running call is then cancelled and the queue dropped; the reader thread ends with its
-    /// next line, which a client that closed our output closes as well).
-    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, mut output: W) -> std::io::Result<()> {
+    /// next line, which a client that closed our output closes as well). When the system cannot
+    /// start one of the two threads, it returns an error that names the thread, without reading
+    /// `input`.
+    pub fn serve<R: BufRead + Send, W: Write + Send>(&mut self, input: R, output: W) -> std::io::Result<()> {
+        self.serve_on(Builder::new(), Builder::new(), input, output)
+    }
+
+    /// [`Server::serve`] with its two threads made by `writer` and `reader`.
+    pub(crate) fn serve_on<R: BufRead + Send, W: Write + Send>(
+        &mut self,
+        writer: Builder,
+        reader: Builder,
+        input: R,
+        mut output: W,
+    ) -> std::io::Result<()> {
+        let not_started = |which: &str, e: std::io::Error| std::io::Error::new(e.kind(), format!("the MCP {which} thread could not start: {e}"));
         let shared = Shared::new(self.modern.clone(), self.busy_after, self.clock.clone());
         let shared = &shared;
         let (tx, rx) = sync_channel::<String>(OUTBOX);
         let reader_tx = tx.clone();
         std::thread::scope(|scope| {
             // The only thread that writes: replies, progress and log records stay whole lines.
-            let writer = scope.spawn(move || {
+            let writer = writer.spawn_scoped(scope, move || {
                 let mut failed = None;
                 for line in rx {
                     if failed.is_none()
@@ -321,7 +336,16 @@ impl Server {
                 }
                 failed
             });
-            let reader = scope.spawn(move || read_loop(shared, &reader_tx, input));
+            let writer = writer.map_err(|e| not_started("writer", e))?;
+            let reader = match reader.spawn_scoped(scope, move || read_loop(shared, &reader_tx, input)) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    // The writer ends when the last sender is dropped. The other one was dropped
+                    // with the closure that did not run.
+                    drop(tx);
+                    return Err(not_started("reader", e));
+                }
+            };
             self.work(shared, &tx);
             drop(tx);
             let read = reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the MCP reader thread panicked")));
