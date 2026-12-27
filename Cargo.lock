@@ -9471,6 +9471,7 @@ dependencies = [
  "vectorcraft-engine-art",
  "vectorcraft-engine-base",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -9758,6 +9759,7 @@ dependencies = [
  "vectorcraft-engine-art",
  "vectorcraft-engine-base",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -9852,6 +9854,7 @@ dependencies = [
  "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -9907,6 +9910,7 @@ dependencies = [
  "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -9953,6 +9957,7 @@ dependencies = [
  "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -9996,6 +10001,7 @@ dependencies = [
  "vectorcraft-engine-base",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
+ "vectorcraft-flatten",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
@@ -10072,6 +10078,32 @@ dependencies = [
  "vectorcraft-testkit",
  "vectorcraft-text",
  "vectorcraft-trace",
+]
+
+[[package]]
+name = "vectorcraft-flatten"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
+ "vectorcraft-flatten",
+ "vectorcraft-import",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-text",
+ "vectorcraft-tools",
+ "vectorcraft-trace",
+ "wat",
 ]
 
 [[package]]

@@ -88,6 +88,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("script", Class::Layer(4)),
     ("import", Class::Layer(4)),
     ("addons", Class::Layer(4)),
+    ("flatten", Class::Layer(4)),
     ("text-import", Class::Layer(4)),
 ];
 
@@ -125,6 +126,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["import", "addons"],
     &["graph", "addons"],
     &["tools", "addons"],
+    // Placed art is moved with the tools' transforms, and an image whose plates are renamed gets a
+    // new preview.
+    &["tools", "flatten"],
+    &["import", "flatten"],
     // Dialogs that reach the app through a trait, which the egui front end implements.
     &["ui-dialogs", "ui-egui"],
     // The crate of the interface tests that need only its public items.

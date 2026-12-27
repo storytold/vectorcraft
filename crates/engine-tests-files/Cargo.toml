@@ -31,6 +31,7 @@ vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }

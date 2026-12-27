@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use crate::Result;
-pub use crate::bad;
+pub use crate::{bad, str_param};
 
 thread_local! {
     /// Whether the command running on this thread plays a saved step (the engine's `Session::replaying`).
@@ -57,11 +57,6 @@ pub fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool>
         None => Ok(default),
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
     }
-}
-
-/// The string `p` gives for `key`, or `None` when it gives none or another type of value.
-pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
-    p.get(key).and_then(Value::as_str)
 }
 
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`

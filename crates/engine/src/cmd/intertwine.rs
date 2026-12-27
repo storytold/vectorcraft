@@ -28,8 +28,8 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::intertwine::{KeepRaised, MarkRaised};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(super) use vectorcraft_flatten::intertwine::{evaluated_for, marks_around};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
@@ -518,22 +518,6 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 
 // ---------- Expand ----------
 
-/// Hold what this gives while art is made to replace object `id` of `d` or something in it. In a
-/// compound shape or a group or layer with a Pathfinder effect around `id`, at any depth, the parts
-/// where an Intertwine draws one member over another are marked
-/// ([`vectorcraft_doc::NodeExtras::raised_copy`]), and
-/// [`settle_raised_copies`](vectorcraft_render::effects::settle_raised_copies) leaves them marked. The
-/// operation then takes the same shapes from the art as it took from the live objects, and draws and
-/// measures the same art. Elsewhere the marks asked for around this call stay asked for. In the art of
-/// a symbol, a pattern or an opacity mask that is being edited, the marks that the art already has stay
-/// too, as [`settle_moved_copies`] leaves them.
-pub(super) fn marks_around(d: &Document, id: NodeId) -> (Option<MarkRaised>, Option<KeepRaised>) {
-    let around = d.ancestry(id).unwrap_or_default();
-    let taken = around.iter().any(|a| *a != id && d.node(*a).is_some_and(vectorcraft_render::effects::holds_pathfinder));
-    let edited = super::shaper::editing_layer(d).is_some_and(|layer| around.contains(&layer));
-    (taken.then(MarkRaised::enter), edited.then(KeepRaised::enter))
-}
-
 /// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
 /// every compound shape and every group or layer with a Pathfinder effect: they are clip groups like
 /// others. Only what the edit changed is visited. The art of a symbol, a pattern or an opacity mask
@@ -566,14 +550,6 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
             n.extras_mut().raised_copy = false;
         }
     }
-}
-
-/// The art that `evaluate` makes for object `id` of `d`, as art of the document ([`marks_around`]).
-pub(super) fn evaluated_for(d: &Document, id: NodeId, evaluate: impl FnOnce() -> Result<Node>) -> Result<Node> {
-    let _marks = marks_around(d, id);
-    let mut art = evaluate()?;
-    vectorcraft_render::effects::settle_raised_copies(&mut art);
-    Ok(art)
 }
 
 /// Replace Intertwine group `id` by a plain group of the art it draws

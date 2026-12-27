@@ -9,6 +9,7 @@ mod artboardalign;
 mod assets;
 pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
 pub mod actionstudio;
+pub(crate) use vectorcraft_flatten::names::unique_name;
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -166,7 +167,7 @@ pub(crate) use vectorcraft_color::value::hex_with_alpha;
 pub use vectorcraft_color::value::{color_is_finite, color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-pub(crate) use vectorcraft_engine_base::bad;
+pub(crate) use vectorcraft_engine_base::{bad, str_param};
 
 use crate::{EngineError, Result, Session};
 
@@ -593,7 +594,7 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 // ---------- param helpers ----------
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, str_param, switch_or, text_param};
+pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
@@ -898,14 +899,6 @@ fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Re
 /// [`leaf_targets`] of a command's [`targets`] (`ids`, `id` or the selection).
 pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
-}
-
-/// `base` if `taken` doesn't claim it, else the first free "base 2", "base 3", …
-pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
 /// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in

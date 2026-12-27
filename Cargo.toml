@@ -111,6 +111,7 @@ vectorcraft-engine-base = { path = "crates/engine-base" }
 vectorcraft-engine-test-support = { path = "crates/engine-test-support" }
 # Without its default `heif` and `avif`: vectorcraft-engine's features of these names turn them on.
 vectorcraft-import = { path = "crates/import", default-features = false }
+vectorcraft-flatten = { path = "crates/flatten" }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-graph = { path = "crates/graph" }

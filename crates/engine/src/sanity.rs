@@ -1,5 +1,6 @@
 pub(crate) use vectorcraft_engine_art::limits::rect_in_range;
 use vectorcraft_engine_art::limits::rect_within;
+pub use vectorcraft_flatten::art::TOO_DEEP;
 
 use super::{Document, NodeId, NodeKind, Selection, cmd};
 
@@ -40,9 +41,6 @@ pub(crate) fn deselect_hidden(menu: &cmd::menucmds::MenuState, d: &Document, sel
     }
     guides || slices
 }
-
-/// The error of an edit that would nest objects deeper than [`vectorcraft_doc::MAX_DEPTH`].
-pub const TOO_DEEP: &str = "objects can't be nested more than 32 deep";
 
 /// Cheap sanity check after an edit: artboards and the objects just touched (the selection) must
 /// have finite geometry within the document's limit ([`Document::coord_limit`]), so saved files
