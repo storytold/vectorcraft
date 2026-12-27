@@ -202,6 +202,19 @@ fn halftone_stretches_a_strip_three_pixels_wide() {
     assert!(mean(&out, 3, 0..1, 0..48) < mean(&out, 3, 2..3, 0..48) - 128.0);
 }
 
+/// A gap in an object one or two pixels high is open too: it counts as white.
+#[test]
+fn a_gap_in_a_thin_object_counts_as_white() {
+    for h in [1, 2] {
+        let strip = |gap: std::ops::Range<usize>| image(96, h, |x, _| if gap.contains(&x) { [0; 4] } else { gray(if x < 24 { 40 } else { 120 }) });
+        let beside = |id: &str, gap| mean(&run(id, json!({}), &strip(gap), 96, h), 96, 68..72, 0..h);
+        let (whole, open) = (beside("sketch.waterPaper", 0..0), beside("sketch.waterPaper", 40..68));
+        assert!(open > whole + 10.0, "Water Paper {h}: {open} {whole}");
+        let (whole, open) = (beside("sketch.halftonePattern", 0..0), beside("sketch.halftonePattern", 40..68));
+        assert!(open < whole - 40.0, "Halftone Pattern {h}: {open} {whole}");
+    }
+}
+
 #[test]
 fn reticulation_keeps_an_even_object_dark() {
     let src = image(96, 48, |x, _| gray(if x < 48 { 80 } else { 128 }));

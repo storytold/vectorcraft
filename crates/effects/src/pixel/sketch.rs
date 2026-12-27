@@ -43,15 +43,15 @@ pub(super) fn speck(salt: u64, x: f64, y: f64) -> f64 {
 }
 
 /// The values of `field` along a stroke: their mean, the least and the greatest.
-pub(super) struct Along {
-    pub(super) mean: f64,
+struct Along {
+    mean: f64,
     least: f64,
     greatest: f64,
 }
 
 /// The values of `field` along a stroke `len` points long that runs along the diagonal `dir` with
 /// its middle at `q`.
-pub(super) fn stroke(field: &Field, q: Point, dir: Vec2, len: f64, place: &Place) -> Along {
+fn stroke(field: &Field, q: Point, dir: Vec2, len: f64, place: &Place) -> Along {
     // From pixel to pixel across their corners at 72 ppi, so that thin strokes stay sharp.
     let step = SQRT_2 * finest(place);
     let n = (len / step).round().max(1.0) as usize;
@@ -182,7 +182,7 @@ pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &P
     }
     let ends = || {
         let mut covered: Vec<_> = tones.v.iter().zip(px.iter()).filter(|(_, p)| p[3] > 0).map(|(v, _)| *v).collect();
-        let mut inside: Vec<_> = tones.v.iter().enumerate().filter(|(i, _)| bounds.holds(place.at(i % w, i / w))).map(|(_, v)| *v).collect();
+        let mut inside: Vec<_> = tones.v.iter().enumerate().filter(|(i, _)| bounds.encloses(place.at(i % w, i / w))).map(|(_, v)| *v).collect();
         let low = tone_at_share(&mut covered, HALFTONE_ENDS)?;
         let high_share = 1.0 - HALFTONE_ENDS;
         let high = match tone_at_share(&mut inside, high_share) {
@@ -548,7 +548,9 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     // Straight colors, weighted by coverage: only white paper flows in from within the bounds, and
     // nothing from beyond them.
     let full = px.iter().map(|p| p[3]).max().unwrap_or(0);
-    let open: Vec<u8> = px.iter().enumerate().map(|(i, p)| if bounds.holds(place.at(i % w, i / w)) { full - p[3] } else { 0 }).collect();
+    // A pixel that the bounds' sides cut across is open only where nothing is painted.
+    let is_open = |q: Point, cover: u8| bounds.holds(q) || (cover == 0 && bounds.encloses(q));
+    let open: Vec<u8> = px.iter().enumerate().map(|(i, p)| if is_open(place.at(i % w, i / w), p[3]) { full - p[3] } else { 0 }).collect();
     let plane = |value: &dyn Fn(&[u8; 4]) -> u8| {
         let v = px.iter().zip(&open).map(|(p, open)| (f32::from(value(p)) + f32::from(*open)) / 255.0).collect();
         Field { v, w, h }
@@ -561,7 +563,7 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     };
     let (reach, share) = (water_thread(fiber), water_share(fiber));
     let spread = |sums: Field| {
-        let [across, down] = [Vec2::new(reach, 0.0), Vec2::new(0.0, reach)].map(|half| sums.mean_along(half, &place));
+        let [across, down] = [Vec2::new(reach, 0.0), Vec2::new(0.0, reach)].map(|half| sums.mean_along(half, &place, None));
         [across, down, sums.blur(blend)]
     };
     let [cover_across, cover_down, cover] = spread(plane(&|p| p[3]));

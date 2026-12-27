@@ -54,7 +54,7 @@ pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpac
     if !(thickness.is_finite() && detail.is_finite() && balance.is_finite()) {
         return;
     }
-    let Some((place, _, tones)) = start(px, w, h, space) else { return };
+    let Some((place, bounds, tones)) = start(px, w, h, space) else { return };
     let bold = (thickness.clamp(1.0, 7.0) - 1.0) as f32;
     let pixels = |points: f64| points / place.px;
     // The strokes' thinnest lines are a point wide, or a pixel where pixels are larger.
@@ -63,7 +63,7 @@ pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpac
     let tones = tones.blur(pixels(charcoal_soft(detail)));
 
     // Along a stroke a dark or a light speck gives way to the tone around it.
-    let [rising, falling] = [RIGHT, LEFT].map(|dir| tones.median_along(dir * STROKE, &place));
+    let [rising, falling] = [RIGHT, LEFT].map(|dir| tones.median_along(dir * STROKE, &place, &bounds));
     let strokes = field(&|k| 0.5 * (rising.v[k] + falling.v[k]));
     // Where both strokes leave out something, there is detail.
     let specks = field(&|k| {
@@ -89,7 +89,7 @@ pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpac
     });
 
     // An edge that rises to the right is still steep in the tones smeared that way.
-    let smeared = tones.mean_along(RIGHT * STROKE, &place);
+    let smeared = tones.mean_along(RIGHT * STROKE, &place, Some(&bounds));
     let (most, least) = (tones.highest(pixels(8.0)), tones.lowest(pixels(8.0)));
     let around = (bold > 0.0).then(|| tones.blur(pixels(charcoal_outline(thickness))));
     place.each(px, |x, y, p| {

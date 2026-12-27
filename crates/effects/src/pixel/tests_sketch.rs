@@ -69,6 +69,9 @@ fn survives(id: &str, params: &[serde_json::Value]) {
             if s.px == 1.0 {
                 assert_eq!(alphas(&out), alphas(&src), "{id}: coverage kept");
             }
+            if s.px.is_nan() {
+                assert_eq!(out, src, "{id}: nothing drawn at an invalid place");
+            }
         }
     }
     // A size that doesn't match, and an empty raster, do nothing.
