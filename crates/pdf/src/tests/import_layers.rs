@@ -1884,6 +1884,35 @@ fn private_data_reads_without_a_pdf_part_that_cant_be_read() {
     assert_eq!(read_illustrator_data_without_pdf_part(b"not a pdf", None), Ok(None));
 }
 
+/// The reader holds a shared file itself while its private data is read, and lets it go after that, also
+/// when the file can't be opened or the data can't be read.
+#[test]
+fn private_data_of_a_shared_file_is_read_without_a_copy_of_it() {
+    use std::sync::Arc;
+    let page = PdfPage {
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "1 0 0 rg 10 10 30 30 re f")
+    };
+    let file = |data: &str| Arc::new(pdf_with_catalog(std::slice::from_ref(&page), &[data], "", None));
+    let whole = file(&stream("", "%AI24_ZStandard_Data all"));
+    let read = read_shared_illustrator_data_without_pdf_part_with(&whole, None, |r| {
+        let mut data = vec![];
+        r.read_to_end(&mut data).unwrap();
+        (data, Arc::strong_count(&whole))
+    });
+    let (data, holders) = read.unwrap().unwrap().data;
+    assert_eq!(data, b"%AI24_ZStandard_Data all");
+    assert!(holders > 1, "the reader holds the file itself");
+    assert_eq!(Arc::strong_count(&whole), 1);
+    for (bytes, want) in [
+        (file(&stream("/Filter /Bogus", "x")), Err("it is stored in a form that isn't read".to_string())),
+        (Arc::new(b"not a pdf".to_vec()), Ok(None)),
+    ] {
+        assert_eq!(read_shared_illustrator_data_without_pdf_part_with(&bytes, None, |_| ()), want);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
+}
+
 /// The private data streams read one after the other, each decoded as it is reached, give what
 /// joining them gives, with the same refusals: a stream in a form that isn't read, or with damaged
 /// zlib data, stops the read with why (also after the streams before it were read), and streams

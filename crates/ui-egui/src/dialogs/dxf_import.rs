@@ -33,7 +33,7 @@ use craft_geom::{Point, Rect, Size, Vec2};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 
 use super::host::open_held;
 use super::import_pdf::{DialogFile, other_place_params, place_source, preview_scale, render_preview, with_file};
@@ -685,11 +685,11 @@ pub(crate) fn is_dwg_ext(ext: &str) -> bool {
     fileio::readable_format(ext).is_some_and(|f| fileio::reads_as_dwg(f.id))
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a DXF or DWG drawing; false when they aren't (or can't be read: the loader then says why).
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    let Some(info) = drawing_info(name, bytes) else { return false };
-    show(app, name, bytes, path, place, &info, None)
+/// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
+/// is a DXF or DWG drawing; false when it isn't (or can't be read: the loader then says why).
+pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    let Some(info) = drawing_info(name, file.bytes()) else { return false };
+    show(app, name, file.to_shared(), path, place, &info, None)
 }
 
 /// Whether [`offer`] asks about `bytes`: a drawing that can be read.
@@ -706,11 +706,11 @@ fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG
 /// drawing is converted on a job of its own ([`crate::opening::convert_drawing`]) and its dialog
 /// opens once that is done ([`converted`]) → true; false when `bytes` aren't a DWG drawing.
-pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
+pub fn convert_in_background(app: &mut VectorcraftApp, name: &str, bytes: &Arc<Vec<u8>>, path: Option<String>, place: Option<&Value>) -> bool {
     if !vectorcraft_cad::dwg::DECODES || !vectorcraft_cad::is_dwg(bytes) || fileio::detect(name, bytes).is_none_or(|f| !fileio::reads_as_dwg(f.id)) {
         return false;
     }
-    crate::opening::convert_drawing(app, name, bytes.to_vec(), path, place.cloned());
+    crate::opening::convert_drawing(app, name, Arc::clone(bytes), path, place.cloned());
     true
 }
 
@@ -755,7 +755,7 @@ pub(crate) fn converted(
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let asked = show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }));
+            let asked = show(app, name, bytes, path.clone(), place, &info, Some(Converted { held, placement }));
             if asked && place.is_none() {
                 super::import_opens::note_asked(app, path.as_deref());
             }
@@ -770,7 +770,7 @@ pub(crate) fn converted(
 fn show(
     app: &mut VectorcraftApp,
     name: &str,
-    bytes: &[u8],
+    bytes: Arc<Vec<u8>>,
     path: Option<String>,
     place: Option<&Value>,
     info: &vectorcraft_cad::DxfInfo,
@@ -790,7 +790,7 @@ fn show(
             }
         }
     }
-    let file = DialogFile::new(bytes.to_vec());
+    let file = DialogFile::new(bytes);
     let can_pick = !io::is_web(app) && file_asks::can(app, PickKind::Open);
     let place = place.map(|p| other_place_params(p, &["dxf"]));
     let dialog = DxfImportDialog::new(place.clone(), file.clone(), info, choices, path.clone(), can_pick);
@@ -809,7 +809,7 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
         return false;
     }
     let Some((name, bytes, path)) = place_source(app, p, is_drawing_ext) else { return false };
-    offer(app, &name, &bytes, path, Some(p))
+    offer(app, &name, (&bytes).into(), path, Some(p))
 }
 
 /// The `dxf` options a drawing `file.place` params `p` name is placed with when Show Import Options
@@ -1641,6 +1641,29 @@ pub(super) mod tests {
         std::fs::write(&plan, &dwg).unwrap();
         let plan = plan.to_string_lossy().into_owned();
         (dir, plan)
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_background_dwg_conversion_trims_the_dialog_buffer() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-buffer");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|path: &str| {
+                let file = std::fs::read(path).map_err(|e| e.to_string())?;
+                let mut bytes = Vec::with_capacity(file.len() * 2);
+                bytes.extend_from_slice(&file);
+                Ok(bytes)
+            }));
+            io::open_file(&mut app, &plan, true).unwrap();
+            assert_eq!(app.opening.converting.len(), 1);
+            finish_conversions(&mut app);
+            app.dialogs().unwrap().with(|dialogs| {
+                let bytes = &dialogs.get::<DxfImportDialog>().unwrap().file.bytes;
+                assert!(bytes.capacity() - bytes.len() <= bytes.len() / 8);
+            });
+        });
     }
 
     /// While a DWG drawing is converted the idle window keeps coming back to look, so its dialog

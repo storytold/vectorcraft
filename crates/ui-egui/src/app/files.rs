@@ -2,6 +2,7 @@ use super::{VectorcraftApp, io, place};
 use crate::font_studio::import_fonts;
 use crate::services::Inbox;
 use craft::host::{Host, PendingPick, PickKind};
+use vectorcraft_engine::cmd::fileio;
 
 impl VectorcraftApp {
     /// The oldest pick the file service has not answered, the one on screen.
@@ -41,6 +42,7 @@ impl VectorcraftApp {
         let mut arrived: Vec<_> = take(self.services.inbox.as_ref()).into_iter().map(|f| (f, false)).collect();
         arrived.extend(take(self.services.page_inbox.as_ref()).into_iter().map(|f| (f, true)));
         for ((name, bytes), automated) in arrived {
+            let bytes = fileio::share_file(bytes);
             crate::file_asks::as_automated(self, automated, |app| {
                 if automated {
                     io::open_page_file_reporting(app, &name, &bytes);

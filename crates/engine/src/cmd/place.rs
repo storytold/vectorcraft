@@ -651,7 +651,15 @@ fn load_into(
         if let Some(o) = &opened {
             opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
         }
-        let a = pdf_art(src.name, (&src.bytes, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, !crop, cmd)?;
+        let a = pdf_art(
+            src.name,
+            (fileio::FileBytes::Borrowed(&src.bytes), opened.as_ref(), true),
+            Some(super::links::LinkBase::file(src.path)),
+            page,
+            opts,
+            !crop,
+            cmd,
+        )?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
@@ -965,17 +973,17 @@ fn psd_objects(layers: &[Arc<Node>]) -> Vec<Node> {
         .collect()
 }
 
-/// Page `page` (1-based) of the PDF/.ai/.ait file `src` (`bytes`) as art to place: clipped to the box `opts.crop` names, or (`bounding`) the bounds of its
+/// Page `page` (1-based) of the PDF/.ai/.ait file `src` (`file`) as art to place: clipped to the box `opts.crop` names, or (`bounding`) the bounds of its
 /// art; read with `opts.password`. Only the page placed is read. A .ai saved without PDF
 /// compatibility is read from its editing data, as it opens, and placed as an EPS is: the art on
 /// artboard `page`, its linked images found from its folder. So is page 1 of a .ai or PDF whose
-/// PDF part can't be read. `opened`, when given, is the PDF `bytes` already read
-/// ([`vectorcraft_pdf::open_pdf`] with `opts`' password): its pages are read without reading the
-/// file again. `check_attachment` is false when the linked-pages importer already checked it once.
+/// PDF part can't be read. A shared `file` is read without a copy of it. `opened`, when given, is
+/// the PDF `file` already read ([`fileio::FileBytes::open_pdf`] with `opts`' password): its pages are
+/// read without reading the file again. `check_attachment` is false when the linked-pages importer already checked it once.
 /// When `base` is absent, output recovery verifies and resolves the editing data's stored links.
 pub(crate) fn pdf_art(
     src: &str,
-    (bytes, opened, check_attachment): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
+    (file, opened, check_attachment): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
     base: Option<super::links::LinkBase<'_>>,
     page: usize,
     opts: fileio::LoadOptions,
@@ -985,14 +993,16 @@ pub(crate) fn pdf_art(
     let name = fileio::file_name(src);
     let index = page.checked_sub(1).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
     let o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
+    let bytes = file.bytes();
     // Reuse the same PDF for the page and the native editing attachment check.
     vectorcraft_doc::cancel::check()?;
-    let parsed = opened.is_none().then(|| vectorcraft_pdf::open_pdf(bytes, o.password.as_deref()).ok()).flatten();
+    let parsed = opened.is_none().then(|| file.open_pdf(o.password.as_deref()).ok()).flatten();
     let opened = opened.or(parsed.as_ref());
     let page_document = |i: usize| {
-        vectorcraft_doc::cancel::quiet(|| match opened {
-            Some(opened) => fileio::opened_page_document(bytes, opened, i, &o),
-            None => fileio::page_document(bytes, i, &o),
+        vectorcraft_doc::cancel::quiet(|| match (opened, file) {
+            (Some(opened), _) => fileio::opened_page_document(bytes, opened, i, &o),
+            (None, fileio::FileBytes::Shared(shared)) => fileio::shared_page_document(shared, i, &o),
+            (None, fileio::FileBytes::Borrowed(bytes)) => fileio::page_document(bytes, i, &o),
         })
     };
     let mut read = page_document(index);
@@ -1007,7 +1017,7 @@ pub(crate) fn pdf_art(
         read = Err(e);
     }
     vectorcraft_doc::cancel::check()?;
-    let read = vectorcraft_doc::cancel::quiet(|| fileio::page_or_editing_data(src, bytes, opened.filter(|_| check_attachment), &o, index, read));
+    let read = vectorcraft_doc::cancel::quiet(|| fileio::page_or_editing_data(src, file, opened.filter(|_| check_attachment), &o, index, read));
     vectorcraft_doc::cancel::check()?;
     let (mut doc, mut warnings, alone) = read.map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(cmd, format!("{name}: {e}")) })?;
     // A PDF-compatible AI page can carry an editor's copy but still be imported from the page.
@@ -1061,10 +1071,17 @@ pub(crate) fn pdf_art(
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
-pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: usize, opts: &fileio::LoadOptions) -> Option<Document> {
+/// A `file` the caller shares is read without a copy of it.
+pub fn pdf_preview_document<'a>(
+    name: &str,
+    file: impl Into<fileio::FileBytes<'a>>,
+    path: Option<&str>,
+    page: usize,
+    opts: &fileio::LoadOptions,
+) -> Option<Document> {
     let art = pdf_art(
         name,
-        (bytes, None, true),
+        (file.into(), None, true),
         Some(super::links::LinkBase::file(path)),
         page.checked_add(1)?,
         opts.clone(),

@@ -344,6 +344,15 @@ pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Docu
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
+/// [`page_document`] of a file the caller shares, read without a copy of the whole file.
+pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, o.password.as_deref());
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    opened_page_document(bytes, &opened, page, o)
+}
+
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();

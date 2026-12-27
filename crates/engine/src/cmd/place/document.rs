@@ -84,7 +84,7 @@ pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
         Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
         None => fileio::page_document(bytes, 0, &opts),
     };
-    match fileio::page_or_editing_data(name, bytes, opened.as_ref(), &opts, 0, read) {
+    match fileio::page_or_editing_data(name, bytes.into(), opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
         _ => None,
     }
@@ -181,7 +181,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened, !linked_pages), base, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (bytes.into(), opened, !linked_pages), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.

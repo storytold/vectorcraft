@@ -1198,7 +1198,7 @@ pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile
             }
             DropTarget::Open => match path.as_deref() {
                 Some(path) if app.services.read.is_some() => io::open_path(app, path).map(|_| ()),
-                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|_| {
+                _ => io::open_bytes(app, &name, &fileio::share_file(bytes), path.clone()).map(|_| {
                     if let Some(path) = path.as_ref().filter(|_| io::caller_notes_recent(&name)) {
                         io::note_recent(app, path);
                     }

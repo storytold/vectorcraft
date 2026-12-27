@@ -678,7 +678,26 @@ pub fn read_illustrator_data_without_pdf_part_with<T>(
     password: Option<&str>,
     read: impl FnOnce(&mut dyn std::io::Read) -> T,
 ) -> Result<Option<IllustratorData<T>>, String> {
-    let Ok(pdf) = open_structural_with_options(bytes, password, &open_options()) else { return Ok(None) };
+    illustrator_data_of_input(Input::Borrowed(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of a file the caller shares: the reader holds
+/// `bytes` itself, without a copy of the whole file, until the private data is read.
+pub fn read_shared_illustrator_data_without_pdf_part_with<T>(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    illustrator_data_of_input(Input::Shared(bytes), password, read)
+}
+
+/// [`read_illustrator_data_without_pdf_part_with`] of `input`.
+fn illustrator_data_of_input<T>(
+    input: Input<'_>,
+    password: Option<&str>,
+    read: impl FnOnce(&mut dyn std::io::Read) -> T,
+) -> Result<Option<IllustratorData<T>>, String> {
+    let Ok(pdf) = open_structural_input(input, password, &open_options()) else { return Ok(None) };
     let Some(data) = streamed_private_data(&pdf, read)? else { return Ok(None) };
     Ok(with_first_page(&pdf, data))
 }

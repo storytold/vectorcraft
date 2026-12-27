@@ -5,6 +5,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fileio;
 use vectorcraft_testkit::ai;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
 
@@ -213,6 +214,23 @@ fn all_pages_and_a_crop_box() {
 fn placed_pages(app: &VectorcraftApp) -> Vec<bool> {
     let doc = &app.session.active().unwrap().doc;
     doc.layers.iter().flat_map(|l| l.children().cloned().unwrap_or_default()).map(|n| matches!(n.kind, NodeKind::PlacedDocument(_))).collect()
+}
+
+/// OK opens a shared file from the buffer the dialog holds: the linked pages keep that buffer, not a
+/// copy of it.
+#[test]
+fn linked_pages_keep_the_buffer_the_dialog_was_given() {
+    use std::sync::Arc;
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-shared-buffer");
+    let path = dir.join("three.pdf").to_string_lossy().into_owned();
+    let bytes = fileio::share_file(three_pages());
+    std::fs::write(&path, bytes.as_slice()).unwrap();
+    let mut app = app();
+    io::open_bytes(&mut app, &path, &bytes, Some(path.clone())).unwrap();
+    confirm(&mut app).unwrap();
+    assert_eq!(placed_pages(&app), [true, true, true]);
+    let images = &app.session.doc().unwrap().doc.images;
+    assert!(images.values().any(|blob| Arc::ptr_eq(&blob.bytes, &bytes)));
 }
 
 #[test]
