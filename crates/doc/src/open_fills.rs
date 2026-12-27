@@ -219,6 +219,12 @@ pub fn is_part_effect(id: &str) -> bool {
     matches!(id, CLOSED_PARTS | OPEN_PARTS)
 }
 
+/// Is `item` the row that holds the open subpaths of a path that Don't Fill Open Paths draws with the
+/// fill of the closed ones? The path of the document has no such fill.
+pub fn is_open_row(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Fill(f) if f.paint.is_none() && f.effects.first().is_some_and(|e| e.id == OPEN_PARTS))
+}
+
 /// Does a fill of `ap` hold the subpaths it paints ([`FillPart`])?
 pub(crate) fn has_part_paths(ap: &Appearance) -> bool {
     ap.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.part.is_some()))

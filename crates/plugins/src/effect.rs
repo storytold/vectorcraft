@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::open_fills::is_open_row;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
 
 use crate::deferred::{Allowance, Reason, Stage};
@@ -116,7 +117,7 @@ impl Paints<'_> {
         let (fills, strokes) = paint_lists(ap);
         let at = self.item.and_then(|i| Some((ap.items.get(i)?, ap.items.get(..i)?)));
         let item = match at {
-            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill()).count()}),
+            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill() && !is_open_row(i)).count()}),
             Some((AppearanceItem::Stroke(_), below)) => json!({"stroke": below.iter().filter(|i| !i.is_fill()).count()}),
             None => json!("object"),
         };
