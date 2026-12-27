@@ -120,9 +120,13 @@ thread_local! {
     /// [`MAX_NO_ROOM`] that failed last. Shared, so that a [`DecodeMark`] copies them only when one
     /// is added before it is dropped.
     static NO_ROOM: std::cell::RefCell<Rc<BTreeMap<Arc<str>, u64>>> = std::cell::RefCell::default();
-    /// [`decode_failures`] as the last image was refused for want of memory for its inks
-    /// ([`refuse_inks`]) on this thread.
+    /// Pixel ids refused for lack of room, with the failure count when each was last refused.
+    static MISSING: std::cell::RefCell<Rc<BTreeMap<u64, u64>>> = std::cell::RefCell::default();
+    /// [`decode_failures`] as the last image was refused for want of room or memory for its inks
+    /// ([`refuse_inks_for_room`], [`refuse_inks`]) on this thread.
     static INKS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`decode_failures`] as the last image was refused by [`refuse_inks`] on this thread.
+    static INKS_UNREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The room [`with_decode_room`] leaves on this thread.
     static DECODE_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -248,16 +252,8 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
     };
     let pixels = u64::from(w) * u64::from(h);
     let rgba = pixels.saturating_mul(4);
-    let room = |held: u64| {
-        let store = crate::images::store();
-        let pinned = store.pinned_bytes() as u64;
-        room_for(held, pinned, allowance).map_err(|why| {
-            if why == Undecoded::NoRoom {
-                store.note_refused(pinned, room_beside);
-            }
-            (DecodeError::Limit(format!("{w} × {h} pixels take {held} bytes")), why)
-        })
-    };
+    let room =
+        |held: u64| room_beside_painted(held, allowance).map_err(|why| (DecodeError::Limit(format!("{w} × {h} pixels take {held} bytes")), why));
     // As RGBA first: reading how a PNG is stored can take the memory of its pixels.
     room(rgba)?;
     // The decoder refuses samples past the allowance itself, before it holds them.
@@ -318,11 +314,24 @@ pub fn with_decode_room<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether `buffers` buffers of `w`×`h` pixels, four bytes each, may be decoded whole
-/// ([`room_for`]) beside the images paints hold now.
-pub(crate) fn within_allowance(w: u32, h: u32, buffers: u64) -> bool {
+/// Whether `bytes` of decoded pixels may be made within `allowance` ([`room_for`]) beside the
+/// images paints hold now. When those leave no room, the rasters being drawn note the room there
+/// was ([`crate::images::RasterRoom`]).
+fn room_beside_painted(bytes: u64, allowance: u64) -> Result<(), Undecoded> {
+    let store = crate::images::store();
+    let pinned = store.pinned_bytes() as u64;
+    room_for(bytes, pinned, allowance).inspect_err(|why| {
+        if *why == Undecoded::NoRoom {
+            store.note_refused(pinned, room_beside);
+        }
+    })
+}
+
+/// Whether `buffers` buffers of `w`×`h` pixels, four bytes each, may be decoded whole beside the
+/// images paints hold now ([`room_beside_painted`]), or why not.
+pub(crate) fn within_allowance(w: u32, h: u32, buffers: u64) -> Result<(), Undecoded> {
     let bytes = (u64::from(w) * u64::from(h)).saturating_mul(4 * buffers);
-    room_for(bytes, crate::images::store().pinned_bytes() as u64, vectorcraft_doc::drawn_whole_limit(allowance(), w, h)).is_ok()
+    room_beside_painted(bytes, vectorcraft_doc::drawn_whole_limit(allowance(), w, h))
 }
 
 /// Whether `bytes` of decoded pixels fit beside the images paints hold, which can't be evicted from
@@ -801,36 +810,52 @@ pub(crate) fn add_decode_failures(n: u64) {
     DECODE_FAILURES.with(|c| c.set(c.get() + n));
 }
 
-/// Note why the image with content key `content`, whose failure was just counted, has no pixels:
-/// the shared store keeps it from being decoded again when it can't be read, and
+/// Note why the image whose pixels are to be kept as `key`, and whose failure was just counted, has
+/// none: the shared store keeps it from being decoded again when it can't be read, and
 /// [`DecodeFailures`] names it when there was no room for it.
-pub(crate) fn note_undecoded(content: &Arc<str>, why: Undecoded) {
+pub(crate) fn note_undecoded(key: &crate::images::ImageKey, why: Undecoded) {
     match why {
-        Undecoded::Unreadable => crate::images::store().set_undecodable(content.clone()),
-        Undecoded::NoRoom => name_no_room(std::slice::from_ref(content)),
+        Undecoded::Unreadable => crate::images::store().set_undecodable(key.content.clone()),
+        Undecoded::NoRoom => {
+            name_no_room(std::slice::from_ref(&key.content));
+            note_missing(&[key.id()]);
+        }
     }
 }
 
 /// Count the image with content key `content` as one there was no room for ([`Undecoded::NoRoom`]):
 /// there isn't enough memory for its inks or its own plates, so it isn't drawn.
 pub(crate) fn refuse_inks(content: &Arc<str>) {
-    DecodeFailures { count: 1, no_room: vec![content.clone()], room: None, inks: true }.count_again();
+    DecodeFailures { count: 1, no_room: vec![content.clone()], inks: true, unread: true, ..Default::default() }.count_again();
 }
 
-/// Record that there was no room for the images with content keys `names`, whose failures were just
-/// counted, and drop the oldest names over [`MAX_NO_ROOM`].
+/// [`refuse_inks`] for an image whose inks the images being painted leave no room for, so that the
+/// pixels to be kept as `key` can't be made: a kept raster without them is drawn again only when
+/// there is more room, or when the store has them ([`DecodeFailures::has_more_room`]).
+pub(crate) fn refuse_inks_for_room(key: &crate::images::ImageKey) {
+    DecodeFailures { count: 1, no_room: vec![key.content.clone()], missing: vec![key.id()], inks: true, ..Default::default() }.count_again();
+}
+
+/// Record the content keys of images just refused for lack of room.
 fn name_no_room(names: &[Arc<str>]) {
+    NO_ROOM.with_borrow_mut(|all| record_refusals(all, names));
+}
+
+/// Record the pixel ids just refused for lack of room.
+fn note_missing(ids: &[u64]) {
+    MISSING.with_borrow_mut(|all| record_refusals(all, ids));
+}
+
+/// Record the latest failure count for each key and keep at most [`MAX_NO_ROOM`] keys.
+fn record_refusals<K: Ord + Clone>(all: &mut Rc<BTreeMap<K, u64>>, keys: &[K]) {
     let at = decode_failures();
-    NO_ROOM.with(|c| {
-        let mut c = c.borrow_mut();
-        let all = Rc::make_mut(&mut *c);
-        all.extend(names.iter().map(|name| (name.clone(), at)));
-        while all.len() > MAX_NO_ROOM
-            && let Some(oldest) = all.iter().min_by_key(|(_, at)| **at).map(|(name, _)| name.clone())
-        {
-            all.remove(&oldest);
-        }
-    });
+    let all = Rc::make_mut(all);
+    all.extend(keys.iter().map(|key| (key.clone(), at)));
+    while all.len() > MAX_NO_ROOM
+        && let Some(oldest) = all.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone())
+    {
+        all.remove(&oldest);
+    }
 }
 
 /// The images that failed to decode on this thread in part of a draw: how many
@@ -844,8 +869,14 @@ pub struct DecodeFailures {
     /// For a raster kept in a cache without an image there was no room for, the room there was when
     /// the image was refused ([`Self::in_raster`]).
     room: Option<u64>,
-    /// Whether one of them was left out for want of memory for its inks or plates ([`refuse_inks`]).
+    /// The sorted [`crate::images::ImageKey::id`]s of pixels refused for lack of room.
+    missing: Vec<u64>,
+    /// Whether one of them was left out for want of room or memory for its inks or plates
+    /// ([`refuse_inks_for_room`], [`refuse_inks`]).
     inks: bool,
+    /// Whether one of those was left out by [`refuse_inks`]: `room` doesn't tell when it can be
+    /// drawn.
+    unread: bool,
 }
 
 impl DecodeFailures {
@@ -856,7 +887,8 @@ impl DecodeFailures {
             return Self::default();
         }
         let no_room = NO_ROOM.with(|c| c.borrow().iter().filter(|(_, at)| **at > before).map(|(name, _)| name.clone()).collect());
-        Self { count, no_room, room: None, inks: INKS_REFUSED.get() > before }
+        let missing = MISSING.with_borrow(|all| all.iter().filter(|(_, at)| **at > before).map(|(&id, _)| id).collect());
+        Self { count, no_room, missing, room: None, inks: INKS_REFUSED.get() > before, unread: INKS_UNREAD.get() > before }
     }
 
     /// These failures, of a raster drawn under `raster` whose render context is dropped, with the
@@ -867,12 +899,12 @@ impl DecodeFailures {
     }
 
     /// Whether a kept raster made with these failures has to be drawn again: there was no room for
-    /// an image in it, and there is more room now than when it was refused. With the same room or
-    /// less the raster is kept, so one whose images never fit together is not drawn each frame. That
-    /// room doesn't tell when there is memory for an image's inks again, so a raster without them
-    /// is always drawn again.
+    /// an image in it, and there is more room now than when it was refused, or the shared store has
+    /// the pixels it lacks, made by another draw. Otherwise the raster is kept, so one whose images
+    /// never fit together is not drawn each frame. That room doesn't tell when there is memory to
+    /// read an image's inks again ([`refuse_inks`]), so a raster without them is always drawn again.
     pub(crate) fn has_more_room(&self) -> bool {
-        self.inks || (self.any_no_room() && self.room.is_some_and(|room| decode_room() > room))
+        self.unread || (self.any_no_room() && (self.room.is_some_and(|room| decode_room() > room) || crate::images::store().holds_any(&self.missing)))
     }
 
     /// Whether an image failed to decode.
@@ -919,6 +951,12 @@ impl DecodeFailures {
         if self.inks {
             INKS_REFUSED.set(decode_failures());
         }
+        if self.unread {
+            INKS_UNREAD.set(decode_failures());
+        }
+        if !self.missing.is_empty() {
+            note_missing(&self.missing);
+        }
         if !self.no_room.is_empty() {
             name_no_room(&self.no_room);
             if crate::images::drawing_raster() {
@@ -933,19 +971,29 @@ impl DecodeFailures {
 pub(crate) struct DecodeMark {
     count: u64,
     no_room: Rc<BTreeMap<Arc<str>, u64>>,
+    missing: Rc<BTreeMap<u64, u64>>,
     inks: u64,
+    unread: u64,
 }
 
 impl DecodeMark {
     pub(crate) fn now() -> Self {
-        Self { count: decode_failures(), no_room: NO_ROOM.with(|c| c.borrow().clone()), inks: INKS_REFUSED.get() }
+        Self {
+            count: decode_failures(),
+            no_room: NO_ROOM.with_borrow(Rc::clone),
+            missing: MISSING.with_borrow(Rc::clone),
+            inks: INKS_REFUSED.get(),
+            unread: INKS_UNREAD.get(),
+        }
     }
 
     /// Take back the failures counted since, for a draw that is discarded.
     pub(crate) fn restore(self) {
         DECODE_FAILURES.set(self.count);
         NO_ROOM.set(self.no_room);
+        MISSING.set(self.missing);
         INKS_REFUSED.set(self.inks);
+        INKS_UNREAD.set(self.unread);
     }
 
     /// The failures counted since, taken back: the draw that shows them counts them
@@ -1129,9 +1177,47 @@ mod tests {
             vectorcraft_doc::with_max_raster_alloc(max, || with_decode_room(u64::MAX, || [(w, h), (h, w)].map(|(w, h)| crate::blobs::inks_fit(w, h))))
         };
         // Two buffers of 2.4 billion bytes.
-        assert_eq!(fits(8 << 30, 40_000, 15_000), [true, true]);
-        assert_eq!(fits(4 << 30, 40_000, 15_000), [false, false], "both buffers count");
-        assert_eq!(fits(8 << 30, 65_536, 1), [false, false], "a side too long for a pixmap");
+        let over = Err(Undecoded::Unreadable);
+        assert_eq!(fits(8 << 30, 40_000, 15_000), [Ok(()), Ok(())]);
+        assert_eq!(fits(4 << 30, 40_000, 15_000), [over, over], "both buffers count");
+        assert_eq!(fits(8 << 30, 65_536, 1), [over, over], "a side too long for a pixmap");
+    }
+
+    /// A CMYK image with room for its RGB pixels but not for its inks as well is left out, and drawn
+    /// from its inks once there is room. One over the allowance isn't refused for want of room.
+    #[test]
+    fn a_cmyk_image_without_room_for_its_inks_is_not_kept_in_rgb() {
+        let blob = |black| {
+            let inks = vectorcraft_doc::cmyk::Inks::new(100, 1, [201, 37, 118, black].repeat(100)).unwrap();
+            ImageBlob::cmyk_tiff(&inks).unwrap()
+        };
+        let draw = |blob: &ImageBlob, room| {
+            let before = decode_failures();
+            let drawn = with_decode_room(room, || crate::blobs::blob_pixmap(blob, false));
+            (drawn.map(|(_, pm)| pm), DecodeFailures::since(before))
+        };
+        let image = blob(61);
+        let (key, lut, _) = crate::blobs::blob_key(&image);
+        for room in [100 * 4, 100 * 8 - 1] {
+            let (drawn, failed) = draw(&image, room);
+            assert!(drawn.is_none(), "room for {room} bytes");
+            assert!(failed.no_room_for(&image) && failed.no_memory_for_inks());
+            assert!(crate::blobs::lookup(&key, false).is_none(), "nothing is kept for it");
+        }
+        let (drawn, failed) = draw(&image, 100 * 8);
+        let shown = crate::ink::cmyk_pixmap(&image, &lut.unwrap(), 0).unwrap().unwrap();
+        assert_eq!(drawn.unwrap().data(), shown.data());
+        assert!(!failed.any());
+
+        let over = blob(62);
+        let (_, lut, _) = crate::blobs::blob_key(&over);
+        let shown = crate::ink::cmyk_pixmap(&over, &lut.unwrap(), 0).unwrap().unwrap();
+        let rgb = with_decode_room(u64::MAX, || decode_pixmap(&over.bytes)).unwrap();
+        assert_ne!(rgb.data(), shown.data(), "plain TIFF decode must differ from the display table");
+        let (drawn, failed) = vectorcraft_doc::with_max_raster_alloc(100 * 8 - 1, || draw(&over, 100 * 4));
+        assert_eq!(drawn.as_ref().map(|pm| (pm.width(), pm.height())), Some((100, 1)), "read as other images are");
+        assert_ne!(drawn.unwrap().data(), shown.data(), "drawn without the display table");
+        assert!(!failed.any());
     }
 
     /// A single strip needs 12 bytes per pixel at 16 bits and 8 bytes per pixel at 8 bits.
@@ -1148,7 +1234,7 @@ mod tests {
         assert!(draw(&deep, 100 * 12).is_some());
         assert!(draw(&eight, 100 * 8).is_some());
         // Its inks are read again for its plates.
-        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&deep), (100, 1)));
+        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&deep), (100, 1), &key));
         assert!(again(100 * 12 - 1).is_err());
         assert!(again(100 * 12).unwrap().is_some());
     }
@@ -1165,7 +1251,7 @@ mod tests {
         let blob = ImageBlob::new("image/tiff", encode(&image, Format::Tiff, &options).unwrap());
         assert_eq!(blob.inks_memory(), Some(400 * 8));
         let (key, _) = with_decode_room(400 * 8, || crate::blobs::blob_pixmap(&blob, false)).unwrap();
-        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&blob), (100, 4)));
+        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&blob), (100, 4), &key));
         assert!(again(400 * 8 - 1).is_err());
         assert!(again(400 * 8).unwrap().is_some());
     }
@@ -1203,6 +1289,142 @@ mod tests {
         });
         assert!(failed.no_room_for(&blob));
         assert_eq!([10, 11].map(|room| with_decode_room(room, || failed.has_more_room())), [false, true]);
+    }
+
+    /// A raster without a CMYK image there was no room for is drawn again only when there is more
+    /// room, also when the raster is counted into another. One without an image whose inks couldn't be
+    /// read is always drawn again.
+    #[test]
+    fn a_raster_without_inks_for_want_of_room_is_kept_until_there_is_more() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+        let inks = vectorcraft_doc::cmyk::Inks::new(10, 10, [57, 143, 88, 29].repeat(100)).unwrap();
+        let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+        let raster = |draw: &dyn Fn()| {
+            let (raster, mark) = (crate::images::RasterRoom::start(), DecodeMark::now());
+            draw();
+            mark.take().in_raster(raster)
+        };
+        let again_past = |failed: &DecodeFailures, room: u64| [room, room + 1].map(|room| with_decode_room(room, || failed.has_more_room()));
+        let again = |failed: &DecodeFailures| again_past(failed, 500);
+        let inner = with_decode_room(500, || raster(&|| assert!(crate::blobs::blob_pixmap(&blob, false).is_none())));
+        let outer = with_decode_room(500, || raster(&|| inner.count_again()));
+        for failed in [&inner, &outer] {
+            assert!(failed.no_memory_for_inks() && failed.no_room_for(&blob));
+            assert_eq!(again(failed), [false, true]);
+        }
+        let (key, _, _) = crate::blobs::blob_key(&blob);
+        let unread = with_decode_room(500, || raster(&|| refuse_inks(&key.content)));
+        assert_eq!(again(&unread), [true, true]);
+
+        // A 16-bit TIFF of one strip takes 12 bytes a pixel, to draw and to read its inks again.
+        let samples = [23_517, 49_931, 7_283, 35_117].repeat(100);
+        let deep = encode(&Image::from_u16(100, 1, ChannelLayout::Cmyk, &samples).unwrap(), Format::Tiff, &EncodeOptions::default()).unwrap();
+        let deep = ImageBlob::new("image/tiff", deep);
+        let (key, _, _) = crate::blobs::blob_key(&deep);
+        let drawn = || assert!(crate::blobs::blob_pixmap(&deep, false).is_none());
+        let reread = || assert!(crate::ink::sized_key_inks(&key, Some(&deep), (100, 1), &key).is_err());
+        for draw in [&drawn as &dyn Fn(), &reread] {
+            let failed = with_decode_room(1_000, || raster(draw));
+            assert!(failed.no_memory_for_inks());
+            assert_eq!(again_past(&failed, 1_000), [false, true]);
+        }
+    }
+
+    /// A raster without a CMYK image there was no room for is drawn again with the same room once
+    /// another draw has kept the pixels it lacks, also when it is counted into another raster. Pixels
+    /// of other images, and other pixels of the same image, don't have it drawn again.
+    #[test]
+    fn a_raster_without_an_image_is_drawn_again_once_the_store_has_its_pixels() {
+        let blob = |black| {
+            let inks = vectorcraft_doc::cmyk::Inks::new(10, 10, [91, 14, 176, black].repeat(100)).unwrap();
+            ImageBlob::cmyk_tiff(&inks).unwrap()
+        };
+        let (image, other) = (blob(33), blob(34));
+        let raster = |draw: &dyn Fn()| {
+            let (raster, mark) = (crate::images::RasterRoom::start(), DecodeMark::now());
+            with_decode_room(500, draw);
+            mark.take().in_raster(raster)
+        };
+        let again = |failed: &DecodeFailures| with_decode_room(500, || failed.has_more_room());
+        let draw_elsewhere = |blob: &ImageBlob| with_decode_room(u64::MAX, || crate::blobs::blob_pixmap(blob, false)).unwrap();
+
+        let failed = raster(&|| assert!(crate::blobs::blob_pixmap(&image, false).is_none()));
+        let outer = raster(&|| failed.count_again());
+        assert!(failed.no_room_for(&image) && !again(&failed) && !again(&outer));
+        let remaining = blob(35);
+        let after_discard = raster(&|| {
+            let discarded = DecodeMark::now();
+            assert!(crate::blobs::blob_pixmap(&image, false).is_none());
+            discarded.restore();
+            assert!(crate::blobs::blob_pixmap(&remaining, false).is_none());
+        });
+        assert!(after_discard.no_room_for(&remaining) && !after_discard.no_room_for(&image));
+        let _other = draw_elsewhere(&other);
+        assert!(!again(&failed) && !again(&outer), "pixels of another image");
+        let (key, pixels) = draw_elsewhere(&image);
+        assert!(again(&failed) && again(&outer));
+        assert!(!again(&after_discard));
+
+        let drawn = raster(&|| assert!(crate::blobs::blob_pixmap(&image, false).is_some()));
+        assert!(!drawn.any());
+        let plate = crate::ink::ink_key(&key, crate::ink::Ink::K);
+        let without_plate = raster(&|| refuse_inks_for_room(&plate));
+        assert!(without_plate.no_room_for(&image) && !again(&without_plate), "the pixels it is drawn with");
+        let _plate = crate::images::store().insert(plate, pixels);
+        assert!(again(&without_plate));
+    }
+
+    /// A raster without a 16-bit CMYK TIFF past the ink limit is kept until there is more room.
+    #[test]
+    fn a_raster_without_a_deep_cmyk_image_past_the_limit_for_one_image_is_kept() {
+        // One strip, declared and not stored: the tags, then the four depths.
+        let size = 17_000u32;
+        let samples = size * size * 8;
+        let depths = 8 + 2 + 9 * 12 + 4;
+        let tags = [
+            (256u16, 4u16, 1u32, size),
+            (257, 4, 1, size),
+            (258, 3, 4, depths),
+            (259, 3, 1, 1),
+            (262, 3, 1, 5),
+            (273, 4, 1, depths + 8),
+            (277, 3, 1, 4),
+            (278, 4, 1, size),
+            (279, 4, 1, samples),
+        ];
+        let mut file = b"II*\0\x08\0\0\0\x09\0".to_vec();
+        for (tag, kind, count, value) in tags {
+            file.extend(tag.to_le_bytes().into_iter().chain(kind.to_le_bytes()));
+            file.extend(count.to_le_bytes().into_iter().chain(value.to_le_bytes()));
+        }
+        file.extend([0; 4]);
+        file.extend([16, 0].repeat(4));
+        let blob = ImageBlob::new("image/tiff", file);
+
+        // The samples and the inks made of them.
+        let held = u64::from(samples) / 2 * 3;
+        assert!(u64::from(samples) > vectorcraft_doc::MAX_RASTER_ALLOC);
+        assert_eq!(blob.inks_memory(), Some(held));
+        let fits = |limit, room| vectorcraft_doc::with_max_raster_alloc(limit, || with_decode_room(room, || crate::blobs::deep_inks_fit(&blob, 2)));
+        assert!(fits(held, held));
+        assert!(!fits(held, held - 1));
+        assert!(!fits(held - 1, u64::MAX));
+
+        assert_eq!(crate::images::image_known_decodable(&blob), None);
+        let decodes = image_decodes();
+        let failed = vectorcraft_doc::with_max_raster_alloc(held - 1, || {
+            with_decode_room(held, || {
+                let (raster, mark) = (crate::images::RasterRoom::start(), DecodeMark::now());
+                assert!(crate::blobs::blob_pixmap(&blob, false).is_none());
+                mark.take().in_raster(raster)
+            })
+        });
+        assert!(failed.no_memory_for_inks());
+        assert!(failed.no_room_for(&blob));
+        assert_eq!(crate::images::image_known_decodable(&blob), None);
+        assert_eq!(image_decodes(), decodes);
+        assert!(!with_decode_room(held, || failed.has_more_room()));
+        assert!(with_decode_room(held + 1, || failed.has_more_room()));
     }
 
     /// A PNG read only a row at a time whose reader's buffers fit the allowance is still read when
