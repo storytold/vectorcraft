@@ -153,9 +153,7 @@ fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     }
     if crate::dwg::is_dwg(bytes) {
         let converted = crate::dwg::to_dxf(bytes)?;
-        let (tags, mut notes) = dxf_tags(&converted.dxf)?;
-        notes.extend(converted.notes.iter().cloned());
-        return Ok((tags, notes));
+        return converted_tags(&converted);
     }
     // A DWG version code with nothing after it.
     if [&b"AC10"[..], b"AD10"].iter().any(|magic| bytes.starts_with(magic)) {
@@ -164,10 +162,29 @@ fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     dxf_tags(bytes)
 }
 
+/// The tags of a DWG file's conversion, at most as many as its limits allow, and what the conversion
+/// left out.
+fn converted_tags(converted: &crate::dwg::Converted) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
+    let (tags, mut notes) = match craft_dxf::parse_with_limit(&converted.dxf, converted.max_tags) {
+        // A damaged DXF is read up to the damage.
+        Err(e) if !matches!(e, craft_dxf::DxfError::TooLarge { .. } | craft_dxf::DxfError::OutOfMemory { .. }) => dxf_tags(&converted.dxf)?,
+        parsed => checked_tags(&converted.dxf, parsed.map(|tags| (tags, None)))?,
+    };
+    notes.extend(converted.notes.iter().cloned());
+    Ok((tags, notes))
+}
+
 /// The tags of a DXF file and any warning about incomplete input.
 fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
-    let (tags, damaged) = craft_dxf::parse_recovering(bytes).map_err(|e| match e {
+    checked_tags(bytes, craft_dxf::parse_recovering(bytes))
+}
+
+/// The tags `parsed` from the DXF `bytes`, with the line the file is damaged at if it is, and any
+/// warning about incomplete input.
+fn checked_tags(bytes: &[u8], parsed: craft_dxf::Result<(Vec<craft_dxf::Tag>, Option<usize>)>) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
+    let (tags, damaged) = parsed.map_err(|e| match e {
         craft_dxf::DxfError::TooLarge { .. } => "the drawing is too large to open".to_string(),
+        craft_dxf::DxfError::OutOfMemory { .. } => "there is not enough memory to open the drawing".to_string(),
         _ if bytes.starts_with(reader::BINARY_SENTINEL) => "this binary DXF file is damaged or cut short".to_string(),
         _ => "not a DXF drawing".to_string(),
     })?;

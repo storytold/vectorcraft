@@ -28,6 +28,7 @@ fn now() -> Option<Instant> {
     }
 }
 
+use craft_dwg::LimitOptions;
 pub use craft_dwg::{Unwritten, WORKER_ARG, allow_in_process, use_own_worker};
 
 /// Whether this build decodes DWG drawings. Web builds and FreeBSD on 64-bit ARM have no DWG decoder.
@@ -152,6 +153,9 @@ pub fn unreadable(bytes: &[u8]) -> Option<String> {
 pub(crate) struct Converted {
     pub dxf: Vec<u8>,
     pub notes: Vec<String>,
+    /// The most group codes to read from `dxf` ([`LimitOptions::max_tags`]). It grows with the size
+    /// of DXF the conversion was allowed, unless [`craft_dxf::MAX_TAGS_ENV`] sets it.
+    pub max_tags: usize,
 }
 
 type Outcome = Result<Arc<Converted>, String>;
@@ -241,7 +245,7 @@ fn hold_in(kept: &Mutex<Kept>, bytes: &[u8], convert: impl FnOnce(&[u8]) -> Resu
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// `bytes` (a DWG drawing) as DXF, within craft-dwg's default limits (512 MiB of DWG, 1 GiB of DXF).
+/// `bytes` (a DWG drawing) as DXF, within [`opening_limits`].
 pub(crate) fn to_dxf(bytes: &[u8]) -> Outcome {
     through(&KEPT, bytes, convert)
 }
@@ -272,12 +276,33 @@ pub fn hold(bytes: &[u8]) -> Result<Held, String> {
     hold_in(&KEPT, bytes, convert)
 }
 
+/// The limits for opening a DWG: 512 MiB of DWG, and from 1 GiB of DXF to 8 GiB where the free memory
+/// holds it. Where craft-dwg can't read the free memory (it reads it on Linux only) and
+/// [`craft_dwg::MEMORY_ENV`] doesn't give it, the DXF limit is 1 GiB. An error for a drawing over a
+/// DXF limit under 8 GiB says what was known of the memory.
+fn opening_limits() -> LimitOptions {
+    LimitOptions::for_machine()
+}
+
+/// The limits for writing a DWG: [`opening_limits`] with the memory this process holds, the open
+/// drawing included, counted as free, so that holding the drawing does not lower the limit it opened
+/// under. [`craft_dwg::MEMORY_ENV`], when set, is the whole figure. The worker needs memory of its own,
+/// so a DXF within the limit can still fail to convert.
+fn saving_limits() -> LimitOptions {
+    LimitOptions::for_saving()
+}
+
 fn convert(bytes: &[u8]) -> Result<Converted, String> {
+    convert_within(bytes, opening_limits())
+}
+
+/// The conversion of `bytes` (a DWG drawing) within `limits`.
+fn convert_within(bytes: &[u8], limits: LimitOptions) -> Result<Converted, String> {
     if let Some(why) = unreadable(bytes) {
         return Err(why);
     }
-    let (dxf, notes) = craft_dwg::decode(bytes, craft_dwg::Limits::DEFAULT).map_err(|e| worded(&e))?;
-    Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
+    let (dxf, notes) = craft_dwg::decode_options(bytes, limits).map_err(|e| worded(&e))?;
+    Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect(), max_tags: limits.max_tags() })
 }
 
 /// Can a DWG file of `version` be written? DWG export writes 2000, 2004, 2007, 2010, 2013 and 2018. craft-dwg also
@@ -293,12 +318,18 @@ pub fn writes(version: crate::DxfVersion) -> bool {
 ///
 /// # Errors
 ///
-/// When `version` is one a DWG can't be written as, or the conversion fails.
+/// When `version` is one a DWG can't be written as, `dxf` is larger than the free memory allows (1 GiB
+/// always is allowed, more than 8 GiB never), or the conversion fails.
 pub fn from_dxf(dxf: &[u8], version: crate::DxfVersion) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
     if !writes(version) {
         return Err(format!("DWG version `{}` can't be written: use {}", version.id(), written_versions()));
     }
-    craft_dwg::encode_noted(dxf, version.acadver())
+    from_dxf_within(dxf, version, saving_limits())
+}
+
+/// The DWG file of `version` from `dxf`, converted within `limits`.
+fn from_dxf_within(dxf: &[u8], version: crate::DxfVersion, limits: LimitOptions) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
+    craft_dwg::encode_kept_noted_options(dxf, version.acadver(), None, limits)
 }
 
 /// The versions a DWG can be written as, as the `version` param names them ("2000, 2004 … or 2018").
@@ -338,8 +369,44 @@ mod tests {
     fn counting<'a>(calls: &'a std::cell::Cell<usize>, dxf: &'a [u8]) -> impl FnOnce(&[u8]) -> Result<Converted, String> + 'a {
         move |_| {
             calls.set(calls.get() + 1);
-            Ok(Converted { dxf: dxf.to_vec(), notes: vec![] })
+            Ok(Converted { dxf: dxf.to_vec(), notes: vec![], max_tags: craft_dxf::MAX_TAGS })
         }
+    }
+
+    /// A limit that follows the memory is one whose error names the memory; a fixed one says that the
+    /// file is probably damaged.
+    #[test]
+    fn opening_and_saving_take_limits_that_follow_the_free_memory() {
+        assert_ne!(opening_limits().memory(), craft_dwg::FreeMemory::Fixed);
+        assert_ne!(saving_limits().memory(), craft_dwg::FreeMemory::Fixed);
+    }
+
+    /// A machine with more memory free gets a larger DXF, and more group codes are read from it.
+    #[cfg(all(target_pointer_width = "64", not(all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_conversion_carries_the_group_code_limit_its_memory_allows() {
+        allow_in_process();
+        let dxf = "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
+        let dwg = craft_dwg::dxf_to_dwg_as(dxf.as_bytes(), "AC1018").unwrap();
+        let (least, more) = (LimitOptions::for_memory(0), LimitOptions::for_memory(64 << 30));
+        assert!(more.max_dxf_bytes() > least.max_dxf_bytes());
+        for limits in [least, more] {
+            assert_eq!(convert_within(&dwg, limits).unwrap().max_tags, limits.max_tags());
+        }
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_conversion_past_the_size_it_is_given_is_refused_both_ways() {
+        allow_in_process();
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
+        let within = |max_dxf_bytes| LimitOptions::fixed(craft_dwg::Limits { max_dxf_bytes, ..craft_dwg::Limits::DEFAULT });
+        let (dwg, _) = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len())).unwrap();
+        assert!(is_dwg(&dwg));
+        let e = from_dxf_within(dxf, crate::DxfVersion::R2018, within(dxf.len() - 1)).unwrap_err();
+        assert!(e.contains("larger than"), "{e}");
+        let e = convert_within(&dwg, within(1)).unwrap_err();
+        assert!(e.contains("drawing data"), "{e}");
     }
 
     #[test]

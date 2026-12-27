@@ -165,6 +165,27 @@ fn a_damaged_dwg_is_an_error_that_names_dwg() {
     assert_eq!(import(b"AC1018", &ImportOptions::default()).unwrap_err(), "DWG: the file is cut short");
 }
 
+/// The group-code limit of a DWG's conversion is the one its DXF is read within, and a DXF that is
+/// damaged is still read up to the damage.
+#[test]
+fn a_converted_drawing_is_read_within_its_own_group_code_limit() {
+    let converted = |dxf: &[u8], max_tags| crate::dwg::Converted { dxf: dxf.to_vec(), notes: vec!["left out".into()], max_tags };
+    let whole = b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n";
+    let (tags, notes) = converted_tags(&converted(whole, 4)).unwrap();
+    assert_eq!((tags.len(), notes), (4, vec!["left out".to_string()]));
+    assert_eq!(converted_tags(&converted(whole, 3)).unwrap_err(), "the drawing is too large to open");
+    let (tags, notes) = converted_tags(&converted(b"0\nSECTION\n2\nHEADER\nbad\nvalue\n", 4)).unwrap();
+    assert_eq!((tags.len(), notes.len()), (2, 2), "the damage is noted too: {notes:?}");
+}
+
+#[test]
+fn a_drawing_the_memory_does_not_hold_is_not_called_damaged() {
+    for bytes in [&b"0\nSECTION\n"[..], reader::BINARY_SENTINEL] {
+        let e = checked_tags(bytes, Err(craft_dxf::DxfError::OutOfMemory { tags: 5 })).unwrap_err();
+        assert!(e.contains("not enough memory"), "{e}");
+    }
+}
+
 #[test]
 fn a_dwg_drawing_with_an_ad_version_code_comes_in_as_its_ac_one_does() {
     let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), ..ImportOptions::default() };

@@ -22010,8 +22010,11 @@ same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 6
 Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates (`.dwt`, format `dwt`) too, except
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
-a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB are refused, and so are files whose DXF
+would pass the limit the free memory gives: a sixteenth of it, from 1 GiB to 8 GiB (1 GiB in 32-bit builds). The free
+memory is read on Linux only, and on other systems the limit is 1 GiB. Export to DWG limits the DXF it converts in the
+same way, with the memory the program holds counted as free too. On every system the environment variable
+`CADCRAFT_MEMORY_GB`, when set, is the free memory in gigabytes to use for both. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
 frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
