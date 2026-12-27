@@ -915,7 +915,9 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     used.extend(lib.iter().map(|b| b.name.as_str()).chain(objects));
     paints.extend(links);
     absorb_used(names, &mut r, &used, &paints, &[]);
-    notes.extend(r.warnings.into_iter().filter(|w| w == APPEARANCE_LEFT_OUT));
+    if !notes.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+        notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
+    }
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -2258,11 +2260,15 @@ impl<'a> Reader<'a> {
                 appearance_left_out |= self.brush_art_appearance_left_out.contains(name);
             }
         }
-        if appearance_left_out {
-            self.warn(APPEARANCE_LEFT_OUT);
-        }
         let left_out = left_out + self.brushes_unread;
         let mut notes = vec![];
+        if appearance_left_out {
+            if self.defs_only {
+                notes.push(APPEARANCE_LEFT_OUT.to_owned());
+            } else {
+                self.warn(APPEARANCE_LEFT_OUT);
+            }
+        }
         if left_out > 0 {
             notes.push(brush::left_out_note(left_out));
         }

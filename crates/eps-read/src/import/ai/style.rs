@@ -560,6 +560,11 @@ impl Filter {
     }
 }
 
+/// Whether the paint item overprints according to its stroke or fill flag.
+fn item_overprints(item: &StyleItem, (stroke, fill): (bool, bool)) -> bool {
+    if matches!(item, StyleItem::Stroke { .. }) { stroke } else { fill }
+}
+
 /// Which paint a filter's paint operators set last.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LastPaint {
@@ -701,9 +706,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
                 (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
                 let items = one.items();
-                let (stroke, fill) = one.paint.overprint;
-                let overprints = |i: &StyleItem| if matches!(i, StyleItem::Stroke { .. }) { stroke } else { fill };
-                st.looks = items.iter().flatten().map(|i| ItemLook { overprint: overprints(i), ..ItemLook::default() }).collect();
+                st.looks =
+                    items.iter().flatten().map(|i| ItemLook { overprint: item_overprints(i, one.paint.overprint), ..ItemLook::default() }).collect();
                 st.one_paint = Some(items);
             }
             styles.insert(name, st);
@@ -1099,11 +1103,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
         }
         "Bb" => f.in_stroke_instance = last == Some(1.0),
         "BB" => f.in_stroke_instance = false,
-        "p" => {
-            if let Some(pattern) = pattern_operands(vals, names) {
-                (f.pattern, f.fill_last) = (Some(pattern), LastPaint::Pattern);
-            }
-        }
+        "p" => (f.pattern, f.fill_last) = (pattern_operands(vals, names), LastPaint::Pattern),
         // A pattern replaces the stroke's colour, even one whose name isn't read.
         "P" => (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, pattern_operands(vals, names), None),
         _ => {}
@@ -1112,16 +1112,18 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 }
 
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
-/// finite numbers) and the numbers between the name and the matrix. `None` without a name.
+/// finite numbers) and the numbers between the name and the matrix. Returns `None` without a name
+/// or with an invalid matrix.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
     let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, obj::ReadAs::PATTERN))?;
-    let matrix = vals.iter().rev().find_map(|v| match v {
-        V::Arr(a) => {
-            let n: Vec<f64> = a.iter().filter_map(V::num).collect();
-            <[f64; 6]>::try_from(n.as_slice()).ok().filter(|m| m.iter().all(|v| v.is_finite()))
-        }
-        _ => None,
-    });
+    let array = vals.iter().rev().find(|v| matches!(v, V::Arr(_)));
+    let matrix = if let Some(V::Arr(a)) = array {
+        let [a, b, c, d, e, f] = a.as_slice() else { return None };
+        let m = [a.num()?, b.num()?, c.num()?, d.num()?, e.num()?, f.num()?];
+        Some(m.iter().all(|v| v.is_finite()).then_some(m)?)
+    } else {
+        None
+    };
     let controls: Vec<f64> =
         vals.iter().skip_while(|v| !matches!(v, V::Str(_))).skip(1).take_while(|v| !matches!(v, V::Arr(_))).filter_map(V::num).collect();
     Some((name, matrix, controls))
@@ -1898,6 +1900,7 @@ fn pathfinder_options(f: &Filter, id: &str) -> Option<Map<String, Value>> {
 fn paint_item(f: &Filter) -> Result<Option<StyleItem>, ()> {
     match f.name.as_str() {
         FILL if !f.paints.1 => Ok(None),
+        FILL if f.fill_last == LastPaint::Pattern && f.pattern.is_none() => Err(()),
         FILL => match (&f.pattern, &f.gradient_of, &f.fill) {
             (.., Some(p)) if f.fill_last == LastPaint::Color => Ok(Some(StyleItem::Fill(p.clone()))),
             (_, Some((name, angle)), _) if f.fill_last == LastPaint::Gradient => Ok(Some(StyleItem::Gradient { name: name.clone(), angle: *angle })),
@@ -2228,7 +2231,10 @@ impl Builder<'_> {
         let f = &filters[id];
         if !f.compound {
             return match paint_item(f) {
-                Ok(item) => item.map(|i| (i, ItemLook { visible: f.visible, overprint: f.overprints(), ..ItemLook::default() })),
+                Ok(item) => item.map(|i| {
+                    let overprint = item_overprints(&i, f.overprint);
+                    (i, ItemLook { visible: f.visible, overprint, ..ItemLook::default() })
+                }),
                 Err(()) => {
                     self.plain = false;
                     None
@@ -2270,9 +2276,11 @@ impl Builder<'_> {
                 FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
                     paints += 1;
                     look.visible &= c.visible;
-                    look.overprint |= c.overprints();
                     match paint_item(c) {
-                        Ok(item) => painted = item,
+                        Ok(item) => {
+                            look.overprint = item.as_ref().is_some_and(|i| item_overprints(i, c.overprint));
+                            painted = item;
+                        }
                         Err(()) => self.plain = false,
                     }
                 }

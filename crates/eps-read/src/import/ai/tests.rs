@@ -13652,6 +13652,27 @@ fn a_placed_pdf_in_a_palettes_tile_takes_no_pattern_of_the_page() {
 }
 
 #[test]
+fn a_recovered_pattern_notes_incomplete_appearance_where_it_is_kept() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let tile = format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 10 10\n0 A\n0 Xw\n{RED}{square}f\n{square}n\n0 (Missing) XW\nE\n%AI3_EndPattern\n");
+    let paint = "(Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    let swatch = format!("%AI5_BeginPalette\n0 0 Pb\n{paint}\n(Tile)\nPc\nPB\n%AI5_EndPalette\n");
+    let data = stream(&format!("{tile}{swatch}"));
+    let read = super::palette(data.as_bytes(), &[], ColorMode::Rgb, &mut Names::default()).expect("the palette");
+    assert_eq!(read.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile"]);
+    assert!(read.notes.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", read.notes);
+
+    for (fill, kept) in [(paint, true), (RED, false)] {
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{fill}\n{square}f\n%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{tile}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = super::brushes(data.as_bytes(), &[], ColorMode::Rgb, &mut Names::default()).expect("the brushes");
+        assert!(read.brushes.iter().any(|b| b.name == "Spray"), "{:?}", read.notes);
+        assert_eq!(read.patterns.iter().any(|p| p.name == "Tile"), kept);
+        assert_eq!(read.notes.iter().any(|w| w == APPEARANCE_LEFT_OUT), kept, "{:?}", read.notes);
+    }
+}
+
+#[test]
 fn cmyk_documents() {
     let doc = read_ok(&format!("%AI9_ColorModel: 2\n{}", layer(""))).doc;
     assert_eq!(doc.color_mode, ColorMode::Cmyk);
@@ -14181,6 +14202,55 @@ fn a_path_without_a_drawn_look_takes_paints_that_a_look_would_place() {
     assert!(noted && fill(&n).is_none(), "{n:#?}");
 }
 
+#[test]
+fn a_path_without_a_drawn_look_takes_its_pattern_or_gradient_stroke() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 3 0] P";
+    let gradient = "1 Bb\n2 (G) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for (paint, name) in [(pattern, "Dots"), (gradient, "G")] {
+        let stroke = stroke_filter(2.0).replace("0 0 0 1 0 0 0 XA", paint);
+        let styles = stacked_style(&[stroke]);
+        let r = read_ok(&format!("{DOTS}{GRADIENT_G}{styles}{}", layer(&format!("{square}n\n0 (Stacked) XW\n"))));
+        let a = art(&r.doc);
+        let [path] = a.as_slice() else { panic!("{a:#?}") };
+        let stroke = path.appearance.stroke().expect("the style's stroke");
+        match (name, &stroke.paint) {
+            ("Dots", Paint::Pattern { pattern, .. }) => assert_eq!(pattern.as_str(), name),
+            ("G", Paint::Gradient(g)) => assert_eq!((g.swatch.as_deref(), g.angle), (Some(name), 90.0)),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(!r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_unread_pattern_or_brush_leaves_a_path_without_a_drawn_look_unpainted() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let short_matrix = "0 g\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0] p";
+    let missing = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    for (styles, name) in [
+        (stacked_style(&[fill_filter(short_matrix)]), "Stacked"),
+        (stacked_style(&[fill_filter(missing)]), "Stacked"),
+        (art_style("Missing", 1.0, STRETCHED, ""), "Inked"),
+    ] {
+        let r = read_ok(&format!("{DOTS}{styles}{}", layer(&format!("{square}n\n0 ({name}) XW\n"))));
+        let a = art(&r.doc);
+        let [path] = a.as_slice() else { panic!("{a:#?}") };
+        assert!(path.appearance.items.is_empty(), "{styles}");
+        assert!(r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{styles}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_style_marker_without_an_explicit_number_does_not_change_the_path() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let body = layer(&format!("{RED}{square}f\n(Blue) XW\n{square}n\n0 /Bad (Blue) XW\n{square}n\n(Missing) XW\n"));
+    let r = read_ok(&format!("{ART_STYLES}{body}"));
+    let a = art(&r.doc);
+    assert_eq!(a.iter().map(|n| fill(n).color()).collect::<Vec<_>>(), [Some(Color::rgb(1.0, 0.0, 0.0)), None, None]);
+    assert!(!r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
+}
+
 /// A fill and a stroke that a style alone gives keep which of them overprints, in a style with filters
 /// and in one that is one paint.
 #[test]
@@ -14188,12 +14258,21 @@ fn a_path_without_a_drawn_look_keeps_its_styles_overprint() {
     let paints = "1 O\n0 0 0 1 0 0 0 Xa\n0 R\n0 0 0 1 0 0 0 XA\n0 J 0 j 2 w 10 M []0 d\n";
     let one = format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Stacked) /Name ,\n/SimpleStyle :\n{paints}1 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n");
     let filters = stacked_style(&[stroke_filter(2.0), fill_filter("1 O\n0 0 0 1 0 0 0 Xa")]);
-    for styles in [one, filters] {
+    let stroke = stroke_filter(2.0).replace("0 R", "0 R\n1 O").replace("1 0 Xd", "1 1 Xd");
+    let fill = fill_filter("1 R\n0 0 0 1 0 0 0 Xa").replace("0 1 Xd", "1 1 Xd");
+    let overprinting_stroke = stroke.replace("0 R\n1 O", "1 R\n0 O");
+    let chain = |filter: &str| format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{filter};\n /Part ,\n");
+    for (styles, fill_overprints, stroke_overprints) in [
+        (one, true, false),
+        (filters, true, false),
+        (stacked_style(&[overprinting_stroke, fill.clone()]), false, true),
+        (stacked_style(&[chain(&stroke), chain(&fill)]), false, false),
+    ] {
         let r = read_ok(&format!("{styles}{}", layer(&format!("{}n\n0 (Stacked) XW\n", rect_path(0.0, 0.0, 10.0, 10.0)))));
         let a = art(&r.doc);
         let [n] = a.as_slice() else { panic!("{a:#?}") };
         let overprints: Vec<_> = n.appearance.items.iter().map(|i| (matches!(i, AppearanceItem::Fill(_)), i.overprint())).collect();
-        assert_eq!(overprints, [(true, true), (false, false)], "{styles}");
+        assert_eq!(overprints, [(true, fill_overprints), (false, stroke_overprints)], "{styles}");
     }
 }
 
@@ -14881,7 +14960,8 @@ fn a_brush_keeps_its_art_when_a_style_effect_is_left_out() {
     let styles = styles_and_list(&[fill_style_with("Box", "0 0 0 0 0 0 1 Xa\n", SOLID_AT_HALF)], &["Box"]);
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
     let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{square}n\n0 (Box) XW\n%AI8_EndBrushPattern\n");
-    let r = read_ok(&format!("{section}{styles}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+    let definitions = format!("{section}{styles}{}", plugin_object(SCATTER, "Spray", SPRAY));
+    let r = read_ok(&format!("{definitions}{}", layer("")));
     let lib = vectorcraft_brush::library(&r.doc);
     let spray = lib.iter().find(|b| b.name == "Spray").unwrap_or_else(|| panic!("{:?}", r.warnings));
     assert!(matches!(spray.kind, vectorcraft_brush::BrushKind::Scatter(_)), "{:?}", spray.kind);
@@ -14890,8 +14970,27 @@ fn a_brush_keeps_its_art_when_a_style_effect_is_left_out() {
     assert_eq!(fill(square).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
     assert!(r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
 
+    let read = super::brushes(stream(&definitions).as_bytes(), &[], ColorMode::Rgb, &mut Names::default()).expect("the brushes");
+    assert!(read.brushes.iter().any(|b| b.name == "Spray"), "{:?}", read.notes);
+    assert!(read.notes.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", read.notes);
+
     let r = read_ok(&format!("{section}{styles}{}", layer("")));
     assert!(!r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
+}
+
+#[test]
+fn brush_art_kept_by_a_stroke_still_notes_incomplete_appearance_after_redefinition() {
+    let square = rect_path(0.0, 0.0, 40.0, 4.0);
+    let styles = styles_and_list(&[fill_style_with("Box", "0 0 0 0 0 0 1 Xa\n", SOLID_AT_HALF)], &["Box"]);
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{square}n\n0 (Box) XW\n%AI8_EndBrushPattern\n");
+    let brush = plugin_object(ART_BRUSH, "Ribbon", RIBBON);
+    let inked = art_style("Ribbon", 1.0, STRETCHED, "");
+    let stroke = layer("0 0 m\n100 0 L\nn\n0 (Inked) XW\n");
+    let r = read_ok(&format!("{styles}{section}{brush}{inked}{stroke}{}", lopsided_art("Ribbon art")));
+    let a = art(&r.doc);
+    let [path] = a.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(path.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    assert!(r.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{:?}", r.warnings);
 }
 
 /// The art of an opacity mask in a brush's art takes ids of the document, as the rest of the art
@@ -25772,14 +25871,15 @@ fn type_with_an_art_brush_waits_within_the_checks() {
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
     let waiting = |brush: &str, n: usize| {
         let objects: String = (0..n).map(object).collect();
-        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, STRETCHED, ""), layer(&objects)));
+        let style = art_style(brush, 1.0, STRETCHED, "").replace("/StrokeStyle : 0 R", "/StrokeStyle : 1 R");
+        let r = read_ok(&format!("{def}{style}{}", layer(&objects)));
         assert_eq!(art(&r.doc).len(), 2 * n, "each look and its type: {:?}", r.warnings);
-        r.warped_type.dashed.iter().map(|d| d.brushed).collect::<Vec<_>>()
+        r.warped_type.dashed.iter().map(|d| (d.brushed, d.styled.appearance.stroke().expect("the style's stroke").overprint)).collect::<Vec<_>>()
     };
     let most = super::MAX_BRUSHED_TYPE;
-    assert_eq!(waiting("Ribbon", 2), [1, 1]);
-    assert_eq!(waiting("Ribbon", most + 1), vec![1; most]);
-    assert_eq!(waiting("Other", 1), [0; 0]);
+    assert_eq!(waiting("Ribbon", 2), [(1, true); 2]);
+    assert_eq!(waiting("Ribbon", most + 1), vec![(1, true); most]);
+    assert!(waiting("Other", 1).is_empty());
 }
 
 /// Type with a Calligraphic brush the panel keeps takes its style without waiting, though an Art

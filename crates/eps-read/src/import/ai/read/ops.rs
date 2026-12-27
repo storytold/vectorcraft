@@ -1051,7 +1051,8 @@ impl<'a> Reader<'a> {
     fn style_marker(&mut self, vals: &[V], hidden: bool) {
         use crate::import::ai::brush::PathBrush;
         use crate::import::ai::style::{ArtStyle, StyleItem};
-        let code = Self::nums(vals).last().copied().unwrap_or(0.0);
+        let code = Self::nums(vals).last().copied().unwrap_or(f64::NAN);
+        let without_look = matches!(vals, [.., V::Num(0.0), V::Str(_) | V::Name(_)]);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
         // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
         // type has its text slots, hidden, between its look and its art.
@@ -1071,7 +1072,7 @@ impl<'a> Reader<'a> {
         // only where the style takes the look's place.
         let drawn_frame = drawn_type.and_then(|id| self.painted_frames.remove(&id).map(|frame| (id, frame)));
         if code != 1.0 || style.is_empty() || !after {
-            if code == 0.0 && !style.is_empty() && object_read && ended.is_none() && type_copies == 0 {
+            if without_look && !style.is_empty() && object_read && ended.is_none() && type_copies == 0 {
                 self.style_without_look(&style);
             }
             return;
@@ -1320,6 +1321,15 @@ impl<'a> Reader<'a> {
         self.drawn_looks += usize::from(look_stays && hidden);
         let appearance = appearance.filter(|_| !look_stays);
         slots_before_look(f.children.get_mut(at_look..at).unwrap_or_default(), (!hidden).then_some(&mut self.kept_type));
+        let take_overprint = |appearance: &mut Appearance| {
+            for (item, look) in appearance.items.iter_mut().zip(read.into_iter().flat_map(|st| &st.looks)) {
+                *item.overprint_mut() = look.overprint;
+            }
+        };
+        let dashed = dashed.map(|(mut ap, brushed)| {
+            take_overprint(&mut ap);
+            (ap, brushed)
+        });
         if let Some(mut appearance) = appearance {
             paints.take_brushes(read);
             self.painted_frames.extend(drawn_frame);
@@ -1357,11 +1367,7 @@ impl<'a> Reader<'a> {
                 }
             }
             // The drawn look checks are complete, so the object can take its style's overprint.
-            if let Some(st) = read {
-                for (item, look) in appearance.items.iter_mut().zip(&st.looks) {
-                    *item.overprint_mut() = look.overprint;
-                }
-            }
+            take_overprint(&mut appearance);
             object.appearance = appearance.into();
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
@@ -3711,17 +3717,16 @@ fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, 
     if !style_items.is_empty() && (on_members || matches!(object.kind, NodeKind::SymbolInstance { .. })) {
         return None;
     }
-    let place = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| {
-        style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space)
-    };
     let mut items = vec![];
     for (n, item) in style_items.iter().enumerate() {
         let mut layer = match item {
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             StyleItem::Freeform(fill) => AppearanceItem::Fill(FillLayer::new(placed_freeform(object, fill, &[], paints)?)),
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(fitted_gradient(name.as_deref()?, *angle, paints)?)),
-            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place(name, *matrix, controls)?)),
-            StyleItem::Stroke { .. } => unmatched_stroke(object, st, item, paints, &place)?,
+            StyleItem::Pattern { name, matrix, controls } => {
+                AppearanceItem::Fill(FillLayer::new(unmatched_pattern(name, *matrix, controls, paints)?))
+            }
+            StyleItem::Stroke { .. } => unmatched_stroke(object, st, item, paints)?,
         };
         if let Some(look) = st.looks.get(n) {
             with_look(&mut layer, look);
@@ -3737,13 +3742,17 @@ fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, 
     Some(Appearance { items, effects: st.effects.clone(), contents_index })
 }
 
-/// Stroke `item` of style `st` on `object`, as [`unmatched_appearance`] reads it. `place` places a pattern.
+/// The pattern `name` where a style places it, as [`unmatched_appearance`] reads it.
+fn unmatched_pattern(name: &str, matrix: Option<[f64; 6]>, controls: &[f64], paints: &StylePaints) -> Option<Paint> {
+    style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space)
+}
+
+/// Stroke `item` of style `st` on `object`, as [`unmatched_appearance`] reads it.
 fn unmatched_stroke(
     object: &Node,
     st: &crate::import::ai::style::ArtStyle,
     item: &crate::import::ai::style::StyleItem,
     paints: &StylePaints,
-    place: &dyn Fn(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>,
 ) -> Option<AppearanceItem> {
     let crate::import::ai::style::StyleItem::Stroke { brush, pattern, profile, .. } = item else { return None };
     let mut layer = stroke_layer(item, paints.arrowheads)?;
@@ -3752,7 +3761,7 @@ fn unmatched_stroke(
         s.brush_options = brush_settings(object, st, name, settings, profile.is_some(), paints)?;
     }
     if let Some((name, matrix, controls)) = pattern {
-        s.paint = place(name, *matrix, controls)?;
+        s.paint = unmatched_pattern(name, *matrix, controls, paints)?;
     }
     if let Paint::Gradient(g) = &s.paint {
         s.paint = fitted_gradient(g.swatch.as_deref()?, g.angle, paints)?;

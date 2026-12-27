@@ -1824,17 +1824,23 @@ impl WarpedType {
         for n in [&mut plain, &mut look] {
             (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
         }
+        let mut live = plain.clone();
+        live.appearance = dashed.styled.appearance.clone();
+        // The comparison ignores the overprint that the text takes if its style is kept.
+        if live.appearance.items.iter().any(|item| item.overprint()) {
+            for item in &mut live.appearance.items {
+                *item.overprint_mut() = false;
+            }
+        }
         let stroke = if art.is_some() {
             None
         } else {
-            let Some(stroke) = dashed_stroke(&plain, &dashed.styled.appearance) else { return false };
+            let Some(stroke) = dashed_stroke(&plain, &live.appearance) else { return false };
             self.dash_checks = self.dash_checks.saturating_sub(1);
             #[cfg(any(test, feature = "work-count"))]
             DASH_CHECKS_MADE.set(DASH_CHECKS_MADE.get() + 1);
             Some(stroke)
         };
-        let mut live = plain.clone();
-        live.appearance = dashed.styled.appearance.clone();
         let layer = doc.alloc_id();
         let drawn = if dashed.characters {
             // The style paints all of its fills and strokes over the characters, or all under them.
