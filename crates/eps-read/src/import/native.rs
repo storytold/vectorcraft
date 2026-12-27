@@ -45,6 +45,7 @@ mod build;
 pub(super) mod compare;
 pub(super) mod layers;
 mod mask_type;
+mod page_on_layers;
 mod page_pictures;
 mod plan;
 mod slots;
@@ -67,7 +68,7 @@ use compare::{
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
+    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
 };
 pub(super) use layers::{layered, on_header_artboard, program_alone};
 #[cfg(test)]

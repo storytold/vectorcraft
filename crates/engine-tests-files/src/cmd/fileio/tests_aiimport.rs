@@ -1674,6 +1674,31 @@ fn what_the_reader_doesnt_read_opens_as_before_with_a_warning() {
     assert!(r["warnings"].to_string().contains("symbols") && r["warnings"].to_string().contains("PDF part"), "{r}");
 }
 
+/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
+/// comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
+    // The page has the type in the box on the second layer, and nothing of the look of the group on the
+    // first layer.
+    let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n0 0 0 1 k\n{}f\n%AI10_EndSymbol\n", ai::rect(0.0, 0.0, 10.0, 10.0));
+    let group = "0 Ae\nu\n/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 10 10] /Matrix ,\n;\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n";
+    let boxed = format!("0 0 0 0.1 k\n{}f\n", ai::rect(100.0, 10.0, 190.0, 60.0));
+    let data = ai::editing_data(200.0, 100.0, &(symbol + &ai::layer("Dots", group) + &ai::layer("Label", &boxed)));
+    let page = "0 g 10 10 10 10 re f 0.9 g 100 10 90 50 re f 0 g BT /F1 14 Tf 110 30 Td (Hi) Tj ET";
+    let file = ai::ai(&compressed(data.as_bytes()), page);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
+        assert!(r["warnings"].to_string().contains("they hold the art of its PDF part"), "{params}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(names(&doc.layers), ["Dots", "Label"], "{params}: {r}");
+        let mut found = 0;
+        doc.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(found, texts, "{params}: {r}");
+        assert!(doc.layers.iter().all(|l| !l.children().unwrap().is_empty()), "{params}: each layer has its art");
+    }
+}
+
 /// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
 /// copies, and a data set changes the text of each, as it changes what the effect draws.
 #[test]

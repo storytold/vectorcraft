@@ -2181,6 +2181,26 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_notes_its_palette_names_in_a_legacy_
     assert!(notes.iter().all(|n| n.contains("windows-949") && !n.contains("그라")), "{notes:?}");
 }
 
+#[test]
+fn layers_that_hold_the_pdf_parts_art_note_their_legacy_names_once() {
+    let art = unused_layers().replace("(Outer) Ln", r"(\261\327\266\363) Ln");
+    let page = named_for_its_page(pdf_split_square());
+    let encoding = crate::NameEncoding::Korean;
+    let (doc, warnings, read) =
+        crate::layered_ai_from(crate::AiLayers::decode(&private(&art)), page.clone(), vec![], false, false, 1.0, encoding).unwrap();
+    assert!(!read, "{warnings:?}");
+    assert_eq!(names(&doc), ["그라", "Spare"], "{warnings:?}");
+    let is_name_note = |note: &str| note.starts_with("the name `그라` isn't UTF-8") && note.contains("windows-949");
+    assert_eq!(warnings.iter().filter(|note| is_name_note(note)).count(), 1, "{warnings:?}");
+
+    for mut notes in [warnings.clone(), warnings.iter().filter(|note| !is_name_note(note)).cloned().collect()] {
+        let mut retried = page.clone();
+        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &mut notes, 1.0, encoding);
+        assert_eq!(names(&retried), ["그라", "Spare"], "{notes:?}");
+        assert_eq!(notes, warnings);
+    }
+}
+
 /// A library without layers reads the names of its brushes, graphic styles, symbols, variables and
 /// data sets that aren't UTF-8 in the encoding picked, with a note on each name it brings in.
 #[test]
@@ -16347,6 +16367,71 @@ fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
     assert!(!read, "the editing copy of another page size is set aside: {w:?}");
     assert_eq!(names(&d), ["Page 1"], "{w:?}");
     assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
+}
+
+/// The editing data of a page with a yellow square and a square drawn in two halves: a locked square on
+/// the layer `Outer`, a group the import can't read on its sublayer `Inner`, whose look isn't the page's,
+/// and a hidden layer `Spare` with a square. The layers read, but the file comes in as its PDF part.
+fn unused_layers() -> String {
+    let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
+    let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
+    let group = format!("0 Ae\nu\n{instance}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW");
+    let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
+    native(&(symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))))
+}
+
+/// The page of a file whose PDF part doesn't mark layers: its art is on a layer that the PDF import names.
+fn named_for_its_page(mut page: Document) -> Document {
+    let mut layer = Node::layer(page.layers[0].id, "Page 1", LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = page.layers[0].children().unwrap().clone();
+    page.layers = vec![Arc::new(layer)];
+    page
+}
+
+/// A `.ai` whose layers aren't used, and whose PDF part has all its art on one layer, comes in with that
+/// art on its own layers and sublayers, drawn as before. A page in units of 10 points does too.
+#[test]
+fn the_pdf_parts_art_goes_on_the_layers_of_the_editing_data() {
+    for unit in [1.0, 10.0] {
+        let page = named_for_its_page(in_points(pdf_split_square(), unit));
+        let (doc, notes, read) = crate::layered_ai(&private(&unused_layers()), page.clone(), vec![], false, false, unit).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(names(&doc), ["Outer", "Spare"], "{notes:?}");
+        assert_eq!(kinds(&doc.layers[0]), ["path", "other"], "{notes:?}");
+        let [square, inner] = doc.layers[0].children().unwrap().as_slice() else { panic!("a square and a sublayer") };
+        assert!(square.locked, "the object keeps its lock");
+        assert_eq!((inner.name.as_deref(), inner.is_layer()), (Some("Inner"), true));
+        assert_eq!(kinds(inner), ["group[2]"], "the two halves are one object of the layers");
+        assert!(!doc.layers[1].visible && doc.layers[1].children().unwrap().is_empty());
+        assert!(
+            notes.iter().any(|n| {
+                n.starts_with(LAYERS_UNREAD) && n.contains("they hold the art of its PDF part") && n.contains("come in empty") && crate::is_loss(n)
+            }),
+            "{notes:?}"
+        );
+        let drawn = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, d.artboards[0].rect, 2.0 / unit, false).pixels;
+        assert!(drawn(&doc) == drawn(&page), "the page looks the same");
+        let mut ids = vec![];
+        doc.walk(|n| ids.push(n.id));
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "no id is used twice");
+    }
+}
+
+/// Art of the PDF part that the layers don't have stays on the page's layer, and so does a page whose
+/// layers have names of their own.
+#[test]
+fn a_page_that_isnt_the_layers_art_keeps_its_own_layer() {
+    let elsewhere = named_for_its_page(pdf_part(30.0, 30.0));
+    for (page, name) in [(elsewhere, "Page 1"), (pdf_split_square(), "Layer 1")] {
+        let (doc, notes, read) = crate::layered_ai(&private(&unused_layers()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(names(&doc), [name], "{notes:?}");
+        assert_eq!(doc.layers, page.layers);
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with("they come from its PDF part")), "{notes:?}");
+    }
 }
 
 #[test]
