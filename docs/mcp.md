@@ -29098,7 +29098,9 @@ and the arrow keys nudge them by the keyboard increment. With Direct Selection, 
 with path anchors or other objects move with them: a drag of a selected anchor, a selected object or a picked point, or
 an arrow key, moves them all in one undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
 points of the meshes stay. An Alt-drag from any of them copies the selected objects whole and leaves the originals and
-their points in place (`object.transform` with `copy: true`), and so does Alt with an arrow key when no path anchors
+their points in place (`object.transform` with `copy: true`), except that an Alt-press on a path with only some of its
+anchors selected selects that path alone, and the drag copies only it; an Alt-drag from a picked mesh point copies that
+path with the rest. Alt with an arrow key also copies the selected objects whole when no path anchors
 are selected (`object.nudge` with `copy: true` and without `meshPoints`). With path anchors selected, an arrow key
 moves the anchors and the points with or without Alt. A press without Shift on a point that is not picked picks it alone, and it then moves alone;
 with Shift the press adds it to the picked points, and a drag moves them all. Points picked only with clicks of another

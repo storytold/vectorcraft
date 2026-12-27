@@ -153,6 +153,10 @@ type PickedHandles = BTreeMap<NodeId, BTreeSet<HandleRef>>;
 /// moved them: the picks stay at the revision that follows.
 const HANDLES_PICKED: &str = "handles";
 
+/// What [`DirectSelectionTool::notify`] hears after the release of a drag that copies objects while mesh points
+/// are picked: once the copies are selected, the points picked on the originals are let go.
+const MESHES_COPIED: &str = "meshesCopied";
+
 /// A press on a direction handle's end of an ordinary path, kept until its release: a release
 /// without a drag picks the handle ([`DirectSelectionTool::handles`]).
 #[derive(Clone, Debug)]
@@ -2196,6 +2200,10 @@ impl Tool for DirectSelectionTool {
         if what == HANDLES_PICKED {
             self.handles_revision = cx.revision;
         }
+        // The copies are selected now. A copy that failed leaves the originals selected and their points picked.
+        if what == MESHES_COPIED && !self.mesh.picked_meshes().any(|id| cx.selection.contains(id)) {
+            self.mesh.unfocus();
+        }
     }
     /// An edit, Undo or Redo the tool did not make (an arrow-key nudge of path anchors among them)
     /// may have moved the highlighted point: the highlight goes until the next hover.
@@ -2209,10 +2217,14 @@ impl Tool for DirectSelectionTool {
         self.spine.is_some()
     }
     /// A command that added points to the spine with picked points, or removed some, lets the picks go: a
-    /// later command can bring back the count with other points.
+    /// later command can bring back the count with other points. A press on one of them that has not begun its
+    /// drag is dropped.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if self.spine_renumbered(cx) {
             self.pick_spine_points(cx, None, vec![]);
+            if matches!(self.state, State::SpinePoint { began: false, .. }) {
+                self.state = State::Idle;
+            }
         }
         vec![]
     }
@@ -2516,16 +2528,18 @@ impl Tool for DirectSelectionTool {
                 State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
             ) => {
                 let moves = matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. });
-                // After a copy the copies are selected, and the points picked on the originals are let go.
-                let copied = began && matches!(self.state, State::MoveObject { .. }) && self.move_copies;
+                let copies = began && matches!(self.state, State::MoveObject { .. }) && self.move_copies;
                 let alt_click = std::mem::take(&mut self.alt_move_press) && !began;
                 let on_point = self.mesh.end_press_with_selection(began);
-                let out = self.release_move(cx, began);
+                let mut out = self.release_move(cx, began);
                 // A click that selects something else lets the picked mesh points go; one that makes an anchor
                 // the key anchor keeps the selection.
                 let changes_selection = out.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd.starts_with("select.") && cmd != "select.key"));
-                if alt_click || copied || (moves && !on_point && changes_selection) {
+                if alt_click || (moves && !on_point && changes_selection) {
                     self.mesh.unfocus();
+                }
+                if copies && !self.mesh.selection().is_empty() {
+                    out.push(Action::Notify(MESHES_COPIED.into()));
                 }
                 out
             }
@@ -3113,7 +3127,8 @@ impl DirectSelectionTool {
     /// numbers can name other points then. A drag that pins the spine adds points too, and its picks stay.
     fn spine_renumbered(&self, cx: &ToolContext) -> bool {
         let (Some((id, _)), Some(count)) = (self.spine, self.spine_count) else { return false };
-        matches!(self.state, State::Idle) && spine_count(cx, id).is_some_and(|now| now != count)
+        let pins = self.spine_pin.is_some() && !matches!(self.state, State::Idle);
+        !pins && spine_count(cx, id).is_some_and(|now| now != count)
     }
 
     fn spine_pin_notification(&self) -> Option<Action> {
