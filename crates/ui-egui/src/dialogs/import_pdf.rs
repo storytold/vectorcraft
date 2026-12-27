@@ -23,7 +23,7 @@
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes; with
-//! `path` set to another file, OK reads that one, and a locked place then shows that file's pages.
+//! `path` set to another file, OK reads that one and unlocks it if the dialog is locked.
 //!
 //! OK is held: the dialog files its values, the pump unlocks, opens or places the file and answers,
 //! and a refusal keeps the dialog open with the reason. An OK that only unlocked a file is accepted
@@ -797,13 +797,17 @@ fn offer_with(
     true
 }
 
+fn is_pdf_place_extension(ext: &str) -> bool {
+    matches!(ext, "pdf" | "ai" | "ait")
+}
+
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if p.get("page").is_some() {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
+    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, is_pdf_place_extension) else { return false };
     offer_with(app, &name, (&bytes).into(), (path, stamp), Some(p), false)
 }
 
@@ -822,7 +826,7 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
         return false;
     }
-    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
+    let Some(PlaceSource { name, bytes, path, stamp }) = place_source(app, p, is_pdf_place_extension) else { return false };
     if !matches!(vectorcraft_pdf::open_shared_pdf(&bytes, None).map(|_| ()), Err(PdfError::NeedsPassword)) {
         return false;
     }
@@ -933,6 +937,9 @@ fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
 /// puts it in `s` in place of the file the dialog read; `place` are the place's params. Whether it has
 /// pages to pick ([`State::unlock`]). `s` keeps its file when this one can't be read or unlocked.
 fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
+    if !is_pdf_place_extension(&fileio::extension(&path)) {
+        return Err(NOT_A_PDF.into());
+    }
     let (bytes, stamp) = crate::place::within_asked_roots(app, place, |app| {
         vectorcraft_engine::file_access::check_read(&path)?;
         if let Some(read_head) = &app.services.read_head {

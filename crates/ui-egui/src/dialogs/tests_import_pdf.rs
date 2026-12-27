@@ -876,14 +876,15 @@ fn a_locked_place_set_to_a_postscript_ai_stays_locked_when_placement_is_refused(
 #[test]
 fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-refused");
-    let [read, svg, missing, damaged] =
-        ["read.pdf", "art.svg", "missing.pdf", "damaged.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    let [read, svg, txt, missing, damaged] =
+        ["read.pdf", "art.svg", "art.txt", "missing.pdf", "damaged.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
     std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>"#).unwrap();
+    std::fs::write(&txt, two_pages(false, None)).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
     std::fs::write(&damaged, b"%PDF-1.7\n").unwrap();
-    for (path, reason) in [(&svg, Some("not a PDF")), (&missing, None), (&damaged, None)] {
+    for (path, reason) in [(&svg, Some("not a PDF")), (&txt, Some("not a PDF")), (&missing, None), (&damaged, None)] {
         set(&mut app, "path", json!(path));
         set(&mut app, "password", json!("first"));
         let refusal = confirm(&mut app).unwrap_err();
