@@ -966,8 +966,9 @@ struct Reader<'a> {
     profile: profile::ProfileRead<'a>,
     /// The keys of the images whose samples are RGB, which have no profile of their own.
     rgb_rasters: HashSet<String>,
-    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids.
-    foreign_groups: HashMap<NodeId, profile::ForeignColors>,
+    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids, and what a compound path
+    /// has of such art without its group.
+    foreign_groups: HashMap<NodeId, profile::Foreign>,
     /// The objects in the tiles of placed PDFs' patterns that the document takes, by their ids
     /// ([`Self::finish`]).
     foreign_tiles: HashMap<NodeId, profile::ForeignColors>,

@@ -128,8 +128,8 @@ const EDGE_DEPTH: u32 = 14;
 /// The most samples of one axial or radial shading [`refine`] takes.
 const MAX_EDGE_SAMPLES: usize = 16_384;
 /// The most stops of an axial or radial shading chosen for its numbers in a profile. One that needs
-/// more has those of its color in sRGB: the import tells few colors apart that are the same there
-/// ([`Colors::rgb_apart`]).
+/// more has those of its color in sRGB: the import tells a limited number of colors apart that are the
+/// same there ([`Colors::rgb_apart`]).
 const MAX_PROFILED_STOPS: usize = 32;
 /// Where in a span [`refine`] looks a second time when the span's middle lies on the line: at
 /// the golden section, which no whole number of repeated steps across the span puts on the same

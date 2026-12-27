@@ -279,24 +279,53 @@ enum FileRgb {
     Srgb,
 }
 
+impl FileRgb {
+    /// What tells it from another one.
+    fn bits(self) -> (u8, [u32; 3]) {
+        match self {
+            Self::Own(rgb) => (0, rgb.map(f32::to_bits)),
+            Self::Profiled(rgb) => (1, rgb.map(f32::to_bits)),
+            Self::Srgb => (2, [0; 3]),
+        }
+    }
+}
+
 /// The most [`f32::EPSILON`]s a number is raised by to tell a color from a different one that comes in
 /// with the same numbers ([`Colors::rgb_apart`]).
 const MAX_APART: u16 = 64;
+/// The most different colors with the same numbers that are told apart ([`moved`]).
+const MAX_ALIKE: u16 = 4096;
 
-/// The RGB numbers `rgb`, of three decimals, with one of them raised, further for each `n` from 1;
-/// `None` past [`MAX_APART`], and for ones that are all full. One is never lowered: 0.7, halfway
-/// between two 8-bit values, would round to the lower one. A full one stays as it is.
+/// The RGB numbers `rgb`, of three decimals, raised in the `n`th way: as they are for 0, then each of
+/// them by up to [`MAX_APART`] steps, in every combination. `None` past the last one and past
+/// [`MAX_ALIKE`]. One is never lowered: 0.7, halfway between two 8-bit values, would round to the
+/// lower one. A full one stays as it is.
 fn moved(rgb: [f32; 3], n: u16) -> Option<[f32; 3]> {
-    let Some(n) = n.checked_sub(1) else { return Some(rgb) };
-    let free = |v: &f32| *v < 1.0;
-    let count = u16::try_from(rgb.iter().filter(|v| free(v)).count()).ok()?;
-    let (steps, which) = (n.checked_div(count)? + 1, n.checked_rem(count)?);
-    if steps > MAX_APART {
-        return None;
+    let (mut moved, mut left) = (rgb, n);
+    for v in moved.iter_mut().filter(|v| **v < 1.0) {
+        *v += f32::from(left % (MAX_APART + 1)) * f32::EPSILON;
+        left /= MAX_APART + 1;
     }
-    let mut moved = rgb;
-    *moved.iter_mut().filter(|v| free(v)).nth(usize::from(which))? += f32::from(steps) * f32::EPSILON;
-    Some(moved)
+    (left == 0 && n < MAX_ALIKE).then_some(moved)
+}
+
+/// The different colors of a file that come in with the same numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Alike {
+    /// The numbers each of them has ([`FileRgb::bits`]).
+    given: HashMap<(u8, [u32; 3]), [f32; 3]>,
+    /// Those of them in an ICC profile, by their numbers there, and the ones each has.
+    profiled: Vec<([f32; 3], [f32; 3])>,
+    /// The first way to raise the numbers ([`moved`]) that isn't used.
+    next: u16,
+}
+
+impl Alike {
+    /// The numbers of the color whose numbers in an ICC profile are the nearest to `own`.
+    fn nearest(&self, own: [f32; 3]) -> Option<[f32; 3]> {
+        let off = |of: &[f32; 3]| of.iter().zip(own).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+        self.profiled.iter().min_by(|(a, _), (b, _)| off(a).total_cmp(&off(b))).map(|(_, rgb)| *rgb)
+    }
 }
 
 /// The most an opacity of three decimals is off the line between two others when it was rounded from
@@ -347,6 +376,8 @@ pub struct RgbNumbers {
     file: HashMap<[u32; 3], FileRgb>,
     /// The numbers the moved colors came in with, by those they are moved to.
     moved: HashMap<[u32; 3], [f32; 3]>,
+    /// The colors told apart, by the numbers they came in with, while the file is read.
+    alike: HashMap<[u32; 3], Alike>,
     /// The one profile of the file's `ICCBased` RGB spaces, when it was looked for.
     profile: Option<IccDigest>,
 }
@@ -412,25 +443,58 @@ impl RgbNumbers {
     }
 
     /// Note that the file has `file` for `color` → the color it comes in as: when a different one
-    /// has its numbers and `apart` is set, ones near them ([`moved`]). A color left with the numbers
-    /// of a different one has the file's own numbers when either does.
+    /// has its numbers and `apart` is set, ones near them ([`Self::told_apart`]). A color left with the
+    /// numbers of a different one has the file's own numbers when either does.
     fn note(&mut self, color: Color, file: FileRgb, apart: bool) -> Color {
         let Color::Rgb { r, g, b } = color else { return color };
         let rgb = [r, g, b];
-        let last = if apart && rgb != [0.0; 3] { u16::MAX } else { 0 };
-        for [r, g, b] in (0..=last).map_while(|n| moved(rgb, n)) {
-            let bits = [r, g, b].map(f32::to_bits);
-            if *self.file.entry(bits).or_insert(file) == file {
-                if [r, g, b] != rgb {
-                    self.moved.insert(bits, rgb);
-                }
-                return Color::rgb(r, g, b);
-            }
+        if apart && rgb != [0.0; 3] {
+            let [r, g, b] = self.told_apart(rgb, file);
+            return Color::rgb(r, g, b);
         }
+        let known = self.file.entry(rgb.map(f32::to_bits)).or_insert(file);
         if matches!(file, FileRgb::Own(_)) {
-            self.file.insert(rgb.map(f32::to_bits), file);
+            *known = file;
         }
         color
+    }
+
+    /// The numbers for the color that the file has as `file` and that comes in as `rgb`: those it has
+    /// already, or the first ones near `rgb` ([`moved`]) that no different color has. When there are no
+    /// more, a color in an ICC profile takes those of the nearest one there. Another color takes `rgb`,
+    /// and one in a profile that has them is then read from sRGB, or as the file's own numbers.
+    fn told_apart(&mut self, rgb: [f32; 3], file: FileRgb) -> [f32; 3] {
+        let alike = self.alike.entry(rgb.map(f32::to_bits)).or_default();
+        if let Some(known) = alike.given.get(&file.bits()) {
+            return *known;
+        }
+        while let Some(near) = moved(rgb, alike.next) {
+            let bits = near.map(f32::to_bits);
+            let free = *self.file.entry(bits).or_insert(file) == file;
+            alike.next += 1;
+            if free {
+                if near != rgb {
+                    self.moved.insert(bits, rgb);
+                }
+                if let FileRgb::Profiled(own) = file {
+                    alike.profiled.push((own, near));
+                }
+                alike.given.insert(file.bits(), near);
+                return near;
+            }
+        }
+        let taken = match file {
+            FileRgb::Profiled(own) => alike.nearest(own).unwrap_or(rgb),
+            FileRgb::Own(_) | FileRgb::Srgb => {
+                let known = self.file.entry(rgb.map(f32::to_bits)).or_insert(file);
+                if matches!((*known, file), (FileRgb::Profiled(_), _) | (_, FileRgb::Own(_))) {
+                    *known = file;
+                }
+                rgb
+            }
+        };
+        alike.given.insert(file.bits(), taken);
+        taken
     }
 }
 
@@ -703,6 +767,7 @@ impl<'p> Colors<'p> {
             return None;
         }
         let mut numbers = std::mem::take(&mut self.rgb_numbers);
+        numbers.alike.clear();
         if numbers.file.values().any(|file| matches!(file, FileRgb::Profiled(_))) {
             numbers.profile = profile();
         }

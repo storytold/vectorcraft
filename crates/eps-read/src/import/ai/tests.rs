@@ -14089,6 +14089,33 @@ fn a_placed_pdfs_colors_that_come_in_the_same_are_told_apart_in_the_profile_only
     assert_eq!(fills(&mut brushes.iter().flat_map(|b| b.art())), [same; 2]);
 }
 
+/// The paths of a placed PDF in a compound path keep their numbers in the document's profile, and so
+/// does the compound path when it is painted as one of them. The file's own path in it, a color in the
+/// profile already, stays as it is.
+#[test]
+fn a_placed_pdfs_colors_in_a_compound_path_are_converted_to_the_documents_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with, rgb_profile_object};
+
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap();
+    let resources = format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1));
+    let page = PdfPage { resources, ..PdfPage::new(10.0, 10.0, "/CS0 cs 0.5 0.6 0.4 scn 1 1 8 2 re f") };
+    let placed = placed_pdf(&pdf_with(&[page], &[&rgb_profile_object(&icc)], None), 0.0, 50.0);
+    let own = format!("0 1 1 0 0.8 0.2 0.1 Xa\n{}f\n", rect_path(60.0, 60.0, 20.0, 20.0));
+    let (red, green) = (Color::rgb(0.8, 0.2, 0.1), Color::rgb(0.5, 0.6, 0.4));
+    let fill = |n: &vectorcraft_doc::Node| n.appearance.fill().and_then(|f| f.paint.color()).unwrap();
+    for (body, want) in [(format!("{own}{placed}"), [green, red, green]), (format!("{placed}{own}"), [red, green, red])] {
+        let data = stream(&layer(&format!("*u\n{body}*U\n"))).into_bytes();
+        let doc = read(&with_icc(&data, &icc, None)).unwrap().doc;
+        let objects = art(&doc);
+        let [compound] = objects.as_slice() else { panic!("{objects:?}") };
+        assert!(matches!(compound.kind, NodeKind::Compound { .. }), "{compound:?}");
+        // The compound path's paint, then those of the paths in it.
+        let colors: Vec<Color> = std::iter::once(compound).chain(compound.children().unwrap()).map(|n| fill(n)).collect();
+        assert_eq!(colors, want);
+    }
+}
+
 /// The usual placement, `/RTransform` `1 0 0 -1 …`, doesn't mirror (with the origin's flip its
 /// determinant is positive), so the art shows upright, as the file's own PDF part draws it: the
 /// PDF's top (red) at the top. Bounds

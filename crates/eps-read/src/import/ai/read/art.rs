@@ -3,7 +3,7 @@ use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::legacy_object::LEGACY_TEXT;
 use super::placed_pdf::Brought;
-use super::profile::ForeignColors;
+use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
@@ -495,7 +495,7 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
-        self.foreign_groups.insert(group.id, colors);
+        self.foreign_groups.insert(group.id, Foreign::Members(colors));
         self.partly_read.insert(group.id);
         (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
             (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);

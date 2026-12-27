@@ -620,6 +620,9 @@ pub(super) struct Writer<'a> {
     /// RGB samples were written as numbers of another space than the working RGB space
     /// ([`Self::raster`]).
     pub(super) other_rgb: bool,
+    /// The art being written is what an envelope draws: the previews of its linked images keep the
+    /// numbers its contents have, which the reader compares them with ([`Self::envelope`]).
+    envelope_look: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
@@ -1009,6 +1012,7 @@ impl<'a> Writer<'a> {
             outlined: 0,
             placed: false,
             other_rgb: false,
+            envelope_look: false,
             styled_copy: false,
             images_fit: false,
             in_piece: false,

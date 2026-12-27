@@ -1327,6 +1327,59 @@ fn colors_kept_apart_have_the_same_8_bit_values() {
     }
 }
 
+/// Many colors in a profile that come in as the same sRGB numbers keep their own, also when they are
+/// painted again. Past the most that are told apart, a color has the numbers of the nearest one, not
+/// those of the first. A color that isn't in the profile then has numbers of its own, or is read from
+/// sRGB.
+#[test]
+fn many_colors_that_come_in_the_same_keep_their_own_numbers() {
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let of = Some(IccDigest::of(b"a profile"));
+    let own = |full: [f32; 3], n: u16| if full[0] < 1.0 { [f32::from(n) / 1000.0, 1.0, 0.0] } else { [1.0, 1.0, f32::from(n) / 1000.0] };
+    let color = |[r, g, b]: [f32; 3]| Some(Color::rgb(r, g, b));
+    // One number of three that isn't full leaves room for 65 colors.
+    for (rgb, count, last) in [([0.0, 1.0, 0.0], 200u16, 199), ([1.0, 1.0, 0.0], 70, 64)] {
+        for (space, comps, want) in
+            [(Space::Rgb, None, color(rgb)), (Space::Other, None, None), (Space::Profiled, Some(own(rgb, 3)), color(own(rgb, 3)))]
+        {
+            let mut c = Colors::new(&pdf, vec![]);
+            c.rgb_apart = true;
+            let mut read = |n: u16| c.interpreted(Space::Profiled, &own(rgb, n), rgb);
+            let colors: Vec<Color> = (0..count).map(&mut read).collect();
+            let again: Vec<Color> = (0..count).map(&mut read).collect();
+            assert_eq!(colors, again);
+            let other = c.interpreted(space, comps.as_ref().map_or(&[][..], |comps| &comps[..]), rgb);
+            let numbers = c.srgb_but(|| of).unwrap();
+            assert_eq!(numbers.of(&other, of), want, "{rgb:?} {space:?}");
+            let kept: Vec<_> = colors.iter().map(|c| numbers.of(c, of)).collect();
+            let mut wanted: Vec<_> = (0..count).map(|n| color(own(rgb, n.min(last)))).collect();
+            // Without room, the color in another space takes the numbers of the first one.
+            if last + 1 < count && space != Space::Profiled {
+                wanted[0] = want;
+            }
+            assert_eq!(kept, wanted, "{rgb:?} {space:?}");
+            let back: Vec<_> = colors.iter().map(|c| Some(numbers.moved_back(c))).collect();
+            assert_eq!(back, vec![color(rgb); usize::from(count)], "{rgb:?} {space:?}");
+        }
+    }
+}
+
+/// The profile of a PDF's colors is the document's when only bytes past the size its header gives
+/// differ, so the colors have their own numbers there.
+#[test]
+fn colors_in_a_padded_profile_keep_their_numbers_in_the_profile_it_pads() {
+    let p3 = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::DISPLAY_P3).unwrap().to_vec();
+    let padded = [&p3[..], &[0; 3]].concat();
+    let f = first_extra(1);
+    let page = page_with(&format!("/CS0 [/ICCBased {f} 0 R] /CS1 [/ICCBased {} 0 R]", f + 1), &[("CS0", "0.1 0.9 0.2"), ("CS1", "0.2 0.3 0.4")]);
+    let profiles = [&padded, &p3].map(|icc| vectorcraft_testkit::pdf::rgb_profile_object(icc));
+    let bytes = pdf_with(&[page], &[&profiles[0], &profiles[1]], None);
+    let read = import_with_report(&bytes, &ImportOptions { placed: true, ..Default::default() }).unwrap();
+    let numbers = read.srgb_but.unwrap();
+    let own: Vec<_> = fills(&read.document).iter().map(|p| numbers.of(&solid(p).0, Some(IccDigest::of(&p3)))).collect();
+    assert_eq!(own, [Some(Color::rgb(0.1, 0.9, 0.2)), Some(Color::rgb(0.2, 0.3, 0.4))]);
+}
+
 /// Art that isn't put in a profile loses a stop that only its numbers in the file's profile set apart,
 /// where its opacity is on the line between its neighbors. A bend, a hard change and a gentle curve
 /// of opacity keep the stops that make them.

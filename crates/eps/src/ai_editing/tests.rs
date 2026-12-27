@@ -8977,6 +8977,58 @@ fn linked_images_in_masks_and_tiles_are_embedded() {
     assert!(!text.contains("BeginPlace") && text.contains("%_%AI5_BeginRaster"), "{text}");
 }
 
+/// The preview of a linked image in the document's own RGB profile has no profile, so it opens in the
+/// sRGB colors the image shows, whichever profiles are active and whether the data has the document's
+/// or not. An envelope of the image opens live: what it draws keeps the numbers its contents have.
+#[test]
+fn a_linked_image_in_the_documents_rgb_profile_has_an_srgb_preview() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, IccProfile, Intent, SRGB};
+    use vectorcraft_doc::live::EnvelopeOptions;
+
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let shown = IccProfile::from_bytes(None, &icc).unwrap().to_srgb(&PIXEL.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+    let shown = shown.map(|v| (v * 255.0).round() as u8);
+    assert!(shown[0].abs_diff(PIXEL[0]) > 8, "{shown:?}");
+    let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, PIXEL.repeat(6)).unwrap().with_icc(Some(icc));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap();
+    let photo = |doc: &mut Document| {
+        let at = Affine::translate((40.0, 20.0)) * Affine::scale_non_uniform(40.0, 30.0);
+        image_node(doc, ImageBlob::png(png.clone()), (3, 2), at, Some(vectorcraft_doc::LinkInfo::new("/Users/someone/Job/red.png")))
+    };
+    let mut plain = Document::new(200.0, 100.0);
+    let mut enveloped = plain.clone();
+    let linked = photo(&mut plain);
+    let (_, arc) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut enveloped, arc, 50.0, false, EnvelopeOptions::NEW);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    *content = vec![Arc::new(photo(&mut enveloped))];
+    for (doc, n) in [(&mut plain, linked), (&mut enveloped, envelope)] {
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc.color_profiles.rgb = Some(DISPLAY_P3.into());
+    }
+    for (active, embed_profiles) in [(SRGB, false), (SRGB, true), (DISPLAY_P3, false), (DISPLAY_P3, true)] {
+        let open = |doc: &Document| {
+            let write = || private_data(doc, &AiEditingOptions { embed_profiles, ..opts() }).unwrap().0;
+            let p = cms::with_active(cms::for_document(Some(active), None), write);
+            crate::ai_alone(&p.data).unwrap()
+        };
+        let (back, notes) = open(&plain);
+        let art = back.layers[0].children().unwrap();
+        let NodeKind::Image(im) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+        let file = craft_image_codecs::decode(&back.images[&im.key].bytes).unwrap();
+        let what = format!("{active} active, embedded {embed_profiles}");
+        assert_eq!((im.link.is_some(), file.icc.is_none()), (true, true), "{what}");
+        let off = [0, 1, 2].map(|i| file.data()[i].abs_diff(shown[i]) <= 2);
+        assert_eq!(off, [true; 3], "{what}: {:?} for {shown:?}", &file.data()[..3]);
+        let (back, notes) = open(&enveloped);
+        let art = back.layers[0].children().unwrap();
+        assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Envelope { .. }), "{what}: {art:#?} {notes:?}");
+    }
+}
+
 /// A linked black-and-white image in a symbol's art is embedded as an image mask, still colorized.
 #[test]
 fn a_linked_colorized_image_in_a_symbol_is_embedded_in_its_color() {

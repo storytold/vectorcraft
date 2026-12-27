@@ -5,7 +5,7 @@ use super::art::{MESH_LINKS_LIMIT, four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::Dictionaries;
 use super::placed_pdf::PlacedParts;
-use super::profile::ForeignColors;
+use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
@@ -1133,14 +1133,14 @@ impl<'a> Reader<'a> {
     /// A copy of `read`, art of the reader that has the groups of non-native art `foreign` by their ids,
     /// with ids of this document, those of the art of its opacity masks included. The groups of
     /// non-native art in it are known by those ids here too ([`Reader::foreign_groups`]).
-    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, ForeignColors>) -> Node {
+    fn copy_from(&mut self, read: &Node, foreign: &HashMap<NodeId, Foreign>) -> Node {
         let mut copy = self.doc.reid(read);
         self.reid_masks(&mut copy, 0);
         if !foreign.is_empty() {
             let mut ids = HashMap::new();
             pair_ids(read, &copy, &mut ids, 0);
             let groups = ids.into_iter().filter_map(|(id, copies)| Some((copies, foreign.get(&id)?)));
-            self.foreign_groups.extend(groups.flat_map(|(copies, colors)| copies.into_iter().map(|id| (id, colors.clone()))));
+            self.foreign_groups.extend(groups.flat_map(|(copies, art)| copies.into_iter().map(|id| (id, art.clone()))));
         }
         copy
     }
@@ -1876,7 +1876,7 @@ mod tests {
             ids.sort_unstable();
             ids
         };
-        let copy = reader.copy_from(&read, &HashMap::from([(NodeId(1), None), (NodeId(2), None)]));
+        let copy = reader.copy_from(&read, &HashMap::from([1, 2].map(|id| (NodeId(id), Foreign::Members(None)))));
         assert_eq!(known(&reader), places(&copy));
         let again = reader.copy_of(&copy);
         let mut both = [places(&copy), places(&again)].concat();
