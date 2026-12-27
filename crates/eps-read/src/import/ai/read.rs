@@ -261,7 +261,8 @@ pub struct Structure {
     pub bbox: Option<[f64; 4]>,
     /// The first artboard in art space.
     pub artboard: Option<Rect>,
-    /// `%AI3_TemplateBox`, whose centre is the canvas's (the text document's origin).
+    /// `%AI3_TemplateBox`, whose centre is the canvas's for the symbols' art. The text document can have
+    /// its own ([`type_center`](super::super::ate::type_center)).
     pub template: Option<[f64; 4]>,
     /// What layers that don't show have that isn't read (operators, objects): left out of them.
     pub hidden_unread: BTreeSet<String>,

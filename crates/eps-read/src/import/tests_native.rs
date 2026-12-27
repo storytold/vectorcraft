@@ -5904,6 +5904,39 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
 }
 
+/// `art` with its text document's `/RulerOrigin`, the canvas point (`x`, `y`) of the art's origin.
+fn with_ruler_origin(art: &str, (x, y): (f64, f64)) -> String {
+    art.replacen("\n%AI11_EndTextDocument", &format!("\n{x} {y} /RulerOrigin ,\n;\n%AI11_EndTextDocument"), 1)
+}
+
+/// In a file saved for versions 11 to 13 whose artboard was resized, the template box is round the artboard as
+/// it is, and the text document is laid out about the canvas as it was: type on a layer, in an opacity mask and
+/// in a pattern's tile goes where the text document's own origin puts it, with a page and without.
+#[test]
+fn type_goes_where_its_text_documents_origin_puts_it() {
+    // The text document's canvas is 7 points to the right of the template box's and 420 further down.
+    let frames = [point_frame(30.0 + 7.0, 40.0 - 420.0), area_frame(10.0 + 7.0, 20.0 - 420.0, 60.0 + 7.0, 40.0 - 420.0)];
+    let stories = [story("Point\\r", &[0], "/0 0", "/1 8.0"), story("Area type\\r", &[1], "/0 0", "/1 8.0")];
+    let spare = words_square(20, 20) + &text_object(0) + &text_object(1) + &masked_by(&text_object(0));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare);
+    let art = native_with_text(&format!("{}{layers}", typed_tile(&text_object(0))), &document_of(&frames, &stories));
+    let art = with_ruler_origin(&art, (8141.5 + 7.0, 8241.5 + 420.0));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let (alone, notes) = crate::ai_alone(&private(&art)).unwrap();
+    for (d, notes) in [(&r.document, &r.warnings), (&alone, &notes)] {
+        let [layer, masks, tiles] = [text_of(&d.layers[1]).into_iter().cloned().collect(), mask_texts(d), tile_texts(d)];
+        assert_eq!((layer.len(), masks.len(), tiles.len()), (2, 1, 1), "{notes:?}");
+        // The page is 100 points high, and a tile's space has its origin at the art's.
+        for (text, y) in [(&layer[0], 60.0), (&masks[0], 60.0), (&tiles[0], -40.0)] {
+            let [.., e, f] = text.xf.as_coeffs();
+            assert!((e - 30.0).abs() < 1e-6 && (f - y).abs() < 1e-6, "{:?} at {:?}, not (30, {y})", text.plain_text(), text.xf);
+        }
+        let vectorcraft_doc::TextKind::Area { frame } = &layer[1].kind else { panic!("area type: {:?}", layer[1].kind) };
+        let b = layer[1].xf.transform_rect_bbox(frame.bounds().unwrap());
+        assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 - 60.0).abs() < 1e-6, "{b:?}");
+    }
+}
+
 /// Text of an older format version that was never updated opens as type from the art that stands
 /// for it, with the paths beside it, and each text object has its own story.
 #[test]
@@ -6958,7 +6991,7 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
 
 /// The art style that type's paint names places its pattern in art space, and the pattern goes where
 /// the type's own place goes: in a symbol's art to the symbol's space, about the canvas point of art
-/// space's origin, (8141.5, 8241.5), and on a layer to the document.
+/// space's origin by the template box, (8141.5, 8241.5), and on a layer to the document.
 #[test]
 fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     use craft_geom::Point;
@@ -6975,7 +7008,7 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0);
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &tag, 5));
     let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(1));
-    let art = native_with_text(&format!("{dots}{styles}{defs}{layers}"), &doc);
+    let art = with_ruler_origin(&native_with_text(&format!("{dots}{styles}{defs}{layers}"), &doc), (8148.5, 8252.5));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
     assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
@@ -11743,6 +11776,23 @@ fn layers_that_open_alone_read_their_text_once() {
     let (afresh, texts, frames) = text_reads(true, open);
     assert_eq!((texts, frames), (2, 2));
     assert_eq!(afresh, Some((d, notes)));
+}
+
+/// Layers with a ruler origin and no template box open without the page and keep their type in place.
+#[test]
+fn layers_open_alone_with_a_ruler_origin_and_no_template_box() {
+    let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let layer = layer("Art", true, &format!("{}\n{}", square(10, 10), text_object(0)));
+    let art = native_with_text(&layer, &doc).replace("%AI3_TemplateBox: 50 50 50 50\n", "");
+    let file = private(&with_ruler_origin(&art, (8150.0, 8250.0)));
+    let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default(), Default::default()) else {
+        panic!("didn't open without the page");
+    };
+    let texts = text_of(&d.layers[0]);
+    assert_eq!(texts.len(), 1, "{notes:?}");
+    assert_eq!(texts[0].plain_text(), "Hi there");
+    let [.., x, y] = texts[0].xf.as_coeffs();
+    assert!((x - 50.0).abs() < 1e-6 && (y - 30.0).abs() < 1e-6, "{:?}", texts[0].xf);
 }
 
 /// Layers whose text document can't be read wait on the PDF part, which then doesn't read the text

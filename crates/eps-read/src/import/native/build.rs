@@ -23,6 +23,7 @@ use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
+use crate::import::ate::{box_center, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
 use std::collections::HashMap;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
@@ -328,10 +329,11 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     place_frames(&mut infos, &structure.slot_frames, &scanned, structure.to_doc);
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read = StoryReads::of(Some(texts));
-    let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
+    let template = type_center(data, structure.template);
     // The symbols' type is made too, or their instances need no page art.
     let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, false);
-    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, (&structure.slot_frames, template), &waiting) else {
+    let in_symbols = (&structure.slot_frames, structure.template.map(box_center));
+    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, in_symbols, &waiting) else {
         return false;
     };
     broken.extend(stories_broken_by_keys(&infos, &frames));
@@ -794,7 +796,7 @@ pub(super) fn build_weighing(
         return Err(TYPE_AS_OUTLINES.into());
     }
     let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
-    let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
+    let center = type_center(data, template);
     // Match shown page text to symbol instances when no layer slot shows type. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
@@ -805,7 +807,8 @@ pub(super) fn build_weighing(
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
     let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
-    let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
+    // A symbol's art, the matrices of its type's paints included, is written about the template box's center.
+    let source = SymbolSource { placed: (&slot_frames, template.map(box_center)), names: &slot_names, outlined, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
