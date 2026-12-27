@@ -7,9 +7,9 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallba
 
 use super::analysis::{has_effects, painted};
 use super::apply::{
-    Applied, OverprintReport, Plan, apply_with_repeat_placement, drops_shown_overprint, flattens_own_look, group_clip_layers,
+    Applied, OverprintReport, Plan, apply_with_repeat_placement, drops_shown_overprint, flattened_clip_layers, flattens_own_look, group_clip_layers,
     group_flattened_layers, holds_visible_objects, knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque,
-    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers, stroked,
+    place_selected_repeat_sources, plan, plan_placed_sources, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
@@ -23,8 +23,9 @@ use crate::repeats::RepeatExpansion;
 pub struct Targets {
     /// The objects, in paint order.
     pub roots: Vec<NodeId>,
-    /// The clipping layers whose clipping path and visible art are all targets: transparency of what
-    /// that path paints is flattened with the art ([`see_through_clip_layers`]).
+    /// The clipping layers whose clipping path and visible art are all targets: what that path paints
+    /// with transparency, or under see-through art of a layer above, is flattened with the art
+    /// ([`flattened_clip_layers`]).
     pub clip_layers: Vec<NodeId>,
 }
 
@@ -544,7 +545,7 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
 /// What flattening `targets` of `doc`, with `groups` ([`group_layer_looks`]) among them, with `o` would
 /// do. Fails as [`report`] does.
 pub fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
-    let layers = see_through_clip_layers(doc, &targets.clip_layers, o)?;
+    let layers = flattened_clip_layers(doc, &targets.clip_layers, &targets.roots, o)?;
     let mut r = if layers.is_empty() {
         report_with_groups(doc, &targets.roots, groups, o)?
     } else {
