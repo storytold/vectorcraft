@@ -2290,11 +2290,11 @@ fn staged_cull_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -
 
 /// What type, or a live object that draws some, paints, when `work` asks for its letters: the union
 /// of the outlines of its glyphs, underlines and strikethroughs, each with the joins, caps and miter
-/// limit of its strokes, of its inline graphics and color glyphs, and of its painted type path. A
-/// blend, envelope or repeat is measured by the art it draws, and an Intertwine group by its
-/// members. Unpainted letters count by their outlines, as unpainted paths do, and blank type paints
-/// nothing (`Some(None)`). `None` for other objects, without `work.letters`, and when a limit leaves
-/// some of the art out.
+/// limit of its strokes, of its inline graphics and color glyphs, and of its type path when that is
+/// painted or has Crop Marks. A blend, envelope or repeat is measured by the art it draws, and an
+/// Intertwine group by its members. Unpainted letters count by their outlines, as unpainted paths do,
+/// and blank type paints nothing (`Some(None)`). `None` for other objects, without `work.letters`, and
+/// when a limit leaves some of the art out.
 fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
     if !work.letters.get() {
         return None;
@@ -2318,7 +2318,10 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
         NodeKind::Text(t) if n.projection().is_none() => {
             let art = effects::outline_art_with_complete_inlines(Some(doc), n, None)?;
             let images = inline_image_bounds(symbols, n, t, after_reshape, work);
-            Some(art.children()?.iter().fold(images, |acc, c| add(acc, c)))
+            // The outlines leave out a frame that only its Crop Marks draw.
+            let marked = n.type_path_shape().filter(|frame| effects::has_crop_marks(frame) && !effects::has_painted_type_frame(n));
+            let around = marked.iter().fold(images, add);
+            Some(art.children()?.iter().fold(around, |acc, c| add(acc, c)))
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if draws_type(symbols, n) => {
             let art = effects::expand_live_for_drawing(Some(doc), n);
