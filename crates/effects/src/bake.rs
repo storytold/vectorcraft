@@ -39,8 +39,8 @@ use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
 use crate::reshape::{
-    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    move_clip_appearance, outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
+    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, move_clip_appearance,
+    outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::TooComplex;
 use crate::{

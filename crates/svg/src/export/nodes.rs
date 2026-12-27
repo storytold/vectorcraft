@@ -3479,6 +3479,28 @@ impl Writer<'_> {
         self.shape(n, &d.join(" "), None, &paths, rule, export_shape_bounds(n));
     }
 
+    /// Write the path `n`.
+    fn path_body(&mut self, n: &Node) {
+        let NodeKind::Path { path, rule, live, clipping, .. } = &n.kind else { return };
+        if path.is_empty() {
+            return;
+        }
+        let xf = self.xf;
+        let format_path = |writer: &Self| {
+            #[cfg(test)]
+            ART_PATH_FORMATS.with(|count| count.set(count.get() + 1));
+            writer.path_d(path, xf)
+        };
+        let data = std::cell::OnceCell::new();
+        let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
+        let dashed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
+        let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
+        // A native path shown in SVG Source must keep an editable d attribute.
+        let basic = (!editable).then(|| self.basic_shape(path, xf, dashed)).flatten();
+        let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
+        self.shape_with_path_data(n, path_data, basic, &[path], paint);
+    }
+
     pub(super) fn node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
@@ -3596,26 +3618,7 @@ impl Writer<'_> {
                 }
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
-            NodeKind::Path { path, rule, live, clipping, .. } => {
-                if path.is_empty() {
-                    return;
-                }
-                let xf = self.xf;
-                let format_path = |writer: &Self| {
-                    #[cfg(test)]
-                    ART_PATH_FORMATS.with(|count| count.set(count.get() + 1));
-                    writer.path_d(path, xf)
-                };
-                let data = std::cell::OnceCell::new();
-                let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
-                let dashed =
-                    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
-                // A native path shown in SVG Source must keep an editable d attribute.
-                let basic = (!editable).then(|| self.basic_shape(path, xf, dashed)).flatten();
-                let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
-                self.shape_with_path_data(n, path_data, basic, &[path], paint);
-            }
+            NodeKind::Path { .. } => self.path_body(n),
             NodeKind::Compound { children, rule } => self.compound_body(n, children, *rule),
             NodeKind::Text(t) => self.text_node(n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => self.image_node(n, im),
@@ -4803,7 +4806,7 @@ mod symbol_copy_tests {
         let mut doc = Document::new(1000.0, 300.0);
         doc.raster_effects_ppi = 300.0;
         let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-        let contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 50.0 });
+        let contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 50.0, ..Default::default() });
         let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
         let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
         add_symbol(&mut doc, "Mark", art);

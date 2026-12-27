@@ -1422,7 +1422,7 @@ fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], inde
     own.set_clipping_path(false);
     // The effects go by the id of the path.
     own.id = from.id;
-    let mut baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own)).ok()??;
+    let mut baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_type_appearance(Some(&*d), &own)).ok()??;
     fn keep_marked(n: &mut Node) -> bool {
         if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(children) = n.children_mut()
