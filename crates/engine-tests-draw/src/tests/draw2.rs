@@ -1849,22 +1849,72 @@ fn anchor_point_tool_click_on_a_handle_retracts_it() {
     assert_eq!(path(&s, id).subpaths[0].anchors[0], smooth);
 }
 
-/// A handle that bends a path past the canvas is refused, on a path that is not selected too.
+/// An edit that takes a path past the canvas is refused, on a path that is not selected too.
 #[test]
-fn shaping_an_anchor_of_an_unselected_path_keeps_the_path_within_the_canvas() {
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     let mut s = session();
     let anchors = json!([{"x": 3_999_900, "y": 0}, {"x": 3_999_900, "y": 100}]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let before = path(&s, id);
+    let (before, undo) = (path(&s, id), undo_steps(&s));
     for (command, params) in [
         ("path.convertAnchor", json!({"id": id.0, "anchor": 0, "to": "smooth", "x": 4_001_000, "y": 0})),
         ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0})),
         ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0, "link": true})),
+        ("path.moveHandles", json!({"handles": [{"id": id.0, "anchor": 0, "which": "out"}], "dx": 1000, "dy": 0})),
+        ("path.moveAnchor", json!({"id": id.0, "anchor": 0, "x": 4_000_100, "y": 0})),
+        ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dx": 200, "dy": 0})),
+        ("path.reshape", json!({"id": id.0, "x": 3_999_900, "y": 0, "dx": 200, "dy": 0})),
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("coordinates out of range"), "{command} {params}: {error}");
-        assert_eq!(path(&s, id), before, "{command} {params}");
+        assert_eq!((path(&s, id), undo_steps(&s)), (before.clone(), undo), "{command} {params}");
+    }
+}
+
+/// Removing a point as the Curvature tool does scales the handle of the corner before it, which can
+/// bend an unselected path past the canvas. The edit is refused.
+#[test]
+fn removing_a_curvature_point_of_an_unselected_path_keeps_the_path_within_the_canvas() {
+    let mut s = session();
+    let anchors = json!([
+        {"x": 3_999_900, "y": 0, "out": [3_999_910, 0]}, {"x": 3_999_900, "y": 1}, {"x": 3_999_900, "y": 100}, {"x": 3_999_800, "y": 100}
+    ]);
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, undo) = (path(&s, id), undo_steps(&s));
+    let error = s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1, "curvature": true})).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+}
+
+/// With nothing selected, a Smooth drag checks the paths it smooths against the canvas, as it does
+/// a selected path.
+#[test]
+fn smoothing_an_unselected_path_that_reaches_past_the_canvas_is_refused() {
+    let drag = json!({"points": [[90, 200], [250, 200], [410, 200]], "radius": 12, "fidelity": 2.5});
+    for past_canvas in [false, true] {
+        let mut s = session();
+        let id = smooth_test_path(&mut s, &jagged_line_anchors(), false);
+        s.execute("select.none", &json!({})).unwrap();
+        let end = if past_canvas { 4_000_100.0 } else { 3_999_950.0 };
+        s.edit("Add Subpath", |d, _| {
+            if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+                path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(3_999_900.0, 0.0), Point::new(end, 0.0)], false));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let smoothed = s.execute("path.smoothRegion", &drag);
+        if past_canvas {
+            let error = smoothed.unwrap_err().to_string();
+            assert!(error.contains("coordinates out of range"), "{error}");
+            assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+        } else {
+            assert_eq!(smoothed.unwrap()["ids"], json!([id.0]));
+            assert_eq!(undo_steps(&s), undo + 1);
+        }
     }
 }
 
@@ -5818,8 +5868,9 @@ fn path_commands_refuse_a_boolean_given_as_text() {
 fn path_commands_refuse_a_delta_or_point_of_1e9_pt_or_more() {
     // `path.reshapeSegment` refuses a delta of 1e9 pt or longer, and `path.convertAnchor` and
     // `path.freehand` refuse a point whose x or y is 1e9 pt or more in size, also for a path that is
-    // not selected: the document stays as it was, with no undo step. A delta just under that bound,
-    // at t 0.05 or 0.95, leaves every handle and the path's bounds finite.
+    // not selected: the document stays as it was, with no undo step. A delta just under that bound
+    // takes the path past the canvas and is refused too; one that keeps the path on the canvas, at
+    // t 0.05 or 0.95, leaves every handle and the path's bounds finite.
     let mut s = session();
     let id = curve(&mut s);
     s.execute("select.none", &json!({})).unwrap();
@@ -5846,7 +5897,12 @@ fn path_commands_refuse_a_delta_or_point_of_1e9_pt_or_more() {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} left an undo step");
     }
     for (t, perpendicular) in [(0.05, false), (0.95, false), (0.05, true), (0.95, true)] {
-        let p = json!({"id": id.0, "segment": 0, "t": t, "dx": 0, "dy": 9.9e8, "perpendicular": perpendicular});
+        let reshape = |dy: f64| json!({"id": id.0, "segment": 0, "t": t, "dx": 0, "dy": dy, "perpendicular": perpendicular});
+        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let e = s.execute("path.reshapeSegment", &reshape(9.9e8)).unwrap_err().to_string();
+        assert!(e.contains("exceed the canvas"), "t {t}, perpendicular {perpendicular}: {e}");
+        assert_eq!((path(&s, id), undo_steps(&s)), (before, undo), "t {t}, perpendicular {perpendicular}");
+        let p = reshape(1e4);
         s.execute("path.reshapeSegment", &p).unwrap();
         assert!(finite(&s), "{p}: {:?}", path(&s, id));
     }

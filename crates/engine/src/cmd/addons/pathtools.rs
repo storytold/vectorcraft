@@ -334,14 +334,19 @@ fn set_subpath(
         *slot = new;
     }
     let shared = shared_edge::shared_points(s, [(id, &np)])?;
-    s.edit(label, |d, sel| {
-        sel.anchors.remove(&id);
-        sel.segments.remove(&id);
-        sel.renumber_key_anchor(id, |(sub, ai)| if sub == si { key(ai).map(|ai| (si, ai)) } else { Some((sub, ai)) });
-        set_path(d, id, np);
-        shared_edge::move_shared(d, shared);
-        Ok(())
-    })
+    let edited: Vec<NodeId> = std::iter::once(id).chain(shared.iter().map(|(id, ..)| *id)).collect();
+    s.edit_with_unselected_geometry(
+        label,
+        |d, sel| {
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |(sub, ai)| if sub == si { key(ai).map(|ai| (si, ai)) } else { Some((sub, ai)) });
+            set_path(d, id, np);
+            shared_edge::move_shared(d, shared);
+            Ok(())
+        },
+        |()| edited,
+    )
 }
 
 fn extend(s: &mut Session, p: &Value) -> Result<Value> {
@@ -495,13 +500,20 @@ fn edit_anchors(s: &mut Session, label: &str, cmd: &str, f: impl Fn(&mut SubPath
     }
     if !changed.is_empty() {
         let shared = shared_edge::shared_points(s, changed.iter().map(|(id, np)| (*id, np)))?;
-        s.edit(label, |d, _| {
-            for (id, np) in changed {
-                set_path(d, id, np);
-            }
-            shared_edge::move_shared(d, shared);
-            Ok(())
-        })?;
+        // The paths of the shared points need not be selected, and a selected clipping group is
+        // measured by its mask alone.
+        let edited: Vec<NodeId> = changed.iter().map(|(id, _)| *id).chain(shared.iter().map(|(id, ..)| *id)).collect();
+        s.edit_with_unselected_geometry(
+            label,
+            |d, _| {
+                for (id, np) in changed {
+                    set_path(d, id, np);
+                }
+                shared_edge::move_shared(d, shared);
+                Ok(())
+            },
+            |()| edited,
+        )?;
     }
     Ok(count)
 }
@@ -715,12 +727,18 @@ pub(super) fn close(s: &mut Session, p: &Value) -> Result<Value> {
     if changed.is_empty() {
         return Err(bad(C, "select open paths to close"));
     }
-    s.edit("Close Path", |d, _| {
-        for (id, np) in changed {
-            set_path(d, id, np);
-        }
-        Ok(())
-    })?;
+    // A selected clipping group is measured by its mask alone.
+    let edited: Vec<NodeId> = changed.iter().map(|(id, _)| *id).collect();
+    s.edit_with_unselected_geometry(
+        "Close Path",
+        |d, _| {
+            for (id, np) in changed {
+                set_path(d, id, np);
+            }
+            Ok(())
+        },
+        |()| edited,
+    )?;
     Ok(json!({ "closed": closed }))
 }
 

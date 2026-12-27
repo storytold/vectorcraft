@@ -166,6 +166,31 @@ fn a_slide_takes_coincident_anchors_along_in_one_step_when_the_option_is_on() {
     assert_eq!(points(&s, b)[0], Point::new(200.0, 100.0));
 }
 
+/// A coincident anchor taken along can bend its own path past the canvas. That path need not be
+/// selected, and the edit is refused.
+#[test]
+fn an_edit_that_takes_a_coincident_anchor_past_the_canvas_is_refused() {
+    let mut s = session();
+    let a = line(&mut s, &[(3_999_800.0, 100.0), (3_999_900.0, 100.0)], false);
+    let anchors = json!([{"x": 3_999_900, "y": 100, "out": [4_000_080, 100]}, {"x": 3_999_900, "y": 200}]);
+    let b = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+    s.execute("addon.pathtools.movePointsTogether", &json!({"enabled": true})).unwrap();
+    s.select(|_, sel| {
+        sel.set([a]);
+        sel.anchors.insert(a, [(0, 1)].into_iter().collect());
+    })
+    .unwrap();
+    let (before, n) = ((path(&s, a), path(&s, b)), steps(&s));
+    for (command, params) in [
+        ("addon.pathtools.setAnchor", json!({"x": 3_999_960})),
+        ("addon.pathtools.extend", json!({"id": a.0, "end": "end", "length": 60, "mode": "bezier"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!(((path(&s, a), path(&s, b)), steps(&s)), (before.clone(), n), "{command}");
+    }
+}
+
 #[test]
 fn set_anchor_and_extend_take_coincident_anchors_along_but_built_in_moves_do_not() {
     let mut s = session();

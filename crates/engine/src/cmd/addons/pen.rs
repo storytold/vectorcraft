@@ -159,20 +159,24 @@ enum Pick {
 
 /// Put `sp` in place of subpath `si` of path `id`, as one undo step labelled `label`.
 fn put(s: &mut Session, label: &str, id: NodeId, si: usize, sp: SubPath, pick: Pick) -> Result<()> {
-    s.edit(label, |d, sel| {
-        let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        *slot = sp;
-        let top = compound_or_self(d, id);
-        match pick {
-            Pick::Keep => {}
-            Pick::Whole => sel.set([top]),
-            Pick::Anchor(ai) => {
-                sel.set([top]);
-                sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
+    s.edit_with_unselected_geometry(
+        label,
+        |d, sel| {
+            let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            *slot = sp;
+            let top = compound_or_self(d, id);
+            match pick {
+                Pick::Keep => {}
+                Pick::Whole => sel.set([top]),
+                Pick::Anchor(ai) => {
+                    sel.set([top]);
+                    sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
+                }
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+        |()| Some(id),
+    )
 }
 
 /// An optional `[x, y]` param, finite and within [`LIMIT`].
