@@ -3264,7 +3264,7 @@ fn a_patch_ends_a_joined_anchor_drag_and_keeps_the_panels_preview() {
     let (mut s, id) = curved_path(true, "directSelection");
     let made = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
     let other = NodeId(made["id"].as_u64().unwrap());
-    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "replace"})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "set"})).unwrap();
     s.begin_interaction("Panel").unwrap();
     let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
     (it.dialog, it.field_preview) = (true, true);
