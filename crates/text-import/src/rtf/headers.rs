@@ -459,9 +459,9 @@ mod tests {
         check(r"\trowd a\cell{\header h}b\cell\row c\chftn{\header i}{\footnote n}", "a\tb\nc1\nn\ni", &[PLACED, REPLACED]);
         // Past the deepest group read too, where one in a header ends with its group.
         let deep = format!("{}a{{\\header h{{\\footer f}}i}}b{}c", "{".repeat(600), "}".repeat(600));
-        vectorcraft_testkit::with_stack(1 << 20, || check(&deep, "abc\nhi", &[PLACED, NESTED]));
+        crate::tests::with_stack(1 << 20, || check(&deep, "abc\nhi", &[PLACED, NESTED]));
         let deep = format!("{{\\header {}h{{\\footer f}}i{}}}a", "{".repeat(600), "}".repeat(600));
-        vectorcraft_testkit::with_stack(1 << 20, || check(&deep, "a\nhi", &[PLACED, NESTED]));
+        crate::tests::with_stack(1 << 20, || check(&deep, "a\nhi", &[PLACED, NESTED]));
         // The hidden and deleted text around it doesn't hide it.
         check(r"a{\v{\header h}}", "a\nh", &[PLACED]);
         // Text that is blank gives way to it.

@@ -77,7 +77,7 @@ use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle
 use super::docx::{marker_stop, settle};
 use super::stories::{NOTE_NAMES, note_number, story_end};
 use super::text::{self, Story};
-use super::{Paint, Result, bad, fileio};
+use super::{Format, Paint, RTF_EXTS, Result, bad};
 
 mod headers;
 mod lists;
@@ -86,16 +86,8 @@ mod merged;
 use headers::Headers;
 
 /// RTF files as `file.place` reports them (not a format `document.open` reads).
-pub(super) const FORMAT: fileio::Format = fileio::Format {
-    id: "rtf",
-    label: "RTF",
-    extensions: fileio::RTF_EXTS,
-    mime: "application/rtf",
-    read: true,
-    write: false,
-    raster: false,
-    options: &[],
-};
+pub const FORMAT: Format =
+    Format { id: "rtf", label: "RTF", extensions: RTF_EXTS, mime: "application/rtf", read: true, write: false, raster: false, options: &[] };
 
 /// The deepest group nesting read; deeper groups share the formatting of the deepest one read.
 const MAX_GROUPS: usize = 512;
@@ -109,7 +101,7 @@ const MAX_PARAGRAPHS: usize = 100_000;
 const MAX_RUNS: usize = 100_000;
 
 /// Does `bytes` hold an RTF file (`{\rtf` after any white space)?
-pub(super) fn is_rtf(bytes: &[u8]) -> bool {
+pub fn is_rtf(bytes: &[u8]) -> bool {
     let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
     bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf"))
 }
@@ -118,7 +110,7 @@ pub(super) fn is_rtf(bytes: &[u8]) -> bool {
 /// `\}`), an escaped backslash (`\\`) and the bytes of `\binN` binary data open and close nothing.
 /// A file that ends inside a group was cut short; bytes after the outermost group's closing brace
 /// are not checked.
-pub(super) fn is_complete(bytes: &[u8]) -> bool {
+pub fn is_complete(bytes: &[u8]) -> bool {
     group_end(bytes, 0, 0).is_some()
 }
 
@@ -157,7 +149,7 @@ fn group_end(bytes: &[u8], at: usize, mut depth: usize) -> Option<usize> {
 /// The text of an RTF file's `bytes`, then its footnotes and endnotes, then its headers and
 /// footers, with their character and paragraph formatting and their lists, and a warning for each
 /// kind of content that is left out or placed in another way than the document shows it.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
+pub fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if bytes.len() > text::MAX_TEXT {
         return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
     }
@@ -1718,7 +1710,7 @@ mod tests {
     #[test]
     fn deep_nesting_and_stray_braces_end_cleanly() {
         let deep = format!("{{\\rtf1 {}x{}}}", "{".repeat(5000), "}".repeat(5000));
-        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || text_of(&read(&deep))), "x");
+        assert_eq!(crate::tests::with_stack(1 << 20, || text_of(&read(&deep))), "x");
         assert_eq!(text_of(&read(r"{\rtf1 unclosed {\b group")), "unclosed group");
         assert!(!is_complete(br"{\rtf1 unclosed {\b group"), "cut short");
         assert!(is_complete(br"{\rtf1 a \{ b \} c \\}"), "escaped braces");
@@ -1846,14 +1838,14 @@ mod tests {
         let nested = "the RTF file's notes in other notes or in groups nested more than 512 deep were left out";
         assert_eq!(placed(r"a{\footnote x{\footnote\chftn y}z}"), ("a\nxz".to_string(), vec![nested.to_string()]));
         let deep = format!("{}a{{\\footnote x}}{}b", "{".repeat(600), "}".repeat(600));
-        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || placed(&deep)), ("ab".to_string(), vec![nested.to_string()]));
+        assert_eq!(crate::tests::with_stack(1 << 20, || placed(&deep)), ("ab".to_string(), vec![nested.to_string()]));
     }
 
     #[test]
     fn destinations_past_the_deepest_group_read_end_with_their_group() {
         let wrapped = |n: usize, body: &str| {
             let deep = format!("{}{body}{}", "{".repeat(n), "}".repeat(n));
-            vectorcraft_testkit::with_stack(1 << 20, || placed(&deep))
+            crate::tests::with_stack(1 << 20, || placed(&deep))
         };
         for (body, text) in [
             (r"a{\*\zz x{\b y}}b", "ab"),
@@ -1878,7 +1870,7 @@ mod tests {
         ] {
             for n in (0..2).chain(MAX_GROUPS - 4..MAX_GROUPS + 2) {
                 let deep = format!("{{\\rtf1 {}{fonts}{}}}", "{".repeat(n), "}".repeat(n));
-                let story = vectorcraft_testkit::with_stack(1 << 20, || read(&deep));
+                let story = crate::tests::with_stack(1 << 20, || read(&deep));
                 let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
                 assert_eq!(runs, [("a", names[0]), ("b", names[1])], "{fonts} in {n} groups");
             }
@@ -1917,7 +1909,7 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1 a\chftn{\footnote{\chftn} cut")), "a1\n1 cut");
         assert_eq!(text_of(&read(r"{\rtf1 a{\footnote x{\b y")), "a\nxy");
         let deep = format!("a{{\\footnote {}x{}y}}b", "{".repeat(5000), "}".repeat(5000));
-        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || placed(&deep)), ("ab\nxy".to_string(), vec![]));
+        assert_eq!(crate::tests::with_stack(1 << 20, || placed(&deep)), ("ab\nxy".to_string(), vec![]));
     }
 
     #[test]

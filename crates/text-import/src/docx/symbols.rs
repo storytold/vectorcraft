@@ -146,9 +146,10 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_zip as zip;
+
     use super::super::{MAX_FILES, MAX_RUNS, W, text};
     use super::*;
-    use crate::cmd::fileio::zip;
 
     /// The element `xml`, whose first tag has an attribute, with the namespace of `w`.
     fn element(xml: &str) -> El {

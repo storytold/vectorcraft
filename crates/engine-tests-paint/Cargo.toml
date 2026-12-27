@@ -36,6 +36,7 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
 vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }

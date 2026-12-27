@@ -30,7 +30,7 @@ use flate2::read::ZlibDecoder;
 use vectorcraft_doc::cancel;
 
 use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, unless_cropped};
-use super::super::pictures::{Picture, Pictures, Source};
+use super::super::pictures::{Picture, Pictures, Readers, Source};
 use super::{bytes_at, u16_at, u32_at};
 
 /// The size of a PICF.
@@ -93,8 +93,8 @@ pub(super) struct Inline<'a> {
 
 impl<'a> Inline<'a> {
     /// The pictures of the document `file`, within `limits`.
-    pub(super) fn new(file: &'a CompoundFile<'a>, limits: Limits) -> Self {
-        Self { file: Some(file), drawings: Drawings::within(limits), ..Self::default() }
+    pub(super) fn new(file: &'a CompoundFile<'a>, limits: Limits, readers: Readers) -> Self {
+        Self { file: Some(file), drawings: Drawings::within(limits, readers), ..Self::default() }
     }
 
     /// The number of the picture at `location` in the `Data` stream (the operand of
@@ -500,10 +500,9 @@ mod tests {
     use vectorcraft_metafile::Kind;
 
     use super::*;
-    use crate::tests_links::png;
-    use crate::tests_textimport::compound_file;
-    use crate::tests_textimport::doc_pictures::{
-        EMF as EMF_BLIP, PIB as PIB_PROPERTY, Stored, WMF as WMF_BLIP, blip, metafile, metafile_blip, png_blip, record, shape, zlib,
+    use crate::tests::{
+        EMF as EMF_BLIP, PIB as PIB_PROPERTY, READERS, Stored, WMF as WMF_BLIP, blip, compound_file, metafile, metafile_blip, png, png_blip, record,
+        shape, zlib,
     };
 
     const DAMAGED: &str = "1 picture in the Word document was left out: missing from the document or damaged";
@@ -513,7 +512,7 @@ mod tests {
     fn placed(data: &[u8], limits: Limits, at: &[usize]) -> (Vec<Option<usize>>, usize, u64, Vec<String>) {
         let bytes = compound_file(&[("Data", data)]);
         let file = CompoundFile::open(&bytes).unwrap();
-        let mut inline = Inline::new(&file, limits);
+        let mut inline = Inline::new(&file, limits, READERS);
         let shown = at.iter().map(|&at| inline.read(Some(at as i32))).collect();
         let warnings = inline.warnings().collect();
         (shown, inline.drawings.found.art.len(), inline.drawings.spent, warnings)
@@ -609,7 +608,7 @@ mod tests {
             let shape = Shape::of(&container[8..], &mut left).unwrap();
             inline.floating(0, shape.sized(Some((side, side))), next_record(&mut &file[..], &mut 1))
         };
-        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 4, ..Limits::default() }), ..Inline::default() };
+        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 4, ..Limits::default() }, READERS), ..Inline::default() };
         assert_eq!([10.0, 20.0, 10.0].map(|side| float(&mut inline, 1, side, &good)), [Some(0), Some(1), Some(0)]);
         // The BLIP's bytes after its identifier are a tag and the file.
         let (hashed, taken) = (1 + file.len() as u64, file.len() as u64 + 40 * 40 * 4);
@@ -619,7 +618,7 @@ mod tests {
         assert_eq!((inline.files.hashed, inline.drawings.spent), (2 * hashed, taken));
         assert_eq!(float(&mut inline, 1, 10.0, &good), None, "four are shown");
         // Files that can't be placed count towards the ones read, each once.
-        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 2, ..Limits::default() }), ..Inline::default() };
+        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 2, ..Limits::default() }, READERS), ..Inline::default() };
         assert_eq!([1, 1, 2, 3].map(|number| float(&mut inline, number, 10.0, if number == 3 { &good } else { &bad })), [None; 4]);
         let warnings: Vec<_> = inline.warnings().collect();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
@@ -719,7 +718,7 @@ mod tests {
             let data = picture.bytes();
             let bytes = compound_file(&[("Data", &data)]);
             let file = CompoundFile::open(&bytes).unwrap();
-            let mut inline = Inline::new(&file, Limits::default());
+            let mut inline = Inline::new(&file, Limits::default(), READERS);
             inline.read(Some(0))?;
             Some(inline.take().art[0].loaded.natural.width().round() as u32)
         };

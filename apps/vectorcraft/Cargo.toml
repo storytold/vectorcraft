@@ -184,6 +184,7 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
 vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
