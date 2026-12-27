@@ -271,6 +271,10 @@
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
 //!   system can start no more threads ([`thread_spawn`]).
 //!
+//! One rule reads all the code at every run, and fails on every hit:
+//! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
+//!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -353,6 +357,7 @@ mod render_origin;
 mod section_name;
 mod session_fonts;
 mod set_compare;
+mod shared_method;
 mod shared_process;
 mod shared_state;
 mod shared_test;
@@ -1036,12 +1041,19 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
             println!("{problems}");
         }
+        if let Err(problems) = shared_method::check(root, &files) {
+            println!("{problems}");
+        }
         return Ok(());
     }
     unseeded_random::check(root, &crate::repo_files(root)?)?;
+    let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let found = hits_since(root, &base, &files, ci_env)?;
-    finish(&found.counted, found.older, found.files, &base)
+    match (shared, finish(&found.counted, found.older, found.files, &base)) {
+        (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
+        (shared, changed) => shared.and(changed),
+    }
 }
 
 /// What the lint finds in the changes since a base.

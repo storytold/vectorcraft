@@ -118,7 +118,7 @@ fn set_length(app: &mut VectorcraftApp, value: f64) {
     let origin = transform::reference_origin(app);
     let params = transform::on_canvas(app, json!({"length": value, "origin": origin}));
     if let Err(error) = app.run("object.setLength", params) {
-        app.ui.status = error;
+        app.status(error);
     }
 }
 
