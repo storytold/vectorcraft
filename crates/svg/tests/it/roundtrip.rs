@@ -624,8 +624,8 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
 
 /// Type with an end bracket once round a closed path that runs on over the path's start point is
 /// outlined, since a reader draws no `<textPath>` glyph past the end of the path. Type that is all
-/// before the start point, or all past it, keeps its `<textPath>`: type that starts at the path's end
-/// is at its start point, all past it.
+/// before the start point, or all past it, as from a start bracket at the path's end, keeps its
+/// `<textPath>`.
 #[test]
 fn text_over_the_start_point_of_a_closed_path_with_an_end_bracket_is_outlined() {
     use vectorcraft_doc::Justify;

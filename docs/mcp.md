@@ -2191,6 +2191,7 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 `paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
 selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+With `aligned: true`, `item` is a row of the first named type path, and a type path without a matching row stays as it is.
 `appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
 id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
 on a locked artboard. `target` makes no difference here: null counts as omitted, and a value other than `object` or
@@ -5728,8 +5729,9 @@ through `$`:
   entry `[i]` gives. Each page item
   (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/) has `typename`, `parent`, `name`, `note` (the
   Attributes panel's note, trimmed as `attributes.set` trims it), `hidden`, `locked`, `selected` (assigning it adds
-  or removes only that object, as `select.add` and `select.toggle` do, and the other objects stay selected as they
-  were), `opacity` (0 to
+  or removes only that object, as `select.add` with `whole: true` and `select.toggle` do, and the other objects stay
+  selected as they were; a path with only some anchors or segments selected reads `true`, and assigning `true` selects
+  it whole, which is VectorCraft's own rule), `opacity` (0 to
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
@@ -5975,7 +5977,7 @@ through `$`:
   beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
   `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
-  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
+  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection, each object whole (`select.add` with `whole: true`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
@@ -6907,6 +6909,18 @@ through `$`:
     the path alone, and the characters keep their size;
   - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
     theirs;
+  - `selectedPathPoints` and `selected` of a point. The points of a type path are selected together. All of them read
+    `ANCHORPOINT` while the type is selected, as a type path or as an object, or a group that holds it is, and
+    `NOSELECTION` otherwise. Assigning `ANCHORPOINT` selects the type path (`select.typePath`) next to other selected type
+    paths, or adds the type (`select.add`) when anything else is selected, ruler guides included, which stay selected.
+    `NOSELECTION` deselects it (`select.remove`). A loop that gives the points different values leaves all of them with
+    the last value it assigned. Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws
+    in a selected group. Assigning the frame to `document.selection`, or `true` to its `selected` or its layer's
+    `hasSelectedArtwork`, selects the type itself when only its type path is selected. Each `select.add` here also turns
+    the other selected type paths into their type, because type paths are selected only next to each other;
+  - `evenodd`, `opacity` and `blendingMode`, which read `false`, `100` and `BlendModes.NORMAL`. A type path fills by the
+    nonzero rule and has no opacity or blend mode of its own. Assigning the value it reads does nothing, and another value
+    throws. The text frame's `opacity` and `blendingMode` change the path and the characters together;
   - `parent` (the frame's), `editable` and `typename`.
 
   These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
@@ -6916,11 +6930,10 @@ through `$`:
   height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
   `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
   type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
-  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket at or
-  before the start, and type that starts at the closed path's end starts at the open path's start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
-  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `blendingMode`, `clipping`,
-  `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error
-  that says they are not available yet, and so does `selected` of a point of a type path.
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket before
+  the start or within 1e-9 of the path's length after it, and moves a start at the path's end to its start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `clipping`, `guides`, `note`,
+  `polarity` and `resolution` throw an error that says they are not available yet.
 
   A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
@@ -8810,6 +8823,9 @@ source art stays at its bottom.
 `select.set {ids}` replaces the selection, `select.add {ids}` adds to it,
 `select.toggle {id}` or `select.toggle {ids}` toggles each target, and `select.remove {id}` or `select.remove {ids}`
 takes each target out of the selection.
+`select.add` leaves a listed object that is selected already as it is, with only the anchors or segments picked on it;
+`whole: true` selects each listed object whole and clears the picks on it and on the paths inside it. The key object,
+guide or anchor stays.
 `select.remove` also takes out an object inside a selected group or compound path and keeps the rest of the group
 selected: the outermost selected object around it leaves the selection, and the objects inside it on the way down to
 the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. When one

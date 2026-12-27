@@ -407,7 +407,8 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
             (to, t) = (0.0, 0.0);
         }
     }
-    // Type that starts before an open path, however little, is on no place a T value gives.
+    // Type that starts before an open path, however little, is on no place a T value gives, so it moves
+    // to the path's start.
     if b.start >= 0.0 && (segments.same_place(to, b.start) || same(t, segments.start_t(&b))) {
         return Ok(Data::Undefined);
     }

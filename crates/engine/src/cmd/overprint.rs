@@ -307,7 +307,8 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `object.setOverprint` with `typePaths: true`: the fills and strokes of the type paths of the type
 /// in `ids` or `id`, the `item` one or every one of each kind given. With `aligned`, `item` is a row
-/// of the first type path, and each other one's equal row changes ([`super::typepath::row_items`]).
+/// of the first type path, each other one's equal row changes ([`super::typepath::row_items`]), and a
+/// type path without a matching row stays as it is.
 fn set_type_path_overprint(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let ids = super::typepath::targets(s, p)?;
     let rows = kinds(p, cmd, ["fill", "stroke"])?
