@@ -218,6 +218,42 @@ fn outlined_strokes_keep_the_paths_link_and_compound_shape_mode_once() {
     }
 }
 
+/// The group that outlining the strokes of a path makes has all of the path's attributes and its slice
+/// options. The copy of the path in it has only the data that tools read from a path itself.
+#[test]
+fn outlined_strokes_keep_slice_options_once_and_tool_data_on_the_copy() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Effect, ObjectAttributes, SliceOptions};
+    let copies = Effect { id: "distort.transform".into(), params: json!({"moveH": 60, "copies": 1, "strokes": true}), visible: true };
+    for effects in [vec![], vec![copies]] {
+        let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 4.0);
+        let mut path = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        path.appearance.effects = effects.clone();
+        let tool_data = vec![("vc-fold".to_owned(), "90".to_owned())];
+        path.edit_attrs(|a| {
+            a.url = "https://example.com/button".into();
+            a.data = tool_data.clone();
+        });
+        path.extras_mut().slice = Some(Box::new(SliceOptions { alt: "Button".into(), ..Default::default() }));
+
+        let art = crate::cmd::pathops::try_outline_strokes(&mut d, &[], &path).unwrap().unwrap();
+
+        assert_eq!(art.extras().attrs, path.extras().attrs, "{effects:?}");
+        assert_eq!(art.extras().slice, path.extras().slice, "{effects:?}");
+        let (mut sliced, mut with_data) = (vec![], 0);
+        art.walk(&mut |n| {
+            sliced.extend(n.extras().slice.as_ref().map(|_| n.id));
+            if let Some(attrs) = n.extras().attrs.as_deref().filter(|_| n.id != art.id) {
+                assert_eq!(*attrs, ObjectAttributes { data: tool_data.clone(), ..Default::default() }, "{effects:?}");
+                with_data += 1;
+            }
+        });
+        assert_eq!(sliced, [art.id], "{effects:?}");
+        assert!(with_data > 0, "{effects:?}: a copy of the path keeps the tool data");
+    }
+}
+
 /// Create Outlines of linked type set to Subtract in a compound shape makes one group with the link, the
 /// SVG id and the mode.
 #[test]

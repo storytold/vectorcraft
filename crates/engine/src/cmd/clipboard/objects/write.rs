@@ -1229,6 +1229,11 @@ fn draw_effects(art: &mut Node, doc: &Document, symbols: &mut SymbolBudget) -> R
 /// Expand makes them and all it holds into art. Clipping paths and masks stay. Returns whether
 /// anything changed.
 pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBudget) -> bool {
+    paint_groups_noting(n, doc, symbols, &mut false)
+}
+
+/// [`paint_groups`], which sets `no_room` when there is no room for the art of a group.
+fn paint_groups_noting(n: &mut Node, doc: &Document, symbols: &mut SymbolBudget, no_room: &mut bool) -> bool {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !n.appearance.effects.is_empty() {
         return false;
     }
@@ -1246,12 +1251,14 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
         let makes = items.saturating_add(usize::from(compound));
         let cost = paint_weight(makes, &with_three_d_art(faces, || effects::member_shapes(Some(doc), n)));
         if cost > symbols.left() {
+            *no_room = true;
             return false;
         }
         let Some(art) = with_three_d_art(faces, || effects::evaluate_container(Some(doc), n)) else { return false };
         // The area of a compound shape can have more anchor points than its members.
         let grown = weight(doc, &art).saturating_sub(weight(doc, n));
         if symbols.spend(cost.max(grown)).is_err() {
+            *no_room = true;
             return false;
         }
         *n = art;
@@ -1260,7 +1267,7 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
     let clip = n.clipping_path_index();
     for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
         if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            painted |= paint_groups(Arc::make_mut(c), doc, symbols);
+            painted |= paint_groups_noting(Arc::make_mut(c), doc, symbols, no_room);
         }
     }
     painted
@@ -1270,9 +1277,9 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
 /// the art of one of its groups.
 fn paint_groups_in(doc: &mut Document, id: vectorcraft_doc::NodeId, symbols: &mut SymbolBudget) -> crate::Result<()> {
     let mut n = doc.node(id).ok_or(EngineError::NoNode(id))?.clone();
-    let refusals = symbols.refusals();
-    let painted = paint_groups(&mut n, doc, symbols);
-    if symbols.refusals() > refusals {
+    let mut no_room = false;
+    let painted = paint_groups_noting(&mut n, doc, symbols, &mut no_room);
+    if no_room {
         return Err(EngineError::Other("Copy: no room for the paths that the groups in the art paint".into()));
     }
     if painted {

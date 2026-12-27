@@ -532,21 +532,30 @@ fn drop_copies(art: &mut Node, l: &Node) {
 
 /// Take the attributes and slice options that `art` and the objects in it have from `l` off them. The
 /// data that tools read from a path itself stays ([`ObjectAttributes::tool_data`]), and so do other
-/// attributes and slice options.
+/// attributes and slice options. The strokes that a clipping path paints can have only the link of its
+/// attributes ([`Node::clip_paint`]), which goes too.
 pub fn drop_copied_attributes(art: &mut Node, l: &Node) {
+    fn drop_from(art: &mut Node, l: &Node, link: Option<&ObjectAttributes>) {
+        let from = l.extras();
+        if from.attrs.is_some() && art.extras().attrs == from.attrs {
+            art.extras_mut().attrs = tool_data(l);
+        } else if link.is_some() && art.extras().attrs.as_deref() == link {
+            art.extras_mut().attrs = None;
+        }
+        if from.slice.is_some() && art.extras().slice == from.slice {
+            art.extras_mut().slice = None;
+        }
+        for c in art.children_mut().into_iter().flatten() {
+            drop_from(Arc::make_mut(c), l, link);
+        }
+    }
     let from = l.extras();
     if from.attrs.is_none() && from.slice.is_none() {
         return;
     }
-    if from.attrs.is_some() && art.extras().attrs == from.attrs {
-        art.extras_mut().attrs = tool_data(l);
-    }
-    if from.slice.is_some() && art.extras().slice == from.slice {
-        art.extras_mut().slice = None;
-    }
-    for c in art.children_mut().into_iter().flatten() {
-        drop_copied_attributes(Arc::make_mut(c), l);
-    }
+    let link = from.attrs.as_deref().filter(|a| !a.url.is_empty());
+    let link = link.map(|a| ObjectAttributes { url: a.url.clone(), image_map: a.image_map, ..Default::default() });
+    drop_from(art, l, link.as_ref());
 }
 
 /// The data that tools read from path `l` itself, which copies of it keep.

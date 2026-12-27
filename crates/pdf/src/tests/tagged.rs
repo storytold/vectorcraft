@@ -351,6 +351,23 @@ fn a_link_is_in_the_tree_with_its_annotation_and_its_type() {
     }
 }
 
+/// The export doesn't draw the linked objects of another document ([`PdfOptions::links_from`]), so each
+/// link stands in the tree after the type drawn, with its address as its alternate text.
+#[test]
+fn the_links_of_another_document_are_in_the_tree_with_their_addresses() {
+    let (text, art) = (linked(type_at(100.0, "Type"), 0, "type"), linked(rect(10.0), 0, "art"));
+    let from = doc(vec![type_at(60.0, "Below"), text, art]);
+    let mut flat = from.clone();
+    flat.edit_nodes_where(|n| n.url().is_some(), |n| n.extras_mut().attrs = None);
+    let settings: PdfSettings = serde_json::from_value(json!({"advanced": {"outlineText": true}, "compression": {"compressText": false}})).unwrap();
+    let opts = PdfOptions { settings, tagged: true, created: Some(1_700_000_000), links_from: Some(from), ..Default::default() };
+    let pdf = export(&flat, &opts).unwrap();
+    let file = File::new(&pdf);
+    file.check_content();
+    let link = |page: &str| format!("P[Link (https://example.com/{page})[https://example.com/{page}]]");
+    assert_eq!(file.tree(), [r#"P["Below"]"#.to_owned(), r#"P["Type"]"#.to_owned(), link("type"), link("art")]);
+}
+
 #[test]
 fn linked_type_is_marked_as_text_in_its_link() {
     let d = doc(vec![linked(type_at(60.0, "Linked"), 0, "type")]);
