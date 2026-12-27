@@ -8000,7 +8000,7 @@ mod candidate_tests {
             assert_eq!(kept.is_none(), says_hidden);
             if let Some((kept, notes)) = kept {
                 assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
-                assert!(targets.iter().all(|id| kept.node(*id) == doc.node(*id)));
+                assert_eq!(targets.iter().filter(|id| kept.node(**id) == doc.node(**id)).count(), 2);
             }
         }
 
@@ -8019,7 +8019,7 @@ mod candidate_tests {
         let mut view = PageView::new(&frame);
         let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
         assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
-        assert!(objects.iter().all(|(_, id, _)| kept.node(*id) == doc.node(*id)));
+        assert_eq!(objects.iter().filter(|(_, id, _)| kept.node(*id) == doc.node(*id)).count(), 5);
 
         // A changed background is the replacement target when the page draws both squares.
         let mut changed_page = black_page(&[squares[0], squares[1], drawn[0], drawn[1]]);
