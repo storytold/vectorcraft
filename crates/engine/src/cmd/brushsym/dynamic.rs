@@ -10,6 +10,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
 
 use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, check_numbers, ids_json, json, roots, selected_instances};
+use crate::cmd::gradient::{check_run_pattern, place_run_paint};
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
@@ -54,17 +55,33 @@ fn dynamic_instance(s: &Session, p: &Value, cmd: &str) -> Result<(NodeId, Arc<No
     let [id] = roots(s, p)?[..] else { return Err(not_one()) };
     let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(id).map(|n| &n.kind) else { return Err(not_one()) };
     let sym = d.symbols.iter().find(|x| x.name == *symbol).ok_or_else(|| bad(cmd, format!("no symbol named `{n}`", n = symbol)))?;
-    if !sym.dynamic {
-        let name = &sym.name;
-        return Err(bad(cmd, format!("`{name}` is a static symbol: set its Symbol Type to Dynamic first")));
-    }
+    refuse_static(sym, cmd)?;
     Ok((id, sym.art.clone()))
+}
+
+/// Refuse `sym` when it is a static symbol: its instances take no changes of their own.
+pub(super) fn refuse_static(sym: &vectorcraft_doc::Symbol, cmd: &str) -> Result<()> {
+    if sym.dynamic {
+        return Ok(());
+    }
+    let name = &sym.name;
+    Err(bad(cmd, format!("`{name}` is a static symbol: set its Symbol Type to Dynamic first")))
 }
 
 /// The selected object of a dynamic symbol instance's art (Direct Selection): the instance and the
 /// object's path in the symbol's art.
 pub(crate) fn selected_part(s: &Session) -> Result<Option<(NodeId, Vec<u32>)>> {
     Ok(s.doc()?.selection.symbol_part.as_ref().map(|sp| (sp.instance, sp.path.clone())))
+}
+
+/// [`selected_part`] for the commands that change its fill and stroke: refused for a nested symbol
+/// instance, which takes neither ([`symbol_overrides::takes_part_paint`]).
+pub(crate) fn selected_paint_part(s: &Session) -> Result<Option<(NodeId, Vec<u32>)>> {
+    let st = s.doc()?;
+    if super::variants::picked_nested_symbol(&st.doc, &st.selection).is_some() {
+        return Err(part_only());
+    }
+    selected_part(s)
 }
 
 /// Change instance `id`'s own appearance for the object at `path` of its art by `f`, as one undo
@@ -92,7 +109,7 @@ pub(crate) fn edit_part(s: &mut Session, id: NodeId, path: &[u32], label: &str, 
 
 /// The refusal of a change that is not the fill, stroke, opacity or blend of a path, compound path
 /// or type while an object of a symbol instance's art is selected ([`selected_part`]), and of
-/// selecting any other object of the art.
+/// selecting an object of the art that is neither one of those nor a nested symbol instance.
 pub(crate) fn part_only() -> EngineError {
     EngineError::Other("Only the fill, stroke, opacity and blend of a path, compound path or type selected in a symbol instance can change".into())
 }
@@ -110,8 +127,8 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
     if !s.doc()?.doc.is_editable(id) || !(0..=path.len()).all(|k| symbol_overrides::part(&art, &path[..k]).is_some_and(editable)) {
         return Err(bad(C, "the object is hidden or locked"));
     }
-    if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::takes_part_paint) {
-        // Playback skips a recorded part that no longer takes paint; a live pick gets the status message.
+    if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::selectable_part) {
+        // Playback skips a recorded part that can no longer be selected; a live pick gets the status message.
         return Err(if s.restoring_selection { bad(C, part_only().to_string()) } else { part_only() });
     }
     let shown = json!(path);
@@ -120,7 +137,7 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
 }
 
 /// The `path` param: child indices from the art's root, naming an object of `art`.
-fn path_param(p: &Value, art: &Node, cmd: &str) -> Result<Vec<u32>> {
+pub(super) fn path_param(p: &Value, art: &Node, cmd: &str) -> Result<Vec<u32>> {
     let path: Option<Vec<u32>> =
         p.get("path").and_then(Value::as_array).and_then(|a| a.iter().map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok())).collect());
     let path = path.ok_or_else(|| bad(cmd, "path must be a list of child indices"))?;
@@ -214,25 +231,42 @@ pub(crate) fn fit_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
 /// The command name [`fit_parts`] gives [`paint_refusal`], whose refusal it does not show.
 const FIT: &str = "symbol.update";
 
-/// `fill` or `stroke` of `p` for override `o`: absent leaves it, null clears it, a colour string or
-/// an object of `paint.setFill`'s paint params sets it.
-fn paint_change(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<Option<vectorcraft_color::Paint>>> {
+/// `paint`, given by the params `p` in the coordinates of a symbol, as the change of `part`, an object
+/// of the symbol's art, holds it for its fill or stroke: characters keep a placement in their type's own
+/// space ([`place_run_paint`], which [`check_run_pattern`] refuses a pattern for), and every other
+/// object keeps it as given.
+pub(crate) fn placed_on_part(part: Option<&Node>, paint: vectorcraft_color::Paint, p: &Value, fill: bool) -> Result<vectorcraft_color::Paint> {
+    let Some(NodeKind::Text(t)) = part.map(|n| &n.kind) else { return Ok(paint) };
+    check_run_pattern(&paint, p, t.xf)?;
+    let mut bounds = t.local_bounds();
+    if !fill {
+        // A painted stroke on characters without a weight gets 1 pt.
+        let width = t.runs.first().map(|r| r.style.stroke_width).filter(|w| *w != 0.0).unwrap_or(1.0);
+        bounds = vectorcraft_doc::appearance::stroke_paint_bounds(bounds, width);
+    }
+    Ok(place_run_paint(&paint, p, t.xf, bounds))
+}
+
+/// `fill` or `stroke` of `p` for the change of the object `part`: absent leaves it, null clears it, a
+/// colour string or an object of `paint.setFill`'s paint params sets it ([`placed_on_part`]).
+fn paint_change(s: &Session, p: &Value, part: Option<&Node>, key: &str, cmd: &str) -> Result<Option<Option<vectorcraft_color::Paint>>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     if v.is_null() {
         return Ok(Some(None));
     }
     let v = if v.is_string() { json!({ "color": v }) } else { v.clone() };
-    let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch or gradient"))?;
-    Ok(Some(Some(paint)))
+    let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch, pattern or gradient"))?;
+    Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill")?)))
 }
 
-/// The change `p` asks of the override `old` (for the object at `path`).
-fn changed(s: &Session, p: &Value, old: SymbolOverride, cmd: &str) -> Result<SymbolOverride> {
+/// The change `p` asks of the override `old`, for the object it names in the symbol's art `art`.
+fn changed(s: &Session, p: &Value, art: &Node, old: SymbolOverride, cmd: &str) -> Result<SymbolOverride> {
+    let part = symbol_overrides::part(art, &old.path);
     let mut o = old;
-    if let Some(fill) = paint_change(s, p, "fill", cmd)? {
+    if let Some(fill) = paint_change(s, p, part, "fill", cmd)? {
         o.fill = fill;
     }
-    if let Some(stroke) = paint_change(s, p, "stroke", cmd)? {
+    if let Some(stroke) = paint_change(s, p, part, "stroke", cmd)? {
         o.stroke = stroke;
     }
     // A null `opacity` takes the override back.
@@ -261,7 +295,7 @@ pub(super) fn symbol_instance_set_appearance(s: &mut Session, p: &Value) -> Resu
     check_paint_kinds(p, &art, &path, C)?;
     let d = &s.doc()?.doc;
     let old = d.node(id).and_then(|n| n.extras().symbol_overrides.iter().find(|o| o.path == path).cloned());
-    let new = changed(s, p, old.unwrap_or_else(|| SymbolOverride { path: path.clone(), ..Default::default() }), C)?;
+    let new = changed(s, p, &art, old.unwrap_or_else(|| SymbolOverride { path: path.clone(), ..Default::default() }), C)?;
     solid_fill_check(p, &art, &path, new.fill.as_ref(), C)?;
     let count = edit_part(s, id, &path, "Symbol Instance Appearance", |o| *o = new)?;
     Ok(json!({ "id": id.0, "overrides": count }))
@@ -273,14 +307,10 @@ pub(super) fn symbol_instance_reset(s: &mut Session, p: &Value) -> Result<Value>
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
     let d = &s.doc()?.doc;
-    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| !n.extras().symbol_overrides.is_empty())).collect();
+    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| super::variants::instance_changed(d, n))).collect();
     if !changed.is_empty() {
         s.edit("Reset Symbol Instance", |d, _| {
-            for id in &changed {
-                if let Some(n) = d.node_mut(*id) {
-                    n.extras_mut().symbol_overrides.clear();
-                }
-            }
+            super::variants::reset(d, &changed);
             Ok(())
         })?;
     }

@@ -576,18 +576,22 @@ fn a_wmf_reports_unread_pattern_brushes_and_raster_operations() {
         back.warnings,
         vec![
             "1 image or pattern brush that couldn't be read was left out".to_string(),
-            "1 raster operation other than a plain copy (masks, inversions) was drawn as a plain copy or left out".to_string(),
+            "1 raster operation VectorCraft doesn't play (such as inverting what is below) was drawn another way or left out".to_string(),
         ]
     );
 }
 
 #[test]
 fn clips_that_are_not_applied_are_counted() {
-    // BEGINPATH, a rectangle, ENDPATH, SELECTCLIPPATH with RGN_OR (2), then a rectangle drawn after it.
-    // The clip path before it is a rectangle the new one overlaps.
-    let first = [(59, vec![]), (43, le(&[0, 0, 1000, 1000])), (60, vec![]), (67, le(&[5]))];
+    // BEGINPATH, a rectangle, ENDPATH, SELECTCLIPPATH with RGN_OR (2), then a rectangle drawn after
+    // it. The clip path before it, 900 rectangles in a row that the new one overlaps, has more
+    // points than a union reads.
     let records = vec![(59, vec![]), (43, le(&[100, 100, 2000, 2000])), (60, vec![]), (67, le(&[2])), (43, le(&[500, 500, 600, 600]))];
-    let back = import(&hand_emf(5000, 3000, &[first.to_vec(), records.clone()].concat())).unwrap();
+    let mut detailed = vec![(59, vec![])];
+    detailed.extend((0..900).map(|i| (43, le(&[i * 2, 500, i * 2 + 1, 600]))));
+    detailed.extend([(60, vec![]), (67, le(&[5]))]);
+    detailed.extend(records.clone());
+    let back = import(&hand_emf(5000, 3000, &detailed)).unwrap();
     assert_eq!(paths(&back.document).len(), 1);
     assert_eq!(
         back.warnings,
@@ -617,14 +621,19 @@ fn shown_at(d: &Document, x: f64, y: f64) -> bool {
 }
 
 #[test]
-fn clip_paths_intersect_cut_and_leave_out_what_they_share() {
+fn clip_paths_combine_in_every_mode() {
     // Two overlapping clip paths, 0 to 20 mm and 10 to 30 mm across; the second is combined with the
-    // first in an RGN_* mode, and the picture is filled.
+    // first in each RGN_* mode, and the picture is filled.
     let clip = |l: i32, r: i32, mode: i32| [(59, vec![]), (43, le(&[l, 1000, r, 2000])), (60, vec![]), (67, le(&[mode]))];
     let mm = 72.0 / 25.4;
     // Whether 5, 15, 25 and 40 mm across are drawn.
-    let cases =
-        [(1, [false, true, false, false]), (3, [true, false, true, false]), (4, [true, false, false, false]), (5, [false, true, true, false])];
+    let cases = [
+        (1, [false, true, false, false]),
+        (2, [true, true, true, false]),
+        (3, [true, false, true, false]),
+        (4, [true, false, false, false]),
+        (5, [false, true, true, false]),
+    ];
     for (mode, want) in cases {
         let mut records = [clip(0, 2000, 5), clip(1000, 3000, mode)].concat();
         records.push((43, le(&[0, 0, 5000, 3000])));
@@ -653,6 +662,148 @@ fn a_clip_to_the_outside_keeps_its_art_when_something_lies_far_away() {
     assert!(shown_at(&back.document, 5.0 * mm, 5.0 * mm) && !shown_at(&back.document, 15.0 * mm, 15.0 * mm));
 }
 
+#[test]
+fn a_clip_to_the_outside_is_as_large_as_the_picture_and_the_art_it_clips() {
+    let hole = [(59, vec![]), (43, le(&[1000, 1000, 2000, 2000])), (60, vec![]), (67, le(&[4]))];
+    let mm = 72.0 / 25.4;
+    let bounds = |art: &[i32]| {
+        let back = import(&hand_emf(5000, 3000, &[hole.to_vec(), vec![(43, le(art))]].concat())).unwrap();
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert!(!shown_at(&back.document, 15.0 * mm, 15.0 * mm), "{art:?}");
+        (back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap(), back.document)
+    };
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for art in [[0, 0, 5000, 3000], [500, 500, 2500, 2500]] {
+        // Half the width of the rectangle's outline is past the picture.
+        let (group, _) = bounds(&art);
+        assert!(near(group, picture, 0.5), "{group:?}");
+    }
+    // Art that runs 10 mm past the left of the picture still shows there.
+    let (group, d) = bounds(&[-1000, 0, 5000, 3000]);
+    assert!(near(group, Rect::new(-10.0 * mm, 0.0, 50.0 * mm, 30.0 * mm), 0.5), "{group:?}");
+    assert!(shown_at(&d, -9.9 * mm, 5.0 * mm));
+}
+
+#[test]
+fn clips_that_reach_far_away_keep_their_art() {
+    // Shapes that start 25 mm across, in the middle of the picture's height, and reach 1 to 2 km
+    // to the right: an ellipse and a triangle.
+    let far = 100_000_000;
+    let ellipse = (42, le(&[2500, 1500 - far, 2500 + 2 * far, 1500 + far]));
+    let mut triangle = le(&[0, 0, 0, 0, 3]);
+    triangle.extend(le(&[2500, 1500, far, 1500 - far, far, 1500 + far]));
+    let mm = 72.0 / 25.4;
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for shape in [ellipse, (3, triangle)] {
+        // The outside of the shape (RGN_DIFF) and the shape itself (RGN_COPY), over the picture.
+        for (mode, want) in [(4, [true, false]), (5, [false, true])] {
+            let records = [(59, vec![]), shape.clone(), (60, vec![]), (67, le(&[mode])), (43, le(&[0, 0, 5000, 3000]))];
+            let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+            assert!(back.warnings.is_empty(), "mode {mode}: {:?}", back.warnings);
+            assert_eq!(paths(&back.document).len(), 1);
+            assert_eq!([15.0, 35.0].map(|x| shown_at(&back.document, x * mm, 15.0 * mm)), want, "mode {mode}");
+            let group = back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+            assert!(picture.inflate(0.5, 0.5).contains_rect(group), "mode {mode}: {group:?}");
+        }
+    }
+    // Art under a clip that lies far away as a whole shows nowhere.
+    let away = [(59, vec![]), (43, le(&[far, 0, 2 * far, 1000])), (60, vec![]), (67, le(&[5])), (43, le(&[0, 0, 5000, 3000]))];
+    let back = import(&hand_emf(5000, 3000, &away)).unwrap();
+    assert!(paths(&back.document).is_empty());
+    assert_eq!(back.warnings, vec!["objects far outside the picture were left out".to_string()]);
+}
+
+#[test]
+fn text_clipped_to_a_rectangle_that_reaches_far_away_is_kept() {
+    // EXTTEXTOUTW with ETO_CLIPPED and a rectangle from (9, 10) mm to 1 km away.
+    let mut text = vec![0; 16];
+    text.extend(le(&[1, 0, 0]));
+    text.extend(le(&[1000, 1500, 2, 76, 4, 900, 1000, 100_000_000, 100_000_000, 0]));
+    text.extend("Hi".encode_utf16().flat_map(u16::to_le_bytes));
+    let back = import(&hand_emf(5000, 3000, &[(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)])).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let mm = 72.0 / 25.4;
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x0 - 9.0 * mm).abs() < 0.01 && (own.y0 - 10.0 * mm).abs() < 0.01, "{own:?}");
+    assert!(matches!(children[1].kind, NodeKind::Text(_)));
+}
+
+#[test]
+fn far_rectangles_around_the_picture_still_clip_art_past_it() {
+    // A rectangle from 1 km away to (52, 32) mm holds the whole picture (50 × 30 mm). The art under
+    // it starts in the rectangle and runs past its right side: a box, and type.
+    let far = 100_000_000;
+    let art = (43, le(&[4000, 0, 7000, 3000]));
+    // The records of a clip region, a clip path and a text record's own rectangle.
+    let records = |kind: &str, [l, t, r, b]: [i32; 4]| match kind {
+        "region" => vec![(30, le(&[l, t, r, b])), art.clone()],
+        "path" => vec![(59, vec![]), (43, le(&[l, t, r, b])), (60, vec![]), (67, le(&[5])), art.clone()],
+        _ => {
+            let mut text = vec![0; 16];
+            text.extend(le(&[1, 0, 0]));
+            text.extend(le(&[5100, 1500, 2, 76, 4, l, t, r, b, 0]));
+            text.extend("HH".encode_utf16().flat_map(u16::to_le_bytes));
+            vec![(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)]
+        }
+    };
+    let mm = 72.0 / 25.4;
+    for kind in ["region", "path", "text"] {
+        let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, 5200, 3200]))).unwrap();
+        assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+        let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else {
+            panic!("{kind}: a clipping group")
+        };
+        let own = children[0].geometric_bounds().unwrap();
+        assert!((own.x1 - 52.0 * mm).abs() < 0.1, "{kind}: {own:?}");
+        // One that holds the art as well clips nothing, whether its right side is near or far.
+        for right in [10_000, far] {
+            let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, right, far]))).unwrap();
+            assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+            let layer = back.document.layers[0].children().unwrap();
+            assert!(layer.len() == 1 && !matches!(layer[0].kind, NodeKind::Group { .. }), "{kind}, {right}: {:?}", layer[0].kind);
+        }
+    }
+}
+
+#[test]
+fn a_far_rectangle_a_little_off_upright_keeps_its_art() {
+    // SETWORLDTRANSFORM of 100,000 times with a slight skew, a clip path of a rectangle from 1e14
+    // units away to (52, 1e12) mm, whose right side leans by 0.04 mm, and the transform reset. Then a
+    // box from 40 to 70 mm.
+    let world = |m: [f32; 6]| (35, le_f32(&m));
+    let far = 1_000_000_000;
+    let mut rect = le(&[0, 0, 0, 0, 4]);
+    rect.extend(le(&[0, -far, 0, far, -far, far, -far, -far]));
+    let records = vec![
+        (59, vec![]),
+        world([1e5, 0.0, 2e-9, 1e5, 5200.0, 0.0]),
+        (3, rect),
+        world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        (60, vec![]),
+        (67, le(&[5])),
+        (43, le(&[4000, 0, 7000, 3000])),
+    ];
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x1 - 52.0 * 72.0 / 25.4).abs() < 0.1, "{own:?}");
+}
+
+#[test]
+fn a_clip_far_past_every_side_keeps_strokes_joined() {
+    // A line, SELECTCLIPPATH (RGN_COPY) of a rectangle that reaches 1 km each way, and a line from
+    // where the first one ends, with the stock black pen.
+    let far = 100_000_000;
+    let clip = [(59, vec![]), (43, le(&[-far, -far, far, far])), (60, vec![]), (67, le(&[5]))];
+    let line = |from: [i32; 2], to: [i32; 2]| [(27, le(&from)), (54, le(&to))];
+    let records = [&line([500, 500], [1500, 500])[..], &clip, &line([1500, 500], [1500, 1500])].concat();
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    assert_eq!(paths(&back.document).len(), 1);
+}
+
 /// An EMR_BITBLT of the 100 × 100 box at the origin with `rop` and no source bitmap.
 fn bitblt(rop: u32) -> Vec<u8> {
     // Bounds; destination; the operation; the source origin, transform (identity) and background
@@ -671,7 +822,7 @@ fn raster_operations_that_are_not_played_are_counted() {
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
     assert_eq!(
         back.warnings,
-        vec!["2 raster operations other than a plain copy (masks, inversions) were drawn as a plain copy or left out".to_string()]
+        vec!["2 raster operations VectorCraft doesn't play (such as inverting what is below) were drawn another way or left out".to_string()]
     );
     // WHITENESS is played.
     let back = import(&hand_emf(5000, 3000, &[(76, bitblt(0x00FF_0062))])).unwrap();
@@ -776,27 +927,80 @@ fn emf_plus_only_pictures_import_their_drawing() {
     assert!(near(b, Rect::new(10.0 * mm, 10.0 * mm, 20.0 * mm, 15.0 * mm), 0.01), "{b:?}");
 }
 
+/// The pattern an object is filled with: its name, how it is placed, its tile, whether its image
+/// keeps hard pixel edges, and the image's pixels.
+fn pattern_fill(d: &Document, n: &Node) -> (String, Affine, Rect, bool, image::RgbaImage) {
+    let AppearanceItem::Fill(f) = &n.appearance.items[0] else { panic!("a fill") };
+    let Paint::Pattern { pattern, xf } = &f.paint else { panic!("a pattern fill: {:?}", f.paint) };
+    assert_eq!(f.opacity, 1.0);
+    let def = d.pattern(pattern).unwrap();
+    assert_eq!(def.art.len(), 1);
+    let NodeKind::Image(im) = &def.art[0].kind else { panic!("an image: {:?}", def.art[0].kind) };
+    // The image fills the tile.
+    assert!(near(def.art[0].geometric_bounds().unwrap(), def.tile, 1e-6), "{:?}", def.tile);
+    let decoded = craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap();
+    let px = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
+    (pattern.clone(), *xf, def.tile, def.art[0].extras().pixelated, px)
+}
+
 #[test]
-fn hatched_brushes_fill_with_their_average_color() {
-    // CREATEBRUSHINDIRECT: a hatched (style 2) blue brush, selected; a null pen; a rectangle. The
-    // hatch is drawn over the white background, so the average is a light blue.
-    let records = vec![(39, le(&[1, 2, 0x00ff_0000, 0])), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32])), (43, le(&[1000, 1000, 2000, 1500]))];
+fn hatched_brushes_fill_with_a_pattern() {
+    // CREATEBRUSHINDIRECT: a hatched (style 2) blue brush, selected; a null pen; two rectangles.
+    let mut records = vec![(39, le(&[1, 2, 0x00ff_0000, 0])), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32]))];
+    records.extend([(43, le(&[1000, 1000, 2000, 1500])), (43, le(&[3000, 1000, 4000, 1500]))]);
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
-    assert_eq!(back.warnings, vec!["hatched and pattern brushes are filled with their average color".to_string()]);
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
     let p = paths(&back.document);
-    assert_eq!(p.len(), 1);
-    let [r, g, b] = fill_rgb(&p[0]).unwrap();
-    // The horizontal hatch covers one row in eight of its 8 × 8 tile: 8 blue and 56 white pixels.
-    assert_eq!([r, g, b], [223, 223, 255]);
-    // With a transparent background (SETBKMODE 1) the hatch is blue with gaps: a translucent fill.
-    let mut records = records;
+    assert_eq!((p.len(), back.document.patterns.len()), (2, 1), "one brush is one pattern");
+    let (name, xf, tile, hard, px) = pattern_fill(&back.document, &p[0]);
+    assert_eq!((name.as_str(), hard, px.dimensions()), ("Pattern 1", true, (8, 8)));
+    assert_eq!(pattern_fill(&back.document, &p[1]).0, name);
+    // A pixel is 0.01 mm here, and the hatch starts at the picture's corner.
+    let side = 0.08 * 72.0 / 25.4;
+    assert!(near(tile, Rect::new(0.0, 0.0, side, side), 1e-4), "{tile:?}");
+    assert!(near(xf.transform_rect_bbox(tile), tile, 1e-3), "{xf:?}");
+    // The horizontal hatch covers one row in eight, over the white background.
+    let blue: Vec<(u32, u32)> = px.enumerate_pixels().filter(|(.., c)| c.0 == [0, 0, 255, 255]).map(|(x, y, _)| (x, y)).collect();
+    assert_eq!(blue.len(), 8);
+    assert!(blue.iter().all(|(_, y)| *y == blue[0].1), "{blue:?}");
+    assert_eq!(px.pixels().filter(|c| c.0 == [255; 4]).count(), 56);
+    // With a transparent background (SETBKMODE 1) nothing is painted between the lines.
     records.insert(0, (18, le(&[1])));
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let (.., px) = pattern_fill(&back.document, &paths(&back.document)[0]);
+    assert_eq!(px.pixels().filter(|c| c.0 == [0, 0, 255, 255]).count(), 8);
+    assert_eq!(px.pixels().filter(|c| c.0[3] == 0).count(), 56);
+}
+
+#[test]
+fn a_wmf_hatch_fills_with_a_pattern() {
+    // CREATEBRUSHINDIRECT: a red cross hatch (style 2, hatch 4), selected, and a rectangle.
+    let brush = [le16(&[2]), 0x0000_00ffu32.to_le_bytes().to_vec(), le16(&[4])].concat();
+    let records = vec![(0x02FC, brush), (0x012D, le16(&[0])), (0x041B, le16(&[1440, 1440, 0, 0]))];
+    let back = import(&hand_wmf(1440, 1440, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let filled = paths(&back.document).into_iter().find(|n| matches!(n.appearance.items.first(), Some(AppearanceItem::Fill(_)))).unwrap();
+    let (.., px) = pattern_fill(&back.document, &filled);
+    // One row and one column of eight.
+    assert_eq!(px.pixels().filter(|c| c.0 == [255, 0, 0, 255]).count(), 15);
+}
+
+#[test]
+fn a_file_of_many_brushes_makes_only_so_many_patterns() {
+    // 1,001 hatched brushes, each of its own color: the last fills with its average color.
+    let mut records = vec![(37, le(&[0x8000_0008u32 as i32]))];
+    for i in 0..1001 {
+        records.extend([(39, le(&[1, 2, i + 1, 0])), (37, le(&[1])), (43, le(&[1000, 1000, 2000, 1500]))]);
+    }
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert_eq!(back.document.patterns.len(), 1000);
+    assert_eq!(back.warnings, vec!["pattern brushes that can't be kept as patterns are filled with their average color".to_string()]);
     let p = paths(&back.document);
-    assert_eq!(fill_rgb(&p[0]), Some([0, 0, 255]));
-    let AppearanceItem::Fill(f) = &p[0].appearance.items[0] else { panic!("a fill") };
-    // One eighth of 255, truncated to 31.
-    assert!((f.opacity - 31.0 / 255.0).abs() < 1e-6, "{}", f.opacity);
+    assert_eq!(p.len(), 1001);
+    pattern_fill(&back.document, &p[999]);
+    // 1,001 is 0x3e9: one row in eight of red 233 and green 3, the rest white.
+    assert_eq!(fill_rgb(&p[1000]), Some([252, 224, 223]));
 }
 
 #[test]
@@ -1004,6 +1208,37 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     assert!(clipped(edges).is_empty());
 }
 
+/// SETMITERLIMIT sets the miter limit of the strokes after it, at most the Stroke panel's 500.
+#[test]
+fn a_miter_limit_is_kept_in_range() {
+    for (limit, want) in [(7, 7.0), (500, 500.0), (4_000_000, 500.0)] {
+        let back = import(&hand_emf(5000, 3000, &[(58, le(&[limit])), (43, le(&[1000, 1000, 3000, 2000]))])).unwrap();
+        let limits: Vec<f64> = paths(&back.document).iter().filter_map(|n| n.appearance.stroke().map(|s| s.miter_limit)).collect();
+        assert_eq!(limits, [want], "{limit}");
+    }
+}
+
+/// A dash past the range a document takes is cut to it, and stays as the picture has it for a
+/// caller that scales the art. The dashed pen is 20,000 units wide, one unit to the inch: its
+/// dashes are 3 times its width, 4,320,000 points.
+#[test]
+fn long_dashes_are_kept_in_range_unless_the_art_is_to_be_scaled() {
+    let records =
+        [(0x02FA, [le16(&[1, 20_000, 0]), 0u32.to_le_bytes().to_vec()].concat()), (0x012D, le16(&[0])), (0x041B, le16(&[900, 900, 100, 100]))];
+    let mut wmf = hand_wmf(1000, 1000, &records);
+    // The units per inch of the placeable header.
+    wmf[14..16].copy_from_slice(&1u16.to_le_bytes());
+    let dashes = |d: &Document| -> Vec<Vec<f64>> {
+        paths(d).iter().filter_map(|n| n.appearance.stroke().and_then(|s| s.dash.clone())).map(|d| d.pattern).collect()
+    };
+    let kept = dashes(&import(&wmf).unwrap().document);
+    let [kept] = &kept[..] else { panic!("one dashed stroke: {kept:?}") };
+    assert!(kept[0] == vectorcraft_doc::MAX_COORD && (kept[1] - 1_440_000.0).abs() < 1.0, "{kept:?}");
+    let raw = dashes(&crate::import_to_scale(&wmf).unwrap().document);
+    let [raw] = &raw[..] else { panic!("one dashed stroke: {raw:?}") };
+    assert!((raw[0] - 4_320_000.0).abs() < 1.0 && (raw[1] - 1_440_000.0).abs() < 1.0, "{raw:?}");
+}
+
 #[test]
 fn dual_emf_plus_files_draw_their_emf_plus_records() {
     // A dual file (header flag 1): a translucent red EMF+ fill, and a plain rectangle that is only
@@ -1070,19 +1305,30 @@ fn strokes_join_only_with_round_caps_round_joins_and_no_dashes() {
 }
 
 #[test]
-fn pattern_brushes_fill_with_their_average_color() {
-    // CREATEDIBPATTERNBRUSHPT: a 2 × 2 tile of 24-bit pixels, two red and two blue (bottom-up rows
+fn pattern_brushes_fill_with_a_pattern() {
+    // CREATEDIBPATTERNBRUSHPT: a 2 × 2 tile of 24-bit pixels, red and blue corners (bottom-up rows
     // padded to 4 bytes); selected, a null pen, a rectangle.
     let mut brush = le(&[1, 0, 32, 40, 72, 16]);
     brush.extend(le(&[40, 2, 2, 0x0018_0001, 0, 0, 0, 0, 0, 0]));
     brush.extend([0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0]);
-    let records = vec![(94, brush), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32])), (43, le(&[1000, 1000, 2000, 1500]))];
-    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
-    assert_eq!(back.warnings, vec!["hatched and pattern brushes are filled with their average color".to_string()]);
+    let records = |brush: Vec<u8>| vec![(94, brush), (37, le(&[1])), (37, le(&[0x8000_0008u32 as i32])), (43, le(&[1000, 1000, 2000, 1500]))];
+    let back = import(&hand_emf(5000, 3000, &records(brush.clone()))).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
     let p = paths(&back.document);
     assert_eq!(p.len(), 1);
-    let [r, g, b] = fill_rgb(&p[0]).unwrap();
-    assert!((126..=128).contains(&r) && g == 0 && (126..=128).contains(&b), "{:?}", [r, g, b]);
+    let (.., tile, hard, px) = pattern_fill(&back.document, &p[0]);
+    let side = 0.02 * 72.0 / 25.4;
+    assert!(hard && near(tile, Rect::new(0.0, 0.0, side, side), 1e-4), "{tile:?}");
+    // The file's first row is the bottom one: red, blue. Above it: blue, red.
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    assert_eq!(px.pixels().map(|c| c.0).collect::<Vec<_>>(), [blue, red, red, blue]);
+    // A tile of one color is a solid fill.
+    let at = brush.len() - 16;
+    brush.truncate(at);
+    brush.extend([0, 0, 255, 0, 0, 255, 0, 0].repeat(2));
+    let back = import(&hand_emf(5000, 3000, &records(brush))).unwrap();
+    assert!(back.warnings.is_empty() && back.document.patterns.is_empty(), "{:?}", back.warnings);
+    assert_eq!(fill_rgb(&paths(&back.document)[0]), Some([255, 0, 0]));
 }
 
 #[test]
@@ -1505,6 +1751,20 @@ fn split_type_keeps_its_underline_and_right_to_left_order() {
     let records = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[12000, 500, 1000]))];
     let back = import(&hand_emf(20000, 3000, &records)).unwrap();
     assert_eq!(texts_at(&back.document), vec![("H".to_string(), vec![10.0]), ("iy".to_string(), vec![130.0, 135.0])]);
+    let whole = vec![(18, le(&[1])), (82, font_of("Arial", true)), (37, le(&[2])), (84, text_out(1000, "Hiy", &[]))];
+    let whole = import(&hand_emf(20000, 3000, &whole)).unwrap();
+    // Each piece, and type without advances, keeps the ink it was laid out with, its underline included.
+    for (d, pieces) in [(&back.document, 2), (&whole.document, 1)] {
+        let mut texts = 0;
+        for n in all(d) {
+            let NodeKind::Text(t) = n.kind else { continue };
+            let (_, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t);
+            assert!(ink.is_some(), "{:?} draws", t.plain_text());
+            assert_eq!(t.ink(), Some(ink), "{:?}", t.plain_text());
+            texts += 1;
+        }
+        assert_eq!(texts, pieces);
+    }
     let bars: Vec<Rect> =
         all(&back.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).filter_map(|n| n.geometric_bounds()).collect();
     assert_eq!(bars.len(), 1, "{bars:?}");

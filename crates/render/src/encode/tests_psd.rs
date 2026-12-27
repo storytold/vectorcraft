@@ -301,6 +301,32 @@ fn guides_are_not_layers() {
     assert_eq!(parse(&export(&b.build(), &o)).count, -3, "the group and the square");
 }
 
+/// A 1 pt line down from `x`, `y0` to `y1` for `d`, whose 20 pt round nib paints 10 pt past it on
+/// each side.
+fn nib_line(d: &mut Document, x: f64, y0: f64, y1: f64) -> Node {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 20.0;
+    vectorcraft_brush::store(d, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    Node::path(d.alloc_id(), craft_geom::shapes::line((x, y0).into(), (x, y1).into()), look)
+}
+
+/// The layer of a brushed stroke holds all of its brush art: a 1 pt line from 50, 40 to 50, 60 whose
+/// 20 pt nib paints from 40, 30 to 60, 70.
+#[test]
+fn a_layer_holds_the_brush_art_of_its_strokes() {
+    let mut d = Document::new(100.0, 100.0);
+    let (line, layer) = (nib_line(&mut d, 50.0, 40.0, 60.0), d.layers[0].id);
+    d.insert(Some(layer), 0, line).unwrap();
+    let f = export(&d, &opts(PsdOptions::default()));
+    let rect = parse(&f).records[0].rect;
+    assert!(rect.iter().zip([30, 40, 70, 60]).all(|(got, want)| (got - want).abs() <= 1), "{rect:?}");
+}
+
 /// Ruler guides on a layer and a sublayer change nothing in the export: the same file with and
 /// without Maximum Editability, the same drawn bounds and the same cached size of each layer.
 #[test]
@@ -375,6 +401,33 @@ fn the_profile_and_the_size_limit() {
     let o = RasterExportOptions { ppi: 72.0 * 301.0, ..RasterExportOptions::default() };
     let err = Renderer::new().export_region(&doc, doc.artboards[0].rect, RasterFormat::Psd, &o).unwrap_err();
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
+}
+
+/// The XMP packet is image resource 1060 as UTF-8, its length without the padding of an odd one,
+/// layered or flat and in every color model. The rest of the file is what it is without the packet.
+#[test]
+fn an_xmp_packet_is_image_resource_1060() {
+    let doc = doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    // 11 bytes and one of padding.
+    let padded = [&b"8BIM\x04\x24\0\0\0\0\0\x0b"[..], packet.as_bytes(), &[0]].concat();
+    for (color_model, layers) in [(ColorModel::Rgb, true), (ColorModel::Rgb, false), (ColorModel::Cmyk, true), (ColorModel::Gray, false)] {
+        let plain = opts(PsdOptions { color_model, layers, ..PsdOptions::default() });
+        let with = RasterExportOptions { xmp: Some(packet.into()), ..plain.clone() };
+        let (without, file) = (export(&doc, &plain), export(&doc, &with));
+        let (p, q) = (parse(&without), parse(&file));
+        assert_eq!(q.resources, [p.resources, &padded].concat(), "{color_model:?}, layers {layers}");
+        // The layers' section comes after the resources, and ends where the merged image starts.
+        assert_eq!(file.len(), without.len() + padded.len(), "{color_model:?}, layers {layers}");
+        assert_eq!(file[q.image..], without[p.image..], "{color_model:?}, layers {layers}");
+        let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+        assert_eq!(psd.resource(1060).map(|r| r.data.as_slice()), Some(packet.as_bytes()), "{color_model:?}, layers {layers}");
+        assert_eq!(psd.layers().len(), p.records.len(), "{color_model:?}, layers {layers}");
+    }
+    // A flat file of a rendered image holds it too.
+    let o = RasterExportOptions { xmp: Some(packet.into()), ..opts(PsdOptions { layers: false, ..PsdOptions::default() }) };
+    let img = Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 1.0, &o.render_options(RasterFormat::Psd));
+    assert_eq!(o.encode(&img, RasterFormat::Psd).unwrap(), export(&doc, &o));
 }
 
 /// The limit is given, so the test needs no picture of 4 GB.
@@ -696,6 +749,24 @@ fn type_layer_keeps_fractional_widths_off() {
     let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
     let needle = b"/UseFractionalGlyphWidths false";
     assert!(engine.windows(needle.len()).any(|w| w == needle), "whole-point advances, as the pixels are drawn");
+    // A type layer has no place for another width than 1 pt.
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let t = type_node(&mut b, (10.0, 30.0), "Whole", |t| (t.fractional_widths, t.whole_width) = (false, 1.5));
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
+}
+
+/// The language type was made with, which a style replaced, is no part of its look.
+#[test]
+fn type_made_in_another_language_is_a_type_layer_once_a_style_replaced_it() {
+    use vectorcraft_doc::text::NewTypeDefaults;
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let made = NewTypeDefaults { language: Some("de"), char_align: None };
+    let t = type_node(&mut b, (10.0, 30.0), "Styled", |t| t.runs[0].style.new_type = made);
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert_eq!(parse(&file).records.iter().filter(|r| r.type_tool.is_some()).count(), 1);
 }
 
 #[test]
@@ -810,6 +881,19 @@ fn art_that_blends_with_the_layers_below_is_a_layer_of_its_own() {
     assert_eq!(merged(&file), merged(&export(&doc, &opts(PsdOptions { max_editability: true, ..PsdOptions::default() }))));
 }
 
+/// A blending line beside the orange, whose nib alone paints over it, is a layer of its own too.
+#[test]
+fn brush_art_that_blends_with_the_layer_below_is_a_layer_of_its_own() {
+    let doc = shaded(|b| {
+        let line = nib_line(&mut b.doc, 57.0, 20.0, 40.0);
+        b.add(multiply(named(line, "Shade")));
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    let layers: Vec<_> = rows(&file).into_iter().filter(|r| r.2 != Some(3)).map(|(n, b, _)| (n, b)).collect();
+    assert_eq!(layers, [("Layer 1", *b"norm"), ("Shade", *b"mul "), ("Shading", *b"pass")].map(|(n, b)| (n.to_string(), b)));
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
 #[test]
 fn blending_art_in_a_sublayer_or_a_group_is_split_out_of_it() {
     let doc = shaded(|b| {
@@ -835,6 +919,19 @@ fn blending_art_in_a_sublayer_or_a_group_is_split_out_of_it() {
     // Maximum Editability writes a group as one layer, and splits it for the same reason.
     let (file, lost) = export_lost(&doc, PsdOptions { max_editability: true, ..PsdOptions::default() });
     assert!(rows(&file).contains(&("Deep".to_string(), *b"mul ", None)) && lost.is_empty(), "{lost:?}");
+}
+
+/// A line 7 pt beside the orange blends with it where its brush art, which reaches 10 pt from the
+/// line, paints over the orange.
+#[test]
+fn a_brushed_stroke_blends_with_a_layer_that_only_its_brush_art_reaches() {
+    let doc = shaded(|b| {
+        let line = named(nib_line(&mut b.doc, 57.0, 20.0, 40.0), "Shade");
+        b.add(multiply(line));
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    assert!(rows(&file).contains(&("Shade".to_string(), *b"mul ", None)), "{:?}", rows(&file));
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 /// A layer stays one pixel layer, without a warning, when its blending art meets no layer below.
@@ -1049,6 +1146,25 @@ fn blending_that_cant_be_split_out_is_reported() {
     let over = vectorcraft_doc::SymbolOverride { path: vec![0], blend: Some(BlendMode::Multiply), ..Default::default() };
     placed.extras_mut().symbol_overrides.push(over);
     assert_eq!(export_lost(&dynamic, PsdOptions::default()).1, ["Shading"]);
+    // The instance's own paint for a fill in Multiply that has none. At 0% it draws nothing.
+    for (painted, opacity) in [(false, 1.0), (true, 1.0), (true, 0.0)] {
+        let doc = shaded(|b| {
+            let mut square = grey(b, "Shade");
+            let Some(AppearanceItem::Fill(fill)) = square.appearance.items.first_mut() else { panic!("a filled square") };
+            (fill.blend, fill.opacity, fill.paint) = (BlendMode::Multiply, opacity, vectorcraft_color::Paint::None);
+            let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(square)]));
+            b.doc.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: true });
+            let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut placed = Node::new(b.alloc(), kind);
+            if painted {
+                let fill = Some(vectorcraft_color::Paint::solid(Color::rgb8(200, 200, 200)));
+                placed.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() });
+            }
+            b.add(placed);
+        });
+        let want: &[&str] = if painted && opacity > 0.0 { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "the instance paints the fill: {painted}, at {opacity}");
+    }
     let effect = Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
     for (what, doc) in [
         ("an opacity mask", with(&|l| l.extras_mut().mask = Some(Box::new(OpacityMask::new(mask.clone(), true))))),
@@ -1067,6 +1183,243 @@ fn blending_that_cant_be_split_out_is_reported() {
         let mut hidden = doc;
         Arc::make_mut(&mut hidden.layers[1]).visible = false;
         assert!(export_lost(&hidden, PsdOptions { hidden_layers: true, ..PsdOptions::default() }).1.is_empty(), "{what}, hidden");
+    }
+}
+
+/// A placed document or a brushed stroke whose art blends can't be split into layers that blend as it
+/// does, directly or in a symbol. One whose art does not blend, or that a group isolates, loses nothing.
+#[test]
+fn blending_in_a_placed_file_or_brush_art_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeKind, PlacedDocument, Symbol, placed_document};
+
+    /// A 100 × 60 file with `art`, placed over the page.
+    fn placed(b: &mut DocBuilder, key: &str, art: Node) -> Node {
+        let p = PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 60.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 60.0), art, Rect::new(0.0, 0.0, 100.0, 60.0)));
+        b.doc.images.insert(key.into(), blob);
+        Node::new(b.alloc(), NodeKind::PlacedDocument(Box::new(p)))
+    }
+    fn brushed(b: &mut DocBuilder, art: Node, paint: Paint) -> Node {
+        store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look)
+    }
+    let black = Paint::solid(Color::BLACK);
+    for file in [true, false] {
+        let lost = |blend: BlendMode, how: &str| {
+            let doc = shaded(|b| {
+                let art = Node { blend, ..grey(b, "Shade") };
+                let n = if file {
+                    let art = Node::group(b.alloc(), vec![Arc::new(art)]);
+                    placed(b, &format!("psd-blending {blend:?}, {how}"), art)
+                } else {
+                    brushed(b, art, black.clone())
+                };
+                let n = match how {
+                    "symbol" => {
+                        let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(n)]));
+                        b.doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+                        Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY })
+                    }
+                    "isolated" => Node { isolate: true, ..Node::group(b.alloc(), vec![Arc::new(n)]) },
+                    _ => n,
+                };
+                b.add(n);
+            });
+            export_lost(&doc, PsdOptions::default()).1
+        };
+        for how in ["direct", "symbol"] {
+            assert_eq!(lost(BlendMode::Multiply, how), ["Shading"], "{how}, file {file}");
+            assert!(lost(BlendMode::Normal, how).is_empty(), "{how}, file {file}: the art does not blend");
+        }
+        assert!(lost(BlendMode::Multiply, "isolated").is_empty(), "file {file}");
+    }
+    let unpainted = shaded(|b| {
+        let art = multiply(grey(b, "Shade"));
+        let n = brushed(b, art, Paint::None);
+        b.add(n);
+    });
+    assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
+    let preview = first_artboard_png(&doc(), 32).unwrap().unwrap();
+    for in_brush in [false, true] {
+        let build = |missing: bool| {
+            shaded(|b| {
+                let art = multiply(grey(b, "Shade"));
+                let art = Node::group(b.alloc(), vec![Arc::new(art)]);
+                let mut n = placed(b, "psd-blending preview", art);
+                if missing {
+                    // A linked file that has not been read: the document holds only its preview.
+                    let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
+                    p.key = "psd-blending missing".into();
+                    assert!(p.preview_image(&preview).is_some(), "the preview is a picture");
+                    let mut blob = ImageBlob::new("image/png", preview.clone());
+                    blob.proxy = Some(blob.bytes.clone());
+                    b.doc.images.insert(p.key.clone(), blob);
+                    n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
+                }
+                let n = if in_brush { brushed(b, n, black.clone()) } else { n };
+                b.add(n);
+            })
+        };
+        let lost = |missing: bool| export_lost(&build(missing), PsdOptions::default()).1;
+        assert_eq!(lost(false), ["Shading"], "a file that is read, in a brush: {in_brush}");
+        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, in a brush: {in_brush}");
+    }
+}
+
+/// For paths and type paths drawn as stored, only open paths use the start tile. A malformed entry
+/// takes no number from the two brushes stored under the same name.
+#[test]
+fn blending_in_a_brush_tile_that_no_stroke_draws_is_not_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, CharStyle, NodeKind, TextKind, TextObject};
+
+    for (closed, type_path, want) in [(true, false, None), (false, false, Some("Shading")), (true, true, None), (false, true, Some("Shading"))] {
+        let doc = shaded(|b| {
+            let (side, start) = (grey(b, "Side"), multiply(grey(b, "Start")));
+            let kind = BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() });
+            let plain = Brush { name: "Ink".into(), kind: BrushKind::Pattern(PatternBrush { side: grey(b, "Plain"), ..Default::default() }) };
+            store(&mut b.doc, &[plain.clone(), plain, Brush { name: "Ink".into(), kind }]);
+            b.doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap()[0]["scale"] = serde_json::json!("invalid");
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1);
+            look.stroke_mut().unwrap().brush = Some("Ink 2".into());
+            let mut path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
+            path.subpaths[0].closed = closed;
+            let n = if type_path {
+                let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", CharStyle { size: 8.0, ..CharStyle::default() });
+                t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+                t.type_path_paint = Some(Box::new(look));
+                Node::new(b.alloc(), NodeKind::Text(Box::new(t)))
+            } else {
+                Node::path(b.alloc(), path, look)
+            };
+            b.add(n);
+        });
+        let lost = export_lost(&doc, PsdOptions::default()).1;
+        assert_eq!(lost, want.into_iter().collect::<Vec<&str>>(), "closed {closed}, type path {type_path}");
+    }
+}
+
+/// A stroke draws nothing of a brush tile at no opacity, and leaves out an instance in a tile whose own
+/// art draws with a brush. Their blend modes are not lost, and type in the layer stays editable.
+#[test]
+fn blending_that_a_stroke_leaves_out_of_its_brush_tile_is_not_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    for (nested_brush, opacity, blend, lost) in [
+        (false, 1.0, BlendMode::Normal, true),
+        (true, 1.0, BlendMode::Normal, false),
+        (false, 0.0, BlendMode::Normal, false),
+        (false, 0.0, BlendMode::Multiply, false),
+    ] {
+        let doc = shaded(|b| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Brush".into());
+            let line = Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
+            let mut members = vec![Arc::new(multiply(grey(b, "Shade")))];
+            if nested_brush {
+                members.push(Arc::new(line.clone()));
+            }
+            let art = Arc::new(Node::group(b.alloc(), members));
+            b.doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+            let mark = Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            let plain = grey(b, "Plain");
+            let mut art = Node::group(b.alloc(), vec![Arc::new(plain), Arc::new(mark)]);
+            (art.opacity, art.blend) = (opacity, blend);
+            store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            b.add(line);
+            let typed = type_node(b, (10.0, 55.0), "Type", |_| {});
+            b.add(typed);
+        });
+        let what = format!("a brush in the symbol: {nested_brush}, the tile in {blend:?} at {opacity}");
+        let want: &[&str] = if lost { &["Shading"] } else { &[] };
+        let (file, reported) = export_lost(&doc, PsdOptions { preserve_text: true, ..PsdOptions::default() });
+        assert_eq!(reported, want, "{what}");
+        let records = parse(&file).records;
+        assert_eq!(records.iter().filter(|r| r.type_tool.is_some()).count(), usize::from(!lost), "{what}: type layers");
+    }
+}
+
+/// An instance that stretches its symbol turns a shallow bend into a corner, and the corner tile that
+/// the brush then draws multiplies.
+#[test]
+fn blending_in_a_corner_tile_of_a_stretched_symbol_is_reported() {
+    use craft_geom::{Affine, BezPath, PathData};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    let doc = shaded(|b| {
+        let side = grey(b, "Side");
+        let inner_corner = Some(multiply(grey(b, "Corner")));
+        let kind = BrushKind::Pattern(PatternBrush { side, inner_corner, ..Default::default() });
+        store(&mut b.doc, &[Brush { name: "Ink".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1);
+        look.stroke_mut().unwrap().brush = Some("Ink".into());
+        let path = BezPath::from_svg("M10 3 L25 1 L40 3").unwrap();
+        let art = Arc::new(Node::path(b.alloc(), PathData::from_bezpath(&path), look));
+        b.doc.symbols.push(Symbol { name: "Bend".into(), art, dynamic: false });
+        let n = Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Bend".into(), xf: Affine::scale_non_uniform(1.0, 10.0) });
+        b.add(n);
+    });
+    assert_eq!(export_lost(&doc, PsdOptions::default()).1, ["Shading"]);
+}
+
+/// The flipped copy in a repeat uses the multiplying corner tile that the source path skips.
+#[test]
+fn blending_in_a_corner_tile_of_a_flipped_repeat_is_reported() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, RepeatKind, RepeatSpec, TileType};
+
+    for repeated in [false, true] {
+        let doc = shaded(|b| {
+            let kind = BrushKind::Pattern(PatternBrush {
+                side: grey(b, "Side"),
+                inner_corner: Some(grey(b, "Inner")),
+                outer_corner: Some(multiply(grey(b, "Outer"))),
+                ..Default::default()
+            });
+            store(&mut b.doc, &[Brush { name: "Ink".into(), kind }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.05);
+            look.stroke_mut().unwrap().brush = Some("Ink".into());
+            let path = BezPath::from_svg("M5 10 H15 V20 H5 Z").unwrap();
+            let art = Node::path(b.alloc(), PathData::from_bezpath(&path), look);
+            let art = if repeated {
+                let kind = RepeatKind::Grid {
+                    h_spacing: 4.0,
+                    v_spacing: 0.0,
+                    rows: 1,
+                    cols: 2,
+                    grid_type: TileType::Grid,
+                    flip_rows: false,
+                    flip_cols: true,
+                };
+                Node::new(b.alloc(), NodeKind::Repeat(RepeatSpec { kind, source: vec![art.into()] }))
+            } else {
+                art
+            };
+            b.add(art);
+        });
+        let want: &[&str] = if repeated { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "repeated {repeated}");
     }
 }
 
@@ -1144,11 +1497,12 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
 /// lost, and point type in its layer stays editable. The same type in a taller frame draws it.
 #[test]
 fn an_inline_graphic_past_the_frame_blends_nothing() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     use vectorcraft_doc::text::{InlineArt, TextRun};
-    use vectorcraft_doc::{AreaFit, NodeKind, Symbol, TextKind};
+    use vectorcraft_doc::{Appearance, AreaFit, NodeKind, Symbol, TextKind};
     // Two lines of 12 pt type, the graphic on the second, in a frame of `height`: on the layer
-    // itself or in the art of a symbol shown there.
-    let build = |height: f64, fit: AreaFit, in_symbol: bool| {
+    // itself, or in the art of a symbol or a brush shown there.
+    let build = |height: f64, fit: AreaFit, on: &str| {
         let mut doc = shaded(|b| {
             let square = grey(b, "Shade");
             let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(multiply(square))]));
@@ -1160,11 +1514,16 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
                 let style = t.runs[0].style.clone();
                 t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
             });
-            if in_symbol {
+            if on == "a symbol" {
                 let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(area)]));
                 b.doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
                 let kind = NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY };
                 area = Node::new(b.alloc(), kind);
+            } else if on == "a brush" {
+                store(&mut b.doc, &[Brush { name: "Card".into(), kind: BrushKind::Scatter(Scatter { art: area, ..Default::default() }) }]);
+                let mut look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Card".into());
+                area = Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
             }
             b.add(area);
             let typed = type_node(b, (10.0, 55.0), "Type", |_| {});
@@ -1175,10 +1534,10 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
         });
         doc
     };
-    for in_symbol in [false, true] {
+    for on in ["the layer", "a symbol", "a brush"] {
         for (height, want, type_layers) in [(20.0, &[][..], 1), (45.0, &["Shading"][..], 0)] {
-            let doc = build(height, AreaFit::None, in_symbol);
-            let what = format!("a frame of {height} pt, in a symbol: {in_symbol}");
+            let doc = build(height, AreaFit::None, on);
+            let what = format!("a frame of {height} pt on {on}");
             assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "{what}");
             let (file, lost) = export_lost(&doc, PsdOptions { preserve_text: true, ..PsdOptions::default() });
             assert_eq!(lost, want, "{what}, with Preserve Text");
@@ -1187,10 +1546,12 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
         }
     }
     // Shrink Text still has no room for the second line at half size. It fits the type in document
-    // points, so in a symbol, whose instances can be larger, the graphic counts.
+    // points, so in a symbol or a brush, whose art can be drawn larger, the graphic counts.
     let shrink = AreaFit::ShrinkText { min_percent: 50.0 };
-    assert!(export_lost(&build(10.0, shrink, false), PsdOptions::default()).1.is_empty(), "Shrink Text on the layer");
-    assert_eq!(export_lost(&build(10.0, shrink, true), PsdOptions::default()).1, ["Shading"], "Shrink Text in a symbol");
+    assert!(export_lost(&build(10.0, shrink, "the layer"), PsdOptions::default()).1.is_empty(), "Shrink Text on the layer");
+    for on in ["a symbol", "a brush"] {
+        assert_eq!(export_lost(&build(10.0, shrink, on), PsdOptions::default()).1, ["Shading"], "Shrink Text in {on}");
+    }
 }
 
 /// Maximum Editability names the object that can't blend, and a layer with a blend mode of its own

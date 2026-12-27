@@ -1,5 +1,5 @@
 use super::align::choice;
-use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
 
 pub(super) enum Arrange {
     Front,
@@ -86,8 +86,9 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     if st.doc.children(Some(layer)).is_some_and(|c| c.iter().rev().filter(art).map(|n| n.id).take(ids.len()).eq(ids.iter().rev().copied())) {
         return ok();
     }
-    let placed: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|i| (*i, st.doc.parent_of(*i))).collect();
+    let placed = crate::cmd::intertwine::Placed::leaving(&st.doc, &ids, Some(layer));
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
+    let before = (!left.is_empty()).then(|| st.doc.clone());
     s.edit("Send to Current Layer", |d, sel| {
         d.keep_template_sources(&ids, |d| -> Result<()> {
             let moved = d.remove_many(&ids)?;
@@ -95,7 +96,7 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
             let at = Node::guide_run_start(ch);
             ch.splice(at..at, moved);
             // Members sent out of an Intertwine group leave it as ordinary art.
-            crate::cmd::intertwine::settle_members(d, &placed, &left)
+            crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
         })?;
         sel.prune(d);
         Ok(())
@@ -106,6 +107,8 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let gid = s.edit("Group", |d, sel| {
+        // The group goes where the topmost object was, which can be in an Intertwine group.
+        crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
         let gid = group_nodes(d, &ids)?;
         sel.set([gid]);
         Ok(gid)
@@ -114,8 +117,8 @@ pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// `object.newGroup`: an empty group, or with `compound` an empty compound path, in a layer or a
-/// group (default: the current layer), on top of its contents or at `index` (0 = bottom; refused
-/// in an Image Trace object, whose source image stays at the bottom). The selection stays as it is.
+/// group (default: the current layer) that takes new art ([`crate::cmd::create::check_art_parent`]),
+/// on top of its contents or at `index` (0 = bottom). The selection stays as it is.
 pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.newGroup";
     // Only an omitted key takes its default; `null` is refused like any other bad value.
@@ -132,22 +135,7 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
         None => usize::MAX,
         Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "index must be a whole number"))?,
     };
-    let d = &st.doc;
-    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
-    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
-        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
-    }
-    // A Shaper group rebuilds its contents from the source art it holds first.
-    if n.extras().shaper.is_some() {
-        return Err(bad(C, format!("{} is a Shaper group, whose contents are made from its source art", parent.0)));
-    }
-    if !d.is_editable(parent) {
-        return Err(bad(C, "the layer or group is hidden or locked"));
-    }
-    // An Image Trace object keeps its source image first; a group below it would end the tracing.
-    if index == 0 && crate::cmd::is_trace_group(n) {
-        return Err(bad(C, "index 0 of an Image Trace object is its source image; use index 1 or more"));
-    }
+    crate::cmd::create::check_art_parent(&st.doc, parent, C)?;
     let label = if compound { "Compound Path" } else { "Group" };
     let gid = s.edit(label, |d, _| {
         let gid = d.alloc_id();
@@ -168,7 +156,7 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let gid = d.alloc_id();
-    Ok(d.wrap(ids, |children| Node::group(gid, children))?)
+    Ok(crate::cmd::textwrap::wrap_objects(d, ids, |children| Node::group(gid, children))?)
 }
 
 /// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
@@ -233,7 +221,7 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
-    s.edit("Ungroup", |d, sel| {
+    s.edit_keeping_template_sources("Ungroup", &ids, |d, sel| {
         let mut new_sel = vec![];
         let mut ungrouped = vec![];
         for id in &ids {
@@ -247,8 +235,8 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let mut out = Vec::with_capacity(children.len());
-            for c in children {
-                let mut c = (**c).clone();
+            for c in n.members_with_text_wrap() {
+                let mut c = Arc::unwrap_or_clone(c);
                 // The clipping path keeps its paint (none, unless painted after Make) and loses the
                 // mark only a clip holds.
                 if *clip {

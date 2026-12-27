@@ -1385,12 +1385,42 @@ fn family_display_name_follows_show_font_names_in_english() {
     ]);
     let db = FontDb::with_font_dirs(vec![]);
     assert!(db.add_font(bytes) > 0);
-    assert_eq!(db.family_display_name("Hiragino Sans", true), "Hiragino Sans");
-    assert_eq!(db.family_display_name("Hiragino Sans", false), "ヒラギノ角ゴシック");
-    assert_eq!(db.family_display_name("ヒラギノ角ゴシック", false), "ヒラギノ角ゴシック");
-    assert_eq!(db.family_display_name("Source Sans 3", false), "Source Sans 3");
+    assert_eq!(db.family_display_name("Hiragino Sans", None), "Hiragino Sans");
+    assert_eq!(db.family_display_name("Hiragino Sans", Some("en")), "ヒラギノ角ゴシック");
+    assert_eq!(db.family_display_name("ヒラギノ角ゴシック", Some("en")), "ヒラギノ角ゴシック");
+    assert_eq!(db.family_display_name("Source Sans 3", Some("en")), "Source Sans 3");
     let face = db.face("ヒラギノ角ゴシック", "Regular").unwrap();
     assert_eq!(face.family, "Hiragino Sans");
+}
+
+/// A family named in several languages is labeled in the interface language, for a loaded font and
+/// for an installed one before a face of it is loaded.
+#[test]
+fn family_display_name_chooses_the_interface_language() {
+    const ZH_TW: u16 = 0x0404;
+    const ZH_CN: u16 = 0x0804;
+    let bytes = named(&[
+        (3, EN, 1, "Many Tongues"),
+        (3, EN, 2, "Regular"),
+        (3, EN, 6, "ManyTongues-Regular"),
+        (3, JA, 1, "多言語書体"),
+        (3, ZH_CN, 1, "多语字体"),
+        (3, ZH_TW, 1, "多語字體"),
+    ]);
+    let loaded = FontDb::with_font_dirs(vec![]);
+    assert!(loaded.add_font(bytes.clone()) > 0);
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-many-tongues", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tongues.ttf"), bytes).unwrap();
+    let catalog = FontDb::with_font_dirs(vec![dir.clone()]);
+    for (source, db) in [("loaded", loaded), ("catalog", catalog)] {
+        for (language, expected) in [("ja", "多言語書体"), ("zh-hans", "多语字体"), ("zh-hant", "多語字體")] {
+            assert_eq!(db.family_display_name("Many Tongues", Some(language)), expected, "{source}, {language}");
+        }
+        assert_eq!(db.family_display_name("Many Tongues", None), "Many Tongues", "{source}: English requested");
+        assert_eq!(db.is_loaded("Many Tongues"), source == "loaded", "{source}: catalog names need no face loading");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// #2208: English-only typographic names must not hide a localized legacy family name.
@@ -1416,9 +1446,9 @@ fn family_display_name_falls_back_to_localized_legacy_names() {
         std::fs::write(dir.join("localized.ttf"), bytes).unwrap();
         let catalog = FontDb::with_font_dirs(vec![dir.clone()]);
         for (source, db) in [("loaded", loaded), ("catalog", catalog)] {
-            assert_eq!(db.family_display_name("SimSun", true), "SimSun", "{source}, case {case}: English requested");
-            assert_eq!(db.family_display_name("SimSun", false), expected, "{source}, case {case}: native requested");
-            assert_eq!(db.family_display_name("SimSun", true), "SimSun", "{source}, case {case}: switch back to English");
+            assert_eq!(db.family_display_name("SimSun", None), "SimSun", "{source}, case {case}: English requested");
+            assert_eq!(db.family_display_name("SimSun", Some("en")), expected, "{source}, case {case}: native requested");
+            assert_eq!(db.family_display_name("SimSun", None), "SimSun", "{source}, case {case}: switch back to English");
             assert_eq!(db.is_loaded("SimSun"), source == "loaded", "{source}, case {case}: catalog names need no face loading");
         }
         std::fs::remove_dir_all(dir).unwrap();

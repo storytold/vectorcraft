@@ -16,7 +16,11 @@ use vectorcraft_pdf::{
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
+use super::super::flatten::{
+    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, SPOTS_IN_PROCESS, flatten_document_noting_in, live_instance_warning,
+    see_through_images,
+};
+use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -114,7 +118,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "tagged",
         ty: "boolean",
         default: "false",
-        description: "a tagged PDF: a structure tree with one paragraph for each type object that draws content, in reading order, and everything else marked as an artifact (PDF 1.4 or later). PDF presets don't keep it; null is refused",
+        description: "a tagged PDF: a structure tree with one paragraph for each type object that draws content, in reading order, an element for each link, and everything else marked as an artifact (PDF 1.4 or later). PDF presets don't keep it; null is refused",
     },
     FormatOption {
         name: "flattenerPreset",
@@ -327,13 +331,13 @@ pub const EDITING_NEEDS_THE_ARTBOARDS: &str =
 /// ([`super::encode::art_page`]) → (bytes, notes). It carries no editing data: with Preserve
 /// Editing on, the notes end with [`EDITING_NEEDS_THE_ARTBOARDS`]. `None` when `p` asks for the
 /// artboards.
-pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
+pub(super) fn encode_art_page(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Option<(Vec<u8>, Vec<Note>)>> {
     let Some((art, mut q)) = art_page(cmd, doc, p)? else { return Ok(None) };
     let left_out = settings(cmd, &q)?.preserve_editing;
     if left_out && let Some(o) = q.as_object_mut() {
         o.insert("preserveEditing".into(), json!(false));
     }
-    let (bytes, mut notes) = encode(cmd, &art, &q)?;
+    let (bytes, mut notes) = encode_with_base(cmd, &art, &q, base)?;
     // The page is the art's bounds, so every object at its edge would count.
     notes.retain(|n| !is_short_of_bleed(&n.text));
     if left_out {
@@ -353,7 +357,8 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     let keeps = set.include_non_printing || set.create_layers;
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
-    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+    let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
+    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -368,7 +373,8 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// one of `artboards` (`None`: all of them) on a side where `bleed` (`[top, bottom, left, right]`
 /// in points) is set, but end before that side's bleed edge. The objects are the members of the
 /// visible layers and sublayers, a group counted as one, measured as [`drawn_bounds`] measures them
-/// and cut to the clipping paths of the layers they are on. Template layers, layers with an opacity
+/// and cut to the clipping paths of the layers they are on. Template layers, also those in groups and
+/// symbol art ([`Document::measuring_without_template_layers`]), layers with an opacity
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
@@ -384,8 +390,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     if !check_short && !check_neighbours {
         return (0, false);
     }
-    // As the pages draw the art.
-    let doc = &*doc.without_template_sublayers();
+    // The pages draw no template layers, and nothing for the instances of symbols without other art.
+    let doc = &doc.measuring_without_template_layers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -482,7 +488,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
     // path are its frame or path, not its glyphs.
     let frame_bounds = matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, vectorcraft_doc::TextKind::Point));
-    if vectorcraft_brush::reach(n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
+    if vectorcraft_brush::reach(symbols, n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
         return Drawn::Unknown;
     }
     let members = |children: &[Arc<Node>]| {
@@ -516,7 +522,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
         // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
         // measure as a default square.
         NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
-        _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
+        _ if vectorcraft_brush::reach_within(symbols, n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
     measured.map_or(Drawn::Nothing, Drawn::Bounds)
@@ -592,15 +598,21 @@ pub const LONG_PAGES_IN_POINTS: &str = ": turn on Write pages longer than 200 in
 /// to images at the document's raster effects resolution. Preserve Editing embeds `doc` itself
 /// when the PDF has every artboard and adds an editing copy when artwork extends outside them.
 pub fn encode(cmd: &str, doc: &Document, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
-    encode_at(cmd, doc, p, None)
+    encode_with_base(cmd, doc, p, LinkBase::default())
 }
 
-/// [`encode`] modified at `modified` (Unix seconds) when given, instead of the time of writing.
-pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
+/// [`encode`] of a document whose links are looked for from `base`.
+pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
+    encode_at(cmd, doc, p, base, None)
+}
+
+/// [`encode_with_base`] modified at `modified` (Unix seconds) when given, instead of the time of
+/// writing.
+pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
-    let (full, placed) = crate::cmd::place::document::full_documents(doc);
+    let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
-    let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
+    let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
     let private = |art: &Document| {
@@ -611,9 +623,15 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         // A PDF's profiles are its `output.profiles`, on the pages.
         let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
+        carries_copy.set(true);
         Ok(Some((data, lost)))
     };
     let (bytes, drawn) = encode_carrying_at(cmd, &full, p, modified, true, native, private)?;
+    // The editing copy holds all of the art, whatever the pages show. The native document of
+    // Preserve Editing holds each linked file as its preview and its link, found or not, as a saved
+    // VectorCraft document does without a note.
+    let previews = if carries_copy.get() { placed } else { page_preview_warnings(cmd, &full, p, &placed)? };
+    let mut notes: Vec<Note> = previews.into_iter().map(Note::loss).collect();
     notes.extend(drawn);
     if notes.iter().any(|n| n.text.ends_with(SHOWN_SMALLER)) && options(cmd, &full, p)?.settings.standard == Standard::None {
         for n in notes.iter_mut().filter(|n| n.text.ends_with(SHOWN_SMALLER)) {
@@ -637,7 +655,7 @@ const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
 ///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-fn has_pasteboard_art(doc: &Document) -> bool {
+pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
@@ -668,12 +686,44 @@ fn has_pasteboard_art(doc: &Document) -> bool {
     false
 }
 
-/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, leaving out
-/// the layers that don't print unless the PDF writes them.
+/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
+/// each draws the art (its bleed box: with printer's marks, the art is clipped there and type cut
+/// off short of the marks runs over the page's edge), leaving out the layers that don't print
+/// unless the PDF writes them.
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
-    let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
+}
+
+/// Those of the warnings `all` about previews of linked files
+/// ([`crate::cmd::place::document::full_documents`]) that hold for the pages of a PDF of `doc` with
+/// the options in `p`: on the pages chosen, with the layers and hidden layers the PDF writes.
+pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &[String]) -> Result<Vec<String>> {
+    if all.is_empty() {
+        return Ok(vec![]);
+    }
+    let opts = options(cmd, doc, p)?;
+    let hidden = hidden_artwork(cmd, doc, &opts)?;
+    Ok(crate::cmd::fonts::drawn_preview_warnings(all, &pdf_art(doc, &opts.settings), &[], Some(&page_regions(doc, &opts)), hidden))
+}
+
+/// The areas of `doc` whose art the pages of a PDF with `opts` hold: the chosen artboards with
+/// their bleed.
+fn page_regions(doc: &Document, opts: &PdfOptions) -> Vec<craft_geom::Rect> {
+    let [top, bottom, left, right] = page_bleed(&opts.settings.bleed, doc);
+    doc.artboards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
+        .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
+        .collect()
+}
+
+/// The hidden objects that a PDF of `doc` with `opts` writes.
+fn hidden_artwork(cmd: &str, doc: &Document, opts: &PdfOptions) -> Result<super::export::HiddenArtwork> {
+    let layers = vectorcraft_pdf::writes_hidden_layers(doc, opts).map_err(|e| pdf_error(cmd, e))?;
+    Ok(if layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted })
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
@@ -741,6 +791,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let left_out = super::super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -758,6 +809,7 @@ fn encode_carrying_at(
     }
     // The editing copy holds all of the art, whatever the pages show.
     let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
+    let left_out_before_copy = super::super::rasterfx::LeftOut::so_far();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -772,39 +824,29 @@ fn encode_carrying_at(
         }
     }
     let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
-    let set = &opts.settings;
+    let blend_steps_in_copy = left_out_before_copy.lost_blend_steps();
+    let set = opts.settings.clone();
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
     }
-    let [top, bottom, left, right] = page_bleed(&set.bleed, doc);
-    let regions: Vec<_> = doc
-        .artboards
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
-        .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
-        .collect();
-    let art = pdf_art(doc, set);
-    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
-        super::export::HiddenArtwork::PdfLayers
-    } else {
-        super::export::HiddenArtwork::Omitted
-    };
+    let regions = page_regions(doc, &opts);
+    let art = pdf_art(doc, &set);
+    let hidden = hidden_artwork(cmd, doc, &opts)?;
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
     let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
-    // other artboards): the band warning covers the art they write.
+    // other artboards): the warnings cover the art they write.
     // The pages write the objects within 1 pt of their area.
     let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
-    let (written, band) = super::export::with_band_warning_over(
+    let (written, prepared) = super::export::with_band_warning_over(
         &art,
         &art,
         &shown,
         hidden,
-        || write_pages(cmd, &art, &opts, p, &regions),
-        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
+        || write_pages(cmd, &art, opts, p, &regions, hidden),
+        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))),
         |art| {
-            let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
+            let (flat, ..) = flatten_for(cmd, art, &set, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
             let prepared = {
                 let source = flat.as_ref().unwrap_or(art);
@@ -831,7 +873,7 @@ fn encode_carrying_at(
     vectorcraft_doc::cancel::check()?;
     // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
     let undecoded = flat_notes.undecoded.then_some(super::super::rasterfx::UNDECODED);
-    if let Some(o) = flattened {
+    if let Some(o) = flattened.filter(|_| flat_notes.flattened_on_pages) {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
         let line_ppi = o.line_art_ppi.round() as u32;
         let grad_ppi = o.gradient_ppi.round() as u32;
@@ -844,15 +886,28 @@ fn encode_carrying_at(
         if flat_notes.covers_gaps {
             notes.push(Note::loss(GAPS_COVERED));
         }
+        if flat_notes.spots {
+            notes.push(Note::loss(SPOTS_IN_PROCESS));
+        }
+    }
+    // Convert Text to Outlines writes the type that stays as outlines too.
+    notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
+    if !set.advanced.outline_text {
+        notes.extend(flat_notes.clipping_text_warning().map(Note::loss));
     }
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
-    for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
+    for warning in undecoded.map(str::to_owned).into_iter().chain(flat_notes.nested).chain(r.warnings).chain(fallback) {
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
-    notes.extend(drawn.or(band).map(Note::loss));
+    for warning in drawn.into_iter().chain(prepared) {
+        super::encode::add_note(&mut notes, Note::loss(warning));
+    }
+    let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
+    let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.into_iter().map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
@@ -868,15 +923,17 @@ fn encode_carrying_at(
 
 /// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
 /// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
-/// and the pages written. → the written file, the flattener's options when it flattened, what the
-/// flattening reports ([`OutputNotes`]), and whether the flattening drew a complex stroke without
-/// trimming it.
+/// and the pages written, with the links of the objects as they are before flattening. → the written
+/// file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
+/// and whether the flattening drew a complex stroke without trimming it. `hidden` names the hidden
+/// objects the pages hold.
 fn write_pages(
     cmd: &str,
     doc: &Document,
-    opts: &PdfOptions,
+    mut opts: PdfOptions,
     p: &Value,
     regions: &[craft_geom::Rect],
+    hidden: super::export::HiddenArtwork,
 ) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
@@ -886,7 +943,13 @@ fn write_pages(
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
-    let r = super::super::rasterfx::export_pdf_with_report(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    // PDF 1.3 links use unflattened artwork cropped to the page regions.
+    if flat.is_some() {
+        opts.links_from = Some(super::export::trim_raster_export_source(doc, regions).into_owned());
+    }
+    let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
+    // The PDF writer finds only the finished pixels of raster effects.
+    lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
     Ok((r, flattened, flat_notes, fallback))
 }
 
@@ -906,9 +969,10 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// Resolution) and `p`'s `flattener` options over it; images with see-through pixels and colorized
 /// images, including those in pattern tiles, count as transparency. Rasterized areas are clipped to
 /// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
-/// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
+/// (`None`: `doc` as it is), the flattener's options when it was flattened, whether an image
 /// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
-/// couldn't be decoded.
+/// couldn't be decoded, whether the outline options left type or strokes on the pages, and whether art
+/// in a spot ink on them is in process inks.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -917,9 +981,12 @@ fn flatten_for(
     regions: &[craft_geom::Rect],
 ) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
+    o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
+    o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
+    o.process_mixes = o.process_images;
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
@@ -927,7 +994,8 @@ fn flatten_for(
     let (flat, notes) = flatten_document_noting_in(doc, &o, regions)?;
     Ok(match flat {
         Some(flat) => (Some(flat), Some(o), notes),
-        None => (None, None, OutputNotes::default()),
+        // Art that stays as it is can be all the outline options find.
+        None => (None, None, notes),
     })
 }
 
@@ -1008,9 +1076,10 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The opacity-mask or symbol editing layer is left out.
     let doc = titled.as_ref().unwrap_or(&st.doc).without_edit_modes();
-    let (bytes, notes) = match encode_art_page(C, &doc, &q)? {
+    let base = LinkBase::of(st);
+    let (bytes, notes) = match encode_art_page(C, &doc, &q, base)? {
         Some(encoded) => encoded,
-        None => encode(C, &doc, &q)?,
+        None => encode_with_base(C, &doc, &q, base)?,
     };
     write_or_return(str_param(p, "path"), &bytes, json!({ "warnings": note_texts(&notes) }))
 }
@@ -1068,6 +1137,8 @@ pub struct DocumentCheck {
     cmd: &'static str,
     /// The active document, if any.
     doc: Option<Arc<Document>>,
+    /// Where the document's links are looked for from.
+    links: LinkPaths,
     /// The options as the encoders take them ([`expand_preset`]).
     q: Value,
     /// The settings whose warnings are used when there is no document.
@@ -1085,9 +1156,10 @@ impl DocumentCheck {
                 return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());
             };
             let doc = doc.without_edit_modes();
-            let (_, notes) = match encode_art_page(self.cmd, &doc, &self.q)? {
+            let base = self.links.base();
+            let (_, notes) = match encode_art_page(self.cmd, &doc, &self.q, base)? {
                 Some(encoded) => encoded,
-                None => encode(self.cmd, &doc, &self.q)?,
+                None => encode_with_base(self.cmd, &doc, &self.q, base)?,
             };
             Ok(note_texts(&notes))
         })
@@ -1112,7 +1184,8 @@ fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<
         Some(st) => (Some(st.doc.clone()), expand_preset(s, cmd, p)?.into_owned()),
         None => (None, p.clone()),
     };
-    Ok(DocumentCheck { cmd, doc, q, set, cms: cms::active() })
+    let links = s.active().map(LinkPaths::of).unwrap_or_default();
+    Ok(DocumentCheck { cmd, doc, links, q, set, cms: cms::active() })
 }
 
 /// Is `key` a top-level PDF setting (a [`PdfSettings`] field as `document.exportPdf` names it)?

@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
+use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected; when a shape has text wrap options, its shown members get them in place of their own, unless their outlines together are over 20,000 anchors and subpaths and larger than the shape's → {ids}",
             has_compound_shape,
             release
         ),
@@ -168,8 +168,16 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
+        // A selected copy of a raised member is a shape like the others selected.
+        for id in &roots {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if n.extras().raised_copy {
+                n.extras_mut().raised_copy = false;
+            }
+        }
         let gid = d.alloc_id();
-        let id = d.wrap(&roots, |children| {
+        let id = super::textwrap::wrap_objects(d, &roots, |children| {
             let children = children
                 .into_iter()
                 .map(|c| {
@@ -228,28 +236,53 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
     })
 }
 
+/// Takes the members of the compound shapes inside `art` that their own effects leave nothing of: they
+/// add no area, so they give no paint.
+fn empty_shapes_without_area(d: &Document, art: &mut Node) {
+    for c in art.children_mut().into_iter().flatten() {
+        if c.is_compound_shape() {
+            if super::pathops::effect_leaves_nothing(d, c) {
+                *c = Arc::new(Node::group(c.id, vec![]));
+            }
+        } else if c.children().is_some() {
+            empty_shapes_without_area(d, Arc::make_mut(c));
+        }
+    }
+}
+
 /// The paint and transparency of the frontmost shape `n` adds to a compound shape's area, from the
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
-/// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
-/// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// `hook`); type its first style; a compound shape its own; a group or an Intertwine those of its
+/// frontmost member that has a shape. A shape taken from inside a group or an Intertwine, or from the
+/// art of a blend, an envelope or a warped group, also takes that object's opacity and blend mode.
+/// `None` for a hidden object, and for a compound shape that its own effects leave nothing of, which
+/// add no area; a shape in that art that the effects leave no points of gives no paint.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
-    if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
+    if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
+        return None;
+    }
+    if let Some(mut art) = effects::shape_art(Some(d), n, Some(hook)) {
+        empty_shapes_without_area(d, &mut art);
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();
-        return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
+        return lv.iter().rfind(|l| has_points(l)).map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            super::pathops::shape_members(n).rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        }
+        NodeKind::Intertwine { children } => {
+            // The copy of a raised member adds no shape.
+            let mut shapes = children.iter().rev().filter(|c| !c.extras().raised_copy);
+            shapes.find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);
-            lv.last().map(style_of)
+            lv.iter().rfind(|l| has_points(l)).map(style_of)
         }
     }
 }
@@ -280,11 +313,12 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.release", "select a compound shape"));
     }
-    let ids = s.edit("Release Compound Shape", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Compound Shape", &shapes, |d, sel| {
         let (mut items, mut released) = (vec![], vec![]);
         for id in &shapes {
-            let members = d.node(*id).and_then(Node::children).ok_or(EngineError::NoNode(*id))?;
-            let out: Vec<Node> = members
+            let shape = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let members = shape.children().ok_or(EngineError::NoNode(*id))?;
+            let mut out: Vec<Node> = members
                 .iter()
                 .map(|c| {
                     let mut c = (**c).clone();
@@ -293,6 +327,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            shape.give_text_wrap(&mut out);
             items.push((*id, out));
         }
         d.insert_beside(items, true)?;
@@ -318,7 +353,9 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
             let hook = |c: &Node| effects::outline_object(Some(d), c);
-            let area = effects::compound_shape_area(Some(d), &shape, Some(&hook))
+            // In a clipping path, placed documents take part as their frames, by which it clips.
+            let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
+            let area = effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook))
                 .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
             if area.is_empty() {
                 return Err(EngineError::Other(format!("{LABEL} produced an empty result")));
@@ -328,6 +365,7 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
+            n.take_shared_text_wrap(&[&shape]);
             made.push(n.id);
             items.push((*id, vec![n]));
         }

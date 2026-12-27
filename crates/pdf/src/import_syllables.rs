@@ -55,6 +55,16 @@ pub(crate) fn may_move(text: &str) -> bool {
 /// characters the glyph that starts at each character shows, 0 where no glyph starts. `None` when
 /// the line is already in reading order, or when a sign has no consonant it certainly belongs to.
 pub(crate) fn reading_order(chars: &[char], glyphs: &[usize]) -> Option<ReadingOrder> {
+    certain_order(chars, glyphs).filter(|read| !read.moved.is_empty())
+}
+
+/// Whether `chars`, drawn as for [`reading_order`], are certain to be in reading order as they stand.
+pub(crate) fn drawn_in_reading_order(chars: &[char], glyphs: &[usize]) -> bool {
+    certain_order(chars, glyphs).is_some_and(|read| read.moved.is_empty())
+}
+
+/// The reading order of `chars`, changed or not. `None` when it is not certain.
+fn certain_order(chars: &[char], glyphs: &[usize]) -> Option<ReadingOrder> {
     let line = Line { chars, glyphs };
     let (mut order, mut moved) = (Vec::with_capacity(chars.len()), vec![]);
     let mut i = 0;
@@ -73,7 +83,7 @@ pub(crate) fn reading_order(chars: &[char], glyphs: &[usize]) -> Option<ReadingO
             }
         }
     }
-    (!moved.is_empty()).then_some(ReadingOrder { order, moved })
+    Some(ReadingOrder { order, moved })
 }
 
 impl Line<'_> {
@@ -514,6 +524,21 @@ mod tests {
         }
         // One uncertain syllable leaves the whole line as drawn.
         assert_eq!(read(&["\u{093F}", "\u{0915}", "\u{093F}"]), None);
+    }
+
+    /// Consonants alone, and a sign in one glyph with the consonant before it, are in reading order.
+    /// A sign in a glyph of its own is not, before a consonant or with none after it.
+    #[test]
+    fn a_line_in_reading_order_is_told_from_an_uncertain_one() {
+        let (ka, sign) = ('\u{0915}', '\u{093F}');
+        for (chars, glyphs, in_order) in [
+            (vec![ka, ka], vec![1, 1], true),
+            (vec![ka, sign], vec![2, 0], true),
+            (vec![ka, sign], vec![1, 1], false),
+            (vec![sign, ka], vec![1, 1], false),
+        ] {
+            assert_eq!(drawn_in_reading_order(&chars, &glyphs), in_order, "{chars:?} as {glyphs:?}");
+        }
     }
 
     #[test]

@@ -38,6 +38,27 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// A style's gradient that names no swatch is the one of an object whose fitted gradient names one;
+/// not when the object's is placed, the style's names another or their angles differ.
+#[test]
+fn a_style_is_the_one_of_an_object_that_names_a_swatch() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let filled = |swatch: Option<&str>, edit: &dyn Fn(&mut GradientPaint)| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.swatch = swatch.map(Into::into);
+        edit(&mut g);
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)
+    };
+    let (plain, named) = (filled(None, &|_| {}), filled(Some("Sky"), &|_| {}));
+    assert!(plain.is_style_of(&plain) && plain.is_style_of(&named));
+    assert!(!named.is_style_of(&plain) && !filled(Some("Sun"), &|_| {}).is_style_of(&named));
+    assert!(!plain.is_style_of(&filled(Some("Sky"), &|g| g.angle = 30.0)));
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let placed = filled(Some("Sky"), &|g| g.geom = Some(geom));
+    assert!(!plain.is_style_of(&placed) && !filled(None, &|g| g.geom = Some(geom)).is_style_of(&placed));
+}
+
 /// The gradients kept for a print plate follow a move between boxes and a warp of the linear
 /// gradients, when the fill and stroke themselves have no gradient.
 #[test]
@@ -123,6 +144,106 @@ fn drawn_fills_and_strokes_count_every_row() {
     assert!(!d.has_drawn_fill() && !d.has_drawn_stroke());
 }
 
+/// A stroke of no weight paints the members of a container when its Rasterize paints on white, and
+/// not with a clear background or when it is hidden.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
+    for (background, visible, paints) in [("white", true, true), ("transparent", true, false), ("white", false, false)] {
+        let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let stroke = a.stroke_mut().unwrap();
+        stroke.visible = visible;
+        stroke.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": background}), visible: true });
+        assert_eq!(a.paints_members(), paints, "{background}, visible {visible}");
+    }
+}
+
+#[test]
+fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    let filter = r#"<filter id="f"><feFlood/></filter>"#;
+    let padding = crate::SvgFilter::MAX_XML - filter.len();
+    for (params, paints) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"xml": "<filtering/>"}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feBlend in2="SourceGraphic"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<s:filter id="f"><s:feFlood/></s:filter>"#}), true),
+        (serde_json::json!({"xml": filter}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding + 1))}), false),
+    ] {
+        appearance.stroke_mut().unwrap().effects = vec![Effect { id: Appearance::SVG_FILTER.into(), params, visible: true }];
+        assert_eq!(appearance.items.iter().any(AppearanceItem::paints_without_input), paints);
+        assert_eq!(appearance.paints_members(), paints);
+    }
+}
+
+/// With an outline that has an area, Create Clipping Mask keeps the white image inside it, and
+/// without one nothing is left. An effect that is not read paints nothing.
+#[test]
+fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
+    assert!(effects_paint_without_input(&masked, true, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&masked, false, |_| true, |_| false));
+    let black = Paint::solid(Color::BLACK);
+    let fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(black.clone()) });
+    let stroke = |width| AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(black.clone(), width) });
+    for (mut item, paints) in [(fill, true), (stroke(1.0), true), (stroke(0.0), false)] {
+        item.effects_mut().extend_from_slice(&masked);
+        let appearance = Appearance { items: vec![item], ..Appearance::default() };
+        assert_eq!(appearance.paints_members(), paints);
+    }
+    let filter = [effect("svg.filter", serde_json::json!({}))];
+    assert!(effects_paint_without_input(&filter, false, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&filter, false, |_| false, |_| false));
+}
+
+/// Rasterize effects count apart across a Transform effect that places their image. With Transform
+/// Objects off they share one limit. They also share one limit when a Rasterize clips art without
+/// an area, so a clip past the limit leaves the filter's pixels.
+#[test]
+fn rasterize_effects_after_a_transform_count_apart() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let clear = vec![effect("rasterize", serde_json::json!({})); MAX_RASTERIZE];
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 10}));
+    let white = [vec![effect("rasterize", serde_json::json!({"background": "white"})), moved.clone()], clear.clone()].concat();
+    let clip = effect("rasterize", serde_json::json!({"clippingMask": true}));
+    let clipped = [vec![effect("svg.filter", serde_json::json!({})), clip, moved], clear].concat();
+    for area in [true, false] {
+        assert!(effects_paint_without_input(&white, area, |_| true, |_| true), "a white image, area {area}");
+        assert!(effects_paint_without_input(&clipped, area, |_| true, |_| true), "a clip past the limit, area {area}");
+    }
+    let mut fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, effects: white, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    assert!(fill.paints_without_input());
+    fill.effects_mut()[1].params = serde_json::json!({"objects": false, "moveH": 10});
+    assert!(!fill.paints_without_input());
+}
+
+/// Feather and Inner Glow on a stroke cut to what it paints, so a Transform effect there places no
+/// image and all the Rasterize effects share one limit. On a fill, or hidden, they do not.
+#[test]
+fn rasterize_effects_of_a_stroke_cut_to_its_paint_share_one_limit() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for id in ["stylize.feather", "stylize.innerGlow"] {
+        let mut effects = vec![
+            effect("rasterize", serde_json::json!({"background": "white"})),
+            effect("distort.transform", serde_json::json!({"moveH": 10})),
+            effect(id, serde_json::json!({})),
+        ];
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), MAX_RASTERIZE));
+        let black = || Paint::solid(Color::BLACK);
+        let fill = AppearanceItem::Fill(FillLayer { effects: effects.clone(), ..FillLayer::new(black()) });
+        assert!(fill.paints_without_input(), "{id} on a fill");
+        for width in [0.0, 2.0] {
+            let mut stroke = AppearanceItem::Stroke(StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(black(), width) });
+            assert!(!stroke.paints_without_input(), "{id} on a {width} pt stroke");
+            stroke.effects_mut()[2].visible = false;
+            assert!(stroke.paints_without_input(), "{id}, hidden, on a {width} pt stroke");
+        }
+    }
+}
+
 #[test]
 fn set_creates_missing() {
     let mut a = Appearance::default();
@@ -181,6 +302,16 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
     let spin = AngleProfile::from_samples((0..=40).map(|i| (f64::from(i) / 40.0, f64::from(i * 30) - 180.0))).unwrap();
     assert!((spin.points.last().unwrap().1 - 1380.0).abs() < 1e-9, "{spin:?}");
     assert!((spin.at(1.0) + 60.0).abs() < 1e-9 && spin.points.len() == 2, "{spin:?}");
+    // Half a turn goes counter-clockwise, whichever way its two ends round.
+    for from in [0.0, 0.02, -0.02, 90.01, -90.01, 179.98, -359.98] {
+        for to in [from + 180.0, from - 180.0] {
+            let half = AngleProfile::from_samples([(0.0, from), (1.0, to)]).unwrap();
+            assert!((half.points[1].1 - half.points[0].1 - 180.0).abs() < 1e-9, "{from}° to {to}°: {half:?}");
+        }
+    }
+    // A sample at ±180° reads exactly that after others, on the side it was reached from.
+    let to_the_end = AngleProfile::from_samples([(0.0, -90.01), (1.0, -180.0)]).unwrap();
+    assert_eq!((to_the_end.points[1].1, to_the_end.at(1.0)), (-180.0, 180.0));
     // Junk is dropped; nothing at all is no profile, and no profile reads 0°.
     let junk = AngleProfile::from_samples([(f64::NAN, 5.0), (0.5, f64::INFINITY), (0.2, 400.0)]).unwrap();
     assert_eq!(junk.points, vec![(0.2, 40.0)]);
@@ -702,6 +833,75 @@ fn a_moved_start_keeps_a_smooth_seam_smooth() {
         assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
         assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
     }
+}
+
+/// A stroke's weight, miter limit, dashes and opacity are kept within their ranges, those in range
+/// as they are, and the stroke then reads back as it was saved.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: false };
+    for (width, want) in [(2.5, 2.5), (0.0, 0.0), (-3.0, 0.0), (1e30, max), (f64::INFINITY, max), (f64::NAN, 0.0)] {
+        let mut st = StrokeLayer::new(Paint::None, width);
+        st.keep_in_range();
+        assert_eq!(st.width, want, "{width}");
+    }
+    for (limit, want) in [(4.0, 4.0), (1.0, 1.0), (500.0, 500.0), (0.5, 1.0), (501.0, 500.0), (f64::INFINITY, 500.0), (f64::NAN, 10.0)] {
+        assert_eq!(miter_limit_in_range(limit), want, "{limit}");
+    }
+    for (opacity, want) in [(0.25, 0.25), (-1.0, 0.0), (5.0, 1.0), (f32::INFINITY, 1.0), (f32::NAN, 1.0)] {
+        let mut st = StrokeLayer { opacity, ..StrokeLayer::new(Paint::None, 1.0) };
+        st.keep_in_range();
+        assert_eq!(st.opacity, want, "{opacity}");
+    }
+    let mut st = StrokeLayer { opacity: f32::INFINITY, miter_limit: f64::INFINITY, ..StrokeLayer::new(Paint::None, f64::INFINITY) };
+    st.dash = Some(dash(&[4.0, f64::INFINITY], 0.0));
+    st.keep_in_range();
+    assert_eq!((st.width, st.miter_limit, st.opacity), (max, 500.0, 1.0));
+    assert_eq!(st.dash, None);
+    let saved = serde_json::to_string(&st).unwrap();
+    assert_eq!(serde_json::from_str::<StrokeLayer>(&saved).unwrap(), st, "{saved}");
+}
+
+/// Dashes and their offset are kept within the range of a document's coordinates.
+#[test]
+fn dashes_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: true };
+    for d in [dash(&[4.0, 2.0], 1.0), dash(&[3.0], -max), dash(&[max, 1.0], max), dash(&[], 0.0), dash(&[0.0, 0.0], 0.0)] {
+        assert_eq!(d.clone().in_range(), Some(d));
+    }
+    // An offset beyond the range is the equal one nearest 0, and a longer dash is cut.
+    assert_eq!(dash(&[4.0, 2.0], 6_000_003.0).in_range(), Some(dash(&[4.0, 2.0], 3.0)));
+    assert_eq!(dash(&[1e30, 2.0], 0.0).in_range(), Some(dash(&[max, 2.0], 0.0)));
+    for d in [
+        dash(&[4.0, 2.0], f64::INFINITY),
+        dash(&[4.0, 2.0], f64::NAN),
+        dash(&[f64::INFINITY, 2.0], 0.0),
+        dash(&[f64::NAN, 2.0], 0.0),
+        dash(&[-4.0, 2.0], 0.0),
+    ] {
+        assert_eq!(d.clone().in_range(), None, "{d:?}");
+    }
+}
+
+/// A miter limit saved as null, as JSON holds an infinite one, reads as the largest one; the
+/// other values read as they are saved.
+#[test]
+fn a_null_miter_limit_reads_as_the_largest() {
+    let read = |v: serde_json::Value| {
+        let mut saved = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        saved["miter_limit"] = v;
+        serde_json::from_str::<StrokeLayer>(&saved.to_string()).map(|st| st.miter_limit)
+    };
+    assert_eq!(read(serde_json::json!(f64::INFINITY)).unwrap(), 500.0);
+    assert_eq!(read(serde_json::Value::Null).unwrap(), 500.0);
+    assert_eq!(read(serde_json::json!(4)).unwrap(), 4.0);
+    assert_eq!(read(serde_json::json!(900.5)).unwrap(), 900.5);
+    assert!(read(serde_json::json!("4")).is_err());
+    let missing = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+    assert!(missing.get("miter_limit").is_none());
+    assert_eq!(serde_json::from_value::<StrokeLayer>(missing).unwrap().miter_limit, 10.0);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use std::fmt;
 
 use crate::cms::lab::srgb_to_lab;
-use crate::cms::{Lab, delta_e2000};
+use crate::cms::{Lab, Model, delta_e2000, without_ink_table};
 use crate::{Color, hsb_to_rgb, keep_model, rgb_to_hsb};
 
 /// A colour's identity: its model and exact components (to a hundredth of an RGB level, a percent
@@ -136,6 +136,22 @@ impl Neutral {
             }
         }
     }
+
+    /// The neutral a CMYK color of several inks is when RGB black or an RGB gray separates to its
+    /// inks through the active color settings, as Convert to CMYK gives them.
+    fn of_separation(c: &Color) -> Option<Self> {
+        let Color::Cmyk { c: cyan, m, y, k } = *c else { return None };
+        let own = [cyan, m, y, k];
+        let gives = |rgb: Color| rgb.inks().iter().zip(own).all(|(a, b)| (a - b).abs() <= 0.03);
+        if gives(Color::BLACK) {
+            return Some(Neutral::Black);
+        }
+        let [r, g, b] = c.to_rgb();
+        let gray = (r + g + b) / 3.0;
+        // A separated gray holds all three inks, unlike a pale tint.
+        (cyan.min(m).min(y) > 0.0 && [r, g, b].iter().all(|v| (v - gray).abs() <= 0.01) && gives(Color::from_display_rgb([gray; 3])))
+            .then_some(Neutral::Gray)
+    }
 }
 
 /// Which neutrals Recolor Artwork leaves alone (White and Black by default).
@@ -157,7 +173,7 @@ impl Preserve {
 
     /// Whether `c` stays as it is.
     pub fn keeps(&self, c: &Color) -> bool {
-        match Neutral::of(c) {
+        match Neutral::of(c).or_else(|| Neutral::of_separation(c)) {
             Some(Neutral::White) => self.white,
             Some(Neutral::Black) => self.black,
             Some(Neutral::Gray) => self.grays,
@@ -250,25 +266,39 @@ fn dot(a: [f32; 4], b: [f32; 4]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// The inks `base` can stand for beside a color of `model`. In CMYK another model's color has two:
+/// those of the profile-free formula, where RGB black is black ink alone, and those of the color
+/// settings, which Convert to CMYK gives.
+fn inks_of(base: Color, model: Model) -> impl Iterator<Item = [f32; 4]> {
+    let separated = (model == Model::Cmyk && base.model() != model).then(|| without_ink_table(|| base.inks()));
+    std::iter::once(ink(base, model)).chain(separated)
+}
+
+/// The share (0..1) of the ink `base` closest to the ink `c`, and how far it is from it (squared).
+fn closest_tint(c: [f32; 4], base: [f32; 4]) -> (f32, f32) {
+    let bb = dot(base, base);
+    let t = if bb <= 1e-9 { 1.0 } else { (dot(c, base) / bb).clamp(0.0, 1.0) };
+    (t, c.iter().zip(base).map(|(x, y)| (x - y * t).powi(2)).sum())
+}
+
 /// How much of `base`'s ink `c` carries (0 = paper, 1 = `base` or darker), measured in `c`'s model:
-/// the tint of `base` closest to `c`.
+/// the tint of `base` closest to `c`, by whichever of `base`'s inks `c` is closer to a tint of.
 pub fn tint_of(c: Color, base: Color) -> f32 {
-    let (a, b) = (ink(c, c.model()), ink(base, c.model()));
-    let bb = dot(b, b);
-    if bb <= 1e-9 { 1.0 } else { (dot(a, b) / bb).clamp(0.0, 1.0) }
+    let own = ink(c, c.model());
+    let tints = inks_of(base, c.model()).map(|b| closest_tint(own, b));
+    tints.min_by(|a, b| a.1.total_cmp(&b.1)).map_or(1.0, |(t, _)| t)
 }
 
 /// Whether `c` is a tint of `base` (its ink a fraction of `base`'s).
 pub fn is_tint(c: Color, base: Color) -> bool {
-    let t = tint_of(c, base);
-    let (a, b) = (ink(c, c.model()), ink(base, c.model()));
-    a.iter().zip(b).all(|(x, y)| (x - y * t).abs() <= 0.01)
+    let (t, a) = (tint_of(c, base), ink(c, c.model()));
+    inks_of(base, c.model()).any(|b| a.iter().zip(b).all(|(x, y)| (x - y * t).abs() <= 0.01))
 }
 
 /// Whether `a` and `b` carry the same ink in `a`'s model, within [`is_tint`]'s tolerance.
 pub fn same_ink(a: Color, b: Color) -> bool {
-    let (x, y) = (ink(a, a.model()), ink(b, a.model()));
-    x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 0.01)
+    let x = ink(a, a.model());
+    inks_of(b, a.model()).any(|y| x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 0.01))
 }
 
 /// `c` darkened by `f` (0..1) toward black: more K for CMYK and Gray, scaled RGB and Lab.
@@ -341,10 +371,11 @@ impl GlobalAdjust {
             shown = [(r + 0.2 * temp).clamp(0.0, 1.0), g.clamp(0.0, 1.0), (b - 0.2 * temp).clamp(0.0, 1.0)];
         }
         if lum == 0.0 {
-            return clamped(c.showing(shown));
+            return clamped(if shown == c.to_rgb() { c } else { c.changed_to(shown) });
         }
         let Lab { l, a, b } = if shown == c.to_rgb() { c.to_lab() } else { srgb_to_lab(shown) };
-        clamped(keep_model(c, Color::lab(toward(l.clamp(0.0, 100.0), lum, 100.0), a, b)))
+        let lit = Color::lab(toward(l.clamp(0.0, 100.0), lum, 100.0), a, b);
+        clamped(if c.model() == Model::Cmyk { c.changed_to(lit.to_rgb()) } else { keep_model(c, lit) })
     }
 }
 
@@ -449,12 +480,12 @@ impl RowMap {
 
     /// `c` as it is, in the new color's model when the row's colors take that.
     fn kept(&self, c: Color) -> Color {
-        if self.own_model { c.in_model(self.to.model()) } else { c }
+        if self.own_model { c.in_model_separated(self.to.model()) } else { c }
     }
 
-    /// The new colour of current colour `c`, in `c`'s model.
+    /// The new colour of current colour `c`, in `c`'s model ([`Color::in_model_separated`]).
     pub fn map(&self, c: Color) -> Color {
-        let to = if self.own_model { self.to } else { keep_model(c, self.to) };
+        let to = if self.own_model { self.to } else { without_ink_table(|| self.to.in_model_separated(c.model())) };
         match self.method {
             Method::Exact => to,
             // The key color stays, and so does a tint of it: measured from the key color, which is
@@ -479,8 +510,8 @@ impl RowMap {
                 if s <= 0.0 || self.turn == 0.0 {
                     self.kept(c)
                 } else {
-                    let model = if self.own_model { self.to.model() } else { c.model() };
-                    Color::from_display_rgb_in(hsb_to_rgb([h + self.turn, s, v]), model)
+                    let like = if self.own_model { self.to } else { c };
+                    like.changed_to(hsb_to_rgb([h + self.turn, s, v]))
                 }
             }
         }
@@ -790,7 +821,7 @@ impl Rng {
     pub fn saturation_brightness(&mut self, c: Color) -> Color {
         let [h, s, _] = c.to_hsb();
         let (s2, v2) = (self.range(0.25, 1.0), self.range(0.3, 1.0));
-        Color::from_display_rgb_in(hsb_to_rgb([h, if s <= 0.0 { 0.0 } else { s2 }, v2]), c.model())
+        c.changed_to(hsb_to_rgb([h, if s <= 0.0 { 0.0 } else { s2 }, v2]))
     }
 }
 
@@ -861,6 +892,34 @@ mod tests {
         let p = Preserve::default();
         assert!(p.keeps(&Color::BLACK) && p.keeps(&Color::WHITE) && !p.keeps(&Color::gray(0.5)));
         assert!(!Preserve::NONE.keeps(&Color::BLACK));
+        // What black and grays separate to counts as they do.
+        let grays = Preserve { grays: true, ..Preserve::NONE };
+        let gray = Color::rgb8(128, 128, 128).separated();
+        assert!(p.keeps(&Color::BLACK.separated()) && grays.keeps(&gray) && !p.keeps(&gray));
+        assert!(!grays.keeps(&Color::cmyk(0.0, 0.03, 0.03, 0.0)), "a pale tint");
+        assert!(!p.keeps(&Color::cmyk(1.0, 0.8, 0.0, 0.5)) && !grays.keeps(&Color::rgb8(83, 170, 223).separated()));
+    }
+
+    /// Black ink alone stays that while a change leaves it neutral, and its look follows the change.
+    #[test]
+    fn a_changed_black_ink_gray_stays_black_ink_alone() {
+        let text = Color::cmyk(0.0, 0.0, 0.0, 0.8);
+        let Color::Cmyk { c, m, y, k } = adjust(0.0, 0.2, 0.0, 0.0).apply(text) else { panic!("CMYK") };
+        assert!([c, m, y] == [0.0; 3] && k > 0.4 && k < 0.8, "{c} {m} {y} {k}");
+        assert_eq!(adjust(0.0, -1.0, 0.0, 0.0).apply(text), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let shown = Color::cmyk(0.0, 0.0, 0.0, 0.3).to_rgb();
+        let Color::Cmyk { k, .. } = text.changed_to(shown) else { panic!("CMYK") };
+        assert!((k - 0.3).abs() < 0.001, "{k}");
+        // A hue needs the other inks. A weak one can still take more cyan than yellow, as the
+        // inks of a gray do, so its look tells that it is warm.
+        for temperature in [0.1, 1.0] {
+            let warm = adjust(0.0, 0.0, temperature, 0.0).apply(Color::cmyk(0.0, 0.0, 0.0, 0.5));
+            let Color::Cmyk { c, m, y, .. } = warm else { panic!("CMYK") };
+            assert!(m > 0.0 && y > 0.0, "{temperature}: {warm:?}");
+            assert!(temperature < 1.0 || y > c, "{temperature}: {warm:?}");
+            let [r, _, b] = warm.to_rgb();
+            assert!(r > b + 0.01, "{temperature}: {warm:?} shows as {r} red and {b} blue");
+        }
     }
 
     #[test]
@@ -1046,6 +1105,42 @@ mod tests {
         assert_eq!(unrounded(Color::gray(0.4), own), own);
         assert_eq!(unrounded(Color::gray(0.41), own), Color::gray(0.41));
         assert_eq!(unrounded(Color::gray(0.400_01), own), Color::gray(0.400_01), "a finer color is asked for as it is");
+    }
+
+    /// An RGB new color takes the place of a CMYK color with the inks of the color settings, not
+    /// those of the profile-free formula, and a CMYK new color keeps its numbers.
+    #[test]
+    fn an_rgb_new_color_is_separated_through_the_color_settings_in_a_cmyk_row() {
+        let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+        let blue = Color::rgb8(83, 170, 223);
+        assert_ne!(blue.separated(), blue.in_model(Model::Cmyk), "the default space differs from the formula");
+        for method in [Method::Exact, Method::ScaleTints, Method::HueShift] {
+            assert_eq!(RowMap::new(method, &[ink], blue).map(ink), blue.separated(), "{}", method.label());
+        }
+        let to = Color::cmyk(0.1, 0.2, 0.3, 0.4);
+        assert_eq!(RowMap::new(Method::Exact, &[ink], to).map(ink), to);
+        // The other colors of a hue-shifted row, turned, go the same way.
+        let navy = Color::cmyk(1.0, 0.8, 0.0, 0.5);
+        let row = RowMap::new(Method::HueShift, &[ink, navy], blue);
+        assert_eq!(row.key(), ink, "the more saturated color");
+        let [h, s, v] = navy.to_hsb();
+        let turn = blue.to_hsb()[0] - ink.to_hsb()[0];
+        assert_eq!(row.map(navy), Color::from_display_rgb(hsb_to_rgb([h + turn, s, v])).separated());
+        // And so does a Global Adjust.
+        let paler = adjust(-0.5, 0.0, 0.0, 0.0);
+        assert_eq!(paler.apply(navy), Color::from_display_rgb(hsb_to_rgb([h, s * 0.5, v])).separated());
+    }
+
+    /// Scale Tints gives an RGB key color's CMYK twin the new color in full, whether the twin has the
+    /// inks of the color settings or is black ink alone, and half its ink half the tint.
+    #[test]
+    fn the_cmyk_twin_of_an_rgb_key_color_takes_the_whole_new_color() {
+        let navy = Color::rgb8(0, 0, 128);
+        for (key, twin) in [(navy, navy.separated()), (Color::BLACK, Color::BLACK.separated()), (Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0))] {
+            assert!((tint_of(twin, key) - 1.0).abs() < 1e-4 && is_tint(twin, key) && same_ink(twin, key), "{twin:?} of {key:?}");
+            let half = twin.tinted(0.5);
+            assert!((tint_of(half, key) - 0.5).abs() < 1e-4 && is_tint(half, key), "{half:?} of {key:?}");
+        }
     }
 
     #[test]

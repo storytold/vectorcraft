@@ -82,13 +82,12 @@ fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&temporary);
     }
+    // The rename is durable once its folder is. A folder that does not answer does not hold the launch.
+    #[cfg(unix)]
     if written.is_ok()
-        && let Ok(handle) = File::open(dir)
+        && let Err(e) = vectorcraft_format::sync_parent(path)
     {
-        // The rename is durable once its folder is.
-        if let Err(e) = handle.sync_all() {
-            log::warn!("nightly session: couldn't sync the folder: {:?}", e.kind());
-        }
+        log::warn!("nightly session: couldn't sync the folder: {:?}", e.kind());
     }
     written
 }

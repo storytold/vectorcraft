@@ -340,15 +340,22 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in others {
-            if root.is_ruler_guide() {
-                *root = Arc::new(Node::group(root.id, vec![]));
-                gone += 1;
-            } else if let Some(found) = guides_below(root, &Node::is_ruler_guide) {
-                gone += drop_guides_below(Arc::make_mut(root), found);
-            }
+        gone + others.map(Self::drop_ruler_guides).sum::<usize>()
+    }
+
+    /// Remove the ruler guides of `art`, the art of a symbol, a graph design or a pattern, which
+    /// holds none: those on its layers, in its objects and in its opacity-mask art. Art that is
+    /// itself a ruler guide becomes an empty group. Only the nodes holding one are copied. Returns
+    /// how many were removed.
+    pub fn drop_ruler_guides(art: &mut Arc<Node>) -> usize {
+        if art.is_ruler_guide() {
+            *art = Arc::new(Node::group(art.id, vec![]));
+            1
+        } else if let Some(found) = guides_below(art, &Node::is_ruler_guide) {
+            drop_guides_below(Arc::make_mut(art), found)
+        } else {
+            0
         }
-        gone
     }
 
     /// Make the saved ruler guides (read from a file: [`Document::guides_to_saved`]'s list) into
@@ -485,6 +492,15 @@ impl Document {
             ch.push(Arc::new(n));
         }
         id
+    }
+
+    /// The art on `layer`, the temporary layer of opacity-mask, symbol or pattern editing: its
+    /// objects without the ruler guides on it and on its sublayers. `None` when no layer has that
+    /// id. Only the sublayers that hold a guide are copied.
+    pub fn edit_layer_art(&self, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+        let mut layer = self.node(layer).filter(|n| n.is_layer())?.clone();
+        layer.strip_ruler_guides();
+        layer.children().cloned()
     }
 
     /// Remove node `id`, the temporary layer of opacity-mask, symbol or pattern editing, keeping the
@@ -816,6 +832,11 @@ impl Document {
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut linked = false;
+        parts.iter().for_each(|part| part.walk(&mut |n| linked |= n.extras().connector.is_some()));
+        if !linked {
+            return copies;
+        }
         let mut renamed = std::collections::HashMap::new();
         let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
         while let Some((source, copy)) = pairs.pop() {
@@ -838,8 +859,11 @@ impl Document {
                         Some(b)
                     });
                 }
-                connector.keep_copied_route =
-                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                connector.keep_copied_route = match (connector.start, connector.end) {
+                    (Some(_), Some(_)) => connector.keep_copied_route,
+                    (None, None) => false,
+                    _ => connector.keep_copied_route || was_fully_bound,
+                };
                 node.extras_mut().connector = Some(connector);
                 found = true;
             }
@@ -866,7 +890,7 @@ impl Document {
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
-        n.id = self.alloc_id();
+        self.set_fresh_id(&mut n);
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
         // is this document's node with that id; a node from another document may share the id of an
         // unrelated set here.
@@ -895,6 +919,11 @@ impl Document {
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
         }
+        // Text copied without the path it follows follows none. With its group, the copy of the group
+        // points it at the copy of the path.
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.fitted = None;
+        }
         // A copy of a threaded frame is in no thread, so its first paragraph starts in it and its
         // layout caches are dropped. A caller that keeps the copy as an object fills them again.
         if let NodeKind::Text(t) = &mut n.kind
@@ -904,6 +933,7 @@ impl Document {
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
+            t.cached_fit = None;
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
@@ -918,6 +948,7 @@ impl Document {
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            crate::fitted_text::relink(&old, ch);
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }

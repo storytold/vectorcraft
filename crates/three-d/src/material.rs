@@ -3,7 +3,7 @@
 //! The specular light of each light and of the environment is craft-pbr's metallic-roughness BRDF:
 //! glTF 2.0's Appendix B form with B.3.2's separable Smith visibility (B.3.5,
 //! <https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#metal-brdf-and-dielectric-brdf>) for a
-//! directional light, and the split sum of Karis 2013 over craft-pbr's default studio environment.
+//! directional light, and the split sum of Karis 2013 over the surface's [`Environment`](crate::Environment).
 //! Schlick's Fresnel (B.3.4) is linear in the reflectance at normal incidence `f0`, and
 //! `f0 = 0.04 (1 − metallic) + base × metallic`, so the specular light of a paint `base` is
 //! `base × A + B` for two values that do not depend on the paint. [`Lit::paint`] holds the diffuse
@@ -17,9 +17,7 @@
 //! makes `paint` greater than 1, the drawn face stops at that limit. The highlight `h` is also
 //! drawn with Screen, so the drawn color is `p + h − p × h` for the shaded paint `p`, not `p + h`.
 
-use std::sync::OnceLock;
-
-use craft_pbr::{EnvImage, Limits, Material as Brdf, PrefilterOptions};
+use craft_pbr::Material as Brdf;
 
 use crate::{Revolve, V3};
 
@@ -64,7 +62,7 @@ impl Material {
     }
 }
 
-/// The light a surface with a material other than [`Material::DEFAULT`] reflects over its paint:
+/// The light a surface that [`shades_material`](Revolve::shades_material) reflects over its paint:
 /// the RGB values screened over the shaded paint at the face's normal (`flat`), and on a smoothly
 /// shaded triangle, those values interpolated from its corners (`ramp`), before each channel is
 /// clipped to 0..1.
@@ -82,10 +80,12 @@ pub(crate) struct Lit {
     pub(crate) over: [f64; 3],
 }
 
-/// Does `o` shade with its material ([`lit`]) rather than as before materials existed? Only when
-/// it is shaded and its material is not [`Material::DEFAULT`].
+/// Does `o` shade with its material and environment ([`lit`]) rather than as before materials
+/// existed? Only when it is shaded, and its material is not [`Material::DEFAULT`] or it reflects
+/// light from an environment other than [`Environment::DEFAULT`](crate::Environment::DEFAULT).
 pub(crate) fn shades(o: &Revolve) -> bool {
-    o.shade && !o.material.is_default()
+    let reflects = !o.environment.is_default() && o.environment.intensity() > 0.0 && o.ambient > 0.0;
+    o.shade && (!o.material.is_default() || reflects)
 }
 
 /// The unit direction from view-space point `at` to the eye at `eye` in front of the center, or
@@ -114,34 +114,6 @@ fn specular(n: V3, v: V3, l: V3, roughness: f64) -> [f64; 2] {
     match metal.try_direct(f(n), f(v), f(l)) {
         Ok([zero, one, _]) if zero.is_finite() && one.is_finite() => [f64::from(zero).max(0.0), f64::from(one).max(f64::from(zero))],
         _ => [0.0; 2],
-    }
-}
-
-/// craft-pbr's default studio environment, GGX-prefiltered once per process into its six
-/// roughness levels; `None` when it could not be built.
-fn environment() -> Option<&'static [EnvImage]> {
-    static CHAIN: OnceLock<Option<Vec<EnvImage>>> = OnceLock::new();
-    CHAIN
-        .get_or_init(|| {
-            let env = craft_pbr::default_environment().ok()?;
-            craft_pbr::try_prefilter(&env, &PrefilterOptions::default(), &Limits::default()).ok()
-        })
-        .as_deref()
-}
-
-/// The environment's prefiltered radiance in view-space direction `d` (x right, y down, z toward
-/// the viewer) for `roughness`, between the two levels nearest it. The environment's up is the
-/// page's up, and its +X the page's right. 0 when it is unavailable.
-fn environment_light(d: V3, roughness: f64) -> [f64; 3] {
-    let Some(chain) = environment().filter(|c| !c.is_empty()) else { return [0.0; 3] };
-    let dir = [d.0 as f32, -d.1 as f32, d.2 as f32];
-    let at = roughness.clamp(0.0, 1.0) * (chain.len() - 1) as f64;
-    let (lo, t) = (at.floor() as usize, at - at.floor());
-    let sample = |k: usize| chain.get(k.min(chain.len() - 1)).and_then(|level| level.sample(dir).ok()).map(|c| c.map(f64::from));
-    match (sample(lo), sample(lo + 1)) {
-        (Some(a), Some(b)) => std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t),
-        (Some(a), None) => a,
-        _ => [0.0; 3],
     }
 }
 
@@ -176,7 +148,7 @@ pub(crate) fn lit(o: &Revolve, n: V3, v: V3, legacy: V3) -> Lit {
     let reflected = V3(2.0 * n_v * n.0 - v.0, 2.0 * n_v * n.1 - v.1, 2.0 * n_v * n.2 - v.2).unit();
     if let (Ok([scale, bias]), true) = (craft_pbr::try_environment_brdf(n_v as f32, roughness as f32), reflected.dot(reflected) > 0.5) {
         let (scale, bias) = (f64::from(scale), f64::from(bias));
-        let radiance = environment_light(reflected, roughness);
+        let radiance = o.environment.light(reflected, roughness);
         for c in 0..3 {
             let e = radiance[c] * o.ambient;
             out.paint[c] += e * metallic * scale;
@@ -190,6 +162,7 @@ pub(crate) fn lit(o: &Revolve, n: V3, v: V3, legacy: V3) -> Lit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Environment, EnvironmentSource};
     use craft_geom::{Rect, Shape};
 
     /// One white light of intensity 1 from `l`, no softness and no ambient (so no environment), in
@@ -320,6 +293,59 @@ mod tests {
         let n = V3(0.0, 0.0, 1.0);
         let lit = lit(&o, n, n, V3(0.0, 0.0, -1.0));
         assert!(lit.paint.iter().all(|c| *c > 0.0 && c.is_finite()), "{lit:?}");
+    }
+
+    /// A smooth metal under ambient light only, facing the viewer in view-space direction `n`, in
+    /// environment `source` turned by `rotation` at `intensity`.
+    fn reflection(source: EnvironmentSource, rotation: f64, intensity: f64, ambient: f64) -> [f64; 3] {
+        let Some(material) = Material::new(0.1, 1.0) else { panic!("material") };
+        let Some(environment) = Environment::new(source, rotation, intensity) else { panic!("{source:?} {rotation} {intensity}") };
+        let o = Revolve { ambient, light_intensity: 0.0, material, environment, ..Revolve::default() };
+        // Turned a little up and to the right, so it reflects a side of the environment.
+        lit(&o, V3(0.5, -0.2, 0.8).unit(), V3(0.0, 0.0, 1.0), V3(0.0, 0.0, 1.0)).paint
+    }
+
+    /// The source, the rotation and the intensity of the environment each change the light a smooth
+    /// metal reflects, in proportion to Ambient Light.
+    #[test]
+    fn a_metal_reflects_the_chosen_environment() {
+        // The metal faces Studio Soft's key light, which a third of a turn takes away.
+        let soft = reflection(EnvironmentSource::StudioSoft, 0.0, 1.0, 1.0);
+        assert!(soft[0] > 2.0 * reflection(EnvironmentSource::Studio, 0.0, 1.0, 1.0)[0], "{soft:?}");
+        assert!(soft[0] > 2.0 * reflection(EnvironmentSource::StudioSoft, 120.0, 1.0, 1.0)[0], "the rotation: {soft:?}");
+        for (double, one) in reflection(EnvironmentSource::StudioSoft, 0.0, 2.0, 1.0).iter().zip(soft) {
+            assert!((double - 2.0 * one).abs() < 1e-9, "the intensity: {double} against twice {one}");
+        }
+        assert_eq!(reflection(EnvironmentSource::StudioSoft, 0.0, 0.0, 1.0), [0.0; 3], "no intensity");
+        assert_eq!(reflection(EnvironmentSource::StudioSoft, 0.0, 1.0, 0.0), [0.0; 3], "no ambient light");
+    }
+
+    /// The default material reflects an environment other than the default, and only that.
+    #[test]
+    fn the_default_material_reflects_a_chosen_environment() {
+        let b = Rect::new(0.0, 0.0, 40.0, 80.0);
+        let faces = |o: Revolve| crate::revolve(&square(), b, o).unwrap_or_default();
+        let plain = faces(Revolve::default());
+        assert!(!plain.is_empty() && plain.iter().all(|f| f.highlight.is_none()));
+        assert_eq!(faces(Revolve { environment: Environment::DEFAULT, ..Revolve::default() }), plain);
+        for (source, rotation, intensity) in
+            [(EnvironmentSource::Night, 0.0, 1.0), (EnvironmentSource::Studio, 30.0, 1.0), (EnvironmentSource::Studio, 0.0, 0.5)]
+        {
+            let Some(environment) = Environment::new(source, rotation, intensity) else { panic!("{source:?}") };
+            let o = Revolve { environment, ..Revolve::default() };
+            assert!(o.shades_material());
+            let lit = faces(o);
+            assert_eq!(lit.len(), plain.len());
+            assert!(lit.iter().all(|f| f.highlight.is_some()), "{source:?} {rotation} {intensity}");
+            let unshaded = Revolve { shade: false, ..o };
+            assert!(!unshaded.shades_material());
+            assert_eq!(faces(unshaded), faces(Revolve { shade: false, ..Revolve::default() }));
+            let dark = Revolve { ambient: 0.0, ..o };
+            assert!(!dark.shades_material());
+            assert_eq!(faces(dark), faces(Revolve { ambient: 0.0, ..Revolve::default() }));
+        }
+        let Some(black) = Environment::new(EnvironmentSource::Night, 0.0, 0.0) else { panic!("night") };
+        assert_eq!(faces(Revolve { environment: black, ..Revolve::default() }), plain, "no intensity");
     }
 
     fn square() -> craft_geom::PathData {

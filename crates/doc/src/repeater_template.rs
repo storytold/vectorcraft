@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::STEP_SLACK;
-use crate::{Node, NodeKind, RepeatKind, RepeatSpec};
+use crate::{Document, Node, NodeKind, RepeatKind, RepeatSpec, VariantBases};
 
 /// A named object overrides the name of its symbol definition.
 pub fn template_name(node: &Node) -> Option<&str> {
@@ -17,6 +17,13 @@ pub fn template_name(node: &Node) -> Option<&str> {
         NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
         _ => None,
     })
+}
+
+/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name.
+pub fn template_name_in<'a>(node: &'a Node, doc: Option<&'a Document>) -> Option<&'a str> {
+    let name = template_name(node)?;
+    let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
+    Some(doc.filter(|_| !own).map_or(name, |d| d.base_symbol(name)))
 }
 
 /// The named areas from the template group, snapshotted in its own centered frame.
@@ -72,24 +79,29 @@ impl RepeaterTemplate {
 impl RepeatSpec {
     /// Would the areas of this Repeater's template take other art when symbol `from` is renamed to
     /// `to`? They would when an instance without a name of its own matches an area named `from`, or
-    /// comes to match one named `to` that another object matches already.
-    pub fn symbol_rename_moves_template_art(&self, from: &str, to: &str) -> bool {
+    /// comes to match one named `to` that another object matches already. An instance of a variant
+    /// matches by the name `bases` gives.
+    pub fn symbol_rename_moves_template_art(&self, from: &str, to: &str, bases: &VariantBases) -> bool {
         let RepeatKind::Repeater(grid) = &self.kind else { return false };
         let (Some(template), art) = (grid.template.as_deref(), self.repeated()) else { return false };
-        let taken = |name: &str| template.areas.iter().any(|area| area.name == name) && art.iter().any(|node| template_name(node) == Some(name));
-        art.iter().any(|node| unnamed_instance_of(node, from)) && (taken(from) || taken(to))
+        let taken =
+            |name: &str| template.areas.iter().any(|area| area.name == name) && art.iter().any(|node| name_with_bases(node, bases) == Some(name));
+        art.iter().any(|node| unnamed_instance_of(node, from, bases)) && (taken(from) || taken(to))
     }
 
     /// Keeps the art that the areas of this Repeater's template take when symbol `from` is renamed to
     /// `to`: the areas named `from` take the new name, or, when that would mix up the art of other
-    /// objects, the instances of the symbol without a name of their own take the name `from`.
-    pub fn keep_template_art(&mut self, from: &str, to: &str) {
+    /// objects, the instances of the symbol or of its variants without a name of their own take the
+    /// name `from`.
+    pub fn keep_template_art(&mut self, from: &str, to: &str, bases: &VariantBases) {
         let count = self.repeated().len();
-        let others = |node: &Arc<Node>| template_name(node).is_some_and(|name| name == to || (name == from && !unnamed_instance_of(node, from)));
+        let others = |node: &Arc<Node>| {
+            name_with_bases(node, bases).is_some_and(|name| name == to || (name == from && !unnamed_instance_of(node, from, bases)))
+        };
         let RepeatKind::Repeater(grid) = &mut self.kind else { return };
         let Some(template) = &mut grid.template else { return };
         if template.areas.iter().any(|area| area.name == to) || self.source.iter().take(count).any(others) {
-            for node in self.source.iter_mut().take(count).filter(|node| unnamed_instance_of(node, from)) {
+            for node in self.source.iter_mut().take(count).filter(|node| unnamed_instance_of(node, from, bases)) {
                 Arc::make_mut(node).name = Some(from.to_string());
             }
         } else {
@@ -100,8 +112,18 @@ impl RepeatSpec {
     }
 }
 
-fn unnamed_instance_of(node: &Node, symbol: &str) -> bool {
-    node.name.as_deref().is_none_or(str::is_empty) && matches!(&node.kind, NodeKind::SymbolInstance { symbol: shown, .. } if shown == symbol)
+/// Is `node` an instance of `symbol`, or of a variant of it, without a name of its own?
+fn unnamed_instance_of(node: &Node, symbol: &str, bases: &VariantBases) -> bool {
+    node.name.as_deref().is_none_or(str::is_empty)
+        && matches!(&node.kind, NodeKind::SymbolInstance { .. })
+        && name_with_bases(node, bases) == Some(symbol)
+}
+
+/// [`template_name_in`] the document that `bases` is of.
+fn name_with_bases<'a>(node: &'a Node, bases: &'a VariantBases) -> Option<&'a str> {
+    let name = template_name(node)?;
+    let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
+    Some(bases.get(name).filter(|_| !own).map_or(name, String::as_str))
 }
 
 #[derive(Clone, Copy)]

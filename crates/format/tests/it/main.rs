@@ -4,6 +4,7 @@
 
 mod links;
 mod native_canvas;
+mod native_depth;
 mod native_guides;
 mod native_v3;
 mod native_v4;

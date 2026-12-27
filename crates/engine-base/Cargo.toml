@@ -1,0 +1,37 @@
+[package]
+name = "vectorcraft-engine-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft engine: the error, panic guard, param readers, format description and limits that the engine and the crates below it share"
+
+[lints]
+workspace = true
+
+[features]
+# The counts of paths looked up that the engine's tests of file access read.
+test-access = []
+
+[dependencies]
+vectorcraft-doc = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+# The contents of the files a batch wrote (`file_access`).
+sha2 = { version = "0.10", default-features = false }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Whether two paths name one file (`file_access`). Already in Cargo.lock (walkdir).
+same-file = "1.0.6"
+# The volume and index of a file, to recognize a file that a batch wrote (`file_access`). Already
+# in Cargo.lock (same-file).
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+vectorcraft-engine-base = { path = ".", features = ["test-access"] }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = [
+    "crates/engine/src/tests/support/file_access/tests.rs",
+]

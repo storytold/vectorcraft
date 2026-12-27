@@ -9,17 +9,10 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::compound::release_clip;
 
-/// Before `replacement` takes the place of the objects `roots`, give it their clip's clipping path
-/// role when that path is all they are, recording that it replaces that path. One made of the
-/// clipping path and other art is art, as a group of them is, and the clip is released
-/// ([`refresh`]). A clip group in `roots` does not make its result a clipping path.
+/// [`Document::mark_clipping_replacement`]. A clip whose clipping path became art is released
+/// ([`refresh`]).
 pub(crate) fn mark_replacement(doc: &mut Document, roots: &[NodeId], replacement: &mut Node) {
-    let mask = roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).and_then(Node::clipping_path);
-    let source = mask.filter(|mask| roots.iter().all(|id| *id == mask.id)).map(|mask| mask.id);
-    replacement.set_clipping_path(source.is_some());
-    if let Some(source) = source {
-        doc.clipping_replacements.push((source, replacement.id));
-    }
+    doc.mark_clipping_replacement(roots, replacement);
 }
 
 /// Transfers indexed once per edit, preserving their order when a conversion records an

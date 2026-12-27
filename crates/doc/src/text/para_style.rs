@@ -363,13 +363,23 @@ impl ParaStyle {
         }
     }
 
-    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    /// Spacing before and after Latin text, in thousandths of a Japanese em. BetaGumi's own spacing
+    /// is the one next to a letter ([`Self::mojikumi_digit_spacing`]).
     pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
         let preset = match self.mojikumi {
-            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
-            _ => 250,
+            Mojikumi::None | Mojikumi::YakumonoZenkaku | Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::TsumeGumi => 0,
+            Mojikumi::BetaGumi => 125,
+            Mojikumi::LineEndHalf | Mojikumi::YakumonoHankaku | Mojikumi::GyomatsuYakumonoHankaku | Mojikumi::GyomatsuYakumonoZenkaku => 250,
         };
         (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
+    /// Spacing before and after a Latin digit: as [`Self::mojikumi_roman_spacing`], without BetaGumi's
+    /// own spacing.
+    pub fn mojikumi_digit_spacing(&self) -> (u16, u16) {
+        let (before, after) = self.mojikumi_roman_spacing();
+        let digit = |own: Option<u16>, spacing| if own.is_none() && self.mojikumi == Mojikumi::BetaGumi { 0 } else { spacing };
+        (digit(self.mojikumi_before_roman, before), digit(self.mojikumi_after_roman, after))
     }
 
     /// The paragraph style attributes as a reusable text-style definition, including defaults
@@ -718,6 +728,20 @@ pub enum Mojikumi {
     /// YakumonoZenkaku: punctuation keeps its full width, with no added space between Japanese and
     /// Latin text.
     YakumonoZenkaku,
+    /// GyomatsuYakumonoZenkakuOrHankaku: a closing bracket, comma or full stop ending a line keeps
+    /// its full width where the line has room for it and is set half width where it has not, an
+    /// opening bracket starting a line is set flush, and no space is added between Japanese and
+    /// Latin text. The space around punctuation inside a line follows [`Mojikumi::pair_spacing`],
+    /// as with the two sets below.
+    GyomatsuYakumonoZenkakuOrHankaku,
+    /// TsumeGumi: punctuation is set half width without the space around it, except an eighth of an
+    /// em after a full stop inside a line that no middle dot or closing mark follows, and no space is
+    /// added between Japanese and Latin text.
+    TsumeGumi,
+    /// BetaGumi: as GyomatsuYakumonoZenkakuOrHankaku, with an eighth of an em between Japanese and
+    /// Latin letters, a full stop that keeps an eighth of an em after it unless a middle dot or a
+    /// closing mark follows, and brackets that close up before commas do.
+    BetaGumi,
 }
 
 impl Mojikumi {

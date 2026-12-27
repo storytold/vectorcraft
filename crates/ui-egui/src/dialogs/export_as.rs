@@ -1,7 +1,7 @@
 //! File → Export → Export As…: the format and Use Artboards (All or a range: one file per
 //! artboard, after a central file of the whole document for EPS with two or more when art shows,
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
-//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
+//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/JPEG XL/PNG-8/GIF Options, SVG
 //! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
 //! PDF), else the file is written. The formats are listed by name, those of
 //! installed exporter plug-ins among them. A plug-in's format writes the whole document (from
@@ -10,6 +10,7 @@
 //! save panel, and every format then writes the selection alone, cropped to it.
 
 use std::sync::LazyLock;
+pub(crate) use vectorcraft_ui_dialogs::export_as::Scope;
 
 use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::DialogHost;
@@ -33,21 +34,6 @@ pub(crate) struct LastExport {
     pub(crate) use_artboards: bool,
     #[serde(skip)]
     pub(crate) written: u64,
-}
-
-/// An Export As run: what the export remembers once its file is written.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Scope {
-    pub(crate) use_artboards: bool,
-    /// `UiState::svg_options_generation` when the choices were confirmed, kept through every question the export asks:
-    /// SVG Options confirmed directly since then stay the default.
-    pub(crate) svg_generation: u64,
-}
-
-impl Scope {
-    pub(crate) fn new(app: &VectorcraftApp, use_artboards: bool) -> Self {
-        Self { use_artboards, svg_generation: app.ui.svg_options_generation }
-    }
 }
 
 /// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
@@ -207,7 +193,7 @@ impl RasterSizes {
     fn for_document(doc: &vectorcraft_doc::Document) -> Self {
         let size = |rect: craft_geom::Rect| [rect.width(), rect.height()];
         Self {
-            artwork: fileio::export_art_bounds(doc, "png").map(size),
+            artwork: fileio::output_art_bounds(doc, "png").map(size),
             artboards: doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
         }
     }
@@ -366,7 +352,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
         require_source(app, document)?;
         io::export_path(app, None, f, suggested_artboard, move |app, path| {
             require_source(app, document)?;
-            let scope = Scope::new(app, use_artboards);
+            let scope = Scope::new(&*app, use_artboards);
             scoped(app, Some(scope), |app| {
                 if let Some(params) = raster {
                     io::export(app, Some(f.id), Some(path), &params)
@@ -390,12 +376,18 @@ pub(super) fn exported(selection: bool, mut params: Value) -> Value {
 /// File › Export Selection (`document.exportSelection` without params): the save panel picks the
 /// file and its format, then the format's options dialog follows as in Export As, else the file is
 /// written. Each route writes the selected objects alone, cropped to them. Nothing selected to
-/// export stops before the save panel.
+/// export stops before the save panel. Selected objects that a clip hides can only be written as DXF, DWG,
+/// WMF, PICT or CMX, or as text when they hold type, so another format stops after the save panel.
 pub fn export_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let st = app.session.active().ok_or("no document")?;
-    fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?;
+    fn check(app: &VectorcraftApp, format: &str) -> Result<(), String> {
+        let st = app.session.active().ok_or("no document")?;
+        fileio::selection_doc(st, "document.exportSelection", format).map(|_| ()).map_err(|e| e.to_string())
+    }
+    // These formats write selected objects that every other one leaves out.
+    check(app, "txt").or_else(|e| check(app, "dxf").map_err(|_| e))?;
     io::selection_path(app, |app, path| {
         let f = fileio::writable_format(None, Some(&path))?;
+        check(app, f.id)?;
         let plugin = vectorcraft_plugins::export::by_format(f.id);
         let pages = Pages { use_artboards: false, all: true, range: String::new(), selection: true };
         options_or_write(app, f, plugin, path, pages)

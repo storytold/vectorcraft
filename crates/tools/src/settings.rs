@@ -71,10 +71,8 @@ const ROWS: &[Row] = &[
     (&["smooth"], None, &["fidelity", "smoothness"]),
     (&["blobBrush", "eraser"], None, &["size", "sizeMode", "sizeVariation"]),
     (&["blobBrush"], None, &["fidelity", "keepSelected", "mergeOnlySelection"]),
-    // Eraser Tool Options' tip shape.
-    (&["blobBrush", "eraser"], None, &["angle", "roundness"]),
-    // Eraser Tool Options' Angle and Roundness variation menus and fields.
-    (&["eraser"], None, &["angleMode", "angleVariation", "roundnessMode", "roundnessVariation"]),
+    // Blob Brush and Eraser Tool Options' tip shape, with its variation menus and fields.
+    (&["blobBrush", "eraser"], None, &["angle", "angleMode", "angleVariation", "roundness", "roundnessMode", "roundnessVariation"]),
     // Live Paint Selection Tool Options (`builder::LivePaintSelectionTool`).
     (&["livePaintSelection"], None, &["selectFills", "selectStrokes", "color", "width"]),
     // Live Paint Bucket Options (`builder::LivePaintBucketTool`).
@@ -118,7 +116,7 @@ const ROWS: &[Row] = &[
     // The add-ons' tools (`crate::addons`).
     (&[crate::addons::anchor_eraser::ID], None, &["size", "tolerance", "pressure"]),
     (&[crate::addons::extend_path::ID], None, &["mode"]),
-    (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
+    (&[crate::addons::corner_tool::ID], None, &["radius", "kind", crate::addons::corner_tool::USE_LAST_RADIUS]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
     (
         &[crate::addons::tangent_circle::ID],

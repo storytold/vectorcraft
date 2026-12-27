@@ -1966,6 +1966,24 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_profile_with_unreadable_bytes_is_not_retained() {
+        if !in_own_process("a_listed_profile_with_unreadable_bytes_is_not_retained") {
+            return;
+        }
+        let f = Folders::new("retain-unreadable");
+        let name = "Unreadable Printer RGB";
+        let path = f.dir.join("rgb.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        set_listing_age(Duration::ZERO);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(cms::profile(name).unwrap().system);
+        assert!(cms::RetainedProfile::resolve(name).is_none());
+    }
+
+    #[test]
     fn carried_comparisons_do_not_pin_different_installed_bytes() {
         if !in_own_process("carried_comparisons_do_not_pin_different_installed_bytes") {
             return;

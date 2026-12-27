@@ -51,6 +51,20 @@ fn place_and_id(n: &Node) -> Option<(usize, crate::NodeId)> {
 }
 
 impl Document {
+    /// Before `replacement` takes the place of the objects `roots`, give it their clip's clipping path
+    /// role when that path is all they are, recording in [`Self::clipping_replacements`] that it
+    /// replaces that path. One made of the clipping path and other art is art, as a group of them is,
+    /// and the clip is released after the edit. A clip group in `roots` does not make its result a
+    /// clipping path.
+    pub fn mark_clipping_replacement(&mut self, roots: &[crate::NodeId], replacement: &mut Node) {
+        let mask = roots.last().and_then(|id| self.parent_of(*id)).and_then(|id| self.node(id)).and_then(Node::clipping_path);
+        let source = mask.filter(|mask| roots.iter().all(|id| *id == mask.id)).map(|mask| mask.id);
+        replacement.set_clipping_path(source.is_some());
+        if let Some(source) = source {
+            self.clipping_replacements.push((source, replacement.id));
+        }
+    }
+
     /// Put the clipping path of every clip group and clipping layer in the stored art at `at`: in
     /// the layers with the opacity-mask art of their objects, and in the art of symbols, graph
     /// designs and pattern swatches (the original of a pattern being edited too) and

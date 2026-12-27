@@ -81,16 +81,54 @@ fn a_search_looks_for_fonts_to_download_when_no_font_matches_every_shape() {
     let r = app.run("retype.find", json!({"installed": false})).unwrap();
     assert_eq!(r["fonts"][0]["matched"], r["shapes"], "the font the text was in matches: {r}");
     assert_eq!(r["similar"]["searching"], false, "{r}");
-    // No font has a star of eleven points.
-    let star = app.run("shape.star", json!({"cx": 300, "cy": 200, "radius1": 60, "radius2": 20, "points": 11})).unwrap()["id"].as_u64().unwrap();
-    let ids: Vec<u64> = outlines.iter().map(|id| id.0).chain([star]).collect();
-    app.run("select.set", json!({"ids": ids})).unwrap();
-    let r = app.run("retype.find", json!({"installed": false})).unwrap();
+    // No font has a star of eleven points: away from the words it is none of their shapes, and beside them it is one.
+    let words = app.run("retype.scan", json!({})).unwrap()["groups"][0]["areas"][0].clone();
+    let mut find_with_star = |cx: f64| {
+        let p = json!({"cx": cx, "cy": 90, "radius1": 10, "radius2": 4, "points": 11});
+        let star = app.run("shape.star", p).unwrap()["id"].as_u64().unwrap();
+        let ids: Vec<u64> = outlines.iter().map(|id| id.0).chain([star]).collect();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        app.run("retype.find", json!({"installed": false})).unwrap()
+    };
+    let r = find_with_star(400.0);
+    assert_eq!((&r["fonts"][0]["matched"], &r["similar"]["searching"]), (&r["shapes"], &json!(false)), "{r}");
+    let r = find_with_star(words[2].as_f64().unwrap() + 12.0);
     assert_ne!(r["fonts"][0]["matched"], r["shapes"], "{r}");
     assert_eq!(r["similar"]["searching"], true, "{r}");
     step(&mut app);
     assert_eq!(similar(&mut app)["searching"], false);
+    // Similar fonts are found by the shapes of Latin letters: none are looked for in Japanese.
+    app.run("retype.setScript", json!({"script": "japanese"})).unwrap();
+    let r = app.run("retype.find", json!({"installed": false})).unwrap();
+    assert_ne!(r["fonts"][0]["matched"], r["shapes"], "{r}");
+    assert_eq!((&r["searched"], &r["similar"]["searching"]), (&json!(true), &json!(false)), "{r}");
     assert_eq!((store.access(), installed(&store)), (Access::NotChosen, vec![]));
+}
+
+/// A marquee's search compares the shapes its scan numbered, so letters in an image's other ink are among them.
+#[test]
+fn a_marquee_looks_for_fonts_like_the_shapes_its_scan_numbered() {
+    let store = Fake::new(Access::NotChosen);
+    let mut app = app(&store);
+    select_outlines(&mut app);
+    let outlines = app.session.doc().unwrap().selection.objects.clone();
+    app.run("retype.find", json!({"installed": false})).unwrap();
+    let words = app.run("retype.scan", json!({})).unwrap()["groups"][0]["areas"][0].clone();
+    let side = |i: usize| words[i].as_f64().unwrap();
+    // A star of eleven points beside the words matches no font, so similar ones are looked for.
+    let p = json!({"cx": side(2) + 12.0, "cy": 90, "radius1": 10, "radius2": 4, "points": 11});
+    let star = app.run("shape.star", p).unwrap()["id"].as_u64().unwrap();
+    let ids: Vec<u64> = outlines.iter().map(|id| id.0).chain([star]).collect();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("retype.find", json!({"installed": false})).unwrap();
+    let area = [side(0) - 1.0, side(1) - 1.0, side(2) + 40.0, side(3) + 30.0];
+    app.run("retype.pick", json!({"area": area, "installed": false})).unwrap();
+    let scan = app.run("type.retypeScan", json!({"count": 96, "installed": false, "area": area})).unwrap();
+    let members: Vec<usize> = scan["groups"][0]["members"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect();
+    assert!(members.len() > 1, "{scan}");
+    let (asked, numbers) = app.similar_fonts.asked.clone().expect("a search of the marquee");
+    assert_eq!(asked, Some(craft_geom::Rect::new(area[0], area[1], area[2], area[3])));
+    assert_eq!(numbers, members);
 }
 
 #[test]
@@ -100,7 +138,7 @@ fn nothing_is_looked_for_where_fonts_cannot_be_downloaded() {
     select_outlines(&mut app);
     // The last search found no font for these shapes.
     (app.ui.retype.searched, app.ui.retype.shapes) = (true, 6);
-    look(&mut app);
+    look(&mut app, None, &[]);
     let list = similar(&mut app);
     assert_eq!((&list["searching"], &list["downloadAccess"]), (&json!(false), &json!("")));
 }
@@ -418,7 +456,7 @@ fn a_search_whose_font_matches_every_shape_clears_the_list() {
     select_outlines(&mut app);
     app.ui.retype.fonts = vec![Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 6 }];
     app.ui.retype.shapes = 6;
-    look(&mut app);
+    look(&mut app, None, &[]);
     let list = similar(&mut app);
     assert!(families(&list).is_empty(), "a font matches every shape now");
     assert_eq!(list["downloadAccess"], "", "nothing is offered, though downloads are on");
