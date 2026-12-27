@@ -41,6 +41,7 @@ mod bake;
 mod brush_box;
 mod clip;
 pub mod contour;
+pub mod dataurl;
 mod distort;
 mod drawn;
 mod group;
