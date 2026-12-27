@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::cms;
+use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -481,8 +481,10 @@ fn read_source(
     // The same bytes, which the documents that place the file go on sharing.
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
-    // Inks read under other color settings show other colors: the file is read again.
-    if let Some(Remembered { mut source, inks, .. }) = kept
+    let colors = ColorsShown::of(&active);
+    // Inks read under other color settings show other colors, and the preview shows the colors of the
+    // settings it was drawn with: under others, the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept.filter(|m| m.colors == colors)
         && inks.as_ref().is_none_or(|inks| !inks.changed(&active))
     {
         // The copy given is kept instead, so the pages that share it go on sharing.
@@ -557,7 +559,7 @@ fn read_source(
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), key, scope, inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), key, scope, colors, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -575,6 +577,23 @@ pub(crate) fn says_no_preview(warning: &str) -> bool {
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
+/// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
+/// the black point compensation. It does not keep the profiles loaded.
+#[derive(Clone, PartialEq, Eq)]
+struct ColorsShown {
+    profiles: [Option<String>; 2],
+    intent: Intent,
+    bpc: bool,
+}
+
+impl ColorsShown {
+    /// Those of the color settings `cms`.
+    fn of(cms: &cms::Cms) -> Self {
+        let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {
@@ -585,6 +604,8 @@ struct Remembered {
     key: String,
     /// What the caller that placed it may read: its linked files were read, or not, by that.
     scope: ScopeHandle,
+    /// The colors its preview shows.
+    colors: ColorsShown,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
     inks: Option<InkSource>,
     /// How many of its linked files show their stored previews ([`unread_links`]).
