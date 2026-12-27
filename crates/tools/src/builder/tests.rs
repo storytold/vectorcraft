@@ -3943,6 +3943,54 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     // On the other group, a triple-click selects that group's parts alone.
     assert_eq!(tri(&d, &mut t, 250.0, 50.0, Mods::default()), set(&[other_face]));
     assert_eq!(tri(&d, &mut t, 250.0, 1.0, Mods::default()), set(&[other_top]));
+    // Where a gradient lies on each face is not compared, and its aspect is.
+    let glow = |b: Rect, aspect: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.pin(b);
+        g.geom.as_mut().unwrap().aspect = aspect;
+        g
+    };
+    for (id, x, aspect) in [(a, 0.0, 0.5), (b, 50.0, 0.5), (c, 100.0, 0.25)] {
+        let n = d.node_mut(id).unwrap();
+        n.visible = true;
+        n.appearance.set_fill(Paint::Gradient(Box::new(glow(Rect::new(x, 0.0, x + 50.0, 50.0), aspect))));
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
+    assert_eq!(tri(&d, &mut t, 125.0, 25.0, Mods::default()), set(&[c]));
+    // A gradient turned with its face runs in another direction, so it is another paint.
+    let mut turned = glow(Rect::new(50.0, 0.0, 100.0, 50.0), 0.5);
+    turned.transform(craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2));
+    d.node_mut(b).unwrap().appearance.set_fill(Paint::Gradient(Box::new(turned)));
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a]));
+    // Focal points at the same place in ellipses of different sizes match, at another place not.
+    let focal = |x: f64, size: f64, at: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        g.pin(Rect::new(x, 0.0, x + size, size));
+        let geom = g.geom.as_mut().unwrap();
+        geom.focal = Some(geom.start.lerp(geom.end, at));
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.5)));
+    assert!(!same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.25)));
+    let conic = |aspect| {
+        let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
+        g.gradient.kind = vectorcraft_color::GradientKind::Conic;
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(!same_lp_paint(&conic(0.0), &conic(-0.0)));
+    let ramp = glow(Rect::new(0.0, 0.0, 50.0, 50.0), 0.5);
+    let mut collapsed = ramp.clone();
+    let geom = collapsed.geom.as_mut().unwrap();
+    collapsed.angle = geom.angle_deg();
+    geom.end = geom.start;
+    assert!(!same_lp_paint(&Paint::Gradient(Box::new(collapsed)), &Paint::Gradient(Box::new(ramp))));
+    // Where a pattern lies is not compared either.
+    for (id, x) in [(a, 0.0), (b, 50.0)] {
+        let xf = craft_geom::Affine::translate((x, 0.0));
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf });
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
     // Select Fills off: the triple-click picks the edge nearest the pointer; both off: nothing.
     t.set_option("selectFills", &json!(false));
     assert_eq!(tri(&d, &mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b, bottom]));
@@ -4346,6 +4394,52 @@ fn live_paint_selection_skips_locked_groups_and_art_outside_isolation() {
     let cx = cx(&d, &s, &p);
     assert_eq!(lp_click(&mut t, &cx, ev(PointerKind::Down, 75.0, 50.0)), none);
     assert_eq!(lp_drag(&mut t, &cx, (-10.0, -10.0), (200.0, 200.0), Mods::default()), none);
+}
+
+/// The Live Paint Bucket takes no locked group: it highlights and paints the editable group behind one,
+/// and nothing over a locked group alone or on a locked layer.
+#[test]
+fn live_paint_bucket_skips_locked_groups() {
+    let mut d = Document::new(500.0, 500.0);
+    let (back, _) = live_square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let (front, _) = live_square(&mut d, Rect::new(50.0, 0.0, 150.0, 100.0));
+    d.node_mut(front).unwrap().locked = true;
+    let s = Selection::default();
+    let p = paint();
+    let shift = Mods { shift: true, ..Default::default() };
+    let begin = || Action::Begin("Live Paint Bucket".into());
+    let highlight = |ov: &[Overlay]| match ov {
+        [] => None,
+        [Overlay::Path { path, .. }] => Some(path.bounding_box()),
+        _ => panic!("{ov:?}"),
+    };
+    let bucket = || {
+        let mut t = LivePaintBucketTool::default();
+        t.set_option("cursorSwatchPreview", &json!(false));
+        t
+    };
+    {
+        let cx = cx(&d, &s, &p);
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let fill = Action::Preview("livePaint.fill".into(), json!({ "group": back.0, "point": [75.0, 50.0] }));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 75.0, 50.0)), vec![begin(), fill]);
+        // The front group's left side is nearer, 1 pt away, and the back group's right side is out of reach.
+        assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 51.0, 50.0).with_mods(shift)), vec![]);
+        // Over the locked group alone.
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 125.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), None);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 125.0, 50.0)), vec![]);
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            assert_eq!(bucket().pointer(&cx, &ev(kind, 125.0, 50.0)), vec![], "{kind:?}");
+        }
+    }
+    let layer = d.layers[0].id;
+    d.node_mut(layer).unwrap().locked = true;
+    let cx = cx(&d, &s, &p);
+    assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 25.0, 50.0)), vec![]);
 }
 
 #[test]
