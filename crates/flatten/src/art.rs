@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_doc::{Node, NodeId, NodeKind, TRACE_NAME};
+pub use vectorcraft_doc::is_trace_group;
+use vectorcraft_doc::{Node, NodeId};
 
 // ---------- Rasterize / Crop ----------
 
@@ -28,14 +29,6 @@ pub fn unique_key(d: &vectorcraft_doc::Document, stem: &str) -> String {
         }
         i += 1;
     }
-}
-
-// ---------- Image Trace ----------
-
-pub fn is_trace_group(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. })
-        && n.name.as_deref() == Some(TRACE_NAME)
-        && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
 /// The error of an edit that would nest objects deeper than [`vectorcraft_doc::MAX_DEPTH`].
