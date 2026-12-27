@@ -320,7 +320,8 @@ fn move_selected_anchors(cx: &ToolContext, d: Vec2, joined: &SharedAnchors, poin
     if !joined.is_empty() {
         params["with"] = shared::items(joined).into();
     }
-    let moving = moving_objects(cx).into_iter().chain(joined.keys().copied());
+    let mesh_ids = points.iter().filter_map(|item| item.get("id")?.as_u64().map(NodeId));
+    let moving = moving_objects(cx).into_iter().chain(joined.keys().copied()).chain(mesh_ids);
     Action::Preview("path.moveAnchors".into(), drawn::on_canvas(cx, moving, params))
 }
 
