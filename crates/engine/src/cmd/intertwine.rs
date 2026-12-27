@@ -34,7 +34,7 @@ use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
 
-use super::edit::selected_roots;
+use super::edit::{editable_roots, selected_roots};
 use super::pathops::Beside;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param, str_param};
 
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Intertwine"],
             None,
-            "{ids?: two or more objects (in any order; default: the selection)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
+            "{ids?: two or more objects (in any order; default: the selection; one that is hidden, locked or on a locked artboard is refused)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
             has_selection,
             make
         ),
@@ -118,7 +118,7 @@ fn refused(d: &Document, n: &Node) -> Option<&'static str> {
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.intertwine.make";
     let roots = match p.get("ids") {
-        Some(_) => super::edit::roots_in_paint_order(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
+        Some(_) => editable_roots(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?, C)?,
         None => selected_roots(s)?,
     };
     if roots.len() < 2 {

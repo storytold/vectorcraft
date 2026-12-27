@@ -35,7 +35,7 @@ use vectorcraft_render::effects::{
 
 use super::textwrap::WrapRefreshBudget;
 
-use super::patterncmds::{is_repeater, roots, selected_repeats};
+use super::patterncmds::{is_repeater, readable_roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, given, has_doc, has_selection, id_param, number_or, switch_or};
 
 pub(crate) mod last;
@@ -1183,7 +1183,7 @@ fn first_choice(s: &Session, p: &Value, cmd: &str) -> Result<Option<bool>> {
 /// An error gives the reason it cannot make a Repeater.
 fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGrid, Option<RepeaterGrid>)> {
     const C: &str = "object.repeater.make";
-    let mut roots = roots(s, p, C)?;
+    let mut roots = readable_roots(s, p, C)?;
     if let Some(template) = template_id(p, C)? {
         roots.retain(|id| *id != template);
     }
@@ -1193,9 +1193,17 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     let start = last::start(s, p, C)?;
     let st = s.doc()?;
     let doc = &st.doc;
+    let root_ids: HashSet<_> = roots.iter().copied().collect();
+    let ids: HashSet<_> = super::ids_param(p, "ids", C)?.unwrap_or_default().into_iter().collect();
+    let boundary_id = id_param(p, "boundary");
+    // Check a member when it supplies a compound root or names that root as the boundary.
+    let checked = ids.iter().copied().chain(boundary_id).filter(|id| {
+        let compound = super::path::compound_or_self(doc, *id);
+        compound != *id && root_ids.contains(&compound) && (Some(*id) == boundary_id || !ids.contains(&compound))
+    });
     let all_editable = {
         let editable = doc.editable();
-        roots.iter().all(|id| editable(*id))
+        checked.chain(roots.iter().copied()).all(editable)
     };
     if !all_editable {
         return Err(bad(C, "each object must be editable"));
@@ -1217,10 +1225,12 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
         }
         Some(v) => {
             let id = id_param(p, "boundary").ok_or_else(|| bad(C, format!("`boundary` must be an object id, not {v}")))?;
-            if !roots.contains(&id) {
+            // A path of a compound path stands for the compound path, as it does among the objects.
+            let object = super::path::compound_or_self(doc, id);
+            if !root_ids.contains(&object) {
                 return Err(bad(C, format!("the boundary {} is not one of the objects", id.0)));
             }
-            id
+            object
         }
     };
     if !doc.node(boundary).is_some_and(boundary_kind) {

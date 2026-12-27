@@ -443,6 +443,26 @@ fn redefining_the_symbol_being_edited_leaves_symbol_editing_mode_in_the_same_ste
     assert!(st.doc.symbol_edit.is_some());
 }
 
+#[test]
+fn redefining_with_locked_art_keeps_the_text_edit_open() {
+    let (mut s, first, _) = two_instances();
+    let other = id(&run(&mut s, "shape.rectangle", json!({"x": 10, "y": 200, "width": 30, "height": 30})));
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(other).unwrap().locked = true;
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let text = id(&run(&mut s, "text.create", json!({"x": 200, "y": 200, "text": "Label", "size": 12})));
+    assert!(layer_art(&s).contains(&text));
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    s.set_tool_option("textSelection", &json!({"editing": text.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+
+    let before = s.doc().unwrap().doc.clone();
+    let error = s.execute("symbol.update", &json!({"name": "Box", "ids": [other.0]})).unwrap_err().to_string();
+    assert!(error.contains("hidden or locked"), "{error}");
+    assert!(s.tool_wants_text());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// Redefining the symbol being edited with `keepArt: true` also leaves symbol editing mode in the
 /// same step; the art outside the editing layer stays ordinary art and stays selected, and the
 /// art on the editing layer still can't redefine it.

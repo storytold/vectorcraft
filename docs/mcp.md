@@ -1582,6 +1582,10 @@ undo step:
   `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
 - `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
   the top one first).
+- A patch does not change paint it does not name. A compound path draws its paths with its own appearance. A path
+  moved out by `order` keeps its own stored appearance, which Make Compound Path clears. To give it the compound
+  path's fill and stroke, also `replace` it with the compound path's `appearance`. `node.move` gives it the compound
+  path's transparency and fill rule too.
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
@@ -6029,7 +6033,7 @@ through `$`:
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
   a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
-  them to its paths.
+  them to its paths. It keeps its own opacity mask when the compound path has none.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -6186,7 +6190,8 @@ through `$`:
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint, fill rule,
   transparency (opacity, blend mode and opacity mask among it) and pixel alignment, as one does that
-  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A pixel-aligned compound path snaps a path it takes to
+  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A path with an opacity mask of its own keeps that mask
+  when the compound path has none. A pixel-aligned compound path snaps a path it takes to
   the pixel grid. `node.move` leaves the
   clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
   is released, and puts a row given index 0 there directly above the clipping path.
@@ -8678,6 +8683,37 @@ and `transparency.setOpacityMask` does the same for `clip`, `invert`, `disabled`
 `transparency.toggleNewMasksClipping`, `transparency.toggleNewMasksInverted`, `transparency.togglePageKnockoutGroup`
 and `transparency.togglePageIsolatedBlending` reject a `value` that is not a boolean. A rejected call changes nothing.
 Omitting a param or giving null keeps its default.
+
+A path of a compound path given with other ids to `transparency.makeOpacityMask` stands for the compound path, as a
+selected one does. In `object.blend.make`, the `object.envelope.make…` commands, `object.pattern.make`,
+`object.pattern.replaceArt`, `object.repeat.grid`, `object.repeat.radial`, `object.repeat.mirror`,
+`object.repeater.make`, `livePaint.make`, `livePaint.merge` and `livePaint.fill` it does so given alone too, so
+`object.blend.make` and `object.envelope.makeWithTopObject`, which need two objects, refuse the paths of one compound
+path without another object. The Live Paint Bucket reads a selected path of a compound path the same way. A blend's
+`starts` entry for such a path is an error: give the id of the compound path.
+
+`object.blend.make`, the `object.envelope.make…` commands, `object.repeat.grid`, `object.repeat.radial`,
+`object.repeat.mirror`, `livePaint.make`, `livePaint.merge`, `livePaint.fill`, `object.intertwine.make` and
+`object.objectsOnPath.attach` move the objects they are given into a new object. As in
+`transparency.makeOpacityMask`, an object named in `ids` that is hidden or locked, or in a hidden or locked layer or
+group, or on a locked artboard, is an error ("object N is hidden or locked, or on a locked artboard") that changes
+nothing, also when a saved step names it. The `path` of `object.objectsOnPath.attach` is checked too. An object named
+together with a group or compound path that holds it is not checked, and neither are the objects inside a named one. New
+art on a locked artboard is accepted while it stays selected. `object.pattern.make` and `object.pattern.replaceArt`
+copy the art and leave the objects in place, so they also take hidden and locked objects.
+
+The same rule holds for an object that these commands are given in `ids`, `id` or `group` and replace or change:
+`symbol.new`, `symbol.update`, `object.mesh.create`, `perspective.attach`, `perspective.release`, `perspective.move`,
+`perspective.transform`, `perspective.editText`, `livePaint.fill`, `livePaint.strokeEdge`, `livePaint.release`,
+`livePaint.expand`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release` and `imageTrace.expand`. The
+objects stay as they are in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and
+`perspective.transform` with `copy: true`, so these also take hidden and locked objects. When a perspective command
+changes a named layer in place, `perspective.release` checks only the layer itself, and the other commands also check
+the objects directly in it or in its sublayers, treating each group or compound path as one object.
+`perspective.attach` and `perspective.move` accept `onLockedArtboard: true`
+(default false) for a named object on a locked artboard if it and its ancestors are visible and unlocked.
+`bringInPerspective` sets it because its first step can put the object on a locked artboard. The Live Paint Bucket
+paints no Live Paint group that is hidden or locked, or on a locked artboard: a click goes to the group behind it.
 
 Knockout Group has three states: `transparency.set {knockout: "on"|"off"|"neutral"}` (`true` = on, `false` =
 neutral, the default). In a knockout group each child hides what it covers of the children below it; neutral groups
@@ -11346,7 +11382,7 @@ already walks Image Trace. Short agent entry points:
   `cursorSwatchPreview` on, the active paint shows as a ringed chip above the pointer between the swatches before and
   after it, except during a fill or stroke drag or with Alt held; a solid color that is no swatch shows alone, and a paint that is not a solid color shows no chip. Left and
   Right step the swatches with `cursorSwatchPreview` off too.
-  `livePaint.merge` keeps the bottom Live Paint group's id, name, lock, visibility, transparency, appearance, opacity
+  `livePaint.merge` keeps the bottom Live Paint group's id, name, transparency, appearance, opacity
   mask and graphic style link. With a Live Paint group among the objects, `livePaint.make` adds the others to it as
   `livePaint.merge` does, and so does `livePaint.fill {ids}` when `point` is outside that group's faces.
   `livePaint.fill` does not fill a face that is hidden on its own. With `group`, a point on a hidden face is an
@@ -15692,6 +15728,9 @@ tools, the Extend Path tool, the Slide Anchor tool and the Shared Edge tool. The
 pattern or a symbol counts as the isolated object. Width edits also require the shared stroke owner to be within isolation.
 For the Live Paint Bucket, this scope applies to painting existing faces and edges. Without a group,
 `livePaint.fill` can convert selected artwork outside isolation into a Live Paint group.
+`livePaint.make`, `livePaint.merge` and `livePaint.fill` move isolation to the Live Paint group when they put the
+isolated object among the group's hidden source paths. When the group is outside the opacity mask, pattern or symbol
+being edited, isolation returns to that editing layer instead.
 When Knife cuts a compound member with a supported bounds-fitted gradient, it may update the enclosing compound's
 stored gradient fit to preserve its appearance. The pieces of an isolated compound member that meet in a hole another
 member makes stay joined, so a straight drag through that hole can leave the whole member uncut. Other parts of the drag
@@ -28683,7 +28722,8 @@ planes.
 
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
-they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
+they were: `onLockedArtboard` in `perspective.attach`; `copy`, `onLockedArtboard`, `perpendicular` and `snap` in
+`perspective.move`; `copy` and `onePlane` in `perspective.transform`;
 `onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
 `big`, `fine` and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,

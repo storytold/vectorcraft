@@ -11,7 +11,7 @@ pub(crate) struct IsolationChanges {
     choices: u64,
     /// The last explicit scope, including an exit.
     choice: Option<NodeId>,
-    /// The explicit choice in force when an edit most recently ended isolation.
+    /// The explicit choice in force when an edit most recently changed isolation.
     edit_choice: u64,
 }
 
@@ -167,7 +167,7 @@ pub struct DocState {
     pub selected_swatches: std::collections::BTreeSet<String>,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
-    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    /// Edit-driven changes and explicit choices used to restore canceled isolation changes.
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
@@ -1313,7 +1313,7 @@ impl DocState {
         self.isolation = isolation;
     }
     /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
-    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    /// layer.
     pub(crate) fn end_edit_isolation(&mut self) {
         let next = self
             .doc
@@ -1322,6 +1322,10 @@ impl DocState {
             .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
             .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer))
             .filter(|id| self.doc.node(*id).is_some());
+        self.set_edit_isolation(next);
+    }
+    /// Set isolation as part of an edit so rolling back a preview restores the earlier scope.
+    pub(crate) fn set_edit_isolation(&mut self, next: Option<NodeId>) {
         if self.isolation != next {
             self.isolation_changes.edit_choice = self.isolation_changes.choices;
             self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
@@ -1339,10 +1343,8 @@ impl DocState {
             self.revision += 1;
         }
     }
-    /// After the document went back from `undone` to a state from when `before` was isolated (a
-    /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it or ended isolation, unless an explicit
-    /// choice has since superseded that scope.
+    /// Restore `before` when rollback reverses edits that remove the isolated object or change
+    /// isolation, unless a later explicit choice supersedes that scope.
     pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
         let valid = |id: NodeId| self.doc.node(id).is_some();
         let changed = self.isolation_changes;

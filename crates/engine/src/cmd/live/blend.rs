@@ -11,8 +11,8 @@ use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::marks_around;
 use super::common::{
-    DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
-    spacing_param, starts_param, wrap,
+    DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, selected_of, spacing_param,
+    starts_param, whole_roots_param, wrap,
 };
 use super::mesh::index_param;
 use super::{
@@ -90,12 +90,12 @@ fn spine_mode_param(p: &Value, cmd: &str, key: &str, current: BlendSpineMode) ->
 
 pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.make";
-    let roots = roots_param(s, p)?;
+    let roots = whole_roots_param(s, p, C)?;
     if roots.len() < 2 {
         return Err(bad(C, "select at least two objects"));
     }
-    let starts = starts_param(p, &roots)?;
     let doc = &s.doc()?.doc;
+    let starts = starts_param(doc, p, &roots)?;
     // A start names one of the object's anchors, counted through its paths and subpaths.
     if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
         return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));

@@ -7845,15 +7845,13 @@ fn layers_drag_of_an_empty_live_paint_group_into_another_joins_it() {
     assert!(s.doc().unwrap().doc.node(h).is_some());
 }
 
-/// Give Live Paint group `g` a lock, hidden state, appearance, knockout, opacity mask and
+/// Give Live Paint group `g` an isolated blending state, appearance, knockout, opacity mask and
 /// graphic style link, and return it as it then is.
 fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
     use vectorcraft_doc::{Knockout, OpacityMask};
     let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("t", |d, _| {
         let n = d.node_mut(g).unwrap();
-        n.locked = true;
-        n.visible = false;
         n.isolate = true;
         n.knockout = Knockout::On;
         n.appearance.set_stroke(Paint::solid(Color::rgb(0.0, 0.5, 0.0)));
@@ -7868,7 +7866,7 @@ fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
 
 /// Asserts that `after` is `before` with other children and Gap Options.
 fn same_group_but_children(before: &Node, after: &Node) {
-    assert_eq!((after.locked, after.visible, after.isolate), (true, false, true));
+    assert_eq!((after.locked, after.visible, after.isolate), (false, true, true));
     assert_eq!(after.appearance, before.appearance, "the group's own appearance");
     assert_eq!(after.extras().mask, before.extras().mask, "the opacity mask");
     assert_eq!(after.extras().graphic_style, Some(7), "the graphic style link");
@@ -7878,12 +7876,26 @@ fn same_group_but_children(before: &Node, after: &Node) {
     assert_eq!(after, &want);
 }
 
+/// Merge keeps the group's own properties. A locked or hidden group named in `ids` is refused, and
+/// nothing changes.
 #[test]
-fn live_paint_merge_keeps_the_groups_lock_visibility_mask_and_graphic_style() {
+fn live_paint_merge_keeps_the_groups_mask_and_graphic_style_and_refuses_a_locked_group() {
     let mut s = session();
     let g = live(&mut s);
     let before = dress_live_group(&mut s, g);
     let c = rect(&mut s, 120.0, 20.0, 100.0, 20.0);
+    let state = |s: &mut Session, locked: bool, visible: bool| {
+        let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+        (n.locked, n.visible) = (locked, visible);
+    };
+    for (locked, visible) in [(true, true), (false, false)] {
+        state(&mut s, locked, visible);
+        let kept = s.doc().unwrap().doc.clone();
+        let e = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", g.0)), "{e}");
+        assert_eq!(s.doc().unwrap().doc, kept);
+    }
+    state(&mut s, false, true);
     let r = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap();
     assert_eq!(NodeId(r["id"].as_u64().unwrap()), g);
     let after = node(&s, g);

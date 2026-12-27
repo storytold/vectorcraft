@@ -733,6 +733,30 @@ pub fn sorted_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     v.into_iter().map(|(_, id)| id).collect()
 }
 
+/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front.
+/// Layers are left out, a path of a compound path stands for the compound path, and an object
+/// inside another one of them is left out.
+pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut placed: Vec<(&[usize], NodeId)> = paths
+        .iter()
+        .filter(|(_, path)| doc.node_at(path).is_some_and(|n| !n.is_layer()))
+        .map(|(id, path)| match path.split_last().and_then(|(_, up)| Some((up, doc.node_at(up)?))) {
+            Some((up, n)) if matches!(n.kind, NodeKind::Compound { .. }) => (up, n.id),
+            _ => (path.as_slice(), *id),
+        })
+        .collect();
+    placed.sort_unstable();
+    let mut roots: Vec<(&[usize], NodeId)> = vec![];
+    for (path, id) in placed {
+        // In tree order, what an object holds comes right after it.
+        if roots.last().is_none_or(|(held, _)| !path.starts_with(held)) {
+            roots.push((path, id));
+        }
+    }
+    roots.into_iter().map(|(_, id)| id).collect()
+}
+
 /// Sample points along a polyline every `step` units (always including the vertices).
 pub fn sample_polyline(pts: &[Point], step: f64) -> Vec<Point> {
     let mut out = vec![];

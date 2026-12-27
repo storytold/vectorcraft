@@ -44,6 +44,7 @@ mod halftone;
 mod knockout;
 mod labspots;
 mod linked_stops;
+mod makeids;
 mod maskview;
 mod objexpand;
 mod opacitymask;

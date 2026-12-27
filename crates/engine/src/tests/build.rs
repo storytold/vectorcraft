@@ -285,6 +285,29 @@ fn a_trace_run_hands_its_trace_to_the_command() {
     assert!((bb.center().x - 160.0).abs() < 1.5, "traced where the image is now: {bb:?}");
 }
 
+/// An image locked while its trace runs is left as it is: both trace commands refuse the trace handed
+/// in and drop it. A run that names a locked image is refused before it traces.
+#[test]
+fn a_trace_run_leaves_an_image_locked_meanwhile() {
+    for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+        let mut s = session();
+        let img = image_doc(&mut s);
+        let run = cmd::TraceRun::prepare(&s, command, &json!({})).unwrap();
+        let traced = run.run(&|_, _| true).unwrap();
+        s.execute("object.setProps", &json!({"ids": [img.0], "locked": true})).unwrap();
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let error = format!("object {} is hidden or locked, or on a locked artboard", img.0);
+        traced.hand_in(&mut s);
+        let e = s.execute(run.command(), run.params()).unwrap_err().to_string();
+        assert!(e.ends_with(&error), "{command}: {e}");
+        assert!(s.trace_hand_off.is_none(), "{command}: dropped");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+        let refused = cmd::TraceRun::prepare(&s, command, &json!({"id": img.0})).err().unwrap().to_string();
+        assert!(refused.ends_with(&error), "{command}: {refused}");
+    }
+}
+
 /// A trace made in one document applies only there: in another document with the same image,
 /// object and settings, the run no longer applies, and both trace commands drop the trace handed
 /// in and trace that document's own image, as one undo step.

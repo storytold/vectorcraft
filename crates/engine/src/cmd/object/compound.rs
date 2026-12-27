@@ -362,7 +362,7 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     n.set_clips(false);
     let children = n.children_mut().into_iter().flatten();
     for (index, child) in children.enumerate() {
-        let story_mask = Some(index) == clip_at &&child.extras().clip_pieces && child.clips_as_type();
+        let story_mask = Some(index) == clip_at && child.extras().clip_pieces && child.clips_as_type();
         if !child.is_clipping_path() && !child.extras().clip_intersect && !story_mask {
             continue;
         }

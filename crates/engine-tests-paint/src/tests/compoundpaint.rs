@@ -1879,6 +1879,375 @@ fn a_path_taken_out_of_a_compound_shape_keeps_its_own_paint() {
     assert_eq!(s.doc().unwrap().doc.node(members[1]).unwrap().appearance, own);
 }
 
+/// The layers, and the art of the pattern "Tile" when there is one.
+fn layers_and_tile(s: &Session) -> (Vec<Arc<vectorcraft_doc::Node>>, Vec<Arc<vectorcraft_doc::Node>>) {
+    let d = &s.doc().unwrap().doc;
+    (d.layers.clone(), d.pattern("Tile").map(|p| p.art.clone()).unwrap_or_default())
+}
+
+/// Two paths of a compound path that a command gets by id with an object outside it stand for the
+/// compound path: the result is that of the same command on the selection, with the compound path's
+/// paint. It is one undo step.
+#[test]
+fn paths_of_a_compound_path_given_by_id_stand_for_it() {
+    for (command, params) in [
+        ("transparency.makeOpacityMask", json!({})),
+        ("object.blend.make", json!({"steps": 2})),
+        ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})),
+        ("object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2})),
+        ("object.envelope.makeWithTopObject", json!({})),
+        ("object.pattern.make", json!({"name": "Tile", "edit": false})),
+        ("object.repeat.grid", json!({})),
+        ("object.repeater.make", json!({})),
+        ("livePaint.make", json!({})),
+    ] {
+        let (mut selected, _, members, loose) = compound();
+        let ids = json!([members[0].0, members[1].0, loose.0]);
+        run(&mut selected, "select.set", json!({ "ids": ids }));
+        run(&mut selected, command, params.clone());
+        let expected = layers_and_tile(&selected);
+
+        let (mut s, ..) = compound();
+        run(&mut s, "select.none", json!({}));
+        let before = layers_and_tile(&s);
+        let steps = s.doc().unwrap().history.undo.len();
+        let mut given = params;
+        given["ids"] = ids;
+        run(&mut s, command, given);
+        assert_eq!(layers_and_tile(&s), expected, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(layers_and_tile(&s), before, "{command}: undone");
+    }
+}
+
+/// Make Opacity Mask given paths of a compound path and an object above it masks the compound path,
+/// which keeps its paths and its paint. Given those paths alone, it gives the compound path an empty
+/// mask and enters mask editing.
+#[test]
+fn an_opacity_mask_made_for_paths_of_a_compound_path_masks_it() {
+    for picked in [1..2, 0..2] {
+        let (mut s, compound, members, loose) = compound();
+        let mut ids: Vec<u64> = members[picked.clone()].iter().map(|m| m.0).collect();
+        ids.push(loose.0);
+        let made = run(&mut s, "transparency.makeOpacityMask", json!({ "ids": ids }));
+        assert_eq!(made, json!({"id": compound.0, "editing": false}), "{picked:?}");
+        assert_eq!(mask(&s, compound).map(|(art, ..)| art), Some(loose), "{picked:?}");
+        assert_eq!(paint(&s, compound, true), solid("#000000"), "{picked:?}");
+        let kept: Vec<NodeId> = s.doc().unwrap().doc.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(kept, members, "{picked:?}");
+    }
+    let (mut s, compound, members, _) = compound();
+    let made = run(&mut s, "transparency.makeOpacityMask", json!({"ids": [members[0].0, members[1].0]}));
+    assert_eq!(made, json!({"id": compound.0, "editing": true}));
+}
+
+/// Live Paint Merge given a path of a compound path by id takes the whole compound path into the
+/// Live Paint group.
+#[test]
+fn live_paint_merge_takes_the_compound_path_of_a_path_given_by_id() {
+    let (mut s, compound, members, loose) = compound();
+    let group = NodeId(run(&mut s, "livePaint.make", json!({"ids": [loose.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "livePaint.merge", json!({"ids": [group.0, members[1].0]}));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.ancestry(compound).unwrap().contains(&group), "the compound path is in the Live Paint group");
+    let kept: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(kept, members);
+}
+
+/// Live Paint Fill given a path of a compound path by id, alone or with another object, makes the
+/// whole compound path live, as for the selected path: the edges have the compound path's stroke,
+/// and the clicked face takes the fill. It is one undo step.
+#[test]
+fn live_paint_fill_takes_the_compound_path_of_a_path_given_by_id() {
+    use vectorcraft_tools::builder::{edges, is_live_paint};
+
+    for with_loose in [false, true] {
+        let (mut selected, _, members, loose) = compound();
+        let mut ids = vec![members[0].0];
+        if with_loose {
+            ids.push(loose.0);
+        }
+        run(&mut selected, "select.set", json!({ "ids": ids }));
+        run(&mut selected, "livePaint.fill", json!({"point": [5, 20], "color": "#ff0000"}));
+        let expected = layers_and_tile(&selected);
+
+        let (mut s, compound, members, _) = compound();
+        run(&mut s, "select.none", json!({}));
+        let before = layers_and_tile(&s);
+        let steps = s.doc().unwrap().history.undo.len();
+        let filled = run(&mut s, "livePaint.fill", json!({"ids": ids, "point": [5, 20], "color": "#ff0000"}));
+        assert_eq!(layers_and_tile(&s), expected, "with the loose object: {with_loose}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        assert_eq!(paint(&s, NodeId(filled["face"].as_u64().unwrap()), true), solid("#ff0000"));
+
+        let d = &s.doc().unwrap().doc;
+        let group = d.node(NodeId(filled["group"].as_u64().unwrap())).unwrap();
+        assert!(is_live_paint(group));
+        assert!(d.ancestry(compound).unwrap().contains(&group.id), "the compound path is in the Live Paint group");
+        let kept: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(kept, members);
+        let edges: Vec<NodeId> = edges(group).iter().map(|e| e.id).collect();
+        assert!(!edges.is_empty());
+        for edge in edges {
+            assert_eq!(paint(&s, edge, false), solid("#000000"), "with the loose object: {with_loose}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(layers_and_tile(&s), before);
+    }
+}
+
+/// The Live Paint Bucket reads a selected path of a compound path as the compound path: a click on
+/// another path of it makes the compound path live, and a triple-click whose first click makes the
+/// group compares the fill of the compound path, so a far face with that fill is painted too.
+#[test]
+fn the_live_paint_bucket_takes_the_compound_path_of_a_selected_path() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    // x = 45 is in the second path only, and x = 5 in the first only.
+    for x in [45.0, 5.0] {
+        let (mut s, compound, members, loose) = compound();
+        run(&mut s, "select.set", json!({"ids": [members[0].0, loose.0]}));
+        assert_eq!(s.doc().unwrap().selection.objects, [members[0], loose]);
+        let v = ViewInfo::default();
+        s.select_tool("livePaintBucket", v).unwrap();
+        s.paint.fill = Paint::solid(Color::from_hex("#00ff00").unwrap());
+        for kind in [
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::DoubleClick,
+            PointerKind::Down,
+            PointerKind::Up,
+            PointerKind::TripleClick,
+        ] {
+            s.pointer(&PointerEvent::new(kind, x, 20.0), v).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let group = live_paint_at(d, craft_geom::Point::new(x, 20.0)).expect("the click made a Live Paint group");
+        assert!(d.ancestry(compound).unwrap().contains(&group), "x = {x}: the compound path is in the Live Paint group");
+        let faces = [x, 120.0].map(|x| visible_face_at(d.node(group).unwrap(), craft_geom::Point::new(x, 20.0)).unwrap().id);
+        assert_eq!(faces.map(|f| paint(&s, f, true)), [solid("#00ff00"), solid("#00ff00")], "x = {x}");
+    }
+}
+
+/// The first Bucket click isolates the new Live Paint group and the second repaints the same face.
+#[test]
+fn the_live_paint_bucket_repaints_a_face_after_converting_an_isolated_compound_path() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, compound, members, _) = compound();
+    run(&mut s, "object.isolate", json!({"id": compound.0}));
+    run(&mut s, "select.set", json!({"ids": [members[0].0]}));
+    assert_eq!(s.doc().unwrap().isolation, Some(compound));
+    assert_eq!(s.doc().unwrap().selection.objects, [members[0]]);
+    let v = ViewInfo::default();
+    s.select_tool("livePaintBucket", v).unwrap();
+    let point = craft_geom::Point::new(5.0, 20.0);
+
+    let click = |s: &mut Session, color: &str| {
+        s.paint.fill = Paint::solid(Color::from_hex(color).unwrap());
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, point.x, point.y), v).unwrap();
+        }
+        let st = s.doc().unwrap();
+        let group = live_paint_at(&st.doc, point).expect("the Bucket makes a Live Paint group");
+        assert_eq!(st.isolation, Some(group));
+        let face = visible_face_at(st.doc.node(group).unwrap(), point).unwrap().id;
+        assert_eq!(paint(s, face, true), solid(color));
+        (group, face)
+    };
+    let (group, face) = click(&mut s, "#ff0000");
+    assert_eq!(click(&mut s, "#00ff00"), (group, face));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(paint(&s, face, true), solid("#ff0000"));
+    assert_eq!(s.doc().unwrap().isolation, Some(group));
+    run(&mut s, "edit.undo", json!({}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(group).is_none());
+    assert_eq!(st.isolation, None);
+}
+
+/// Live Paint Fill preserves isolation on the group that contains the converted artwork.
+#[test]
+fn live_paint_fill_preserves_isolation_on_the_enclosing_group() {
+    let (mut s, compound, members, _) = compound();
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [compound.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "object.isolate", json!({"id": group.0}));
+    let filled = run(&mut s, "livePaint.fill", json!({"ids": [members[0].0], "point": [5, 20], "color": "#ff0000"}));
+    let made = NodeId(filled["group"].as_u64().unwrap());
+    let face = NodeId(filled["face"].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    assert_eq!(st.isolation, Some(group));
+    assert_eq!(st.doc.parent_of(made), Some(group));
+    assert_eq!(st.doc.parent_of(face), Some(made));
+    assert_eq!(paint(&s, face, true), solid("#ff0000"));
+}
+
+#[test]
+fn live_paint_merge_returns_isolation_to_the_symbol_editing_layer() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let outside = rect(&mut s, 0.0);
+    let group = NodeId(run(&mut s, "livePaint.make", json!({"ids": [outside.0]}))["id"].as_u64().unwrap());
+    let art = rect(&mut s, 60.0);
+    run(&mut s, "symbol.new", json!({"name": "Box", "ids": [art.0]}));
+    let layer = NodeId(run(&mut s, "symbol.edit", json!({"name": "Box"}))["layer"].as_u64().unwrap());
+    let drawn = rect(&mut s, 100.0);
+    run(&mut s, "object.isolate", json!({"id": drawn.0}));
+    assert_eq!(s.doc().unwrap().isolation, Some(drawn));
+
+    run(&mut s, "livePaint.merge", json!({"ids": [group.0, drawn.0]}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.ancestry(drawn).unwrap().contains(&group));
+    assert_eq!(st.doc.symbol_edit.as_ref().unwrap().layer, layer);
+    assert_eq!(st.isolation, Some(layer));
+}
+
+/// Exiting isolation adds the converted path to the enclosing Live Paint group's sources.
+#[test]
+fn live_paint_isolation_adds_a_converted_drawn_path_on_exit() {
+    use vectorcraft_tools::builder::sources;
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let original = rect(&mut s, 0.0);
+    let outer = NodeId(run(&mut s, "livePaint.make", json!({"ids": [original.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "object.isolate", json!({"id": outer.0}));
+    let drawn = rect(&mut s, 60.0);
+    assert_eq!(s.doc().unwrap().doc.parent_of(drawn), Some(outer));
+    run(&mut s, "object.isolate", json!({"id": drawn.0}));
+    let filled = run(&mut s, "livePaint.fill", json!({"ids": [drawn.0], "point": [80, 20], "color": "#ff0000"}));
+    let inner = NodeId(filled["group"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().isolation, Some(inner));
+
+    run(&mut s, "object.exitIsolation", json!({}));
+    let st = s.doc().unwrap();
+    assert_eq!(st.isolation, None);
+    let outer_sources = sources(st.doc.node(outer).unwrap()).unwrap();
+    assert_eq!(st.doc.parent_of(drawn), Some(outer_sources.id));
+}
+
+/// With a layer and a rectangle in it selected, a click of the Live Paint Bucket makes the
+/// rectangle live and fills it.
+#[test]
+fn the_live_paint_bucket_fills_a_rectangle_selected_with_its_layer() {
+    use vectorcraft_tools::builder::{live_paint_at, visible_face_at};
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let loose = rect(&mut s, 10.0);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "select.set", json!({"ids": [layer.0, loose.0]}));
+    assert_eq!(s.doc().unwrap().selection.objects, [layer, loose]);
+
+    let v = ViewInfo::default();
+    s.select_tool("livePaintBucket", v).unwrap();
+    s.paint.fill = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let point = craft_geom::Point::new(30.0, 20.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, point.x, point.y), v).unwrap();
+    }
+
+    let d = &s.doc().unwrap().doc;
+    let group = live_paint_at(d, point).expect("the click made a Live Paint group");
+    let face = visible_face_at(d.node(group).unwrap(), point).unwrap().id;
+    assert_eq!(paint(&s, face, true), solid("#00ff00"));
+}
+
+/// A Repeater's `boundary` that names a path of a compound path is the compound path.
+#[test]
+fn a_repeater_boundary_given_as_a_path_of_a_compound_path_is_the_compound_path() {
+    let (mut s, compound, members, loose) = compound();
+    let params = json!({"ids": [members[1].0, loose.0], "boundary": members[1].0});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(held, [loose, compound]);
+}
+
+/// Make Repeater refuses a locked or hidden path of a compound path given by id, and changes nothing.
+#[test]
+fn a_repeater_refuses_a_path_of_a_compound_path_that_cannot_be_edited() {
+    for hidden in [false, true] {
+        let (mut s, compound, members, loose) = compound();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let member = d.node_mut(members[1]).unwrap();
+        member.locked = !hidden;
+        member.visible = !hidden;
+        let before = layers_and_tile(&s);
+        let err = s.execute("object.repeater.make", &json!({"ids": [members[1].0, loose.0]})).unwrap_err();
+        assert!(err.to_string().ends_with("each object must be editable"), "{err}");
+        assert_eq!(layers_and_tile(&s), before);
+        let params = json!({"ids": [compound.0, loose.0], "boundary": members[1].0});
+        let err = s.execute("object.repeater.make", &params).unwrap_err();
+        assert!(err.to_string().ends_with("each object must be editable"), "{err}");
+        assert_eq!(layers_and_tile(&s), before);
+    }
+}
+
+/// A hidden path of a compound path named with the group that holds it does not stop Make Repeater:
+/// the group is the object, and the path adds none.
+#[test]
+fn a_repeater_accepts_a_group_named_with_its_hidden_compound_path_member() {
+    let (mut s, compound, members, loose) = compound();
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [compound.0]}))["id"].as_u64().unwrap());
+    let member = members[1];
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(member).unwrap().visible = false;
+    let params = json!({"ids": [group.0, member.0, loose.0]});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    // The loose path is the boundary and goes last.
+    assert_eq!(held, [group, loose]);
+}
+
+/// Make Repeater given a compound path and a hidden path of it takes the compound path.
+#[test]
+fn a_repeater_accepts_a_compound_path_named_with_its_hidden_member() {
+    let (mut s, compound, members, loose) = compound();
+    let member = members[1];
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(member).unwrap().visible = false;
+    let params = json!({"ids": [compound.0, member.0, loose.0]});
+    let repeater = NodeId(run(&mut s, "object.repeater.make", params)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let held: Vec<NodeId> = d.node(repeater).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(held, [loose, compound]);
+}
+
+/// A blend counts a compound path's anchors through all of its paths, so a start for one of its paths
+/// is refused and nothing changes.
+#[test]
+fn a_blend_start_for_a_path_of_a_compound_path_is_refused() {
+    let (mut s, compound, members, loose) = compound();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("object.blend.make", &json!({"ids": [members[1].0, loose.0], "starts": [1, null]})).unwrap_err();
+    assert!(err.to_string().ends_with(&format!("needs the id of its compound path, {}", compound.0)), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run(&mut s, "object.blend.make", json!({"ids": [compound.0, loose.0], "starts": [5, null]}));
+}
+
+/// Paths of one compound path are one object, so Blend and Make with Top Object given only those
+/// refuse them and change nothing.
+#[test]
+fn commands_that_need_two_objects_refuse_the_paths_of_one_compound_path() {
+    for (command, reason) in
+        [("object.blend.make", "select at least two objects"), ("object.envelope.makeWithTopObject", "select the content and a path on top")]
+    {
+        let (mut s, _, members, _) = compound();
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let err = s.execute(command, &json!({"ids": [members[0].0, members[1].0]})).unwrap_err();
+        assert!(err.to_string().ends_with(reason), "{command}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+    }
+}
+
 /// Release Compound Path gives each path the fill rule the compound path drew it with.
 #[test]
 fn release_gives_each_path_the_compound_paths_fill_rule() {

@@ -4396,6 +4396,52 @@ fn live_paint_selection_skips_locked_groups_and_art_outside_isolation() {
     assert_eq!(lp_drag(&mut t, &cx, (-10.0, -10.0), (200.0, 200.0), Mods::default()), none);
 }
 
+/// The Live Paint Bucket takes no locked group: it highlights and paints the editable group behind one,
+/// and nothing over a locked group alone or on a locked layer.
+#[test]
+fn live_paint_bucket_skips_locked_groups() {
+    let mut d = Document::new(500.0, 500.0);
+    let (back, _) = live_square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let (front, _) = live_square(&mut d, Rect::new(50.0, 0.0, 150.0, 100.0));
+    d.node_mut(front).unwrap().locked = true;
+    let s = Selection::default();
+    let p = paint();
+    let shift = Mods { shift: true, ..Default::default() };
+    let begin = || Action::Begin("Live Paint Bucket".into());
+    let highlight = |ov: &[Overlay]| match ov {
+        [] => None,
+        [Overlay::Path { path, .. }] => Some(path.bounding_box()),
+        _ => panic!("{ov:?}"),
+    };
+    let bucket = || {
+        let mut t = LivePaintBucketTool::default();
+        t.set_option("cursorSwatchPreview", &json!(false));
+        t
+    };
+    {
+        let cx = cx(&d, &s, &p);
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let fill = Action::Preview("livePaint.fill".into(), json!({ "group": back.0, "point": [75.0, 50.0] }));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 75.0, 50.0)), vec![begin(), fill]);
+        // The front group's left side is nearer, 1 pt away, and the back group's right side is out of reach.
+        assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 51.0, 50.0).with_mods(shift)), vec![]);
+        // Over the locked group alone.
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 125.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), None);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 125.0, 50.0)), vec![]);
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            assert_eq!(bucket().pointer(&cx, &ev(kind, 125.0, 50.0)), vec![], "{kind:?}");
+        }
+    }
+    let layer = d.layers[0].id;
+    d.node_mut(layer).unwrap().locked = true;
+    let cx = cx(&d, &s, &p);
+    assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 25.0, 50.0)), vec![]);
+}
+
 #[test]
 fn live_paint_edges_outside_the_faces_come_from_the_nearest_visible_group() {
     let mut d = Document::new(500.0, 500.0);
