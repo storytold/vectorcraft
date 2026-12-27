@@ -350,7 +350,9 @@ fn flat_pdf_files_of_art_that_no_clip_group_hides_are_unchanged() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::flatten::with_clips_ignored as before;
     // Written at one time, so two files differ only by what they draw.
-    let bytes = |s: &mut Session, p: &Value| super::pdf::encode_at("document.exportPdf", &s.doc().unwrap().doc, p, Some(1_700_000_000)).unwrap().0;
+    let bytes = |s: &mut Session, p: &Value| {
+        super::pdf::encode_at("document.exportPdf", &s.doc().unwrap().doc, p, Default::default(), Some(1_700_000_000)).unwrap().0
+    };
     let files = [
         json!({"standard": "pdfX1a"}),
         json!({"standard": "pdfX3"}),

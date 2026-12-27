@@ -380,6 +380,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
   Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
   with more than one row in `ICONS`. Every drawing in `COMMAND_DRAWINGS` needs a row in `ICONS` or `SLOT_ICONS`.
+  A row of `SLOT_ICONS` gives its icon only up to its last number. Write that as a decimal number, or as a constant whose
+  own value is one. When a list that the step reads moves, the error names the file and the path to correct.
   For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
   `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
   A command whose button shows text by design, such as a size, is an entry of
