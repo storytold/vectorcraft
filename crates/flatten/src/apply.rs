@@ -4393,6 +4393,11 @@ fn resolve_placed_swatch(
     chosen: &mut Vec<Swatch>,
     resolved: &mut std::collections::BTreeMap<String, Option<String>>,
 ) -> Option<String> {
+    if let Some(name) = resolved.get(key) {
+        return name.clone();
+    }
+    // Where each name is in `chosen`. A place that `truncate` dropped can hold another name later.
+    let mut places: std::collections::HashMap<String, usize> = chosen.iter().enumerate().map(|(i, w)| (w.name.clone(), i)).collect();
     let mut work = vec![(key.to_owned(), None)];
     let mut added = vec![];
     while let Some((key, checkpoint)) = work.pop() {
@@ -4424,7 +4429,7 @@ fn resolve_placed_swatch(
                 false
             }
         });
-        let existing = src.swatch(&w.name).or_else(|| chosen.iter().find(|ours| ours.name == w.name));
+        let existing = src.swatch(&w.name).or_else(|| chosen.get(*places.get(&w.name)?).filter(|ours| ours.name == w.name));
         let name = if existing.is_some_and(|ours| ours != &w) {
             // Nothing retained reaches newly discovered dependencies through this rejected
             // definition. They must not decide conflicts for later output regions.
@@ -4436,6 +4441,7 @@ fn resolve_placed_swatch(
         } else {
             let name = w.name.clone();
             if existing.is_none() {
+                places.insert(name.clone(), chosen.len());
                 chosen.push(w);
             }
             Some(name)
