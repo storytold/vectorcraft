@@ -772,7 +772,7 @@ pub(super) struct LeftOut {
     with_holder: bool,
     masks_removed: bool,
     /// What left the layers though it shows, as the notes call it.
-    pub(super) shown_kinds: BTreeSet<&'static str>,
+    shown_kinds: BTreeSet<&'static str>,
     outlined: bool,
 }
 
@@ -851,6 +851,13 @@ impl LeftOut {
     /// hidden type can be its type.
     pub(super) fn had_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Add what left the layers though it shows to `kinds`, in a file that leaves out what isn't read.
+    pub(super) fn name_shown(&self, kinds: &mut Option<BTreeSet<String>>) {
+        if let Some(kinds) = kinds {
+            kinds.extend(self.shown_kinds.iter().map(|kind| kind.to_string()));
+        }
     }
 
     /// Clear pending text and saved art for objects that left the layers.
@@ -1371,7 +1378,7 @@ mod tests {
         assert_eq!(taken(&mut doc.clone()).err(), Some(SYMBOL_TYPE_UNREAD));
         let left = LeftOut::take(&mut doc, bad(), &bad(), vec![], &waiting, false).unwrap();
         left.discard_removed(&mut infos, &mut blends, &mut warped, &mut envelopes);
-        assert_eq!(left.frames.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([(7, 0), (7, 1), (7, 2)]));
+        assert_eq!(left.frames, [(7, 0), (7, 1), (7, 2)]);
         assert_eq!(left.shown_kinds, BTreeSet::from([HOLDERS]));
         assert_eq!(doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [stays_id]);
         assert_eq!(infos.iter().map(|i| i.id).collect::<Vec<_>>(), [stays_id]);

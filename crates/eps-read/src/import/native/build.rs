@@ -814,9 +814,7 @@ pub(super) fn build_weighing(
     left_out.discard_removed(&mut infos, &mut typed_blends, &mut warped_type, &mut envelopes_drawn);
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
-    if let Some(kinds) = &mut left_out_kinds {
-        kinds.extend(left_out.shown_kinds.iter().map(|kind| kind.to_string()));
-    }
+    left_out.name_shown(&mut left_out_kinds);
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
     let (symbols_note, unfilled) = left_out.settle(page_objects, &unread_elsewhere, &mut unread, &mut hidden_unread)?;
     warnings.extend(symbols_note);
