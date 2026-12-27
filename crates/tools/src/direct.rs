@@ -2213,6 +2213,34 @@ impl Tool for DirectSelectionTool {
         out
     }
 
+    /// A press on the spine point `(id, anchor, from)` with the points `picked` of that spine: Shift-click adds the
+    /// point or takes it away; a plain click on one of them keeps them all, to drag together.
+    fn press_spine_point(
+        &mut self,
+        cx: &ToolContext,
+        ev: &PointerEvent,
+        p: Point,
+        (id, anchor, from): (NodeId, usize, Point),
+        mut picked: Vec<usize>,
+    ) -> Vec<Action> {
+        if ev.mods.shift
+            && let Some(k) = picked.iter().position(|a| *a == anchor)
+        {
+            picked.remove(k);
+            self.spine = picked.pop().map(|a| (id, a));
+            self.spine_more = picked;
+            return vec![];
+        }
+        if !ev.mods.shift && !picked.contains(&anchor) {
+            picked.clear();
+        }
+        picked.retain(|a| *a != anchor);
+        self.spine = Some((id, anchor));
+        self.spine_more = picked;
+        self.state = State::SpinePoint { id, anchor, from, start: p, began: false };
+        if cx.selection.contains(id) { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))] }
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let cx = &self.context(cx);
         self.handle_hover = None;
@@ -2295,27 +2323,10 @@ impl Tool for DirectSelectionTool {
                     }
                     return self.press_handle(cx, ev, p, handle, picks);
                 }
-                if let Some((id, anchor, from)) = hit_spine_point(cx, p, point) {
-                    // The points of this spine picked before: Shift-click adds the point or takes
-                    // it away; a plain click on one of them keeps them all, to drag together.
-                    let mut picked: Vec<usize> =
-                        held.filter(|(h, _)| *h == id).map(|(_, a)| more.into_iter().chain([a]).collect()).unwrap_or_default();
-                    if ev.mods.shift
-                        && let Some(k) = picked.iter().position(|a| *a == anchor)
-                    {
-                        picked.remove(k);
-                        self.spine = picked.pop().map(|a| (id, a));
-                        self.spine_more = picked;
-                        return vec![];
-                    }
-                    if !ev.mods.shift && !picked.contains(&anchor) {
-                        picked.clear();
-                    }
-                    picked.retain(|a| *a != anchor);
-                    self.spine = Some((id, anchor));
-                    self.spine_more = picked;
-                    self.state = State::SpinePoint { id, anchor, from, start: p, began: false };
-                    return if cx.selection.contains(id) { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))] };
+                if let Some(hit) = hit_spine_point(cx, p, point) {
+                    // The points of this spine picked before.
+                    let picked = held.filter(|(h, _)| *h == hit.0).map(|(_, a)| more.into_iter().chain([a]).collect()).unwrap_or_default();
+                    return self.press_spine_point(cx, ev, p, hit, picked);
                 }
                 if let Some((id, si, ai, grab)) = hit_anchor(cx, p, point) {
                     let out = self.press_anchor(cx, ev, p, (id, si, ai, grab));
