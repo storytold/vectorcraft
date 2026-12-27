@@ -311,10 +311,10 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
     let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
     if guides_gate {
         m.metric_guides = metric_guides(app, view, win);
-    } else if let Some(hidden) = app.canvas.metric_guides.take()
-        && hidden.error.is_some_and(|error| error == app.ui.status)
-    {
-        app.status("");
+    } else {
+        app.canvas.metric_guides = None;
+        let doc = app.session.documents().get(win.0).map(|st| st.uid);
+        keep_guide_errors(app, |told| Some(told.doc) != doc);
     }
     let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
@@ -501,31 +501,57 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
     let Some(st) = app.session.documents().get(win.0) else { return Vec::new() };
     let settings = crate::font_studio::guide_settings(&app.ui, st);
     let doc = (st.uid, st.revision);
-    let mut news = None;
-    let mut clear_error = false;
-    let kept = app.canvas.metric_guides.take().filter(|kept| kept.doc.0 == st.uid);
-    let kept = match kept {
+    let kept = match app.canvas.metric_guides.take() {
         Some(kept) if kept.doc == doc && kept.settings == settings => kept,
-        before => {
+        _ => {
             let (guides, error) = match MetricGuides::of(&st.doc, settings.clone()) {
                 Ok(guides) => (guides, None),
                 Err(error) => (MetricGuides::default(), Some(error)),
             };
-            clear_error = error.is_none() && before.as_ref().and_then(|before| before.error.as_deref()) == Some(app.ui.status.as_str());
-            if before.is_none_or(|before| before.error != error) {
-                news.clone_from(&error);
-            }
             crate::MetricGuidesCache { doc, settings: settings.map(GuideSettings::into_owned), guides: Arc::new(guides), error }
         }
     };
     let shown = guides_in_view(&kept.guides, &st.doc, view, active);
+    let error = kept.error.clone();
     app.canvas.metric_guides = Some(kept);
-    if let Some(error) = news {
-        app.status(error);
-    } else if clear_error {
-        app.status("");
+    let Some(message) = error else {
+        keep_guide_errors(app, |told| told.doc != doc.0);
+        return shown;
+    };
+    if let Some(told) = app.canvas.guide_errors.iter_mut().find(|told| told.doc == doc.0 && told.message == message) {
+        told.current = true;
+    } else {
+        app.canvas.guide_errors.retain(|told| told.doc != doc.0);
+        app.status(message.clone());
+        app.canvas.guide_errors.push(crate::caches::GuideError { doc: doc.0, message, sets: app.ui.status_sets, current: true });
     }
     shown
+}
+
+/// Keeps the reasons [`metric_guides`] gave that `keep` accepts. When the status bar shows one of the others, it gives the
+/// last reason that is kept instead, or nothing. A newer message stays, also one with the same text.
+fn keep_guide_errors(app: &mut VectorcraftApp, mut keep: impl FnMut(&mut crate::caches::GuideError) -> bool) {
+    let ui = &app.ui;
+    let mut shown = false;
+    app.canvas.guide_errors.retain_mut(|told| {
+        let kept = keep(told);
+        shown |= !kept && told.sets == ui.status_sets && told.message == ui.status;
+        kept
+    });
+    if !shown {
+        return;
+    }
+    let next = app.canvas.guide_errors.last().map(|told| told.message.clone()).unwrap_or_default();
+    app.status(next);
+    if let Some(told) = app.canvas.guide_errors.last_mut() {
+        told.sets = app.ui.status_sets;
+    }
+}
+
+/// After every canvas of a pass: a reason goes when none of them asked for the guides of its document, which was
+/// closed or is no longer shown. When it is shown again, the status bar gives the reason again.
+pub(crate) fn end_guide_error(app: &mut VectorcraftApp) {
+    keep_guide_errors(app, |told| std::mem::take(&mut told.current));
 }
 
 /// The guides of the glyph artboards of `doc` in view, the baseline of each artboard first. The names of those on the

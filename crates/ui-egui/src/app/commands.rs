@@ -510,7 +510,10 @@ impl VectorcraftApp {
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
-        let result = self.run_now(id, params, for_download, saving_draft);
+        let mut ended = Vec::new();
+        let result = self.run_now(id, params, for_download, saving_draft, &mut ended);
+        // A refused command changed no setting, so the keys that are still down keep inverting theirs.
+        crate::shortcuts::switches::after_command(self, &ended, result.is_err());
         self.note_clipboard_import();
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
@@ -607,8 +610,8 @@ impl VectorcraftApp {
         panels::actions::after_recorded_command(self, result)
     }
 
-    /// [`Self::run_command`]'s work.
-    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool) -> Result<Value, String> {
+    /// [`Self::run_command`]'s work. `ended` receives the held shortcuts that end for the command.
+    fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool, ended: &mut Vec<String>) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // Save validates its parameters before it can apply a draft. In debug builds, validate
         // the app's other calls here too (#1442). Saved steps keep their historical keys.
@@ -621,7 +624,7 @@ impl VectorcraftApp {
             }
             return Err(e);
         }
-        crate::shortcuts::switches::before_command(self, id, &params);
+        *ended = crate::shortcuts::switches::before_command(self, id, &params);
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
