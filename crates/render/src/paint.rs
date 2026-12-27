@@ -311,9 +311,10 @@ pub fn with_decode_room<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether `w`×`h` pixels may be decoded whole ([`room_for`]) beside the images paints hold now.
-pub(crate) fn within_allowance(w: u32, h: u32) -> bool {
-    let bytes = (u64::from(w) * u64::from(h)).saturating_mul(4);
+/// Whether `buffers` buffers of `w`×`h` pixels, four bytes each, may be decoded whole
+/// ([`room_for`]) beside the images paints hold now.
+pub(crate) fn within_allowance(w: u32, h: u32, buffers: u64) -> bool {
+    let bytes = (u64::from(w) * u64::from(h)).saturating_mul(4 * buffers);
     room_for(bytes, crate::images::store().pinned_bytes() as u64, vectorcraft_doc::drawn_whole_limit(allowance(), w, h)).is_ok()
 }
 
@@ -1110,6 +1111,19 @@ mod tests {
             assert_eq!(allowance_for(&header(42_000, 40_000)), 16 << 30);
             assert_eq!(allowance_for(&header(70_000, 24_000)), vectorcraft_doc::MAX_RASTER_ALLOC);
         });
+    }
+
+    /// The inks of a CMYK image and the pixels shown from them take two buffers, however the image is
+    /// turned: only its own sides count against the longest side a pixmap has.
+    #[test]
+    fn a_tall_cmyk_image_fits_as_a_wide_one_does() {
+        let fits = |max: u64, w: u32, h: u32| {
+            vectorcraft_doc::with_max_raster_alloc(max, || with_decode_room(u64::MAX, || [(w, h), (h, w)].map(|(w, h)| crate::blobs::inks_fit(w, h))))
+        };
+        // Two buffers of 2.4 billion bytes.
+        assert_eq!(fits(8 << 30, 40_000, 15_000), [true, true]);
+        assert_eq!(fits(4 << 30, 40_000, 15_000), [false, false], "both buffers count");
+        assert_eq!(fits(8 << 30, 65_536, 1), [false, false], "a side too long for a pixmap");
     }
 
     /// An image is refused during the draw of a raster, and there is room again before the draw is
