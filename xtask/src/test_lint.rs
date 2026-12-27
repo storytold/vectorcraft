@@ -1146,7 +1146,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         });
         !already_off(off, base_src, src, hit)
     };
-    // The rule reports one hit per file, so any hit under the base's gates makes it preexisting.
+    // The rule reports one hit per file, so any hit under the base's gates makes it preexisting. An
+    // edit of the file's imports can make the first one.
     let newly_short = |path: &str| read_base(path).is_none_or(|src| lint_file(path, &src, &base_ctx).iter().all(|h| h.rule != Rule::PluginTime));
     let newly_fails = |path: &str, src: &str, hit: &Hit| match hit.rule {
         Rule::NeverRun => newly_off(path, src, hit),
@@ -1183,7 +1184,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
                 counted.push(hit);
             } else if touches(&hit, lines) || counts_unchanged(&hit) {
                 asked.push((origin(&hit), hit));
-            } else if has_less_time(&hit) || (parent_changed && newly_fails(&path, &src, &hit)) {
+            } else if has_less_time(&hit) || ((parent_changed || hit.rule == Rule::PluginTime) && newly_fails(&path, &src, &hit)) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -5457,6 +5458,8 @@ fn closure_param_patterns(params: &str) -> Vec<&str> {
     for (i, &c) in b.iter().enumerate() {
         match c {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
+            // The `>` of a `->` closes nothing.
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
             b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
             b':' if depth == 0 && !typed && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
                 out.push(&params[start..i]);

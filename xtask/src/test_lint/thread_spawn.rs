@@ -7,7 +7,8 @@
 //!
 //! In code that ships, the rule finds calls and references to `std::thread::spawn` and
 //! `Scope::spawn`, including through imports in inline modules. It finds method calls on a scope
-//! from `std::thread::scope`, a parameter typed as `std::thread::Scope`, or a local that holds one.
+//! from `std::thread::scope`, a parameter or a local typed as `std::thread::Scope`, or a local that
+//! holds one.
 //!
 //! Code under a `cfg` that only `test` or a feature for tests turns on, such as
 //! `any(test, feature = "test-access")`, does not ship. Code under `any(test, windows)` does.
@@ -387,7 +388,10 @@ impl Names<'_> {
         let Some(steps) = steps.checked_sub(1).filter(|_| from < to && m[from..to].iter().all(|&c| is_ident(c))) else { return false };
         let name = norm(&m[from..to]);
         match self.bound(&name, from) {
-            Some((_, Some(Source::Let(value)))) => self.is_scope(value, steps),
+            // By the type that the `let` writes, or by the value.
+            Some((start, Some(Source::Let(value)))) => {
+                type_start(m, (start, value.0)).is_some_and(|at| self.is_scope_type(at)) || self.is_scope(value, steps)
+            }
             Some((_, Some(Source::Param(own, index)))) => {
                 let param = self.parameters(&self.all()[own]).get(index).copied();
                 param.and_then(|param| type_start(m, param)).is_some_and(|at| self.is_scope_type(at))
@@ -450,7 +454,7 @@ fn type_start(m: &[u8], (from, to): Span) -> Option<usize> {
 }
 
 /// The parameters of a function or of a closure with a name, without the brackets around them.
-fn parameter_list(m: &[u8], own: &Callable) -> Option<Span> {
+pub(super) fn parameter_list(m: &[u8], own: &Callable) -> Option<Span> {
     if own.scope.is_some() {
         let pipe = (own.span.0..own.body.0).find(|&at| m[at] == b'|')?;
         return Some((pipe + 1, own.body.0));
@@ -588,6 +592,8 @@ mod tests {
                 "use std::thread::Scope;\nfn f<'scope>(count: usize, s: &'scope Scope<'scope, '_>) {\n    s.spawn(read);\n    Scope::spawn(s, read);\n}\n",
                 vec![3, 4],
             ),
+            // The type of the local, whose value the rule cannot read.
+            ("use std::thread::Scope;\nfn f(pool: &Pool) {\n    let s: &Scope<'_, '_> = pool.scope();\n    s.spawn(read);\n}\n", vec![4]),
             (
                 "use std::thread::*;\nfn f(s: &rayon::Scope<'_>) {\n    type Scope<'a> = rayon::Scope<'a>;\n    Scope::spawn(s, |_| read());\n    std::thread::spawn(read);\n}\n",
                 vec![5],
