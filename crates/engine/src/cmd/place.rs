@@ -56,9 +56,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
+use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint, cms};
+use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
 pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
@@ -2566,6 +2566,8 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::shapes;
+    use vectorcraft_color::Paint;
     use vectorcraft_doc::Appearance;
 
     use super::*;
