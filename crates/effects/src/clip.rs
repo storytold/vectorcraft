@@ -1230,14 +1230,15 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
-    // placed document as its art, so those among the members are given as their frames first.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && !cur.clips_by_overlap()
-        && let Some(e) =
-            crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
-    {
-        // The crop marks that its copies carry clip nothing.
-        return Some(crate::without_carried_marks(&e).into_owned());
+    // placed document as its art, so those among the members are given as their frames first, and
+    // type without the bars that it does not clip by.
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+        let letters = crate::without_bars(cur);
+        let framed = letters.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
+        if let Some(e) = crate::group::evaluate_container(None, framed.as_ref().unwrap_or(&letters)) {
+            // The crop marks that its copies carry clip nothing.
+            return Some(crate::without_carried_marks(&e).into_owned());
+        }
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
