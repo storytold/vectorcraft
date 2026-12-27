@@ -12946,7 +12946,7 @@ fn a_live_envelope_that_would_tip_the_page_check_keeps_its_drawn_art() {
     );
     // Hairlines the page doesn't draw: about 4.5% of it differs before the envelope.
     let lines: String = [3, 6, 9, 12, 15, 85, 88, 91, 94].iter().map(|x| format!("0 0 0 1 K\n0.5 w\n{x} 0 m\n{x} 100 L\nS\n")).collect();
-    let art = native(&layer("Art", true, &format!("{lines}{envelope}")));
+    let art = native(&(assets_record(&[("Bent", &[2])]) + &layer("Art", true, &format!("{lines}{envelope}{}", asset_art_id(2)))));
     let page = "1 0 0 setrgbcolor 20.5 5 moveto 80.5 5 lineto 80.5 95 lineto 20.5 95 lineto closepath fill";
     let r = import(&eps(page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -12954,6 +12954,11 @@ fn a_live_envelope_that_would_tip_the_page_check_keeps_its_drawn_art() {
     r.document.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
     assert_eq!(envelopes, 0, "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w == crate::import::ai::ENVELOPE_DRAWN), "{:?}", r.warnings);
+    // An asset that holds the envelope holds the drawn art.
+    let mut drawn = vec![];
+    r.document.walk(|n| drawn.extend(matches!(n.kind, NodeKind::Group { .. }).then_some(n.id)));
+    let assets: Vec<(&str, Vec<vectorcraft_doc::NodeId>)> = r.document.assets.iter().map(|a| (a.name.as_str(), a.nodes.clone())).collect();
+    assert_eq!(assets, [("Bent", drawn)], "{:?}", r.warnings);
 }
 
 /// An art style section with style `Comic`: a white fill offset and repeated by Transform under a
@@ -13759,6 +13764,60 @@ fn warped_type_that_draws_apart_from_its_look_comes_in_as_the_look() {
     }
 }
 
+/// The editing copy of `n` red rectangles from (20, 20) to (80, 70) in the document's coordinates,
+/// under [`warped_style`] at 40% on `on`, each with the look `drawing`.
+fn warped_paths_file(on: WarpOn, n: usize, drawing: &str) -> String {
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let one = format!("u\n{drawing}\nU\n9 () XW\n{own}1 (Warped) XW\n");
+    native(&(warped_style(40.0, on) + &layer("Art", true, &one.repeat(n))))
+}
+
+/// What the live Arc at 40% draws of the rectangle of [`warped_paths_file`], as look operators.
+pub(super) fn warped_rect_look() -> String {
+    use vectorcraft_color::{Color, Paint};
+    let rect = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let mut appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    appearance.effects = warped_appearance().effects;
+    let path = Node::path(vectorcraft_doc::NodeId(1), craft_geom::PathData::from_bezpath(&rect), appearance);
+    drawn_as_operators(&outlines_of(&vectorcraft_effects::bake_appearance(None, &path).unwrap()))
+}
+
+/// How many paths on the first layer of `d` have a Warp, and how many groups are there.
+fn warped_paths(d: &Document) -> (usize, usize) {
+    let warped = |n: &Node| {
+        let rows = n.appearance.items.iter().flat_map(|i| i.effects());
+        matches!(n.kind, NodeKind::Path { .. }) && n.appearance.effects.iter().chain(rows).any(|e| e.id.starts_with("warp."))
+    };
+    let art = d.layers[0].children().unwrap();
+    (art.iter().filter(|n| warped(n)).count(), art.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).count())
+}
+
+/// A path under a style with a Warp on its fill or on the object comes in as that path with the Warp
+/// live where it draws as its drawn look, and as the look where it draws apart from it or the style's
+/// Warp is on a stroke that the look doesn't have.
+#[test]
+fn a_warped_path_comes_in_live_where_it_draws_as_its_look() {
+    // GUARDS: a path with a Warp on its fill came in as its drawn look.
+    let look = warped_rect_look();
+    for on in [WarpOn::Object, WarpOn::Fill] {
+        let (d, notes) = crate::ai_alone(&private(&warped_paths_file(on, 1, &look))).unwrap();
+        assert_eq!(warped_paths(&d), (1, 0), "{notes:?}");
+    }
+    let flat = "0 1 1 0 1 0 0 Xa\n20 80 m\n80 80 L\n80 30 L\n20 30 L\nf";
+    for on in [WarpOn::Object, WarpOn::Fill, WarpOn::Stroke] {
+        let (d, notes) = crate::ai_alone(&private(&warped_paths_file(on, 1, flat))).unwrap();
+        assert_eq!(warped_paths(&d), (0, 1), "{notes:?}");
+    }
+}
+
+/// Paths with a Warp share the checks of the import's envelopes: one past them keeps its look.
+#[test]
+fn warped_paths_past_the_checks_keep_the_look() {
+    let n = crate::import::ENVELOPE_CHECKS;
+    let (d, notes) = crate::ai_alone(&private(&warped_paths_file(WarpOn::Fill, n + 1, &warped_rect_look()))).unwrap();
+    assert_eq!(warped_paths(&d), (n, 1), "{notes:?}");
+}
+
 /// A look that doesn't draw as the live warp of [`plain_warped_look`].
 const APART_LOOK: &str = "0 1 1 0 1 0 0 Xa\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\n";
 
@@ -13916,6 +13975,38 @@ fn dashes_aligned_to_corners_that_draw_as_the_look_come_in_live() {
     let (d, notes) = crate::ai_alone(&private(&aligned_dash_file(&aligned_dash_look(true)))).unwrap();
     assert_eq!(dashed_paths(&d), [true], "{notes:?}");
     assert!(!notes.iter().any(|w| w.contains("drawn look")), "{notes:?}");
+}
+
+/// A file holds an object's opacity mask on the object, after its drawn look, which has none: the path
+/// is compared with the look without the mask, and comes in with its stroke and its mask.
+#[test]
+fn dashes_aligned_to_corners_under_an_opacity_mask_come_in_live() {
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let art: String = symbol_square(0.0, 0.0, 50.0, 90.0).replace("0 1 1 0 1 0 0 Xa", "1 g").lines().map(|l| format!("%_{l}\n")).collect();
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let one = format!("u\n{}\nU\n9 () XW\n{own}{mask}1 (Dashed) XW\n", aligned_dash_look(true));
+    let (d, notes) = crate::ai_alone(&private(&native(&(aligned_dash_style() + &layer("Art", true, &one))))).unwrap();
+    assert_eq!(dashed_paths(&d), [true], "{notes:?}");
+    let mut masked = 0;
+    d.walk(|n| masked += usize::from(n.extras().mask.is_some() && matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(masked, 1, "{notes:?}");
+}
+
+/// A drawn look with an opacity mask of its own is compared with it: a path whose mask shows another
+/// part of the same dashes keeps its look.
+#[test]
+fn dashes_aligned_to_corners_under_another_mask_than_the_look_keep_it() {
+    let mask = |x0: f64, x1: f64| {
+        let art = symbol_square(x0, 0.0, x1, 90.0).replace("0 1 1 0 1 0 0 Xa", "1 g");
+        format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let hidden = |s: &str| -> String { s.lines().map(|l| format!("%_{l}\n")).collect() };
+    let own = hidden(&format!("0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n{}", mask(0.0, 50.0)));
+    for (look_mask, live) in [(mask(50.0, 100.0), vec![]), (mask(0.0, 50.0), vec![true])] {
+        let one = format!("u\n{}\nU\n{look_mask}9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
+        let (d, notes) = crate::ai_alone(&private(&native(&(aligned_dash_style() + &layer("Art", true, &one))))).unwrap();
+        assert_eq!(dashed_paths(&d), live, "{notes:?}");
+    }
 }
 
 /// Where the look draws the dashes elsewhere (here, not fitted), the path keeps its drawn look.

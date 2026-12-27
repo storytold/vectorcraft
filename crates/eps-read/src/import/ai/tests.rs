@@ -11,7 +11,7 @@ use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, Laye
 use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
-use crate::import::tests_native::{cut_art, drawn_as_operators};
+use crate::import::tests_native::{WarpOn, cut_art, drawn_as_operators, warped_rect_look, warped_style};
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -14519,6 +14519,12 @@ fn a_path_with_several_gradient_fills_comes_in_as_itself_where_its_look_places_t
     // Two fills of one swatch: which placement is whose isn't known, so the drawn look stays.
     let same = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{defs}{}", two_gradient_style("A", "A"), layer(&square("A", "A"))));
     assert!(same.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", same.warnings);
+    // Nor is it for one swatch that the look has at two places; twice at one place, it is still one.
+    for (again, stays) in [(50.0, false), (20.0, true)] {
+        let twice = format!("0 Ae\nu\n{}{}{}U\n%_{hidden_rect}f\n1 (Glow) XW\n", look("A", 0.0), look("B", 50.0), look("B", again));
+        let twice = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{defs}{}", two_gradient_style("A", "B"), layer(&twice)));
+        assert_eq!(twice.warnings.iter().any(|w| w.contains("drawn look")), stays, "{again}: {:?}", twice.warnings);
+    }
     // One gradient over a solid fill, on a path filled with that gradient placed elsewhere: the
     // gradient lies where the drawn look has it, not where the path's own fill does.
     let one = two_gradient_style("A", "B").replace("1 (A) 0 0 0 1 1 0 0 1 0 0 Bg\n", "0 0 0 1 0 0 0 Xa\n");
@@ -14805,6 +14811,157 @@ fn listed_styles_replace_the_default_graphic_styles_and_link_their_objects() {
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(matches!(a[0].kind, NodeKind::Path { .. }), "the object, not its look");
     assert_eq!(a[0].extras().graphic_style, Some(2));
+}
+
+/// A graphic style whose stroke filter paints with a gradient comes in with that gradient on its
+/// stroke, at its angle; a path with the style keeps its drawn look.
+#[test]
+fn a_graphic_style_with_a_gradient_stroke_comes_in() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let rim = "/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+               1 Bb\n2 (Sky) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+               /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n";
+    let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[rim.to_string()], &["Rim"]), layer(&styled_square("Rim"))));
+    assert_eq!(style_names(&r.doc), [("Rim".to_string(), 1)]);
+    let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
+    let Paint::Gradient(g) = &stroke.paint else { panic!("{stroke:?}") };
+    assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.angle, g.geom, stroke.width), (GradientKind::Linear, 2, 90.0, None, 2.0));
+    let graded = |n: &Node| n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    assert!(!r.doc.any_node(graded), "{:#?}", art(&r.doc));
+    assert!(r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0))), "the drawn look's red square: {:#?}", art(&r.doc));
+}
+
+/// Type takes a gradient stroke of its art style where its drawn look has the gradient, linked to its
+/// swatch, and a hidden one, which the look doesn't have, fitted to the type. When the look has the
+/// gradient at two places, a fill has it too or an effect of the style moves it, the stroke's place
+/// isn't known, and a look without it draws a stroke that shows another way: the type takes no style
+/// and the look stays. So it does when the look has the gradient of a fill at two places and no
+/// effect of the style makes copies.
+#[test]
+fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let sky = format!("{sky}{}", sky.replace("(Sky)", "(Sun)"));
+    let own = on_hidden_lines("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n");
+    let graded = |x: f64| format!("Bb\n1 (Sky) {x} 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let moved = |visible: u8| {
+        format!(
+            "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n{visible} /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
+        )
+    };
+    // The paints that the type takes from art style `edge`, over `look`.
+    let read_type = |edge: String, look: &str| {
+        // The look's state block has Knockout Group at Neutral, as the style has it.
+        let object = format!("0 Ae\nu\n{look}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
+        let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[edge], &["Edge"]), layer(&object)));
+        let mut slots = vec![];
+        r.doc.walk(|n| {
+            if slot_of(n.name.as_deref()).is_some() {
+                slots.push(n.clone());
+            }
+        });
+        let [slot] = slots.as_slice() else { panic!("one text object: {:#?}", art(&r.doc)) };
+        // Fitted, the stroke is the panel style's own, and the type links to it.
+        let fitted = slot.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.geom.is_none()));
+        assert_eq!(slot.extras().graphic_style.is_some(), fitted, "{slot:?}");
+        slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
+    };
+    // `under`: the paint of a fill under the stroke, when it has one.
+    let read_stroke_at = |opacity: u8, shown: u8, effect: &str, under: Option<&str>, look: &str| {
+        let under = under.map_or(String::new(), |paint| {
+            format!(
+                "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /FillStyle : 0 O\n{paint}0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
+            )
+        });
+        let mut stroke = format!(
+            "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
+        );
+        // A stroke's opacity is in a filter beside it.
+        if opacity != 1 {
+            stroke = format!(
+                "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+                 /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+            );
+        }
+        let edge = format!(
+            "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
+             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+             /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
+        );
+        read_type(edge, look)
+    };
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| read_stroke_at(1, shown, effect, under, look);
+    let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
+    let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
+        [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
+        other => panic!("{what}: {other:?}"),
+    };
+    let sky_link = Some("Sky".to_string());
+    let (link, place) = one(read("", &graded(20.0)), "placed once");
+    assert_eq!(link, sky_link);
+    assert!(place.is_some_and(|p| (p.start.x - 20.0).abs() < 1e-6 && (p.end.x - 30.0).abs() < 1e-6), "{place:?}");
+    assert_eq!(one(read("", &format!("{0}{0}", graded(20.0))), "twice at one place").1, place);
+    assert_eq!(one(read(&moved(0), &graded(20.0)), "a hidden effect").1, place);
+    // What the look has of the gradient elsewhere at 0% opacity isn't the stroke's, above it or below.
+    let unseen = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", graded(50.0));
+    for look in [format!("{unseen}{}", graded(20.0)), format!("{}{unseen}", graded(20.0))] {
+        assert_eq!(one(read("", &look), "beside one at 0% opacity").1, place, "{look}");
+    }
+    let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link.clone(), None));
+    assert_eq!(one(read_stroke_at(0, 1, "", None, &red), "a stroke at 0% opacity"), (sky_link, None));
+    let otherwise = read("", &red);
+    assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
+    let undrawn = read("", &format!("{red}{}", on_hidden_lines(&format!("0 Ae\nu\n{}U\n", graded(20.0)))));
+    assert!(undrawn.is_empty(), "the gradient only on lines that aren't drawn: {undrawn:?}");
+    let clear = format!("0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", graded(20.0));
+    assert_eq!(one(read("", &clear), "a look at 0% opacity").1, place);
+    let clear = read("", &format!("{clear}{red}"));
+    assert!(clear.is_empty(), "the gradient only on a path at 0% opacity: {clear:?}");
+    let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
+    assert!(apart.is_empty(), "at two places: {apart:?}");
+    let effect = read(&moved(1), &graded(20.0));
+    assert!(effect.is_empty(), "moved by an effect: {effect:?}");
+    // Over a solid fill the stroke is still read; the one place of a gradient that a fill has too may
+    // be the fill's.
+    let over_blue = read_stroke(1, "", Some("0 0 0 0 0 0 1 Xa\n"), &graded(20.0));
+    assert!(matches!(over_blue.as_slice(), [Paint::Solid { .. }, Paint::Gradient(g)] if g.geom == place), "{over_blue:?}");
+    let shared = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &graded(20.0));
+    assert!(shared.is_empty(), "the fill's gradient too: {shared:?}");
+    // A fill with a gradient of its own is placed as the look has it too, unless that is at two places.
+    let sun = |x: f64| graded(x).replace("(Sky)", "(Sun)");
+    let over_sun = |look: &str| read_stroke(1, "", Some("1 (Sun) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &format!("{look}{}", graded(20.0)));
+    let once = over_sun(&format!("{0}{0}", sun(50.0)));
+    let [Paint::Gradient(fill), Paint::Gradient(stroke)] = once.as_slice() else { panic!("{once:?}") };
+    assert_eq!((fill.swatch.as_deref(), stroke.geom), (Some("Sun"), place));
+    assert!(fill.geom.is_some_and(|p| (p.start.x - 50.0).abs() < 1e-6 && (p.end.x - 60.0).abs() < 1e-6), "{fill:?}");
+    let fill_apart = over_sun(&format!("{}{}", sun(50.0), sun(80.0)));
+    assert!(fill_apart.is_empty(), "the fill's gradient at two places: {fill_apart:?}");
+    // A Transform's copies are at places of their own, below the object: the fill takes the topmost.
+    let sun_fill = |effect: &str| fill_style_with("Edge", "1 (Sun) 0 0 0 1 1 0 0 1 0 0 Bg\n", effect);
+    let row = format!("{}{}", sun(55.0), sun(50.0));
+    let copied = moved(1).replace("(moveH_Pts) ,\n", "(moveH_Pts) ,\n1 /Int (numCopies) ,\n");
+    let (link, first) = one(read_type(sun_fill(&copied), &row), "copied by an effect");
+    assert_eq!((link.as_deref(), first.map(|p| p.start.x.round())), (Some("Sun"), Some(50.0)));
+    // GUARDS: a path at 0% opacity over them placed the fill, though it draws nothing.
+    let clear_on_top = format!("{row}0 0 0 0 0 Xy\n{}0 1 0 0 0 Xy\n", sun(80.0));
+    let (_, top) = one(read_type(sun_fill(&copied), &clear_on_top), "copies below a path at 0% opacity");
+    assert_eq!(top, first);
+    let objects_off = copied.replace("1 /Int (numCopies) ,\n", "1 /Int (numCopies) ,\n0 /Bool (transformObjects) ,\n");
+    for effect in [String::new(), moved(1), copied.replace("1 /Visible", "0 /Visible"), objects_off] {
+        let apart = read_type(sun_fill(&effect), &row);
+        assert!(apart.is_empty(), "without copies: {effect} {apart:?}");
+    }
+    // A part of the look on `%_` lines, which isn't drawn, places nothing that the look draws.
+    let part = on_hidden_lines(&format!("0 Ae\nu\n{}U\n", sun(80.0)));
+    let (_, drawn) = one(read_type(sun_fill(""), &format!("{part}{}", sun(50.0))), "beside a part that isn't drawn");
+    assert_eq!(drawn.map(|p| p.start.x.round()), Some(50.0));
 }
 
 #[test]
@@ -15254,9 +15411,16 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     // Its look holds the instance, whose area is left out of the comparison with the page.
     assert_eq!(r.restyled_instances, [a[0].id]);
     // GUARDS: the look left out a box of a size that no art has: it was measured without the symbol's.
-    assert_eq!(r.restyled, []);
+    // The square that stands for a symbol not yet read was left out too.
+    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+
+    // GUARDS: the instance's own box was left out beside a look of paths, which hid an instance drawn elsewhere.
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
-    assert_eq!((r.restyled_instances.len(), r.restyled.len()), (1, 1), "a look drawn as a path has its box");
+    let a = art(&r.doc);
+    assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
+    let [(_, look)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    assert_eq!((look.width(), look.height()), (8.0, 8.0), "a look drawn as a path has its box");
+    assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
     let a = art(&r.doc);
@@ -15270,6 +15434,101 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let mut live = 0;
     vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
     assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
+/// its instance, and its area is left out of the comparison with the page, as an instance's own is. A
+/// hidden instance leaves the group in it, and only what the look shows is left out.
+#[test]
+fn a_styled_group_showing_an_instance_is_left_out_of_the_page_check() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let placed = instance("Dot", [2.0, 0.0, 0.0, -2.0, 20.0, 50.0]);
+    for shown in [true, false] {
+        let state = format!("0 A\n0 Xw\n{square}0 A\n{} Xw\n", u8::from(!shown));
+        let members = format!("{state}{placed}9 () XW\n0 Xw\n");
+        let hidden: String = members.lines().map(|l| format!("%_{l}\n")).collect();
+        let group = format!("0 Ae\nu\n{members}U\n%_u\n{hidden}%_U\n1 (Shadow) XW\n");
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&group)));
+        let a = art(&r.doc);
+        let [n] = a.as_slice() else { panic!("shown: {shown}: {a:#?}") };
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "shown: {shown}: {n:#?}");
+        assert_eq!(n.appearance.effects.len(), 1, "shown: {shown}: {:?}", n.appearance);
+        let Some([red, dot]) = n.children().map(Vec::as_slice) else { panic!("shown: {shown}: {n:#?}") };
+        assert!(matches!(dot.kind, NodeKind::SymbolInstance { .. }), "shown: {shown}: {dot:#?}");
+        assert_eq!(dot.visible, shown);
+        let noted = if shown { vec![n.id] } else { vec![] };
+        assert_eq!(r.restyled_instances, noted, "shown: {shown}");
+        if !shown {
+            assert_eq!(r.restyled, [(n.id, red.visual_bounds().unwrap())], "the hidden instance's box isn't left out");
+        }
+    }
+}
+
+/// The box of a styled group's drawn look is left out of the comparison with the page only where the
+/// clipping group round it shows it, and not at all when the layer is hidden or the group round it is
+/// at 0% opacity.
+#[test]
+fn the_box_of_a_drawn_look_is_what_shows_of_it() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("0 A\n0 Xw\n{RED}{}f\n", rect_path(0.0, 0.0, 40.0, 40.0));
+    let hidden: String = square.lines().map(|l| format!("%_{l}\n")).collect();
+    let group = format!("0 Ae\nu\n{square}U\n%_u\n{hidden}%_U\n1 (Shadow) XW\n");
+    let clipped = format!("q\n{group}{}h\nW\nn\nQ\n", rect_path(10.0, 0.0, 20.0, 40.0));
+    let on = |art: &str| read_ok(&(styles.clone() + art));
+    let whole = on(&layer(&group));
+    let [(_, all)] = whole.restyled[..] else { panic!("{:?}", whole.restyled) };
+    assert_eq!((all.width(), all.height()), (40.0, 40.0));
+    let r = on(&layer(&clipped));
+    let [(_, cut)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    assert_eq!(cut, Rect::new(all.x0 + 10.0, all.y0, all.x0 + 20.0, all.y1));
+    let r = on(&layer(&group).replacen("1 1 1 1", "0 1 1 1", 1));
+    assert!(!r.doc.layers[0].visible);
+    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+    // GUARDS: a look in a group at 0% opacity hid a difference of other art from the page check.
+    let r = on(&layer(&format!("0 Ae\nu\n{group}U\n1 0 0 2 0 Xy\n0 0 Xd\n6 () XW\n")));
+    let a = art(&r.doc);
+    assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
+    // The page check leaves out the boxes of what isn't in `undrawn`.
+    let undrawn = undrawn(&r.doc);
+    assert!(r.restyled.iter().all(|(id, _)| undrawn.contains(id)), "{:?}", r.restyled);
+}
+
+/// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
+/// symbol instance, its symbol's art is left out of the comparison with the page.
+#[test]
+fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
+    /// The object at an opacity.
+    type Make<'a> = &'a dyn Fn(&str) -> String;
+
+    // GUARDS: a difference of other art in the box went unseen.
+    let head = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &symbols(&symbol("Dot", &dot(), 5));
+    let square = |opacity: &str| styled_square("Shadow").replacen("U\n", &format!("U\n1 {opacity} 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n"), 1);
+    let placed = |opacity: &str| styled_instance("Shadow", true).replacen("1 0.6 0", &format!("1 {opacity} 0"), 1);
+    let makes: [(&str, Make<'_>); 2] = [("square", &square), ("instance", &placed)];
+    for (what, make) in makes {
+        for (opacity, shows) in [("0.6", true), ("0", false)] {
+            let r = read_ok(&(head.clone() + &layer(&make(opacity))));
+            let a = art(&r.doc);
+            let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
+            assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
+            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+        }
+    }
+}
+
+/// A drawn look that stays, for want of its style, keeps the keys of a live blend in it, which the file
+/// has on `%_` lines as it has the styled object.
+#[test]
+fn a_look_that_stays_keeps_the_keys_of_its_blend() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+    let r = read_ok(&layer(&format!("0 Ae\nu\n{blend}U\n%_{hidden_rect}f\n1 (Missing) XW\n")));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([blend]) = look.children().map(Vec::as_slice) else { panic!("{look:#?}") };
+    let NodeKind::Blend { children, .. } = &blend.kind else { panic!("{look:#?}") };
+    assert_eq!(children.len(), 2, "{children:#?}");
 }
 
 /// An envelope on `%_` lines after its drawn look takes its style across the plugin's `XP`: a live
@@ -15359,6 +15618,296 @@ fn styled_objects_in_a_hidden_group_leave_no_area_out() {
     }
 }
 
+/// The drawn art kept for a live envelope is linked to the graphic style the envelope is linked to: it
+/// may take the envelope's place again.
+#[test]
+fn the_drawn_art_of_a_live_envelope_keeps_its_graphic_style() {
+    let drawn = envelope_content();
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &drawn, 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let styled = format!("0 Ae\nu\n{drawn}U\n{hidden}1 (Shadow) XW\n");
+    let r = read_ok(&(styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &layer(&styled)));
+    let a = art(&r.doc);
+    let [envelope] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{envelope:#?}");
+    assert_eq!(envelope.extras().graphic_style, Some(1));
+    let kept: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.extras().graphic_style)).collect();
+    assert_eq!(kept, [(envelope.id, Some(1))]);
+}
+
+/// An object in the contents of an envelope of type is linked to its graphic style, as one in the
+/// contents of an envelope without type is.
+#[test]
+fn an_object_beside_the_type_in_an_envelope_keeps_its_graphic_style() {
+    let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
+    let rect = rect_path(40.0, 20.0, 160.0, 80.0);
+    let content = format!("0 Ae\nu\n{RED}{rect}f\nU\n{rect}f\n1 (Blue) XW\n{}", slot_object(3));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &content, 2, &envelope_content());
+    let r = read_ok(&(styles + &layer(&own)));
+    let [envelope] = r.warped_type.envelopes.as_slice() else { panic!("{:?}", r.warnings) };
+    let mut linked = vec![];
+    envelope.inner.iter().for_each(|n| n.walk(&mut |n| linked.extend(n.extras().graphic_style)));
+    assert_eq!(linked, [1], "{:#?}", envelope.inner);
+}
+
+/// The drawn art kept for a live envelope follows a color that takes a free name, as the envelope's
+/// contents do.
+#[test]
+fn the_drawn_art_of_a_live_envelope_follows_a_numbered_color() {
+    let gradient = "%AI5_BeginGradient: (Brand)\n(Brand) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Brand) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let colored = format!("0 1 1 0 (Brand) 0 x\n{}f\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &colored, 2, &colored);
+    let r = read_ok(&format!("{gradient}{palette}{}", layer(&own)));
+    let links = |n: &Node| {
+        let mut links = vec![];
+        n.walk(&mut |n| {
+            if let Paint::Solid { swatch: Some(name), .. } = fill(n) {
+                links.push(name);
+            }
+        });
+        links
+    };
+    let a = art(&r.doc);
+    let [envelope] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{envelope:#?}");
+    assert_eq!(links(envelope), ["Brand 2"]);
+    let [(id, drawn)] = r.envelopes_drawn.as_slice() else { panic!("{:#?}", r.envelopes_drawn) };
+    assert_eq!((*id, links(drawn)), (envelope.id, vec!["Brand 2".to_string()]));
+}
+
+/// An envelope of type on `%_` lines after its drawn look takes its style across its text slot and
+/// the plugin's `XP`: its drawn art has the style's effect and waits for the type, and the look goes.
+/// Under a style the file doesn't hold, the look stays in place of the drawn art, with the note. Either
+/// way the type stays, hidden, before the art that is drawn once. So it does with an opacity mask, whose
+/// art is read between the `XP` and the style.
+#[test]
+fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let drawn = envelope_content();
+    let content = format!("{drawn}{}", slot_object(3));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &content, 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let mask_art = commented(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 200.0, 100.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let cases = ["", mask.as_str()].into_iter().flat_map(|mask| [(mask, "Shadow", vec!["stylize.dropShadow"]), (mask, "Missing", vec![])]);
+    for (mask, style, effects) in cases {
+        let look = format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{look}{hidden}{mask}1 ({style}) XW\n"))));
+        let a = art(&r.doc);
+        let [slot, shown] = a.as_slice() else { panic!("{style}: {a:#?}") };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{style}");
+        assert_eq!(shown.extras().mask.is_some(), !mask.is_empty() && !effects.is_empty(), "{style}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}");
+        assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{style}");
+        let mut paths = 0;
+        shown.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 1, "{style}: {shown:#?}");
+        let waits = usize::from(!effects.is_empty());
+        assert_eq!(r.warped_type.envelope_count(), waits, "{style}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == super::envelope::TYPE_DRAWN).count(), 1 - waits, "{style}: {:?}", r.warnings);
+    }
+}
+
+/// `own` on `%_` lines after the drawn look `look`, with the art style `name`.
+fn styled_after_look(look: &str, own: &str, name: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{}1 ({name}) XW\n", hidden_once(own))
+}
+
+/// How many paths `n` holds.
+fn paths_in(n: &Node) -> usize {
+    let mut paths = 0;
+    n.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    paths
+}
+
+/// A blend with a style that isn't read as a live one comes in once: as its drawn steps with the style's
+/// effect, or as its drawn look where the steps aren't a group, or can't be told from its own art, or
+/// where the file doesn't hold the style. The object right before it stays. The same blend without a
+/// style comes in as many objects as the file draws of it.
+#[test]
+fn a_styled_blend_that_does_not_read_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let one_path = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    // What the blend is written as, whether its steps take the style, and how many objects it is
+    // without one.
+    let cases = [
+        ("a record that isn't one", blend.replace("%44434241", "%00434241"), true, 1),
+        ("a record too long", blend.replace(" 1 0 92 XP", " 1 0 5000 XP"), true, 2),
+        ("no part named", parts.iter().fold(blend.clone(), |b, p| b.replace(p.as_str(), "")), true, 2),
+        ("no art of its own", blend[at..].to_string(), false, 1),
+        ("one path as its steps", format!("{}{one_path}{}", &blend[..at], &blend[end..]), false, 1),
+        ("no steps", no_steps.clone(), false, 1),
+        ("no steps and no part named", parts.iter().fold(no_steps, |b, p| b.replace(p.as_str(), "")), false, 1),
+    ];
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let before = format!("u\n{}U\n", square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false));
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    for (what, own, takes, plain) in &cases {
+        for name in ["Shadow", "Missing"] {
+            let r = read_ok(&(styles.clone() + &layer(&format!("{before}{}", styled_after_look(&look, own, name)))));
+            let a = art(&r.doc);
+            let [first, shown] = a.as_slice() else { panic!("{what}, {name}: {a:#?}") };
+            let green = first.children().and_then(|c| c.first()).map(|n| fill(n));
+            assert_eq!(green.and_then(|p| p.color()), Some(Color::rgb(0.0, 1.0, 0.0)), "{what}, {name}");
+            let effects: Vec<&str> = shown.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            let styled = *takes && name == "Shadow";
+            assert_eq!((effects, paths_in(shown)), if styled { (vec!["stylize.dropShadow"], 5) } else { (vec![], 1) }, "{what}, {name}");
+            assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{what}, {name}");
+            // The look is as wide as all the steps; one of them alone is 20 points wide.
+            assert_eq!(shown.geometric_bounds().map(|b| b.width().round()), Some(120.0), "{what}, {name}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == super::blend::DRAWN).count(), 1, "{what}, {name}: {:?}", r.warnings);
+        }
+        let r = read_ok(&layer(&format!("{before}{own}")));
+        assert_eq!(art(&r.doc).len(), 1 + plain, "{what}: {:#?}", art(&r.doc));
+    }
+}
+
+/// The drawn look that stays for a styled blend keeps its own paint when the blend's steps are one path
+/// and the style has a fill, and stays hidden when it is all that says the blend is hidden: the group
+/// of its key objects shows.
+#[test]
+fn the_look_of_a_styled_blend_that_does_not_read_keeps_its_paint_and_stays_hidden() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let at = blend.find("\nu\n").expect("the drawn steps") + 1;
+    let end = blend.find("U\n9 () XW\n0 Ae\n").expect("their end") + 2;
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let one_path = format!("{}{}{}", &blend[..at], square(0.0, 40.0, 20.0, [0.0, 1.0, 0.0], false), &blend[end..]);
+    let too_long = one_path.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    for own in [one_path, too_long] {
+        let a = art(&read_ok(&(ART_STYLES.to_string() + &layer(&styled_after_look(&look, &own, "Blue")))).doc);
+        let [shown] = a.as_slice() else { panic!("{a:#?}") };
+        let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+        assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "{shown:#?}");
+    }
+    let no_steps = format!("{}{}", &blend[..at], &blend[end..]);
+    let unnamed = parts.iter().fold(no_steps.clone(), |b, p| b.replace(p.as_str(), ""));
+    for own in [no_steps, unnamed] {
+        let body = styled_after_look(&look, &own, "Shadow").replacen("u\n", "1 Xw\nu\n0 Xw\n", 1).replacen("6 () XW\n", "6 () XW\n0 Xw\n", 1);
+        let a = art(&read_ok(&layer(&body)).doc);
+        let [hidden] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!((hidden.visible, paths_in(hidden)), (false, 1), "{hidden:#?}");
+    }
+}
+
+/// In art that is all on `%_` lines (an opacity mask's), a styled blend that doesn't read comes in once
+/// where its own art is known. Where no part is named nothing tells its look from its own art, and
+/// all three stay.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_mask_comes_in_once_when_its_art_is_known() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let parts = [blend_part("K", Some("A")), blend_part("K", Some("B")), blend_part("S", None)];
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let unnamed = parts.iter().fold(blend, |b, p| b.replace(p.as_str(), ""));
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let beside = square(150.0, 0.0, 10.0, [0.0, 1.0, 0.0], false);
+    for (own, objects) in [(too_long, 1), (unnamed, 3)] {
+        let mask_art = hidden_once(&format!("u\n{beside}{}U\n", styled_after_look(&look, &own, "Shadow")));
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let r = read_ok(&(styles.clone() + &layer(&format!("{RED}{}f\n{mask}", rect_path(0.0, 0.0, 80.0, 80.0)))));
+        let m = art(&r.doc)[0].extras().mask.clone().expect("a mask");
+        let Some([_, blend @ ..]) = m.art.children().map(Vec::as_slice) else { panic!("{:#?}", m.art) };
+        assert_eq!(blend.len(), objects, "{blend:#?}");
+        let effects: usize = blend.iter().map(|n| n.appearance.effects.len()).sum();
+        assert_eq!(effects, usize::from(objects == 1), "{blend:#?}");
+    }
+}
+
+/// A brush's art with a styled blend that doesn't read holds the blend once, and the brush is kept.
+#[test]
+fn a_styled_blend_that_does_not_read_in_a_brushs_art_comes_in_once() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let too_long = blend.replace(" 1 0 92 XP", " 1 0 5000 XP");
+    let look = format!("{RED}{}f\n", rect_path(0.0, 40.0, 120.0, 60.0));
+    let art = styled_after_look(&look, &too_long, "Missing");
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art}%AI8_EndBrushPattern\n");
+    let r = read_ok(&format!("{section}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let spray = lib.iter().find(|b| b.name == "Spray").unwrap_or_else(|| panic!("{:?}", r.warnings));
+    assert!(matches!(spray.kind, vectorcraft_brush::BrushKind::Scatter(_)), "{:?}", spray.kind);
+    assert_eq!(spray.art().iter().map(|n| paths_in(n)).sum::<usize>(), 1, "{:#?}", spray.art());
+}
+
+/// An envelope whose drawn art is one path, not a group, keeps its drawn look under a style without
+/// fills and strokes: they would take the place of the path's own.
+#[test]
+fn a_styled_envelope_drawn_as_one_path_keeps_its_look() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &apart);
+    let own = own.replace(&format!("\nu\n{apart}U\n"), &format!("\n{apart}"));
+    assert!(!own.contains("\nu\n"), "{own}");
+    let r = read_ok(&(styles + &layer(&styled_after_look(&apart, &own, "Shadow"))));
+    let a = art(&r.doc);
+    let [shown] = a.as_slice() else { panic!("{a:#?}") };
+    let Some([path]) = shown.children().map(Vec::as_slice) else { panic!("{shown:#?}") };
+    assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert!(shown.appearance.effects.is_empty(), "{shown:#?}");
+}
+
+/// An envelope of type in a symbol's art, which never waits for its type, takes its style across its text
+/// slot and the plugin's `XP`: its drawn art has the effect, or its look stays when the file doesn't
+/// hold the style, and its type stays, hidden. Without a style it is its type and its drawn art.
+#[test]
+fn a_styled_envelope_of_type_in_a_symbol_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    // Its contents are being edited: their type is on the symbol's canvas, where it can be placed.
+    let own = mesh_envelope(&shape, true, &format!("{}{}", envelope_content(), slot_object(3)), &drawn);
+    let cases = [
+        (styled_after_look(&drawn, &own, "Shadow"), vec!["stylize.dropShadow"]),
+        (styled_after_look(&drawn, &own, "Missing"), vec![]),
+        (own.clone(), vec![]),
+    ];
+    for (body, effects) in cases {
+        let def = symbols(&symbol("Typed", &body, 5));
+        let placed = layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+        let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{def}{placed}"));
+        let [symbol] = r.doc.symbols.as_slice() else { panic!("{:?} {:?}", r.unread, r.warnings) };
+        let Some([slot, shown]) = symbol.art.children().map(Vec::as_slice) else { panic!("{:#?}", symbol.art) };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{effects:?}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects);
+        assert_eq!((shown.visible, paths_in(shown)), (true, 1), "{effects:?}");
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{:?}", r.warnings);
+    }
+}
+
+/// A styled envelope past the number that may wait for their drawn art stays its drawn art and still takes
+/// its style, across its text slot when it holds type. The one before it, the last that waits, is as
+/// it was, and so is one without a style.
+#[test]
+fn a_styled_envelope_past_those_that_wait_comes_in_once() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let (shape, _, drawn) = flat_mesh();
+    let envelope = |content: &str| envelope_of(&shape, ENVELOPE_KEYS, content, 2, &drawn);
+    // A dictionary with neither drawn art nor `XP` after it goes on waiting.
+    let own = envelope(&envelope_content());
+    let waiting = &own[..own.find("\nu\n").expect("the drawn art") + 1];
+    let most = super::envelope::MAX_PENDING;
+    for typed in [false, true] {
+        let own = envelope(&(envelope_content() + &if typed { slot_object(3) } else { String::new() }));
+        for before in [most - 1, most] {
+            let read = |body: &str| read_ok(&(styles.clone() + &layer(&(waiting.repeat(before) + body))));
+            let r = read(&styled_after_look(&drawn, &own, "Shadow"));
+            let a = art(&r.doc);
+            let [slots @ .., shown] = a.as_slice() else { panic!("typed: {typed}, {before} before: {a:#?}") };
+            assert_eq!(slots.iter().filter(|n| slot_of(n.name.as_deref()) == Some(Some(3))).count(), usize::from(typed), "{before} before");
+            assert_eq!(slots.len(), usize::from(typed), "typed: {typed}, {before} before: {a:#?}");
+            assert_eq!(shown.appearance.effects.len(), 1, "typed: {typed}, {before} before: {shown:#?}");
+            assert_eq!(matches!(shown.kind, NodeKind::Envelope { .. }), !typed && before < most, "{shown:#?}");
+            assert_eq!(r.warped_type.envelope_count(), usize::from(typed && before < most), "{before} before");
+            let plain = art(&read(&own).doc);
+            assert_eq!(plain.len(), 1 + usize::from(typed), "typed: {typed}, {before} before: {plain:#?}");
+        }
+    }
+}
+
 /// A group's opacity follows its end, after the objects in it are read with their art style: at 0% the
 /// areas they leave out of the comparison with the page, each by its object's id in the document, are
 /// those of objects that draw nothing, and so is a linked image's placeholder there.
@@ -15378,6 +15927,31 @@ fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
         assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
         let undrawn = undrawn(&r.doc);
         assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");
+    }
+}
+
+/// An envelope of type whose style isn't read doesn't wait for its type, also when its opacity mask,
+/// read before the style, holds an envelope of type that does.
+#[test]
+fn an_envelope_of_type_without_its_style_does_not_wait_beside_one_in_its_mask() {
+    // GUARDS: the envelope waited without its drawn art, since the one in the mask was the last to wait.
+    let drawn = envelope_content();
+    let hidden = |story: u32| -> String {
+        let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &format!("{drawn}{}", slot_object(story)), 2, &drawn);
+        own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect()
+    };
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", hidden(4));
+    let look = format!("0 Ae\nu\n{drawn}U\n6 () XW\n");
+    // A style the file doesn't hold, and one that a group takes and an envelope doesn't.
+    for style in ["Missing", "PF"] {
+        let r = read_ok(&(pathfinder_styles(0, 0.5) + &layer(&format!("{look}{}{mask}1 ({style}) XW\n", hidden(3)))));
+        let mut waiting = vec![];
+        for envelope in &r.warped_type.envelopes {
+            envelope.inner.iter().for_each(|n| n.walk(&mut |n| waiting.extend(slot_of(n.name.as_deref()).flatten())));
+        }
+        assert_eq!(waiting, [4], "{style}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{style}: {:?}", r.warnings);
+        assert!(art(&r.doc).iter().all(|n| n.appearance.effects.is_empty()), "{style}: {:#?}", art(&r.doc));
     }
 }
 
@@ -16079,6 +16653,30 @@ fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
     let lib = vectorcraft_brush::library(&r.doc);
     let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
     assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+}
+
+/// A path with a Warp on its fill, shown or hidden, stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn a_warped_path_in_a_brushs_art_stays_the_drawn_outline() {
+    // GUARDS: a live Warp in an Art brush's art leaves the brush unable to bend it.
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let warped = format!("0 A\nu\n{}\nU\n{own}1 (Warped) XW\n", warped_rect_look());
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{warped}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let shown = warped_style(40.0, WarpOn::Fill);
+    let filter = "(Adobe Deform) 0 0 /Filter ,\n";
+    let hidden = shown.replace(&format!("{filter}1 /Visible"), &format!("{filter}0 /Visible"));
+    assert_ne!(shown, hidden);
+    for (style, visible) in [(shown, true), (hidden, false)] {
+        let r = read_ok(&format!("{style}{brush}{}", layer(&warped)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        let warps = |e: &vectorcraft_doc::Effect| e.id == "warp.arc" && e.visible == visible;
+        assert!(object.appearance.items.iter().any(|i| i.effects().iter().any(warps)), "{object:#?}");
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+        assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+    }
 }
 
 /// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
@@ -18946,6 +19544,121 @@ fn pages_that_repeat_an_artboard_are_held_once() {
     assert_eq!(r.warped_type.pages, [Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0)]);
 }
 
+/// A save keeps a check and a comparison with every page it is on for each envelope and image with a
+/// Warp or Transforms: shown type that they leave no comparison for doesn't open live, while hidden
+/// type, which no page shows, does. Past as many of them as the reader checks, no type opens live.
+#[test]
+fn a_save_keeps_the_page_comparisons_of_envelopes_and_images() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let boxes = || (0..9).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let opens = |save: &mut WarpedTypeSave, i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        (text.visible, save.opens_live(&doc, text, &looks[i].look, text.visible))
+    };
+    let mut few = WarpedTypeSave::new(boxes(), &[None], &[]);
+    assert_eq!(opens(&mut few, 1), (true, true));
+    let mut many = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut many, 1), (true, false));
+    assert_eq!(opens(&mut many, 0), (false, true));
+    many.written();
+    assert_eq!(opens(&mut many, 0), (false, false), "its one check is taken");
+    let off = Some(Rect::new(500.0, 500.0, 510.0, 510.0));
+    let mut elsewhere = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED - 1], &[]);
+    assert_eq!(opens(&mut elsewhere, 1), (true, true));
+    // Art is compared 2 points past its box on each side: one beside the pages is on them within that.
+    for (y, compared) in [(100.5, true), (103.0, false)] {
+        let beside = Some(Rect::new(20.0, y, 120.0, y + 10.0));
+        let mut save = WarpedTypeSave::new(boxes(), &[beside; MAX_CHECKED - 1], &[]);
+        assert_eq!(opens(&mut save, 1), (true, !compared), "at {y}");
+    }
+    let mut full = WarpedTypeSave::new(boxes(), &[off; MAX_CHECKED], &[]);
+    assert_eq!(opens(&mut full, 0), (false, false));
+}
+
+/// A save keeps a check for each path with a Warp from the type, and compares the paths within the
+/// comparisons with pages that envelopes and images leave: shown paths that they leave none for don't
+/// open live, while hidden ones do. A path compared and not written takes nothing.
+#[test]
+fn a_save_keeps_the_checks_of_warped_paths_from_type() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+    let (doc, looks) = warped_type_doc(2);
+    let type_opens = |save: &mut WarpedTypeSave| save.opens_live(&doc, doc.node(looks[0].slot).unwrap(), &looks[0].look, false);
+    let boxes = || (0..10).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0, "version": WARP_NET}), visible: true });
+    let square = kurbo::Shape::to_path(&Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let path = Node::path(NodeId(900), craft_geom::PathData::from_bezpath(&square), appearance);
+    let mut look = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+    look.id = NodeId(901);
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED]);
+    assert!(!type_opens(&mut save), "every check is a path's");
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED - 1]);
+    assert!(type_opens(&mut save), "one check is left");
+    // 2,040 of the 2,048 comparisons are an envelope's or image's: a path on ten pages has too few.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 52], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    save.path_written();
+    assert!(save.path_opens_live(&doc, &path, &look, false), "a hidden path is compared with no page");
+    // Room for one path on ten pages: compared again until one is written.
+    let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    let before = save.path_written();
+    assert!(!save.path_opens_live(&doc, &path, &look, true));
+    // The path isn't in the file after all: the next one has its room.
+    save.path_taken_back(before);
+    assert!(save.path_opens_live(&doc, &path, &look, true));
+    // The comparisons of envelopes on eight pages away from the path's ten count too: 2,040 of them
+    // leave too few, 2,032 leave enough.
+    let away = || (0..8).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));
+    for (envelopes, live) in [(MAX_CHECKED - 1, false), (MAX_CHECKED - 2, true)] {
+        let there = vec![Some(Rect::new(1010.0, 10.0, 1090.0, 90.0)); envelopes];
+        let mut save = WarpedTypeSave::new(boxes().chain(away()), &there, &[Some(Rect::new(0.0, 0.0, 100.0, 90.0))]);
+        assert_eq!(save.path_opens_live(&doc, &path, &look, true), live, "{envelopes} envelopes");
+    }
+    // The path without its Warp is not its look.
+    let mut flat = path.clone();
+    flat.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut save = WarpedTypeSave::new(boxes(), &[], &[None]);
+    assert!(!save.path_opens_live(&doc, &path, &flat, false));
+}
+
+/// A save makes no more comparisons with pages than the reader, counting those made for paths and type
+/// that aren't written after them. Type that no page shows needs none.
+#[test]
+fn a_save_makes_no_more_page_comparisons_than_the_reader() {
+    use super::envelope::{MAX_PAGE_COMPARISONS, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(2);
+    let count = 40;
+    let boxes = (0..count).map(|i| Rect::new(0.0, 0.0, 2000.0 + i as f64, 1000.0));
+    let mut save = WarpedTypeSave::new(boxes, &[], &[]);
+    let mut opens = |i: usize| {
+        let text = doc.node(looks[i].slot).unwrap();
+        save.opens_live(&doc, text, &looks[i].look, text.visible)
+    };
+    let within = (0..=MAX_PAGE_COMPARISONS / count).take_while(|_| opens(1)).count();
+    assert_eq!(within, MAX_PAGE_COMPARISONS / count);
+    assert!(!opens(1), "shown type");
+    assert!(opens(0), "hidden type");
+}
+
+/// A save draws at most as many objects of type to compare them as the reader checks, whatever comes
+/// of each. Type under a Warp whose look paints nothing stays type, as on opening.
+#[test]
+fn a_save_compares_no_more_type_than_the_reader() {
+    use super::envelope::{MAX_CHECKED, WarpedTypeSave};
+    let (doc, looks) = warped_type_doc(1);
+    let mut blank = doc.node(looks[0].slot).unwrap().clone();
+    let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    let nothing = Node::group(looks[0].look.id, vec![]);
+    let mut save = WarpedTypeSave::new([], &[], &[]);
+    let live = (0..=MAX_CHECKED).filter(|_| save.opens_live(&doc, &blank, &nothing, true)).count();
+    assert_eq!(live, MAX_CHECKED);
+}
+
 /// Type whose Warp is hidden draws no warp, so it stays type even with no check left.
 #[test]
 fn type_with_a_hidden_warp_stays_type() {
@@ -18971,6 +19684,45 @@ fn warped_type_in_a_thread_stays_type() {
     assert!(matches!(doc.node(second).unwrap().kind, NodeKind::Text(_)));
 }
 
+/// `look` with a red square of `side` points at (2, 98 - `side`), which its type doesn't draw. On
+/// [`MARKED_PAGE`], drawn at 4 pixels a point, a square of half a point has no pixel whose neighbors
+/// all differ, and one of a point has 4 of 12,800: more than a quarter of what the page check allows
+/// of them, less than half.
+fn marked_look(look: &Node, side: f64) -> Node {
+    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.0 + side, 2.0 + side))));
+    let mark = art(&mark.doc)[0].clone();
+    let mut look = look.clone();
+    look.visible = true;
+    Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(look), mark])
+}
+
+/// A page that shows the square of [`marked_look`] and little of the second type object of
+/// [`warped_type_doc`].
+const MARKED_PAGE: Rect = Rect::new(0.0, 80.0, 40.0, 100.0);
+
+/// Type under a Warp on a page with an envelope opens live after the envelope spent all it may of the
+/// page's share exactly when the save kept it as type beside the envelope: with up to a quarter of
+/// what the page check allows. Without an envelope it has half.
+#[test]
+fn a_save_keeps_the_type_that_the_reader_keeps_beside_an_envelope() {
+    use super::envelope::{Spent, WarpedLook, WarpedType, WarpedTypeSave};
+    use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
+    let (doc, looks) = warped_type_doc(2);
+    let text = doc.node(looks[1].slot).unwrap();
+    for (side, envelope, live) in [(0.5, true, true), (1.0, true, false), (1.0, false, true)] {
+        let look = marked_look(&looks[1].look, side);
+        let others: &[Option<Rect>] = if envelope { &[None] } else { &[] };
+        let mut save = WarpedTypeSave::new([MARKED_PAGE], others, &[]);
+        assert_eq!(save.opens_live(&doc, text, &look, true), live, "saved: {side} {envelope}");
+        let spent = if envelope { vec![(MARKED_PAGE, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0)] } else { vec![] };
+        let looks = vec![WarpedLook { slot: text.id, look, left_out: None }];
+        let spent = Spent { pages: spent, ..Default::default() };
+        let warped = WarpedType { looks, checks: 1, spent, pages: vec![MARKED_PAGE], ..Default::default() };
+        let replaced = warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![]);
+        assert_eq!(replaced, usize::from(!live), "opened: {side} {envelope}");
+    }
+}
+
 /// What is left of the page's share of the budget decides, and the page's share counts only for
 /// what the document shows.
 #[test]
@@ -18978,14 +19730,11 @@ fn warped_type_on_the_page_spends_what_is_left_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows; the first is hidden. Each look draws a little more than its object.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
-    for (i, w) in looks.iter_mut().enumerate() {
-        w.look.visible = true;
-        w.look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10 - i as u64), vec![Arc::new(w.look.clone()), mark.clone()]);
+    for w in &mut looks {
+        w.look = marked_look(&w.look, 1.0);
     }
     let copy = |w: &super::envelope::WarpedLook| super::envelope::WarpedLook { slot: w.slot, look: w.look.clone(), left_out: None };
-    let page = Rect::new(0.0, 60.0, 60.0, 100.0);
+    let page = MARKED_PAGE;
     let settle = |w: &super::envelope::WarpedLook, spent| {
         let warped = super::envelope::WarpedType { looks: vec![copy(w)], checks: 1, spent, pages: vec![page], ..Default::default() };
         warped.settle(&mut doc.clone(), Some, &Default::default(), &mut vec![])
@@ -19003,11 +19752,9 @@ fn warped_type_on_a_later_page_spends_that_pages_share_of_the_budget() {
     use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE};
     let (doc, mut looks) = warped_type_doc(2);
     // The second object shows. Its look draws a little more than it.
-    let mark = read_ok(&layer(&format!("{RED}{}f\n", rect_path(2.0, 2.0, 2.6, 2.6))));
-    let mark = art(&mark.doc)[0].clone();
     let w = looks.remove(1);
-    let look = Node::group(vectorcraft_doc::NodeId(u64::MAX - 10), vec![Arc::new(w.look.clone()), mark]);
-    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), Rect::new(0.0, 60.0, 60.0, 100.0));
+    let look = marked_look(&w.look, 1.0);
+    let (first, second) = (Rect::new(200.0, 0.0, 260.0, 40.0), MARKED_PAGE);
     let settle = |spent| {
         let looks = vec![super::envelope::WarpedLook { slot: w.slot, look: look.clone(), left_out: None }];
         let warped = super::envelope::WarpedType { looks, checks: 1, spent, pages: vec![first, second], ..Default::default() };
@@ -24793,7 +25540,44 @@ fn an_art_brushed_stroke_takes_the_brush_the_panel_keeps_under_its_name() {
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "a Pattern brush doesn't take the name of the Art brush after it");
 }
 
-/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style.
+/// Type with an Art brush waits over its drawn look to be laid out and compared with it, as many
+/// strokes as there are checks for. With a brush the panel doesn't have, it doesn't wait.
+#[test]
+fn type_with_an_art_brush_waits_within_the_checks() {
+    let object = |i: usize| {
+        let own: String =
+            format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{i} /StoryIndex ,\n;\n").lines().map(|l| format!("%_{l}\n")).collect();
+        format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0))
+    };
+    let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let waiting = |brush: &str, n: usize| {
+        let objects: String = (0..n).map(object).collect();
+        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, STRETCHED, ""), layer(&objects)));
+        assert_eq!(art(&r.doc).len(), 2 * n, "each look and its type: {:?}", r.warnings);
+        r.warped_type.dashed.iter().map(|d| d.brushed).collect::<Vec<_>>()
+    };
+    let most = super::MAX_BRUSHED_TYPE;
+    assert_eq!(waiting("Ribbon", 2), [1, 1]);
+    assert_eq!(waiting("Ribbon", most + 1), vec![1; most]);
+    assert_eq!(waiting("Other", 1), [0; 0]);
+}
+
+/// Type with a Calligraphic brush the panel keeps takes its style without waiting, though an Art
+/// brush of that name, whose art the file doesn't have, comes before it.
+#[test]
+fn a_left_out_art_brush_keeps_no_calligraphic_type_waiting() {
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let brushes = format!("{}{}", plugin_object(ART_BRUSH, "Six D", RIBBON), plugin_object(CALLIGRAPHIC, "Six D", SIX_D));
+    let r = read_ok(&format!("{brushes}{}{}", brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), layer(&object)));
+    assert_eq!(r.warped_type.dashed.len(), 0, "{:?}", r.warnings);
+    let mut brushed = vec![];
+    r.doc.walk(|n| brushed.extend(n.appearance.stroke().and_then(|s| s.brush.clone())));
+    assert_eq!(brushed, ["Six D"], "{:?}", r.warnings);
+}
+
+/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style until it is
+/// laid out.
 #[test]
 fn type_with_an_art_brush_keeps_its_drawn_look() {
     let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();

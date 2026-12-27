@@ -145,7 +145,7 @@ pub fn image_draws_as(
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    let shared = Shared { patterns, images, ppi };
+    let shared = Shared { patterns, images, brushes: &[], ppi };
     Some(match copies(appearance) {
         0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut Spent::default()),
         made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared),

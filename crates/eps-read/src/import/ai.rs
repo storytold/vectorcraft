@@ -20,6 +20,7 @@
 mod arrowhead;
 mod blend;
 mod brush;
+mod brushed_type;
 mod envelope;
 mod frames;
 mod image_look;
@@ -53,19 +54,26 @@ pub use brush::{
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
-#[cfg(test)]
-pub(crate) use envelope::DASH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
+pub use brushed_type::BRUSH_CHECKS_MADE;
+pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
+#[cfg(any(test, feature = "work-count"))]
+pub use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
+pub use envelope::MAX_DASH_CHECKS;
+pub(crate) use envelope::MAX_MOVE_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
-pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
-    outline as envelope_outline, upright as envelope_upright,
+pub(crate) use envelope::{
+    ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, clipped_box, undrawn};
+pub use envelope::{
+    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
+    last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
+};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
-pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
+pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
@@ -107,7 +115,8 @@ pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, linked_content_key, settle_label_styles, with_parts};
 pub use style::{
-    MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
+    warp_number,
 };
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;

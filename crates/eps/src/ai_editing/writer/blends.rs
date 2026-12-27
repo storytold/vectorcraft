@@ -100,10 +100,10 @@ impl Writer<'_> {
     /// Blend `n` as the reader reads it live, or `None` when it would read other settings or none
     /// (the blend is then written as its steps).
     pub(super) fn live_blend(&mut self, n: &Node) -> Option<LiveBlend> {
-        // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
-        // clipping object aren't read as live blends. (No blend is written live in a look: a blend's
-        // own look holds its steps, and other styled objects' looks hold no blends.)
-        if self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        // Hidden lines (pattern tiles, opacity masks) but those of a group with an art style, symbols'
+        // definitions and art cut to a clipping object aren't read as live blends. (No blend is
+        // written live in a look, which holds its steps.)
+        if (self.hidden > 0 && !self.at_group()) || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
             return None;
         }
         // At a large canvas's scale it makes other steps than the ones drawn ([`counted_at_full_size`]).

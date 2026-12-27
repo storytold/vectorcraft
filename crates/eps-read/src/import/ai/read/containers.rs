@@ -3,10 +3,10 @@ use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::types::{
-    AddedParts, BlendArt, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, SetFor, UNSET_BLACK,
-    default_black, settle_black,
+    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, PluginEnded,
+    SetFor, UNSET_BLACK, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -65,6 +65,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            plugin_ended: self.plugin_ended.take(),
             group_ended: self.group_ended,
             look_ended: self.look_ended,
             plugin_group: self.plugin_group,
@@ -84,6 +85,7 @@ impl<'a> Reader<'a> {
             left_out: self.left_out,
             notes: Vec::new(),
             state: None,
+            drawn_envelope: None,
         });
         self.after_object = false;
         Ok(())
@@ -2016,7 +2018,8 @@ impl<'a> Reader<'a> {
         // theirs hold no other such object, so this goes no deeper.
         let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look).or_else(|| self.masked_looks.get(&id));
         let look = look.map_or(0, |look| self.copy_weight(look, 1));
-        let dashed = self.dashed_type.iter().filter(|_| self.dashed_type.len() < self.dash_checks).find(|d| d.slot == id);
+        let room = check_left_for(&self.dashed_type, 0, self.dash_checks);
+        let dashed = self.dashed_type.iter().find(|d| room && d.brushed == 0 && d.slot == id);
         // The style is on a node with the slot's own id: what is beside it counts here already.
         let styled = dashed.map_or(0, |d| copy_weight(&d.styled, 1, &|_| 0));
         [painted, name, look, styled].into_iter().fold(frame, usize::saturating_add)
@@ -2091,17 +2094,18 @@ impl<'a> Reader<'a> {
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
         // Each copy of type with dashes aligned to corners is over its copy of the look, and as many wait as
-        // there are checks left, as in [`Self::style_marker`].
-        let room = self.dash_checks.saturating_sub(self.dashed_type.len());
-        let copies_of = |id: &NodeId| ids.get(id).into_iter().flatten().copied();
-        let dashed: Vec<DashedLook> = self
-            .dashed_type
-            .iter()
-            .flat_map(|d| copies_of(&d.slot).zip(copies_of(&d.look)).map(move |(slot, look)| (d, slot, look)))
+        // there are checks left, as in [`Self::style_marker`]. A copy of type with an Art brush keeps its look.
+        let waiting = || self.dashed_type.iter().filter(|d| d.brushed == 0);
+        let room = self.dash_checks.saturating_sub(waiting().count());
+        let copies_of = |id: NodeId| ids.get(&id).into_iter().flatten().copied();
+        let dashed: Vec<DashedLook> = waiting()
+            .filter_map(|d| Some((d, d.look?)))
+            .flat_map(|(d, look)| copies_of(d.slot).zip(copies_of(look)).map(move |(slot, look)| (d, slot, look)))
             .map(|(d, slot, look)| {
                 let mut styled = Node::clone(&d.styled);
                 styled.id = slot;
-                DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) }
+                let (look, styled) = (Some(look), Arc::new(styled));
+                DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled, brushed: 0 }
             })
             .take(room)
             .collect();
@@ -2330,7 +2334,7 @@ impl<'a> Reader<'a> {
                 // its own knockout and lock, as the group has no state of its own.
                 let styled = match all {
                     [look, object] if !clip && object.visible => {
-                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (look.id, object.id)).map(|d| d.slot)
+                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (Some(look.id), object.id)).map(|d| d.slot)
                     }
                     _ => None,
                 };
@@ -2343,6 +2347,7 @@ impl<'a> Reader<'a> {
         self.pending_unread_fill = f.pending_unread_fill;
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
+        self.plugin_ended = f.plugin_ended;
         self.mesh_ended = f.mesh_ended;
         // The last group that ended is the block's own.
         self.group_ended = false;
@@ -2387,6 +2392,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill,
             pending_unread_stroke,
             after,
+            plugin_ended,
             group_ended,
             look_ended,
             plugin_group,
@@ -2411,6 +2417,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.plugin_ended = plugin_ended;
         // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
         self.look_ended = look_ended.filter(|_| about_it);
@@ -2436,7 +2443,7 @@ impl<'a> Reader<'a> {
         if matches!(o.ty.as_str(), "SymbolInstance" | "ForeignObject")
             || (!matches!(o.ty.as_str(), "ArtDictionary" | "Document") && children.iter().any(holds_art))
         {
-            (self.group_ended, self.look_ended) = (false, None);
+            (self.group_ended, self.look_ended, self.plugin_ended) = (false, None, None);
             let last = self.frames.last().and_then(|f| f.children.last());
             self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
         }
@@ -2459,12 +2466,15 @@ impl<'a> Reader<'a> {
                     // It counts whether it is hidden or not, which its drawn art, later, says. One that
                     // comes in live doesn't count ([`Self::end_envelope`]).
                     self.skipped += 1;
+                    // [`Self::drop_envelope_art`] put the slots of the group before the dictionary
+                    // here already.
                     let mut slots = vec![];
-                    for child in &children {
-                        envelope_text_slots(child, &mut slots);
-                    }
-                    let typed = !slots.is_empty() || before.as_ref().is_some_and(has_text_slot);
-                    for mut slot in slots {
+                    before.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let put = slots.len();
+                    children.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let typed = !slots.is_empty();
+                    let here = self.frames.last().map_or(0, |f| f.children.len()).saturating_sub(put);
+                    for mut slot in slots.into_iter().skip(put) {
                         // The editing data keeps the source text inside the envelope's options;
                         // its visible result is the outlined art the PDF page carries.
                         slot.visible = false;
@@ -2476,12 +2486,18 @@ impl<'a> Reader<'a> {
                     // drawn art ([`crate::import::ai::envelope::TypedEnvelope`]). In a symbol's or a
                     // pattern's art it keeps them.
                     let waits = !typed || (self.symbol.is_none() && self.pattern.is_none());
-                    if !waits || self.envelopes.len() >= crate::import::ai::envelope::MAX_PENDING {
+                    let stays_drawn = !waits || self.envelopes.len() >= crate::import::ai::envelope::MAX_PENDING;
+                    let siblings = self.frames.last().map_or(0, |f| f.children.len());
+                    let slots = siblings.saturating_sub(here);
+                    // Its style marker still follows its `XP`.
+                    if let Some(f) = self.frames.last_mut() {
+                        f.drawn_envelope = stays_drawn.then_some(DrawnEnvelope { siblings, typed, slots });
+                    }
+                    if stays_drawn {
                         self.warn(crate::import::ai::envelope::drawn_note(typed));
                     } else {
-                        let (siblings, start) = self.frames.last().map_or((0, 0), |f| (f.children.len(), f.start));
-                        let depth = self.frames.len();
-                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, start, typed });
+                        let (depth, start) = (self.frames.len(), self.frames.last().map_or(0, |f| f.start));
+                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, start, typed, slots });
                     }
                 }
             }
@@ -2943,6 +2959,7 @@ impl<'a> Reader<'a> {
             self.group_ended = true;
             return;
         }
+        self.unread_blend_ended(false);
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -2961,9 +2978,12 @@ impl<'a> Reader<'a> {
             // its keys and spine aren't drawn over what the file draws.
             self.skipped += left;
             f.children.remove(at);
+            self.unread_blend_ended(true);
             self.warn(crate::import::ai::blend::DRAWN);
             return;
         }
+        // The live blend, or its steps, is the last object read, as a group is after its end.
+        self.plugin_ended = None;
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let mut budget = self.blend_budget;
@@ -3013,6 +3033,12 @@ impl<'a> Reader<'a> {
         self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.after_object = true;
         self.group_ended = true;
+    }
+
+    /// A blend that isn't made live ended ([`PluginEnded::Blend`]): its style marker may follow.
+    pub(super) fn unread_blend_ended(&mut self, own_art_out: bool) {
+        let last = self.frames.last().and_then(|f| f.children.last());
+        self.plugin_ended = last.map(|n| (n.id, PluginEnded::Blend { own_art_out }));
     }
 
     /// A plug-in group's `XP` right after its drawn art: the dictionary and the state block that
@@ -3149,6 +3175,17 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
+        // The dictionary read last is that of an envelope that stays its drawn art.
+        if let Some(f) = self.frames.last_mut()
+            && let Some(p) = f.drawn_envelope.take()
+        {
+            let at = only_kept(&f.children, p.siblings, &self.legacy_left_out);
+            let drawn = at.and_then(|at| Some((f.children.get(at)?.id, at)));
+            // As below: its style's own fills and strokes aren't its members'.
+            self.partly_read.extend(drawn.map(|(id, _)| id));
+            self.plugin_ended = drawn.and_then(|(id, at)| Some((id, envelope_ended(at, p.siblings, p.typed, p.slots)?)));
+            return;
+        }
         if self.envelopes.last().is_none_or(|p| p.depth != depth) {
             return;
         }
@@ -3171,13 +3208,13 @@ impl<'a> Reader<'a> {
         };
         // While it is the envelope's drawn art: a live envelope gets an id of its own.
         self.partly_read.insert(drawn.id);
+        self.plugin_ended = envelope_ended(at, p.siblings, p.typed, p.slots).map(|ended| (drawn.id, ended));
         // No page shows a hidden one.
         let pages: &[super::Rect] = if drawn.visible { &pages } else { &[] };
         if p.typed {
             self.wait_for_type(p, at);
             return;
         }
-        self.envelope_ended = true;
         let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
         let Some(kind) = live else {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -3209,7 +3246,7 @@ impl<'a> Reader<'a> {
         super::perspective::take_plane(&mut envelope, drawn);
         let (layer, mark) = (self.doc.alloc_id(), self.doc.alloc_id());
         let patterns = marked_typed_tiles(&self.doc.patterns, mark);
-        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, ppi: self.styles_ppi };
+        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
@@ -3242,6 +3279,10 @@ impl<'a> Reader<'a> {
             }
         }
         forget(&envelope, &mut self.hidden_ids);
+        // The envelope itself still is one, after its drawn look ([`Self::style_marker`]).
+        if on_hidden_lines {
+            self.hidden_ids.insert(envelope.id);
+        }
         for c in envelope.children().into_iter().flatten() {
             self.drop_masked_looks(c);
         }
@@ -3533,6 +3574,14 @@ pub(crate) fn with_parts(n: &Node, mask: Option<Arc<Node>>, children: Vec<(usize
     n
 }
 
+/// What an envelope's `XP` ended ([`Reader::plugin_ended`]): its art is the child at `at`, after
+/// `slots` of its text slots when it is right after the `siblings` its dictionary was read after.
+/// `None` when type left out lies between the slots of one that holds type (`typed`) and its art.
+fn envelope_ended(at: usize, siblings: usize, typed: bool, slots: usize) -> Option<PluginEnded> {
+    let slots = if at == siblings { slots } else { 0 };
+    (!typed || slots > 0).then_some(PluginEnded::Envelope(slots))
+}
+
 /// The transparency of `n`: its opacity, blending mode, isolation and knockout shape.
 pub(super) fn look_of(n: &Node) -> PartState {
     (n.opacity, n.blend, n.isolate, n.knockout_shape)
@@ -3546,7 +3595,7 @@ fn is_type_slot(n: &Node) -> bool {
 
 /// The blends in `n` that wait for their type (`waiting`) no longer do and keep their drawn steps:
 /// their own art goes. Returns how many there were.
-fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>, art: &mut BlendArt) -> usize {
+pub(super) fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>, art: &mut BlendArt) -> usize {
     /// Take the objects `gone` out of `n` and of what is in it, as far down as `holders` go.
     fn take_out(n: &mut Node, gone: &HashSet<NodeId>, holders: &HashSet<NodeId>) {
         if !holders.contains(&n.id) {
@@ -5097,7 +5146,8 @@ mod tests {
         let (text, other) = (clipping.id, beside.id);
         let drawn = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         let styled = Arc::new(clipping.clone());
-        reader.dashed_type.push(DashedLook { slot: text, look: drawn.id, characters: true, style: "Dashed".into(), styled });
+        let look = Some(drawn.id);
+        reader.dashed_type.push(DashedLook { slot: text, look, characters: true, style: "Dashed".into(), styled, brushed: 0 });
         let clipped = Node::group(reader.doc.alloc_id(), vec![Arc::new(clipping), Arc::new(drawn)]);
         reader.type_clips.insert(clipped.id, text);
         reader.text_looks.insert(clipped.id, text);
@@ -5146,7 +5196,7 @@ mod tests {
             assert!(held != NodeId(902) && reader.masked_looks.contains_key(&held), "{i}");
             assert_eq!(reader.text_looks.get(&group.id), Some(&text), "{i}");
             let dashed: Vec<_> = reader.dashed_type.iter().filter(|d| d.slot == text).map(|d| (d.look, d.styled.id)).collect();
-            assert_eq!(dashed, [(group.children().unwrap()[1].id, text)], "{i}");
+            assert_eq!(dashed, [(Some(group.children().unwrap()[1].id), text)], "{i}");
         }
         assert_eq!((reader.warped_type.len(), reader.masked_looks.len(), reader.dashed_type.len()), (3, 3, 3));
     }
@@ -5163,7 +5213,7 @@ mod tests {
         let mut text = Node::group(reader.doc.alloc_id(), vec![]);
         text.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
         let styled = Arc::new(text.clone());
-        reader.dashed_type.push(DashedLook { slot: text.id, look: look.id, characters: true, style: "Dashed".into(), styled });
+        reader.dashed_type.push(DashedLook { slot: text.id, look: Some(look.id), characters: true, style: "Dashed".into(), styled, brushed: 0 });
         let slot = text.id;
         let typed = Node::group(reader.doc.alloc_id(), vec![Arc::new(look), Arc::new(text)]);
         reader.text_looks.insert(typed.id, slot);
@@ -5185,8 +5235,8 @@ mod tests {
             let [look, text] = typed.children().unwrap().as_slice() else { panic!("{typed:#?}") };
             assert!(reader.masked_looks.contains_key(&leaf.id), "{i}");
             assert_eq!(reader.text_looks.get(&typed.id), Some(&text.id), "{i}");
-            let dashed: Vec<NodeId> = reader.dashed_type.iter().filter(|d| d.slot == text.id).map(|d| d.look).collect();
-            assert_eq!(dashed, [look.id], "{i}");
+            let dashed: Vec<Option<NodeId>> = reader.dashed_type.iter().filter(|d| d.slot == text.id).map(|d| d.look).collect();
+            assert_eq!(dashed, [Some(look.id)], "{i}");
         }
         assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
         let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();

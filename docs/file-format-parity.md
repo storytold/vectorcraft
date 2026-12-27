@@ -232,7 +232,7 @@ private editing data. VectorCraft:
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
   other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
   Outline also keep Divide and Outline Will Remove Unpainted Artwork; the other operations don't use it, and the file doesn't
-  keep it for them. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
+  keep it for them. A group that holds a symbol instance, a gradient mesh, a blend or an envelope at any depth is written with the operation applied. Trap is always written applied. A group written with the operation applied keeps its shadows, glows and feathers
   live on the pieces, whatever members the operation cuts. They are left out with a warning when the group or an object in it
   is bound to a variable; when a member that stays beside the pieces (a hidden one, or any member under Trap alone) is not a
   path, a compound path or a group of them, or has a shadow, glow, feather or blur of its own; when the group also has an
@@ -248,27 +248,28 @@ private editing data. VectorCraft:
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a
   warning).
-  Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
-  group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
-  fills written as tiles or gradients that fit their object. Clipping groups clipped by a path or compound path keep them
+  Groups keep them when their members are paths, compound paths, symbol instances, gradient meshes, blends without type in their key objects, envelopes or such groups, without effects of their own; the
+  instances, meshes, blends and envelopes must be written live, so a group with a blend or an envelope loses its effects in an opacity mask's art, and a group with any of the four loses them in a graph and beside a member that needs an art style of its own, as a clipping group does. When the
+  group's effects change its members' outlines, a member's strokes are plain lines, its fills are not pattern
+  fills written as tiles or gradients that fit their object, no art in it is cut by a clipping object other than a path or compound path, its instances have no appearance changes (such as another fill on a part of a dynamic symbol), the art of their symbols is paths, compound paths and groups of them that follow the same rule, and it holds no mesh, blend or envelope. Clipping groups clipped by a path or compound path keep them
   as groups do when no member has a brush, several fills or strokes, a fill or stroke with an opacity or a blending mode of its own, or a link to a graphic style, and so do symbol instances
   outside symbols' art that are otherwise written as instances and whose style holds effects only, without fills or strokes, both outside graphs and without Pathfinder effects, Transform,
-  Twist, Free Distort, Pucker & Bloat or Zig Zag. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, and blends and envelopes without type, that are
-  otherwise written live keep effects other than geometry effects the same way, outside graphs. A group, symbol instance, gradient mesh, blend or envelope that passes the most objects VectorCraft's reader reads only
+  Twist, Free Distort, Pucker & Bloat or Zig Zag. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, blends and envelopes that are
+  otherwise written live keep effects other than geometry effects the same way, outside graphs, except blends with type in their key objects. A group, symbol instance, gradient mesh, blend or envelope that passes the most objects VectorCraft's reader reads only
   when it is written with its style is written without it, with a warning. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers, those of a large canvas
   included, in a graph, in a symbol's art outside its opacity masks, in a symbol instance on the layers that is written as
   that art, and in an envelope's contents (there with solid fills and strokes and without effects), with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
-  object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
+  object names the style, which holds solid, linear gradient, radial gradient and pattern fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
   link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
   Transform effects, copies included, and Warps, one or several in any order, alone or with those: its drawn look is the
   moved images or the bent pieces without them, and both saving and opening keep the effects only where the image draws
-  with them as that look, with the last copy showing, within 256 checks for one file: an envelope and an image with
-  Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
+  with them as that look, with the last copy showing, within 256 checks for one file: an envelope, a path or a type object with
+  a Warp and an image with Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
   in all for a single Warp), 32 at most. The image's opacity mask is neither bent nor moved. A random Transform is applied
   to the drawn art. A Gaussian Blur may be listed before Transforms that scale the width and the height by the same
   percentage or have Transform Objects off. A Gaussian
@@ -281,7 +282,7 @@ private editing data. VectorCraft:
   object limit, the images with Transforms, or with a Warp and these effects, are all written as their drawn look, and only
   where that doesn't make enough room are the other images written without these effects too. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
-  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance, gradient mesh, blend, envelope without type or type object linked to a graphic style names it when it has the style's
+  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance, gradient mesh, blend, envelope or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
   paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). A
@@ -301,15 +302,18 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning. A path or compound path with a Calligraphic brush, or
+  out with a warning. Type on the layers (except on a large canvas) with a Calligraphic brush, or with an Art brush
+  whose art bends along the path and that doesn't scale its art proportionately, keeps the brush on its stroke (an Art
+  brush where the type draws as its drawn look; the reader makes the same comparison, for at most 256 such strokes and
+  250,000 objects and anchors of brush art in a file). A path or compound path with a Calligraphic brush, or
   with an Art brush whose art bends along the path, keeps the brush
   on its stroke, with the settings the stroke gives the brush (an Art brush's scale and guides among them) and the
   width profile an Art brush follows, for as many such paths as one file's reading checks (256), and with the path's
   live effects, which take one of those checks with an Art brush (a Feather or an Inner Glow is kept in the path's live
   style, but its drawn look, which VectorCraft opens, leaves both out, with a warning); a path whose own Calligraphic settings vary at random or
   whose stroke is too thin for that check, and other brushed strokes, are
-  written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on
-  its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
+  written as their brush's art. A document that uses a new document's brushes writes none until a path or type keeps
+  one on its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
@@ -372,20 +376,23 @@ private editing data. VectorCraft:
   English letter, three for most Japanese characters) counts as an anchor, and type written as its outlines counts by
   their anchors. So does each byte past the first 64 of the name of a spot, global or gradient swatch or of a graphic
   style on an object in a copy, of a linked image's path and folder, and of the symbol's name and the changes of a
-  symbol instance. Copies past that are left out with a warning. A copy of a symbol's art, for an instance or an inline
-  graphic, is left out whole, with any type and images in it, and so is type written as its outlines with its inline
-  graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A symbol instance in a copy
-  whose name and changes don't fit is written as its art. The names of the objects and layers in copies hold up to
-  4,000,000 bytes in all: past that, the objects are written without their names, with a warning, and the layers are
-  named Layer.
+  symbol instance. So does each stop past the second of a linear or conic gradient, up to 256 stops, on the fill or
+  stroke of an object in a copy. Copies past that are left out with a warning. A copy of a symbol's art, for an
+  instance or an inline graphic, is left out whole, with any type and images in it, and so is type written as its
+  outlines with its inline graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A
+  symbol instance in a copy whose name and changes don't fit is written as its art. The names of the objects and layers
+  in copies hold up to 4,000,000 bytes in all: past that, the objects are written without their names, with a warning,
+  and the layers are named Layer.
   The copies that a Transform effect, a repeat, a Repeater or a blend makes count toward the 4,000,000 anchors too, by
-  the paths they are written as: warped type, placed documents and meshes in a repeat included. Copies of type that is
-  written as text count only the anchors of its frame or path, and the names of the objects in these copies don't
-  count. In a copy of the art of a symbol, a brush or a pattern, the text and the names count as the rest of that art
-  does. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art once.
-  In a copy of a symbol's art, it is left out with that copy, but for type whose own Transform makes the copies in an
-  instance on the layers: that type keeps the Transform, its drawn look is written without the copies, with a warning,
-  and the rest of the instance's art stays. Later objects keep the room that is left.
+  the paths they are written as: warped type, placed documents and meshes in a repeat included. The text of type and the
+  stops of gradients in these copies count as they do in a copy of a symbol's art, and so do the names of the objects,
+  as those of the art of a placed document do: a name counts each time it is written after as many times as objects of
+  the document have it, whichever of them are written first. The steps of a blend have no names, nor have the
+  objects interpolated in them; the objects inside a step that copies the nearer key keep theirs. An object whose copies
+  don't fit is written without them: a blend as its key objects, and repeated art once. In a copy of a symbol's art, it
+  is left out with that copy, but for type whose own Transform makes the copies in an instance on the layers: that type
+  keeps the Transform, its drawn look is written without the copies, with a warning, and the rest of the instance's art
+  stays. Later objects keep the room that is left.
   Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
@@ -461,8 +468,23 @@ private editing data. VectorCraft:
   style either: their geometry effects are applied, without a warning), that has
   geometry effects and is a clipping path in a symbol's art, that is in the art of an instance in perspective, with
   geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that has
-  effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
-  brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
+  effects, gradients or patterns in an envelope, that has gradients, patterns, brushes, dashes aligned to corners or Warps
+  in a symbol, a graph or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns
+  that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
+  Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel
+  is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose
+  art doesn't bend along a path, is too thin or too hidden to compare with the drawn look or is more than the reader
+  draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners (`BSDashAdj`) that are
+  on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five
+  or more than six lengths, beside a brushed stroke, shadow, glow, feather or Warp, in version 14 data, past 256 objects
+  with such dashes, paths among them, or after 512 of them were compared with their outlines,
+  Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform, paths and
+  type objects with a Warp it compares, or past 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
+  contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
+  a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand
+  among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
   than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a
@@ -492,7 +514,16 @@ private editing data. VectorCraft:
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
-  4,000,000 objects for its drawn look, its outline and its opacity mask. Other
+  4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
+  compound path with Warps on its fills and strokes, on the object or both, 32 at most, keeps them in an art style too, with
+  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. A path or compound
+  path keeps a stroke of dashes aligned to corners and path ends (`BSDashAdj`), alone or in such a stack, with its
+  variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
+  as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
+  keeps the same count, and writes the stroke as its filled outline, with a warning, on an object that would not open
+  so: with a brushed stroke, shadow, glow, feather, Zig Zag or Pucker & Bloat beside it, an arrowhead, overprint, a gradient, a pattern or an
+  alignment inside or outside the path on it, a list of five or more than six lengths, in version 14 data, past the
+  256, or after 512 comparisons in one save. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
@@ -588,8 +619,9 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
-  same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
+  object doesn't come in as one text object. A path or compound path with Warps on the object or on its fills and
+  strokes is compared the same way, within the same limit: it opens with them live, or as the saved art. Warped type
+  in an opacity mask is compared the same way, within the same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
   clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
   an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
   width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,

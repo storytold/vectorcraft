@@ -169,17 +169,18 @@
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path,
-//!   group, clipping group, symbol instance, gradient mesh, blend or envelope without type (not in a
-//!   graph, nor in a symbol's art when it is an instance; the last three when they are written
-//!   live) with live effects or linked to a graphic style is written as its drawn look (`u`, its
-//!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
-//!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its bottom gradient fill; a group with its members; an instance's, mesh's,
-//!   blend's or envelope's record) with its name and opacity
+//!   group, clipping group, symbol instance, gradient mesh, blend or envelope (not in a graph,
+//!   nor in a symbol's art when it is an instance; the last three when they are written live,
+//!   and a group holding any of the last four when all of them are) with live effects or linked to a
+//!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
+//!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
+//!   object itself on `%_` lines (its points painted with nothing, or with its bottom gradient fill; a
+//!   group with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
-//!   its own: the reader places each where the look has the gradient of its name.
+//!   its own: the reader places each where the look has the gradient of its name. One with a stroke
+//!   whose dashes are aligned to corners has such a style too.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
@@ -187,11 +188,20 @@
 //!   follows with its pixels, or as a placed file with its link.
 //!   Type on the layers, or in a symbol's art outside its opacity masks, with fills, strokes or live
 //!   effects of its own, or linked to a graphic style, is written the same way: its outlines as the
-//!   drawn look, then its text object on `%_` lines. On a large canvas the objects on the layers and in
-//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, but the
-//!   objects in the definitions of symbols and patterns, symbol instances, gradient meshes, blends,
-//!   envelopes and objects with several fills, a gradient among them, have none. The styles are written in a
-//!   non-printing block after the symbols
+//!   drawn look, then its text object on `%_` lines. Type on the layers under a Warp, outside threads,
+//!   is written so where it draws as those outlines, by the comparison the reader makes. The style holds its gradients, on fills and within strokes
+//!   (`1 Bb`), as linear and radial ones, which the reader places as the drawn look has them,
+//!   by their names. It holds the patterns of type (`p`, `P` for a stroke) by the names of their
+//!   definitions, each with its matrix, which places a pattern that the drawn look doesn't have.
+//!   A stroke whose dashes are aligned to corners and path ends has `BSDashAdj` in its filter: a path,
+//!   a compound path or type outside threads has such a style where it draws as its drawn look, by the
+//!   comparison the reader makes, for as many objects in all as the reader checks.
+//!   On a large canvas the objects on the layers and in their opacity masks have art styles, their
+//!   strokes and effects at the canvas's scale, but the objects in the definitions of symbols and
+//!   patterns, symbol instances, gradient meshes, blends, envelopes, objects with several fills, a
+//!   gradient among them, and those with a Warp, dashes aligned to corners, or type with gradients,
+//!   patterns or brushes, have none.
+//!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
@@ -216,8 +226,10 @@
 //!   document has brushes of its own or an object is written with one.
 //!   A path or compound path with a brush the reader reads live is written with an art style whose
 //!   stroke is the brush's filter (`writer::brushes`), with the settings the path gives the brush and
-//!   the width profile an Art brush follows, for as many such paths as one import checks. A brush is
-//!   written only when the reader reads it back with its settings.
+//!   the width profile an Art brush follows, for as many such paths as one import checks, and so is
+//!   type on the layers, with an Art brush where the reader finds that the type draws as its drawn look
+//!   ([`crate::import::draws_as_look`]). A brush is written only when the reader reads it back with
+//!   its settings.
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
@@ -309,8 +321,8 @@
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
-//! Transform effects, repeats and blends make past 4,000,000 anchors and bytes of text in all, and the
-//! names of the objects in copies of the art of symbols, brushes and patterns past 4,000,000 bytes in all.
+//! Transform effects, repeats and blends make past 4,000,000 anchors, bytes of text and gradient stops
+//! in all, and the names of the objects in those copies past 4,000,000 bytes in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -549,6 +561,20 @@ impl Refused {
 /// ([`export_held_inner`]).
 const MAX_LINK_RETRIES: usize = 8;
 
+/// Weigh the paths with a Warp that `w` may write live, once it holds the objects with art styles, and
+/// warn of the art without one: `unstyled_warps` ([`writer::unstyled_warps`]), or on a large canvas those
+/// or `definition_styles`, objects in definitions that would have one on a canvas at its own size.
+fn weigh_warps(w: &mut Writer, unstyled_warps: bool, definition_styles: bool) {
+    if w.canvas_scale == 1.0 {
+        w.weigh_warped_paths();
+        if unstyled_warps {
+            w.warnings.push(writer::WARPED_PATHS.to_string());
+        }
+    } else if definition_styles || unstyled_warps {
+        w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+    }
+}
+
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
 /// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image, or
 /// the shadow, glow, feather or blur of one, was left out for the limit on image data
@@ -591,6 +617,8 @@ fn export_held_inner(
     let applied_groups = writer::applied_groups(doc, scale == 1.0);
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     let mut unbaked_type = writer::unbaked_type(doc);
     let definition_styles = !symbol_styled.is_empty() || !pattern_styled.is_empty();
     if scale != 1.0 {
@@ -621,6 +649,11 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
+    if let Some(b) = &baked {
+        let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
+        unstyled_warps |= copied;
+        warped_patterns.extend(patterns);
+    }
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
@@ -643,6 +676,9 @@ fn export_held_inner(
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(&unbaked);
     let live = doc;
+    // The names of its objects, before baking copies them too.
+    let brushes = vectorcraft_brush::library(&unbaked);
+    let own_names = writer::own_names(&unbaked, &brushes);
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -691,6 +727,7 @@ fn export_held_inner(
     let mut w = Writer::new(doc, to_art, origin);
     w.version = o.version;
     w.template_settings = eps_page.is_some();
+    w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.designs_live = designs_live && scale == 1.0;
@@ -705,6 +742,7 @@ fn export_held_inner(
     w.hidden_moved = hidden_moved;
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
+    w.own_names = own_names;
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
@@ -715,19 +753,21 @@ fn export_held_inner(
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
     }
     w.max_objects = max_objects;
+    w.warped_patterns = warped_patterns;
     w.image_effects = image_effects;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     w.applied_groups = applied_groups;
     w.styled = styled.clone();
+    if scale == 1.0 {
+        w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
+    }
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
     w.panel_styles(own_styles, &refused.names, &refused.past);
-    if scale != 1.0 && definition_styles {
-        w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
-    }
+    weigh_warps(&mut w, unstyled_warps, definition_styles);
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:
@@ -808,6 +848,7 @@ fn export_held_inner(
             return Ok((out, true));
         }
     }
+    w.warn_warped_patterns();
     // Once every definition is written: their opacity masks' art keeps links too.
     w.lost_links(links);
     let library = w.variable_library() + &w.asset_collection() + &w.constraint_data();

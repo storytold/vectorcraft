@@ -190,6 +190,7 @@ impl Writer<'_> {
         };
         self.nest += 1;
         self.drawn += 1;
+        self.warn_symbol_copy(symbol);
         self.placed_symbol_art(art, lent, full, on_layers);
         self.drawn -= 1;
         self.nest -= 1;
@@ -263,16 +264,18 @@ impl Writer<'_> {
     /// draws it: when its changes reach a part that baking made other art of
     /// ([`symbols::names_same_parts`]), or when 9-slice guides cut it (`sliced`) and effects reshape its
     /// objects, which can reach over the guides then. `None` for other instances, on a large canvas and
-    /// for art that can't be baked on its own ([`bakes_apart`]).
-    pub(super) fn unbaked_instance_art(&self, n: &Node, symbol: &str, art: &Node, sliced: bool) -> Option<Node> {
+    /// for art that can't be baked on its own ([`bakes_apart`]). It has short names for the long ones
+    /// ([`Self::art_to_copy`]).
+    pub(super) fn unbaked_instance_art(&mut self, n: &Node, symbol: &str, art: &Node, sliced: bool) -> Option<Node> {
         if !self.symbols_live {
             return None;
         }
-        let live = &self.live.symbols.iter().find(|s| s.name == symbol)?.art;
+        let doc = self.live;
+        let live = &doc.symbols.iter().find(|s| s.name == symbol)?.art;
         if !(sliced && bakes_more_than_type(live)) && symbols::names_same_parts(live, art, &n.extras().symbol_overrides) {
             return None;
         }
-        bakes_apart(live, self.doc).then(|| vectorcraft_brush::instance_art(live, n))
+        bakes_apart(live, self.doc).then(|| vectorcraft_brush::instance_art(&self.art_to_copy(live), n))
     }
 
     /// `art` from [`Self::unbaked_instance_art`] as an instance places it and baking leaves it there.
