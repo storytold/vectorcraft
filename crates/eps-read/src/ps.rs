@@ -26,28 +26,28 @@ end
 
 /// The most characters of a line, without its line end (Document Structuring Conventions, version
 /// 3.0, section 3).
-pub(crate) const MAX_LINE: usize = 255;
+pub const MAX_LINE: usize = 255;
 
 /// The comment line `key` with `text` as its string, without the line end: `text` is cut between two
 /// characters to a line of [`MAX_LINE`].
-pub(crate) fn comment(key: &str, text: &str) -> String {
+pub fn comment(key: &str, text: &str) -> String {
     let limit = NameLimit { bytes: usize::MAX, escaped: MAX_LINE.saturating_sub(key.len() + 2) };
     format!("{key}{}", string(limit.cut(text)))
 }
 
 /// The start of a line that continues the comment above it.
-pub(crate) const MORE: &str = "%%+ ";
+pub const MORE: &str = "%%+ ";
 
 /// The most characters an escape in a PostScript string takes (`\351`).
 const MAX_ESCAPE: usize = 4;
 
 /// The fewest characters of a line that [`push_comment`] continues on the next one.
-pub(crate) const FULL_LINE: usize = MAX_LINE + 1 - MAX_ESCAPE;
+pub const FULL_LINE: usize = MAX_LINE + 1 - MAX_ESCAPE;
 
 /// Append the comment `key` with `value`, whose characters are printable ASCII. A value past the end
 /// of the line goes on in [`MORE`] lines (DSC 3.0, section 5.2), broken anywhere but in the escapes
 /// of its strings, so that no line is past [`MAX_LINE`] and the lines together hold all of it.
-pub(crate) fn push_comment(s: &mut String, key: &str, value: &str) {
+pub fn push_comment(s: &mut String, key: &str, value: &str) {
     let (mut head, mut rest) = (key, value);
     loop {
         let room = MAX_LINE - head.len();
@@ -77,7 +77,7 @@ pub(crate) fn push_comment(s: &mut String, key: &str, value: &str) {
 /// `program` with each line past [`MAX_LINE`] broken at spaces between its tokens. Strings and
 /// comments are left whole, and so is a token past the limit. Every string of `program` ends on the
 /// line it starts on.
-pub(crate) fn fold_lines(program: String) -> String {
+pub fn fold_lines(program: String) -> String {
     if program.lines().all(|l| l.len() <= MAX_LINE) {
         return program;
     }

@@ -1862,7 +1862,9 @@ impl Exporter<'_> {
         if g.expanded().nth(MAX_SWEEP_STOPS).is_some() {
             return true;
         }
-        if !g.method.is_classic() || !(self.one_spot_ink(g).is_some() || (self.prints_spot(g) && self.device_n_keeps(g)) || self.keeps_registration(g)) {
+        if !g.method.is_classic()
+            || !(self.one_spot_ink(g).is_some() || (self.prints_spot(g) && self.device_n_keeps(g)) || self.keeps_registration(g))
+        {
             return false;
         }
         let curve = g.painted_midpoints();

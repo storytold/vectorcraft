@@ -297,6 +297,7 @@ fn the_level_where_runs_end_is_a_whole_number() {
         first: start / 1000.0,
         runs: (1000.0 - start) as usize,
         capped: true,
+        simplified: false,
         thinned: false,
     };
     for start in [744.0, 980.0, 999.0] {
