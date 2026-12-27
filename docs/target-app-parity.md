@@ -457,7 +457,7 @@ Performance changes count as improvements to existing workflows.
 | Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG |
 | Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | No missing feature is known |
 | Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | No missing feature is known |
-| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, Middle Eastern leftovers |
+| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, split caret on paths and at warichu boundaries, plus composer choice and diacritic positions in `.ai`, EPS, and PDF exchange |
 | Advanced type | Retype ranks loaded fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded; Mojikumi Settings dialog and `.mjk` files |
 | Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | Brush interpolation in blends |
 | Image Trace, graphs and image tools | Local tracing with photo presets and Paths and Corners controls | Mockup panel, preview of an untraced image in the web app |
@@ -671,7 +671,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- Ctrl/Cmd while dragging a smooth anchor with the Pen gives it collinear handles of unequal length ([#14418](https://github.com/storytold/vectorcraft/pull/14418));
+- Press Ctrl/Cmd after pulling out a smooth anchor's handles to keep the incoming handle fixed and change only the outgoing handle's length. Holding Ctrl/Cmd from the start keeps the handles mirrored ([#14418](https://github.com/storytold/vectorcraft/pull/14418)).
 
 - the Shaper construction widget is done;
 
@@ -1088,7 +1088,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - history prunes removed indices while preserving valid multiselection;
 
-- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); dragging across an edge of the active artboard from near it, away from handles, resizes that side unless a neighboring artboard or a modifier takes the press ([#14312](https://github.com/storytold/vectorcraft/pull/14312));
+- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); dragging inward or outward from near an edge of the active artboard, away from handles, resizes that side unless a neighboring artboard or a modifier takes the press ([#14312](https://github.com/storytold/vectorcraft/pull/14312));
 
 - estimated;
 
@@ -1154,11 +1154,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - AVIF images open and place in native builds (the web app refuses them);
 
-- the spot channels of opaque 8-bit RGB, grayscale and CMYK PSD and PSB files are kept ([#11014](https://github.com/storytold/vectorcraft/pull/11014));
+- Without a layer comp, Open and Place merge layers to keep named spot channels as spot plates in opaque 8-bit RGB, grayscale, or CMYK PSD and PSB files, even with `layers: true` ([#11014](https://github.com/storytold/vectorcraft/pull/11014)). A named `layerComp` keeps editable layers and drops the spot plates.
 
 - `.ai` saves can write the editing copy in the form of versions 14, 15 and 16;
 
-- `.ai` and EPS files open with groups that have their own fill or stroke live where that paint can be rebuilt over the group's members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); live gradient strokes in art styles are written in the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look;
+- `.ai` and EPS files open with groups that have their own fill or stroke live where that paint can be rebuilt over the group's members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type, and on other art with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look;
 
 - faults reported in the issue tracker, such as a wrong layer structure in some `.ai` files (#951), do not lower the score;
 
