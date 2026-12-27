@@ -5992,7 +5992,12 @@ mod tests {
         // A geometry effect of its own, which is no transparency.
         first.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
         let second = d.reid(&first);
-        let cost = effects::bake_art(d, &second).unwrap().count_with_masks();
+        // The least room in which one of them applies in full. It holds the baked art, and what making it
+        // takes besides.
+        let alone = isolated_doc(d, vec![second.clone()]);
+        let fits = |limit: &usize| effects::with_repeater_allowance(*limit, || effects::incomplete_in_isolated_document(&alone, &[false])) == [false];
+        let art = effects::bake_art(d, &second).unwrap().count_with_masks();
+        let cost = (art..4 * art).find(fits).expect("room for one of them");
         ([first, second], cost)
     }
 
