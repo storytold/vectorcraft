@@ -11731,6 +11731,9 @@ fn masks_lost_in_the_art_of_a_disabled_mask_are_not_noted() {
         let warnings = [0, 1].map(|disabled| legacy_read(&format!("{square}{}", on_hidden_lines(&mask(disabled, &art)))).warnings);
         assert_eq!(warnings, [vec![note.to_owned()], vec![]]);
     }
+    for note in [NESTED_MASK_LEFT_OUT, TYPE_STYLE_UNREAD] {
+        assert!(crate::is_loss(&format!("a placed EPS file: {note}")), "{note}, in an EPS file it places");
+    }
 }
 
 /// A compound clipping path that is a drawn look clips with the paths of a compound path in it.

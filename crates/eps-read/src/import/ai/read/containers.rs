@@ -1032,7 +1032,9 @@ impl<'a> Reader<'a> {
         let (mut drawn_rule, mut hidden_rule) = (None, None);
         for mut k in kids {
             self.drop_looks_of_split(&k);
-            let drawn = hidden || !self.hidden_ids.contains(&k.id);
+            // A fill read apart can be a group ([`Self::group_masked`]), and that counts itself.
+            let is_copy = self.is_copy(&k) || (self.clip_fills.contains(&k.id) && self.hidden_ids.contains(&k.id));
+            let drawn = hidden || !is_copy;
             let last_rule = if drawn && !self.paints_only_on_hidden_lines(&k, hidden) { &mut drawn_rule } else { &mut hidden_rule };
             let rule = previous_rule.replace(path_rule(&k));
             // A fill read apart from the compound path before it keeps its place, under that path's stroke.
@@ -6918,8 +6920,19 @@ mod tests {
             assert_eq!((ids(&paths), ids(&beside.under), ids(&beside.over)), (vec![2, 5, 7], vec![6], vec![]), "in a pattern: {in_pattern}");
         }
         // The fill read apart is the last drawn one, so its path's rule counts and not that of the path in the group.
-        let (_, beside) = reader().beside_paths(vec![unfilled, apart, group], false).unwrap();
+        let (_, beside) = reader().beside_paths(vec![unfilled.clone(), apart.clone(), group], false).unwrap();
         assert_eq!(beside.rule, Some(FillRule::EvenOdd));
+        // A drawn path in a group that is on `%_` lines itself is the last drawn one: the paths give the rule themselves.
+        let of_drawn = Node::group(NodeId(3), vec![Arc::new(filled_member(13, FillRule::NonZero))]);
+        let (_, beside) = reader().beside_paths(vec![unfilled.clone(), apart.clone(), of_drawn], false).unwrap();
+        assert_eq!(beside.rule, None);
+        // A fill read apart that is a group on such lines doesn't set the rule before a drawn one.
+        let mut masked = reader();
+        masked.clip_fills.insert(NodeId(3));
+        let of_copy = Node::group(NodeId(3), vec![Arc::new(filled_member(14, FillRule::NonZero))]);
+        let drawn = filled_member(15, FillRule::NonZero);
+        let (_, beside) = masked.beside_paths(vec![unfilled, apart, drawn, of_copy], false).unwrap();
+        assert_eq!(beside.rule, None);
     }
 
     /// The letters of a linked story that paths cut are outlined in every frame that the story flows into, and its characters
