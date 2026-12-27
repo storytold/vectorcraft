@@ -2233,6 +2233,26 @@ impl Tool for DirectSelectionTool {
         out
     }
 
+    /// A press on a point or handle of a selected mesh, when there is one under `p`.
+    fn press_mesh(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Vec<Action>> {
+        let g = self.mesh.hit(cx, &cx.selection.objects, p)?;
+        // A point picked with the rest of the selection drags it all, as a selected anchor does.
+        if !ev.mods.shift
+            && let Some(grab) = self.mesh.press_with_selection(cx, g)
+        {
+            // As on a path's anchor: Alt copies whole objects, and can go down during the drag when
+            // no anchors are selected.
+            self.state = if ev.mods.alt || cx.selection.anchors.is_empty() {
+                State::MoveObject { start: p, grab: Some(grab), hold: grab, edge: false, began: false, deselect: None }
+            } else {
+                State::MoveAnchors { start: p, grab, began: false, segment: false }
+            };
+            return Some(vec![]);
+        }
+        self.state = State::Mesh;
+        Some(self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift))
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let cx = &self.context(cx);
         self.handle_hover = None;
@@ -2295,22 +2315,8 @@ impl Tool for DirectSelectionTool {
                 let more = std::mem::take(&mut self.spine_more);
                 self.spine = None;
                 self.snapped = false;
-                if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
-                    // A point picked with the rest of the selection drags it all, as a selected anchor does.
-                    if !ev.mods.shift
-                        && let Some(grab) = self.mesh.press_with_selection(cx, g)
-                    {
-                        // As on a path's anchor: Alt copies whole objects, and can go down during the drag when
-                        // no anchors are selected.
-                        self.state = if ev.mods.alt || cx.selection.anchors.is_empty() {
-                            State::MoveObject { start: p, grab: Some(grab), hold: grab, edge: false, began: false, deselect: None }
-                        } else {
-                            State::MoveAnchors { start: p, grab, began: false, segment: false }
-                        };
-                        return vec![];
-                    }
-                    self.state = State::Mesh;
-                    return self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift);
+                if let Some(out) = self.press_mesh(cx, ev, p) {
+                    return out;
                 }
                 // Shift keeps the picked mesh points: it adds to the selection. A press that moves the
                 // selection gives them back ([`Self::settle_mesh_points`]).
