@@ -304,9 +304,18 @@ fn closed_area(path: &PathData, rule: FillRule) -> f64 {
     po::area(&closed, rule)
 }
 
+/// The paint of `n`: that of its first character for type, or the type's own fills and strokes when
+/// that character has none.
 pub(crate) fn style_of(n: &Node) -> Style {
+    let paints = |a: &Appearance| a.items.iter().any(|i| i.visible() && !i.paint().is_none());
     match &n.kind {
-        NodeKind::Text(t) => Style { appearance: t.first_style().appearance(), opacity: n.opacity, blend: n.blend },
+        NodeKind::Text(t) => {
+            let mut appearance = t.first_style().appearance();
+            if !paints(&appearance) && paints(&n.appearance) {
+                appearance.items = n.appearance.items.clone();
+            }
+            Style { appearance, opacity: n.opacity, blend: n.blend }
+        }
         _ => Style::of(n),
     }
 }
@@ -476,6 +485,7 @@ fn member_operand(d: &Document, n: &Node) -> Option<Node> {
         NodeKind::Text(t) => {
             let mut m = type_operand(n, t);
             m.appearance.items = style_of(n).appearance.items;
+            set_rows_aside(&mut m);
             has_points(&m).then(|| on_its_plane(d, n, m))
         }
         NodeKind::Group { .. } if n.visible && n.is_compound_shape() && !compound_shows(d, n) => None,
