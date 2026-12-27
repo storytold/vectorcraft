@@ -2774,7 +2774,10 @@ pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect
         let carries = effects_carry(&fx, bounds, grid);
         fx.iter().zip(carries).rev().fold(shown, |shown, (fx, carries)| {
             shown.union(match fx {
-                effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
+                effects::RasterFx::DropShadow { dx, dy, .. } => {
+                    let reach = carries - dx.abs().max(dy.abs());
+                    (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
+                }
                 _ => shown.inflate(carries, carries),
             })
         })
@@ -3273,6 +3276,20 @@ mod tests {
         let source = effects_source(&n, page, (page, page), effects::PixelGrid { px: 3.0, line: 1.0 });
         let far = 7.0 + 7.5 * std::f64::consts::SQRT_2;
         assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
+    }
+
+    #[test]
+    fn the_source_of_a_narrow_shadow_reaches_the_adjacent_pixel() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        let grid = effects::PixelGrid { px: 3.0, line: 1.0 };
+        let shifted = page - craft_geom::Vec2::new(8.0, -12.0);
+        for (blur, reach) in [(0.5, grid.px), (4.0, 6.0)] {
+            n.appearance.effects =
+                vec![Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": -12, "blur": blur}), visible: true }];
+            let source = effects_source(&n, page, (page, page), grid);
+            assert_eq!(source, page.union(shifted.inflate(reach, reach)));
+        }
     }
 
     /// The renderer filters what a member's blurs and a fill's paint past the object too, so the

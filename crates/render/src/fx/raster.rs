@@ -1103,6 +1103,7 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_blur_extra`].
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
         RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
@@ -1114,9 +1115,10 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
-/// lines `line` apart, and how many device pixels wide that raster's pixels get at most (1 when no
-/// effect looks across pixels whatever their size). `None` when an effect looks anywhere in the
-/// object, or when no raster within `budget` pixels holds all the pixels the effects look across.
+/// lines `line` apart. The margin includes two spare device pixels and extra reach for narrow
+/// blurs when the raster uses wider pixels. Also returns the raster's maximum pixel width in device
+/// pixels (1 when no effect looks across a fixed number of pixels). `None` when an effect looks
+/// anywhere in the object, or when no raster within `budget` holds those fixed pixel reaches.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
     line: f64,
@@ -1125,9 +1127,16 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
+    let mut nearby = Vec::new();
     for fx in effects {
         margin += looks_around(fx, line)? / px;
         pixels += fx.pixels_around();
+        nearby.push(fx);
+    }
+    if let Some(wide) = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), 0.0, budget).filter(|&wide| wide > 1.0) {
+        for fx in nearby {
+            margin += fx.narrow_blur_extra(px * wide) / px;
+        }
     }
     if pixels <= 0.0 {
         return Some((margin, 1.0));
@@ -1170,7 +1179,7 @@ pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Opti
 /// looks anywhere in the object.
 pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
     let window = after.iter().try_fold(visible, |w, fx| {
-        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.pixels_around() * px;
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_blur_extra(px) + fx.pixels_around() * px;
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)

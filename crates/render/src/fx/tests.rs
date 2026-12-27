@@ -1747,6 +1747,26 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
+/// outside the outline take some of the color and those just inside lose some.
+#[test]
+fn a_blur_of_one_point_shows_at_actual_size() {
+    let r = Rect::new(30.0, 30.0, 60.0, 60.0);
+    let shadow = |blur: f64| json!({"x": 20, "y": 0, "blur": blur, "opacity": 100, "mode": "normal", "color": "#000000"});
+    for (hard, soft, edge) in [
+        (vec![], vec![("blur.gaussian", json!({"radius": 1}))], 60),
+        (vec![("stylize.dropShadow", shadow(0.0))], vec![("stylize.dropShadow", shadow(1.0))], 80),
+    ] {
+        let what = soft[0].0;
+        let (hard, soft) = (render(&doc_with(r, Color::BLACK, hard)), render(&doc_with(r, Color::BLACK, soft)));
+        let beside = |img: &Rendered| (lum(img.pixel(edge - 1, 45)), lum(img.pixel(edge, 45)));
+        let (black, white) = beside(&hard);
+        assert!(black < 30 && white == WHITE, "{what}: a hard edge, {black} beside {white}");
+        let (inside, outside) = beside(&soft);
+        assert!(inside > black + 30 && outside < white - 30 && inside < outside, "{what}: {inside} inside and {outside} outside");
+    }
+}
+
 /// Feather fades the object out to nothing at its outline, with no hard edge left there, and in to
 /// the full object a radius inside it, darkening all the way in (#9761).
 #[test]
@@ -8669,6 +8689,28 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
 }
 
+#[test]
+fn the_window_before_a_narrow_blur_reaches_the_adjacent_pixel() {
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let whole = view.inflate(100.0, 100.0);
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    for (id, params) in [
+        ("blur.gaussian", json!({"radius": 0.5})),
+        ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0.5})),
+        ("sharpen.unsharpMask", json!({"radius": 0.1})),
+    ] {
+        let after = fx(id, params);
+        for px in [1.0, 4.0] {
+            let needed = view.inflate(px, px);
+            let drawn = window(&after, px);
+            assert_eq!(drawn.intersect(needed), needed, "{id} with {px} pt pixels: {drawn:?}");
+        }
+    }
+    let wide = fx("blur.gaussian", json!({"radius": 10.0}));
+    assert_eq!(window(&wide, 1.0), window(&wide, 4.0));
+}
+
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
 /// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
 /// The step in tone lies 6 pixels right of the last one in view.
@@ -8750,6 +8792,26 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
     }
     let many = vectorcraft_effects::raster_effects(&vec![crosshatch; 110]);
     assert_eq!(view_margin(&many, 1.0, 8.0, (w, h), crop_budget(false)), None, "their pixels alone take up the budget");
+}
+
+#[test]
+fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_blur() {
+    use super::pixels::crop_budget;
+    use super::raster::{view_margin, widest_pixel};
+
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.5, linear: false };
+    let budget = crop_budget(true);
+    let side = 4.0 * budget.sqrt();
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    let padded = side + 2.0 * margin;
+    let wide = widest_pixel((padded, padded), 0.0, budget).unwrap();
+    assert!(margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+    assert_eq!(widest, 1.0);
+
+    let side = budget.sqrt() / 2.0;
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    assert_eq!(margin, 1.5 * 0.5 + 2.0);
+    assert_eq!(widest, 1.0);
 }
 
 /// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the

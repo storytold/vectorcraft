@@ -14,7 +14,7 @@ use craft_geom::{Point, Vec2};
 use super::patches::{Canvas, FAINT};
 use super::pixelate::{Place, value_noise};
 use super::texture::{Light, Texture, premultiply};
-use super::{Channels, PixelSpace, box_plane, gauss_boxes, transpose};
+use super::{Channels, Gauss, PixelSpace, box_plane, near_plane, transpose};
 
 const SALT_PENCIL: u64 = 304;
 const SALT_THREAD: u64 = 200;
@@ -185,23 +185,9 @@ impl Art {
         (0..self.w * self.h).map(|k| f(k % self.w, k / self.w, k)).collect()
     }
 
-    /// `plane` softened by a Gaussian of `sigma` document units (three box passes per axis).
+    /// `plane` softened by a Gaussian of `sigma` document units ([`softened`]).
     fn soft(&self, plane: &[f32], sigma: f64) -> Plane {
-        let boxes = gauss_boxes(self.pixels(sigma));
-        let mut out = plane.to_vec();
-        if boxes == [0; 3] {
-            return out;
-        }
-        let mut tmp = vec![0.0; out.len()];
-        for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            match padding(boxes, len) {
-                Some(past) => soft_padded(&mut out, len, boxes, past),
-                None => soft_summed(&mut out, len, boxes),
-            }
-            transpose(&out, &mut tmp, len, other);
-            std::mem::swap(&mut out, &mut tmp);
-        }
-        out
+        softened(plane, self.w, self.h, self.pixels(sigma))
     }
 
     /// The smallest, over all pixels, of the value in `plane` plus `slope` times the distance (in
@@ -270,6 +256,29 @@ impl Art {
             }
         }
     }
+}
+
+/// `plane`, `w` × `h` values, softened by a Gaussian of `sigma` pixels ([`Gauss`]). Past the edges
+/// the nearest values go on.
+pub(super) fn softened(plane: &[f32], w: usize, h: usize, sigma: f64) -> Plane {
+    let mut out = plane.to_vec();
+    let Some(gauss) = Gauss::of(sigma) else { return out };
+    let mut tmp = vec![0.0; out.len()];
+    for (len, other) in [(w, h), (h, w)] {
+        match gauss {
+            Gauss::Near(side) => {
+                near_plane(&out, &mut tmp, len, side, true);
+                std::mem::swap(&mut out, &mut tmp);
+            }
+            Gauss::Boxes(boxes) => match padding(boxes, len) {
+                Some(past) => soft_padded(&mut out, len, boxes, past),
+                None => soft_summed(&mut out, len, boxes),
+            },
+        }
+        transpose(&out, &mut tmp, len, other);
+        std::mem::swap(&mut out, &mut tmp);
+    }
+    out
 }
 
 /// How many pixels past each end of a row of `len` box passes of the radii `boxes` read, or `None`

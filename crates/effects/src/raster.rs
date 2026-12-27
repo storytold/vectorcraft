@@ -133,11 +133,30 @@ impl RasterFx {
             _ => 0.0,
         }
     }
-    /// [`Self::carries`] when the effect runs on `grid`: with the pixels it looks across, and one
-    /// more for the one that the art's edge covers in part.
+    /// How far beyond the blur's reach the adjacent pixel lies, in document units, when pixels
+    /// are `px` units wide. Returns zero when the effect has no applicable blur or its reach
+    /// already includes the adjacent pixel.
+    pub fn narrow_blur_extra(&self, px: f64) -> f64 {
+        let reach = match *self {
+            RasterFx::DropShadow { blur, .. }
+            | RasterFx::OuterGlow { blur, .. }
+            | RasterFx::Feather { radius: blur }
+            | RasterFx::GaussianBlur { radius: blur, .. }
+                if blur > 0.0 =>
+            {
+                1.5 * blur
+            }
+            RasterFx::Pixel(PixelFx::UnsharpMask { radius, .. }) if radius > 0.0 => 3.0 * radius,
+            _ => return 0.0,
+        };
+        (px - reach).max(0.0)
+    }
+    /// [`Self::carries`] on `grid`, plus any extra reach from a narrow blur. For effects that look
+    /// across a fixed number of pixels, also adds those pixels and one more for partial coverage
+    /// at the art's edge.
     pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let pixels = self.pixels_around();
-        self.carries(bounds) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
+        self.carries(bounds) + self.narrow_blur_extra(grid.px) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
