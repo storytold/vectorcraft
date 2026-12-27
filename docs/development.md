@@ -212,7 +212,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   has the craft-fonts faces and `craft_fonts::BUNDLED_FONTS` the `assets/fonts` ones. Each font's names,
   metrics, axes and character map stay uncompressed, so listing fonts and finding the one that has a
   character unpack nothing. The program unpacks a font in memory once and keeps it until it quits: for a
-  document, when text is first drawn in the font or a file embeds it; for the interface, at the start
+  document, when something first needs the whole file, such as text drawn in the font, a preview in a
+  font menu or a file that embeds it; for the interface, at the start
   for the faces that lead a font family and those of the interface language, and otherwise when the
   interface first needs one of the font's characters. In `CRAFT_FONTS` the `bytes` of these faces are
   empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so

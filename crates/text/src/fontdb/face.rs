@@ -976,8 +976,8 @@ impl FontFace {
         self.data()
     }
     /// A font file with the face's names, metrics, axes and character map, at the same index as in
-    /// [`Self::file_data`]. Reading it unpacks nothing: the outlines, layout and glyph metrics of a
-    /// built-in font stored deflated are left empty in it. For any other font it is the whole file.
+    /// [`Self::file_data`]. Reading it unpacks nothing: for a built-in font stored deflated, tables
+    /// such as the outlines, layout and glyph metrics can be empty in it. For any other font it is the whole file.
     pub fn metadata_data(&self) -> &[u8] {
         self.bytes.metadata()
     }

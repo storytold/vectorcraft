@@ -99,10 +99,12 @@ fn pairs_out_of_order_kern_as_sorted_pairs_do() {
     for header in [Header::OpenType, Header::Apple] {
         let sorted = width(&db(kerned(header, &PAIRS)), FAMILY, "AVALTo", None);
         let font = kerned(header, &reversed());
-        let db = db(font.clone());
-        assert_eq!(width(&db, FAMILY, "AVALTo", None), sorted);
-        assert!(sorted < width(&db, FAMILY, "AVALTo", Some(0.0)), "automatic kerning tightens the pairs");
-        assert_eq!(face(&db, FAMILY).file_data(), font, "the face keeps the font's own bytes for embedding");
+        // As a font file, and as a font stored deflated in the program.
+        for db in [db(font.clone()), super::packed::db_with(super::packed::pack(&font))] {
+            assert_eq!(width(&db, FAMILY, "AVALTo", None), sorted);
+            assert!(sorted < width(&db, FAMILY, "AVALTo", Some(0.0)), "automatic kerning tightens the pairs");
+            assert_eq!(face(&db, FAMILY).file_data(), font, "the face keeps the font's own bytes for embedding");
+        }
     }
 }
 

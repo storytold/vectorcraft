@@ -15,12 +15,12 @@ fn leak(font: PackedFont) -> &'static PackedFont {
     Box::leak(Box::new(font))
 }
 
-fn pack(file: &[u8]) -> &'static PackedFont {
+pub(super) fn pack(file: &[u8]) -> &'static PackedFont {
     leak(PackedFont::leaked(file).expect("the font packs"))
 }
 
 /// A database with the built-in fonts and `font`, loaded as a built-in one is.
-fn db_with(font: &'static PackedFont) -> FontDb {
+pub(super) fn db_with(font: &'static PackedFont) -> FontDb {
     let db = FontDb::with_font_dirs(vec![]);
     db.set_system_fallback(false);
     let mut faces = Vec::new();
@@ -91,6 +91,18 @@ fn text_in_a_packed_font_draws_as_in_the_font_file() {
     assert_eq!(packed.catalog().face_data(&cataloged).expect("its data").bytes().as_ptr(), unpacked);
 }
 
+/// A font picker's preview unpacks a font that no text uses yet.
+#[test]
+fn the_catalog_unpacks_a_font_when_its_file_is_asked_for() {
+    let file = limited_font(FAMILY, "PackedTestSans-Regular", "ab").expect("the test font builds");
+    let font = pack(&file);
+    let db = db_with(font);
+    let face = db.catalog().faces().iter().find(|f| f.family == FAMILY).cloned().expect("the catalog lists it");
+    assert!(!font.is_unpacked());
+    assert_eq!(db.catalog().face_data(&face).expect("its data").bytes(), file);
+    assert!(font.is_unpacked());
+}
+
 /// A subset for a PDF or SVG file is made from the unpacked font.
 #[test]
 fn a_packed_font_is_embedded_with_its_outlines() {
@@ -114,6 +126,8 @@ fn a_damaged_packed_font_draws_nothing_and_does_not_panic() {
     let face = db.face(FAMILY, "Regular").expect("the font is still listed");
     assert!(face.file_data().is_empty());
     assert!(face.embed(&['a']).is_none());
+    let cataloged = db.catalog().faces().iter().find(|f| f.family == FAMILY).cloned().expect("the catalog lists it");
+    assert!(db.catalog().face_data(&cataloged).is_err());
 }
 
 /// The build stores `assets/fonts` files so that they unpack to the same bytes: Source Sans 3 Regular in every build,
