@@ -67,6 +67,7 @@ mod tile_work;
 pub mod trap;
 mod type_overlap;
 mod type_reach;
+mod type_room;
 mod util;
 pub mod vector_bevel;
 mod warp;
@@ -188,6 +189,7 @@ pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,
     stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
+pub use type_room::{draws_type_live, fits_letters, most_letters_room, outlines_type, with_letters_room, with_letters_room_of};
 pub use util::flag;
 pub use vector_bevel::{VECTOR_BEVEL, has_vector_bevel, vector_bevel_art};
 pub use vectorcraft_three_d::PlanarFace;

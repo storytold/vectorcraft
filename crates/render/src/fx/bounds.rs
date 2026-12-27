@@ -1,5 +1,5 @@
 use super::brush_reach::{PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, made_brush_art_bounds, path_brush_bounds};
-use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
+use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, with_letters_room, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
@@ -259,8 +259,8 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
     // The raster effects in the image follow only the Transform effects that ran.
     let white = |n: &Node| {
         let ran = self::ran(doc, n);
-        effects::white_image_outline(&ran.appearance.effects, drawn_bounds_ran(symbols, n, Some(&ran), None), doc_raster_ppi(doc), n.id.0)
-            .map(|outline| (outline, vec![Affine::IDENTITY]))
+        let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
+        effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {
         return white(&group).or_else(|| match one_image(&group) {
@@ -1398,7 +1398,7 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
         return bounds.map(|b| spread(symbols, &effects::raster_effects_of(&around, n.id.0), b));
     }
     let ran = ran(symbols.document(), n);
-    let b = drawn_bounds_ran(symbols, n, Some(&ran), piece)?;
+    let b = with_letters_room(symbols, n, drawn_bounds_ran(symbols, n, Some(&ran), piece)?);
     // The copies of a group, layer or live object that carry its raster effects are measured with them
     // in `b`.
     let own = if is_container(n) {
@@ -1569,10 +1569,12 @@ fn push_outline(path: Option<BezPath>, left: &mut usize, out: &mut Vec<BezPath>)
 }
 
 /// How far raster effects `fx` paint beyond `b`, each spreading what the ones before it paint
-/// ([`spread`]).
+/// ([`spread`]), and the most room that a Rasterize image can have for its letters
+/// ([`effects::most_letters_room`]), which saves culling laying them out.
 fn outset(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> f64 {
     let s = spread(symbols, fx, b);
-    [b.x0 - s.x0, b.y0 - s.y0, s.x1 - b.x1, s.y1 - b.y1].into_iter().fold(0.0, f64::max)
+    let past = [b.x0 - s.x0, b.y0 - s.y0, s.x1 - b.x1, s.y1 - b.y1].into_iter().fold(0.0, f64::max);
+    past + effects::most_letters_room(fx, doc_raster_ppi(symbols.document()))
 }
 
 /// Bounds used for culling: like `Node::visual_bounds_with`, but aware of live effects anywhere in

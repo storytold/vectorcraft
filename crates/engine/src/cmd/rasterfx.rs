@@ -903,7 +903,11 @@ fn rasterize_effect_size(d: &Document, n: &Node) -> Option<(effects::Rasterize, 
     }
     let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
     let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-    let b = vectorcraft_render::rasterize_bounds(d, &art)?.inflate(r.add_around, r.add_around);
+    let b = vectorcraft_render::rasterize_bounds(d, &art)?;
+    // With room for the letters that the image draws on whole pixels.
+    let image = r.at_document_ppi(d.raster_effects_ppi);
+    let b = effects::with_letters_room_of(&d.symbol_boxes(), std::slice::from_ref(&art), &image, b, None);
+    let b = b.inflate(image.add_around, image.add_around);
     let (w, h) = (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale));
     (w * h <= super::menucmds::MAX_PIXELS && w <= side && h <= side).then_some((r, (w * h) as u64))
 }

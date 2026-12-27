@@ -33,6 +33,8 @@ pub(crate) const EFFECT_STROKE_BUDGET: usize = 32 << 20;
 /// Clip regions per clipping path (`Renderer::clip_of`), and separately what clipping paths
 /// paint (`Renderer::clip_paint_of`).
 pub(crate) const CLIP_BUDGET: usize = 32 << 20;
+/// Where the rasters of objects with raster effects put their type (`Renderer::keep_letters_grid`).
+pub(crate) const LETTERS_GRID_BUDGET: usize = 8 << 20;
 /// The art drawn for objects with effects that apply through it (`Renderer::fx_art`).
 pub(crate) const FX_ART_BUDGET: usize = 64 << 20;
 /// Art made to measure objects and held until the frame ends, for the objects drawn to keep
@@ -233,7 +235,6 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.map.values().filter(move |s| s.stamp == stamp).map(|s| &s.value)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

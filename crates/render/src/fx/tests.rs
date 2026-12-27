@@ -8127,7 +8127,7 @@ fn a_clipping_mask_after_feather_leaves_the_letters_down_to_the_baseline_that_fe
             let pixels = r.render(&d, 24, 4, Affine::translate((-20.0, -40.0)), &opts).pixels;
             PIXEL_CONTENT_BUDGET.set(whole);
             let made = r.snapped_clips.used_in(r.stamp);
-            let regions: Vec<Rect> = made.filter_map(|(_, region, _)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
+            let regions: Vec<Rect> = made.filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
             (pixels, regions)
         });
         // An H stands on its baseline, so the region ends there.
@@ -8245,6 +8245,375 @@ fn a_shadow_of_type_between_pixels_is_kept_through_a_pan_by_part_of_a_pixel() {
         super::renderer::silhouettes() - before
     });
     assert_eq!(made, 0, "the kept shadow draws again");
+}
+
+/// A page `size` large with a black square of side 200 from `from`, clipped by type `clip` in a clip
+/// group. With `effects`, the clip group is in a group that has them.
+fn type_clip_page(size: (f64, f64), clip: vectorcraft_doc::text::TextObject, from: Point, effects: &[(&str, serde_json::Value)]) -> Document {
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(size.0, size.1);
+    let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(clip))));
+    let square = shapes::rectangle(Rect::from_origin_size(from, (200.0, 200.0)));
+    let shown = Arc::new(Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, shown], clip: true });
+    if !effects.is_empty() {
+        art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        art.appearance.effects = effects.iter().map(|(id, p)| Effect { id: (*id).into(), params: p.clone(), visible: true }).collect();
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    d
+}
+
+/// A clip group whose clipping path is type drawn on whole pixels clips to the letters as drawn: a
+/// letter between pixels gives the pixels of the same letter at the whole pixel it is drawn on. So
+/// do the effects of a group around the clip group.
+#[test]
+fn a_clipping_path_of_type_on_whole_pixels_clips_to_the_letters_as_drawn() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let cases = [
+        ("no fill", Paint::None, vec![]),
+        ("a fill", Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]),
+        ("Feather around it", Paint::None, vec![("stylize.feather", json!({"radius": 2}))]),
+        ("Inner Glow around it", Paint::None, vec![glow]),
+    ];
+    let opts = page_options(crate::AntiAlias::Type);
+    for (name, fill, effects) in cases {
+        let draw = |x: f64, y: f64| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: fill.clone(), ..Default::default() };
+            let d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(x, y), "H", style), Point::new(20.0, 0.0), &effects);
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts).pixels
+        };
+        let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 40, "{name}: the letter shows");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letter as drawn");
+    }
+}
+
+/// A clipping path of type on whole pixels keeps its region at the same view and follows both
+/// whole-pixel and fractional-pixel pans.
+#[test]
+fn a_clipping_path_of_type_on_whole_pixels_follows_a_pan() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::None, ..Default::default() };
+    let clip = TextObject::point(Point::new(10.5, 40.61), "H", style);
+    let d = type_clip_page((60.0, 60.0), clip, Point::ZERO, &[]);
+    let opts = page_options(crate::AntiAlias::Type);
+    let draw = |r: &mut Renderer, offset| r.render(&d, 60, 60, Affine::translate(offset), &opts).pixels;
+    let region = |r: &Renderer| r.snapped_clips.used_in(r.stamp).find_map(|(_, region, ..)| region.clone()).unwrap();
+    with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let start = (0.0, 0.0);
+        let _ = draw(&mut r, start);
+        let first = region(&r);
+        let _ = draw(&mut r, start);
+        assert!(Arc::ptr_eq(&first, &region(&r)), "the same view keeps the clipping region");
+
+        // The whole-pixel pan takes the glyph origin from x = 10.5 to x = -0.5.
+        let whole = (-11.0, -2.0);
+        let panned = draw(&mut r, whole);
+        assert!(panned == draw(&mut Renderer::new(), whole), "a whole-pixel pan matches a fresh renderer");
+
+        let part = (-10.75, -1.75);
+        assert!(draw(&mut r, part) == draw(&mut Renderer::new(), part), "a fractional-pixel pan matches a fresh renderer");
+    });
+}
+
+/// Type with an inline symbol that is wider than when the type was last laid out clips to the
+/// letters where they are drawn, after the wide symbol: as a clipping path and under Feather, level
+/// and turned, with each edge smoothing, and in a renderer that drew the narrow symbol.
+#[test]
+fn type_clips_to_the_letters_after_an_inline_symbol_that_widened() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let bar = |id, width| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, width, 8.0));
+        Arc::new(Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    for (clips, turn) in [(true, 0.0), (true, 0.1), (false, 0.0), (false, 0.1)] {
+        let mut t = TextObject::point(Point::new(15.37, 50.61), "H", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Bar"), style.clone()));
+        t.runs.push(TextRun::new("H", style.clone()));
+        t.xf *= Affine::rotate(turn);
+        let mut narrow = if clips {
+            type_clip_page((120.0, 80.0), t, Point::ZERO, &[])
+        } else {
+            let mut d = Document::new(120.0, 80.0);
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+            d.insert(Some(d.layers[0].id), 0, text).unwrap();
+            d
+        };
+        let id = narrow.alloc_id();
+        narrow.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: bar(id, 6.0) });
+        assert_eq!(narrow.resolve_inline_art().len(), 1, "the type is laid out around the narrow symbol");
+        let mut wide = narrow.clone();
+        wide.symbols[0].art = bar(id, 38.0);
+        let mut laid_out = wide.clone();
+        assert_eq!(laid_out.resolve_inline_art().len(), 1, "the wide symbol changes the layout");
+
+        for anti_alias in [crate::AntiAlias::Art, crate::AntiAlias::Type] {
+            let opts = page_options(anti_alias);
+            let draw = |r: &mut Renderer, d: &Document| r.render(d, 120, 80, Affine::IDENTITY, &opts).pixels;
+            let (before, kept, fresh, expected) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                let before = draw(&mut r, &narrow);
+                (before, draw(&mut r, &wide), draw(&mut Renderer::new(), &wide), draw(&mut Renderer::new(), &laid_out))
+            });
+            let case = format!("clipping path {clips}, turned {turn}, {anti_alias:?}");
+            assert!(most_off(&before, &expected) > 40, "{case}: the letter after the symbol moves");
+            let (fresh, kept) = (most_off(&fresh, &expected), most_off(&kept, &expected));
+            assert!(fresh <= 1, "{case}: a pixel is {fresh} levels off");
+            assert!(kept <= 1, "{case}: a pixel is {kept} levels off in a renderer that drew the narrow symbol");
+        }
+    }
+}
+
+/// Inner Glow after a Rasterize clips to the letters where Feather drew them at a lower resolution
+/// before it. The drop shadow is drawn first and makes the image that Inner Glow is then drawn over.
+#[test]
+fn inner_glow_over_a_kept_image_clips_to_the_letters_that_feather_drew() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let effects = [
+        ("stylize.feather", json!({"radius": 2})),
+        point_pixels("type", false),
+        ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})),
+        ("stylize.dropShadow", json!({"x": 3, "y": 3, "blur": 1, "opacity": 100})),
+    ];
+    let d = type_page(Point::new(10.37, 40.61), "H", false, &effects);
+    let (pixels, regions) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let budget = PIXEL_CONTENT_BUDGET.replace(30.0);
+        let pixels = r.render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+        PIXEL_CONTENT_BUDGET.set(budget);
+        let regions: Vec<Rect> =
+            r.snapped_clips.used_in(r.stamp).filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
+        (pixels, regions)
+    });
+    let [region] = regions[..] else { panic!("Feather and Inner Glow clip to the letters on one grid: {regions:?}") };
+    // An H stands on its baseline, so the region and the glow end there.
+    let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+    let end = pixels.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;
+    assert!((end as f64 - region.y1).abs() < 1.3, "the glow ends at {end}, the letter at {}", region.y1);
+}
+
+/// The right edge of the bar at `x` in [`barred_group`].
+fn bar_end(x: f64) -> f64 {
+    x + 9.0 + 1.0 / 6.0
+}
+
+/// A 60 × 60 pt page with a group that Rasterize makes an image of with one pixel per point and type
+/// on whole pixels. It holds a square of 1 pt in the page corner, where the image starts, and at `x`
+/// on the baseline 40 the character "▬", a bar as wide as its advance of 0.304 em ([`bar_end`]).
+fn barred_group(x: f64) -> Document {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut d = Document::new(60.0, 60.0);
+    let size = bar_end(0.0) / 0.304;
+    let style = CharStyle { font_family: "Source Sans 3".into(), size, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(Point::new(x, 40.0), "\u{25ac}", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let bar = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+    let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(bar), Arc::new(square)]);
+    let (id, params) = point_pixels("type", false);
+    group.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    d
+}
+
+/// A Rasterize image takes one more column of pixels when a letter that ends a third of a pixel
+/// before its edge moves out by half a pixel, and the page shows that column. An image whose letter
+/// stays inside keeps its size.
+#[test]
+fn a_rasterize_image_has_room_for_the_letters_it_moves_to_whole_pixels() {
+    let _fonts = fonts_steady();
+    // At 10.5 the bar ends at 19 2/3. It is drawn at 11, up to 20 1/6. At 10.25 and at 10 it is drawn
+    // at 10, up to 19 1/6.
+    for (x, right) in [(10.5, bar_end(10.5) + 1.0), (10.25, bar_end(10.25)), (10.0, bar_end(10.0))] {
+        let d = barred_group(x);
+        let (image, pixels) = with_fonts_unchanged(|| {
+            let image = super::predicates::rasterize_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
+            (image, Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels)
+        });
+        assert_eq!(image.origin(), Point::ZERO, "at {x} the image starts at the page corner");
+        assert!((image.x1 - right).abs() < 1e-3, "at {x} the image reaches {}, not {right}", image.x1);
+        // Row 32 lies inside the bar, which covers 5.9 to 9.3 pt above the baseline.
+        let row = &pixels.as_chunks::<4>().0[32 * 60..33 * 60];
+        let end = if x < 10.5 { 19 } else { 20 };
+        assert_eq!(row[end - 1][3], 255, "at {x} the bar covers the last whole column");
+        assert!(row[end][3].abs_diff(43) <= 4, "at {x} the bar covers a sixth of column {end}: {}", row[end][3]);
+        assert_eq!(row[end + 1][3], 0, "at {x} nothing is drawn past the bar");
+    }
+}
+
+/// The image has the room for a letter in the art of a symbol, and none for one in a template layer
+/// that the frame leaves out.
+#[test]
+fn a_rasterize_image_has_room_for_letters_in_symbols_and_not_for_hidden_templates() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut d = barred_group(10.5);
+    let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let members = group.children().unwrap();
+    let (bar, square) = (Arc::clone(&members[0]), Arc::clone(&members[1]));
+    d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::clone(&bar) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::IDENTITY });
+    let mut placed = (*group).clone();
+    placed.children_mut().unwrap()[0] = Arc::new(instance);
+    // A layer with the same effect holds the square and a template layer with the bar.
+    let mut template = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    if let NodeKind::Layer { children, template: is_template, .. } = &mut template.kind {
+        (*children, *is_template) = (vec![bar], true);
+    }
+    let mut layer = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    *layer.children_mut().unwrap() = vec![square, Arc::new(template)];
+    layer.appearance.effects = group.appearance.effects.clone();
+
+    let boxes = d.symbol_boxes();
+    let b = Rect::new(0.0, 0.0, bar_end(10.5), 50.0);
+    let ends = with_fonts_unchanged(|| {
+        let in_symbol = super::predicates::rasterize_bounds(&boxes, &placed).unwrap().x1;
+        let room = |hidden: bool| super::effects::with_letters_room(&boxes, &layer, b, &|n| hidden && n.is_template()).x1;
+        [("a symbol", in_symbol, 1.0), ("a template layer", room(false), 1.0), ("a hidden template layer", room(true), 0.0)]
+    });
+    for (place, end, room) in ends {
+        let right = bar_end(10.5) + room;
+        assert!((end - right).abs() < 1e-3, "with the bar in {place} the image reaches {end}, not {right}");
+    }
+}
+
+/// `d`, a page with one object, with that object in a group with `effect`.
+fn in_group(mut d: Document, (id, params): (&str, serde_json::Value)) -> Document {
+    let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut group = Node::group(d.alloc_id(), vec![member]);
+    group.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(group);
+    d
+}
+
+/// Inner Glow on a group ends at the baseline of a letter in it as drawn, when an effect of the
+/// letter draws it on the larger pixels of a raster over the budget. A second frame at the same view
+/// keeps the region that the glow clips to.
+#[test]
+fn inner_glow_on_a_group_clips_a_member_where_its_own_raster_drew_it() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let opts = page_options(crate::AntiAlias::Type);
+    let mut apart = 0;
+    for effect in [("stylize.feather", json!({"radius": 2})), ("blur.gaussian", json!({"radius": 1}))] {
+        let name = effect.0;
+        let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+        let d = in_group(type_page(Point::new(10.37, baseline), "H", false, &[effect]), glow);
+        let group = d.layers[0].children().unwrap()[0].id;
+        for step in 0..12 {
+            let budget = 14.0 + 4.0 * f64::from(step);
+            let (first, second, source, regions) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                let region = |r: &Renderer| {
+                    let mut kept = r.snapped_clips.used_in(r.stamp);
+                    kept.find_map(|(node, region, ..)| region.clone().filter(|_| node.upgrade().is_some_and(|n| n.id == group))).unwrap()
+                };
+                let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+                let first = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+                let made = region(&r);
+                let source = r.pixel_fx.values().find_map(|e| e.drawn);
+                let second = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+                PIXEL_CONTENT_BUDGET.set(whole);
+                (first, second, source, (made, region(&r)))
+            });
+            let (view, _) = source.unwrap();
+            let drawn = (view.inverse() * Point::new(0.0, (view * Point::new(0.0, baseline)).y.round())).y;
+            let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+            let end = first.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;
+            let case = format!("{name} with {budget} pixels");
+            assert!((end as f64 - drawn).abs() < 1.3, "{case}: the glow ends at {end}, the letter at {drawn}");
+            assert!(first == second, "{case}: the second frame draws the same glow");
+            assert!(Arc::ptr_eq(&regions.0, &regions.1), "{case}: the second frame keeps the region");
+            apart += usize::from((drawn - baseline.round()).abs() > 1.5);
+        }
+    }
+    assert!(apart > 0, "a raster puts the letter on another baseline than the frame's pixels do");
+}
+
+/// Inner Glow on a group ends at the baseline of a letter in it as drawn, when a Rasterize effect of
+/// the letter, or of a group around it, draws it on whole pixels of its image, whatever edge smoothing
+/// the frame has. A masked letter draws into a crop away from the page origin. A second frame at the
+/// same view keeps the region that the glow clips to.
+#[test]
+fn inner_glow_on_a_group_clips_a_member_where_its_rasterize_image_drew_it() {
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let frames = [crate::AntiAlias::Type, crate::AntiAlias::Art];
+    let cases = [
+        ("type", false, false, vec![72, 54, 48, 40]),
+        ("masked type", false, true, vec![72, 54, 48, 40]),
+        ("a group of type", true, false, vec![72]),
+    ];
+    for (name, grouped, masked, resolutions) in cases {
+        let mut apart = 0;
+        for (resolution, anti_alias) in resolutions.iter().flat_map(|ppi| frames.map(|anti_alias| (ppi, anti_alias))) {
+            let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+            let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+            let mut d = type_page(Point::new(10.37, baseline), "H", grouped, &[image]);
+            if masked {
+                let white = Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)),
+                    Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+                );
+                let letter = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+                Arc::make_mut(letter).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+            }
+            let d = in_group(d, glow);
+            let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+            let member = group.children().unwrap()[0].id;
+            let case = format!("{name} at {resolution} ppi in a frame with {anti_alias:?}");
+            let draw = |r: &mut Renderer| {
+                let pixels = r.render(&d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
+                let made = r.snapped_clips.used_in(r.stamp).find(|(node, ..)| node.upgrade().is_some_and(|n| n.id == group.id));
+                let grid = r.letters_grids.used_in(r.stamp).find(|(node, _)| node.upgrade().is_some_and(|n| n.id == member));
+                if masked {
+                    assert!(
+                        made.zip(grid).is_some_and(|((.., members), (_, grid))| members.values().any(|found| found == grid)),
+                        "{case}: the group uses the grid from the masked member"
+                    );
+                }
+                (pixels, made.and_then(|(_, region, ..)| region.clone()), grid.map(|(_, grid)| *grid))
+            };
+            let ((first, made, grid), (second, kept, _)) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                (draw(&mut r), draw(&mut r))
+            });
+            let (view, _) = grid.unwrap_or_else(|| panic!("{case}: the pixels that drew the letter are known"));
+            let drawn = 8.0 * (view.inverse() * Point::new(0.0, (view * Point::new(0.0, baseline)).y.round())).y;
+            // The rows above the square in the lower corner of the page.
+            let red = |row: &[u8; 1920]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+            let end = first.as_chunks::<1920>().0[..440].iter().rposition(red).unwrap() + 1;
+            assert!((end as f64 - drawn).abs() < 1.3, "{case}: the glow ends at {end}, the letter at {drawn}");
+            assert!(first == second, "{case}: the second frame draws the same glow");
+            assert!(Arc::ptr_eq(&made.unwrap(), &kept.unwrap()), "{case}: the second frame keeps the region");
+            apart += usize::from((drawn - 8.0 * baseline).abs() > 2.6);
+        }
+        assert!(apart > 0, "{name}: an image puts the letter on another baseline than the type has");
+    }
 }
 
 /// Exact-pan frames and screen frames share a filtered source raster on whole-pixel-aligned grids,

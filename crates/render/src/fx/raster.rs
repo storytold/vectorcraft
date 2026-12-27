@@ -74,7 +74,7 @@ pub(super) fn image_grid(r: &effects::Rasterize, rect: Rect, line: f64) -> Lette
         (true, true) => crate::AntiAlias::Type,
         (true, false) => crate::AntiAlias::Art,
     };
-    (Affine::scale(1.0 / r.cell(line)) * Affine::translate(-rect.origin().to_vec2()), anti_alias)
+    (r.to_pixels(rect, line), anti_alias)
 }
 
 #[cfg(test)]

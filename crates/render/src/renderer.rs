@@ -132,6 +132,7 @@ impl Renderer {
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
             geom: PtrMap::default(),
             outline_plain: PtrMap::default(),
@@ -808,6 +809,7 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
+        self.letters_grids.sweep(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.

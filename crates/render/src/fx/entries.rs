@@ -338,17 +338,18 @@ impl Kept {
     }
 }
 
-/// An image's pixels with its width and height, and the grid that the effects in it drew its type on.
+/// The pixels, width and height of a Rasterize image, and the grid that its type was drawn on.
 pub(super) type GridImage = (std::rc::Rc<(Vec<u8>, usize, usize)>, Option<LettersGrid>);
 
 #[derive(Clone)]
 pub(super) enum KeptImage {
-    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, with the grid that the
-    /// effects in it drew its type on ([`Letters::seen`]), and the images in the content that failed
-    /// to decode while it was made: each draw of the image from here counts them again
-    /// ([`crate::paint::DecodeFailures::count_again`]).
-    /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
-    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
+    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
+    /// content that failed to decode while it was made: each draw of the image from here counts
+    /// them again ([`crate::paint::DecodeFailures::count_again`]).
+    /// The image comes with the grid that effects before the Rasterize drew its type on
+    /// ([`Letters::seen`]). The remaining values record omitted images, the pattern tiles drawn, a
+    /// stroke lobe fallback, contour fallbacks and band fallbacks, including whether they depend on
+    /// the frame's allowance.
     Grid(GridImage, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to

@@ -316,6 +316,115 @@ fn the_rasterize_effect_keeps_the_path_and_expands_to_the_image_object_rasterize
     }
 }
 
+/// A 60 × 60 pt page with a group of a 1 pt square in the page corner, where an image of the group
+/// starts, and at `x` on the baseline 40 the character "▬", a black bar 9 1/6 pt wide, which is its
+/// advance of 0.304 em.
+fn barred_group(x: f64) -> (Document, NodeId) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, CharStyle, Node, TextObject};
+
+    let mut d = Document::new(60.0, 60.0);
+    let size = (9.0 + 1.0 / 6.0) / 0.304;
+    let style = CharStyle { font_family: "Source Sans 3".into(), size, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(x, 40.0), "\u{25ac}", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let bar = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+    let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::group(d.alloc_id(), vec![bar.into(), square.into()]);
+    let layer = d.layers[0].id;
+    let group = d.insert(Some(layer), 0, group).unwrap();
+    (d, group)
+}
+
+/// The alpha of the last column of `png`, `columns` pixels wide, in row 32. That row lies inside the
+/// bar of [`barred_group`], which covers 5.9 to 9.3 pt above the baseline.
+fn end_of_bar(png: &[u8], columns: u32) -> u8 {
+    let pixels = craft_image_codecs::decode(png).unwrap().to_rgba8();
+    pixels.as_chunks::<4>().0[33 * columns as usize - 1][3]
+}
+
+/// The image that PDF export makes of a Rasterize effect holds a letter that ends a third of a pixel
+/// before the edge of the art and is drawn half a pixel further out. An image whose letter stays
+/// inside gets no more columns.
+#[test]
+fn an_exported_rasterize_image_has_room_for_the_letters_it_moves_to_whole_pixels() {
+    // At 10.5 the bar ends at 19 2/3 and is drawn at 11, up to 20 1/6. At 10.25 it ends at 19 5/12 and
+    // is drawn at 10, up to 19 1/6.
+    for (x, columns) in [(10.5, 21), (10.25, 20)] {
+        let (d, group) = barred_group(x);
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [group.0]})).unwrap();
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        let (width, _, xf, png, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!((width, xf), (columns, craft_geom::Affine::IDENTITY), "the bar at {x}");
+        let last = end_of_bar(&png, columns);
+        assert!(last.abs_diff(43) <= 4, "the bar at {x} covers a sixth of the last column: {last}");
+    }
+}
+
+/// Object › Rasterize with `clipBounds` starts the image half a point into the page. The bar that ends
+/// at 19 5/12 is drawn at 10 1/2 on its pixels, up to 19 2/3, a sixth of a pixel past 19 columns. When
+/// the clip ends at 19 1/2, the image stops there. The bar at 10 1/2 stays where it is, which fits in
+/// 20 columns, though the pixels of the whole page would move it out.
+#[test]
+fn a_clipped_rasterize_image_has_room_for_the_letters_on_its_own_pixels() {
+    for (x, right, columns) in [(10.25, 60.0, 20), (10.25, 19.5, 19), (10.5, 60.0, 20)] {
+        let (d, group) = barred_group(x);
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let params = json!({"ids": [group.0], "ppi": 72, "antiAlias": "type", "background": "transparent", "clipBounds": [0.5, 0, right, 60]});
+        let made = id(&s.execute("object.rasterize", &params).unwrap());
+        let d = &s.doc().unwrap().doc;
+        let (width, _, xf, png, _) = rasterized(d, d.node(made).unwrap());
+        assert_eq!((width, xf), (columns, craft_geom::Affine::translate((0.5, 0.0))), "the bar at {x} clipped at {right}");
+        let last = end_of_bar(&png, columns);
+        let expected = if columns == 20 { 43 } else { 255 };
+        assert!(last.abs_diff(expected) <= 4, "the bar at {x} clipped at {right} covers {last} of the last column");
+    }
+}
+
+/// A bar below `clipBounds`, 30 pt or less than a point past its lower edge, adds no column.
+#[test]
+fn a_letter_below_the_clip_does_not_widen_the_rasterize_image() {
+    for bottom in [1, 30] {
+        let (d, group) = barred_group(10.25);
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let params = json!({"ids": [group.0], "ppi": 72, "antiAlias": "type", "clipBounds": [0.5, 0, 60, bottom]});
+        let made = s.execute("object.rasterize", &params).unwrap();
+        assert_eq!(made["width"], 19, "clipped at {bottom}");
+    }
+}
+
+/// A letter that passes the left edge moves the start of the image to the edge of `clipBounds`, between
+/// the pixels it was measured on, and the letter at the right edge gets the room it needs on the new
+/// pixels.
+#[test]
+fn a_clipped_rasterize_image_measures_its_letters_on_the_pixels_that_the_clip_moves() {
+    use craft_geom::Affine;
+
+    // On the pixels that start at -1/2, both right bars are drawn at 10 1/2 and end at 19 2/3, in column
+    // 21. The first ends at 19 5/12 and needs that column more. The second ends there in the art, and
+    // only the pixels that start at 0 would move it out to a further column.
+    for x in [10.25, 10.5] {
+        let (mut d, group) = barred_group(x);
+        let mut left = (*d.node(group).unwrap().children().unwrap()[0]).clone();
+        left.id = d.alloc_id();
+        // The reflected bar ends on the left at 1/12 and is drawn from -1/6 on the pixels that start at 0.
+        left.transform(Affine::translate((9.25 + x, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0), false);
+        d.insert(Some(group), 0, left).unwrap();
+
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let params = json!({"ids": [group.0], "ppi": 72, "antiAlias": "type", "padding": 0, "clipBounds": [-0.5, 0, 60, 60]});
+        let made = s.execute("object.rasterize", &params).unwrap();
+        assert_eq!(made["width"], 21, "the bar at {x}");
+    }
+}
+
 #[test]
 fn the_rasterize_effect_follows_edits_to_the_path() {
     let mut s = session();

@@ -1746,9 +1746,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
         let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, fx));
+        let on_page = || Some(self.with_letters_room(n, on_page()?));
         let page = needs_raster_page(fx, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
-        let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)).flatten())).flatten();
-        let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
+        let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.image_extent(n)).flatten())).flatten();
+        let frame = content.bounds.map(|b| if a == Affine::IDENTITY { self.with_letters_room(n, b) } else { b });
+        let Some(base) = RasterBounds::painted(frame, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
         Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
     }
@@ -2336,6 +2338,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(b.inflate(reach, reach))
     }
 
+    /// `b`, a box of `n`, with the room that the image of its Rasterize effect has for the letters it
+    /// draws on whole pixels ([`crate::with_letters_room`]).
+    fn with_letters_room(&self, n: &Node, b: Rect) -> Rect {
+        crate::with_letters_room(self.symbols, n, b, &|_| false)
+    }
+
+    /// [`Self::raster_extent`] of `n` with the room for its letters ([`Self::with_letters_room`]).
+    fn image_extent(&self, n: &Node) -> Option<Rect> {
+        self.raster_extent(n).map(|b| self.with_letters_room(n, b))
+    }
+
     /// The area on the document's grid that the renderer gives `n`'s own raster stack
     /// ([`RasterBounds::extent`]): the box of `n` or of its visible members, those that paint nothing
     /// too, with the raster effects of its fills and strokes and of its members.
@@ -2472,7 +2485,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
             _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&own, n.id.0)))
+        Some(self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -2595,7 +2608,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             // The copies of a 3D effect's solids that carry raster effects are in the image with them.
             let around = if solids_may_carry_raster(n) { self.projected_art(n).and_then(|p| p.around) } else { None };
             let effects = around.as_ref().unwrap_or(own);
-            crate::white_image_outline(effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
+            crate::white_image_outline(effects, self.image_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| match group.children().map(|c| &c[..])? {

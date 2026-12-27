@@ -239,6 +239,11 @@ impl Rasterize {
         Rect::new(area.x0, area.y0, area.x0 + cols * cell, area.y0 + rows * cell)
     }
 
+    /// The document → the pixels of the image that covers `image` ([`Self::image`]).
+    pub fn to_pixels(&self, image: Rect, line: f64) -> Affine {
+        Affine::scale(1.0 / self.cell(line)) * Affine::translate(-image.origin().to_vec2())
+    }
+
     /// The columns or rows of an image whose art is `pixels` wide or tall: the whole pixels that hold
     /// it, at least one. Less than a millionth of a pixel past the last one, as the rounding of
     /// measured bounds can leave, adds none.

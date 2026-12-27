@@ -979,7 +979,7 @@ impl Renderer {
             return outline.clone();
         }
         let key = Arc::as_ptr(group) as usize;
-        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
+        if let Some((node, region, fallback, ..)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, group)
         {
             if *fallback {
@@ -996,7 +996,8 @@ impl Renderer {
         let outline = outline?;
         if kept {
             let bytes = size_of::<crate::ClipEntry>() + crate::lru::path_bytes(&outline.0);
-            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
+            let text = crate::holds_type(group);
+            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback, text, Default::default()), bytes, self.stamp);
         }
         Some(outline)
     }
@@ -1347,7 +1348,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -1392,7 +1393,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
-                    letters: (clipped && !group).then_some(Letters { art, grid: None, seen: &seen }),
+                    letters: (!group).then_some(Letters { art, grid: None, seen: &seen }),
                     loose: false,
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
@@ -1404,6 +1405,7 @@ impl Renderer {
                     r.draw_snapped_fx_art(c, (made_in, fr), a, art);
                     r.fx_placed = None;
                 });
+                self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
@@ -1610,15 +1612,19 @@ impl Renderer {
         Some(b)
     }
 
-    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]), or with `items` those of the
-    /// brush art in `a` without these view items ([`brush_art_bounds_before_raster_without`]). With
-    /// `cache`, they are measured once while `a` is kept and what its raster and its art read from
-    /// outside it ([`Self::raster_inputs`], [`Self::outside_found`]) stays the same and no placed file
-    /// is read.
-    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, items: Option<ViewItems>, cache: bool) -> Option<Rect> {
+    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]), or with `shown` those of the
+    /// image without these view items: the box given with them, the brush art in `a` without them
+    /// ([`brush_art_bounds_before_raster_without`]) and the room for letters
+    /// ([`effects::with_letters_room`]). With `cache`, they are measured once while `a` is kept and what
+    /// its raster and its art read from outside it ([`Self::raster_inputs`], [`Self::outside_found`])
+    /// stays the same and no placed file is read.
+    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, shown: Option<(ViewItems, Option<Rect>)>, cache: bool) -> Option<Rect> {
         let symbols = f.symbols;
-        let measure = || match items {
-            Some(items) => brush_art_bounds_before_raster_without(symbols, a, items),
+        let measure = || match shown {
+            Some((items, shown)) => {
+                let b = craft_geom::union_opt(shown, brush_art_bounds_before_raster_without(symbols, a, items))?;
+                Some(effects::with_letters_room(symbols, a, b, &|n| items.hold(n)))
+            }
             None => rasterize_bounds(symbols, a),
         };
         if !cache {
@@ -1626,7 +1632,7 @@ impl Renderer {
         }
         let ptr = Arc::as_ptr(a) as usize;
         let key = crate::RasterizeKey {
-            items,
+            shown,
             mode: crate::placed_document::LayerMode::now(),
             inputs: self.raster_inputs(f, a, Reads::of(a)),
             // The key of what the art reads holds the files placed in it, not those placed in them.
@@ -1652,14 +1658,14 @@ impl Renderer {
         }
     }
 
-    /// [`Self::shown_bounds`] of `a` with the brush art of the objects in it, which the bounds of the
-    /// art of a 3D effect hold already.
+    /// [`Self::shown_bounds`] of `a` with the brush art of the objects in it and the room for its
+    /// letters. The bounds of the art of a 3D effect hold the brush art already.
     fn shown_bounds_with_brush_art(&mut self, f: &Frame, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
         let shown = self.shown_bounds(f.symbols, a, art, items, cache);
         if self.holds_three_d_art(art) {
             return shown;
         }
-        craft_geom::union_opt(shown, self.rasterize_bounds(f, a, Some(items), cache))
+        self.rasterize_bounds(f, a, Some((items, shown)), cache)
     }
 
     /// Is `art`, made by [`Self::fx_art`], the art of a 3D effect?
@@ -1951,7 +1957,8 @@ impl Renderer {
     }
 
     /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
-    /// expected Rasterize grid, or the supplied view and edge smoothing. `None` leaves [`Content::outline`].
+    /// expected Rasterize grid, or the supplied view and edge smoothing, and the grids kept for the
+    /// members of the content ([`Self::keep_letters_grid`]). `None` leaves [`Content::outline`].
     pub(super) fn letters_outline(
         &mut self,
         doc: &vectorcraft_doc::Document,
@@ -1959,11 +1966,11 @@ impl Renderer {
         drawn: LettersGrid,
     ) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
-        let (view, anti_alias) = letters.seen.get().or(letters.grid).unwrap_or(drawn);
-        if anti_alias != crate::AntiAlias::Type {
+        let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
+        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() {
             return None;
         }
-        self.drawn_clip_of(doc, letters.art, view)
+        self.clip_on_grid(doc, letters.art, Some(grid))
     }
 
     /// Paint `content` with raster effects `rfx` (see the module docs): shadows and outer glows
