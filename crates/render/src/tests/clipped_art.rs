@@ -146,10 +146,12 @@ fn only_raster_effects_on_a_clip_group_let_art_show_outside_its_mask() {
 fn a_compound_shape_shows_its_result_outside_the_mask() {
     let d = doc(|d| {
         let below = black(d, Rect::new(0.0, 20.0, 100.0, 80.0));
-        let hole = black(d, Rect::new(0.0, 40.0, 100.0, 60.0));
+        let mut hole = black(d, Rect::new(0.0, 40.0, 100.0, 60.0));
+        hole.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
         let mut shape = Node::group(d.alloc_id(), vec![Arc::new(below), Arc::new(hole)]);
         shape.extras_mut().compound_shape = true;
-        shape.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.subtract".into(), params: serde_json::json!({}), visible: true });
+        // A compound shape paints its area with its own fill.
+        shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
         clip_group(d, Rect::new(30.0, 10.0, 70.0, 90.0), vec![shape])
     });
     let shape = d.layers[0].children().unwrap()[0].children().unwrap()[1].id;
@@ -219,6 +221,56 @@ fn the_art_outside_the_mask_does_not_blend_past_a_group_that_isolates_blending()
     let pixel = |shown| Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts(shown)).pixel(10, 50);
     let (off, on) = (pixel(false), pixel(true));
     assert!(on[1] > off[1].saturating_add(30), "green shows over the dimmed red: {off:?} without the art, {on:?} with it");
+}
+
+/// Outside the mask, the art blends through every group around it, as it does inside: the page there
+/// is halfway between what it shows without the art and what it shows inside the mask.
+#[test]
+fn the_art_outside_the_mask_blends_through_every_group_around_it() {
+    use vectorcraft_color::BlendMode::{Difference, Multiply, Normal, Screen};
+
+    // The blend mode of each group, outermost first, the last one the clip group, and which of them
+    // isolates blending.
+    for (blends, isolating) in [
+        (vec![Screen, Multiply], None),
+        (vec![Multiply, Screen], None),
+        (vec![Screen, Normal, Multiply], None),
+        (vec![Difference, Screen, Multiply], None),
+        (vec![Screen, Multiply], Some(0)),
+        (vec![Screen, Multiply], Some(1)),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let backdrop = rect(&mut d, page, Paint::solid(Color::rgb(0.8, 0.3, 0.5)));
+        // A part of the page, so three nested groups fit the offscreen budget (`OFFSCREEN_FRAMES`).
+        let art = rect(&mut d, Rect::new(0.0, 40.0, 60.0, 60.0), Paint::solid(Color::rgb(0.2, 0.7, 0.4)));
+        let mut group = clip_group(&mut d, Rect::new(30.0, 10.0, 70.0, 90.0), vec![art]);
+        group.opacity = 0.8;
+        let id = group.id;
+        for (level, blend) in blends.iter().enumerate().rev() {
+            if level + 1 < blends.len() {
+                group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+            }
+            group.blend = *blend;
+            group.isolate = isolating == Some(level);
+        }
+        for n in [backdrop, group] {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        let render = |shown| {
+            let opts = RenderOptions { background: Some([255; 4]), isolated: Some(id), clipped_art_in_isolation: shown, ..Default::default() };
+            Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts)
+        };
+        let (hidden, shown) = (render(false), render(true));
+        let (without, inside, outside) = (hidden.pixel(10, 50), hidden.pixel(50, 50), shown.pixel(10, 50));
+        for c in 0..3 {
+            let want = f32::from(without[c]) + ISOLATION_DIM * (f32::from(inside[c]) - f32::from(without[c]));
+            assert!(
+                (f32::from(outside[c]) - want).abs() <= 4.0,
+                "{blends:?}, isolating {isolating:?}, channel {c}: {without:?} without the art, {inside:?} inside, {outside:?} outside"
+            );
+        }
+    }
 }
 
 /// In a view that lies inside the mask, the art is not drawn a second time.

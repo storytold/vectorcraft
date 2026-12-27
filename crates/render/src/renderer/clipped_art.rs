@@ -23,9 +23,9 @@ struct ClippedArt<'d> {
     clips: Vec<&'d Arc<Node>>,
     /// The opacity of the isolated layer or group and of those it is in, multiplied.
     opacity: f32,
-    /// The blend mode of the innermost of them that has one other than Normal and is in no container
-    /// that isolates blending.
-    blend: vectorcraft_color::BlendMode,
+    /// The blend modes other than Normal of those of them in no container that isolates blending,
+    /// outermost first.
+    blends: Vec<vectorcraft_color::BlendMode>,
     /// Whether a container on the path isolates blending.
     isolates_blending: bool,
     /// The enabled opacity masks of the same layers and groups.
@@ -87,15 +87,31 @@ impl Renderer {
                 *c = ((u16::from(*c) * u16::from(v) + 127) / 255) as u8;
             }
         }
+        let comp = Composite { opacity: ISOLATION_DIM * found.opacity, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
+        self.draw_blended(ctx, f, found, &found.blends, comp);
+    }
+
+    /// Draw the art of `found` in groups with the blend modes `blends`, outermost first, nested in
+    /// each other as the containers they come from are. `comp` is the outermost group without its
+    /// blending. The offscreen budget of [`Self::group`] applies: three such groups that fill the
+    /// view blend in a layer of their own.
+    fn draw_blended(&mut self, ctx: &mut RenderContext, f: &Frame, found: &ClippedArt, blends: &[vectorcraft_color::BlendMode], comp: Composite) {
+        let (blend, inner) = blends.split_first().map_or((vectorcraft_color::BlendMode::Normal, blends), |(b, inner)| (*b, inner));
+        let innermost = inner.is_empty();
+        let bounds = comp.bounds;
         let comp = Composite {
-            opacity: ISOLATION_DIM * found.opacity,
-            blend: found.blend,
-            mask: Some(group::Mask::Scale(coverage)),
-            blends: !found.isolates_blending && self.children_blend(f.symbols, &found.art),
-            bounds,
-            ..Default::default()
+            blend,
+            isolated: innermost && found.isolates_blending,
+            blends: !innermost || self.children_blend(f.symbols, &found.art),
+            ..comp
         };
-        self.group(ctx, f, comp, &mut |r, c, fr| r.draw_children(c, fr, &found.art, found.knockout));
+        self.group(ctx, f, comp, &mut |r, c, fr| {
+            if innermost {
+                r.draw_children(c, fr, &found.art, found.knockout);
+            } else {
+                r.draw_blended(c, fr, found, inner, Composite { bounds, ..Default::default() });
+            }
+        });
     }
 
     /// The inverse coverage of the clip intersection in the sub-frame `f`.
@@ -149,7 +165,7 @@ impl Renderer {
             art: vec![],
             clips: vec![],
             opacity: 1.0,
-            blend: vectorcraft_color::BlendMode::Normal,
+            blends: vec![],
             isolates_blending: false,
             masks: vec![],
             knockout: doc.page_knockout,
@@ -173,7 +189,7 @@ impl Renderer {
             found.clips.extend(own);
             found.opacity *= node.opacity.clamp(0.0, 1.0);
             if node.blend != vectorcraft_color::BlendMode::Normal && !found.isolates_blending {
-                found.blend = node.blend;
+                found.blends.push(node.blend);
             }
             found.isolates_blending |= node.isolate;
             found.masks.extend(node.extras().mask.as_deref().filter(|m| !m.disabled));
