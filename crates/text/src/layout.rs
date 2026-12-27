@@ -148,6 +148,38 @@ fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     h
 }
 
+/// Glyph `g`'s pivot, the point it turns about and the transform that takes its Character Rotation off,
+/// all in its glyph space. `placed` scales and moves its outline, `shift` moves it along and off the
+/// line, and `local` is its whole transform.
+fn turn_points(g: &SGlyph, shift: Affine, placed: Affine, local: Affine) -> (Point, Point, Affine) {
+    let det = local.determinant();
+    let flat = det == 0.0 || !det.is_finite();
+    let pivot = if flat {
+        Point::ZERO
+    } else if g.turn.is_some() {
+        placed.inverse() * Point::ZERO
+    } else {
+        local.inverse() * (shift * Point::ZERO)
+    };
+    let center = if flat {
+        pivot
+    } else if let Some(t) = g.turn {
+        placed.inverse() * Point::new(t.own, -t.up)
+    } else if let Some(center) = g.flat_turn_center {
+        placed.inverse() * Point::new(center, -g.face.cap_height() * g.sy * 0.5)
+    } else {
+        pivot
+    };
+    let unturned = if g.inline.is_none() && g.rotation != 0.0 && g.sx != 0.0 && g.sy != 0.0 {
+        let angle = g.rotation.to_radians();
+        let undo = g.turn.map_or_else(|| Affine::rotate(angle), |t| Affine::rotate_about(angle, Point::new(t.own, -t.up)));
+        placed.inverse() * undo * placed
+    } else {
+        Affine::IDENTITY
+    };
+    (pivot, center, unturned)
+}
+
 /// Vertical type on a path: the turn that takes upright glyph `g` (of size `em`, its glyph space
 /// mapped onto the path by `pre`) from its local transform `local` (`unturned` takes its Character
 /// Rotation off) to the path, and where the next glyph of its cluster goes in its glyph space.
@@ -572,30 +604,7 @@ impl Ctx<'_> {
             None => shift * spin,
         };
         let local = g.inline.as_ref().map_or(pen * placed, |ib| shift * ib.xf);
-        let det = local.determinant();
-        let pivot = if det == 0.0 || !det.is_finite() {
-            Point::ZERO
-        } else if g.turn.is_some() {
-            placed.inverse() * Point::ZERO
-        } else {
-            local.inverse() * (shift * Point::ZERO)
-        };
-        let turn_center = if det == 0.0 || !det.is_finite() {
-            pivot
-        } else if let Some(t) = g.turn {
-            placed.inverse() * Point::new(t.own, -t.up)
-        } else if let Some(center) = g.flat_turn_center {
-            placed.inverse() * Point::new(center, -g.face.cap_height() * g.sy * 0.5)
-        } else {
-            pivot
-        };
-        let unturned = if g.inline.is_none() && g.rotation != 0.0 && g.sx != 0.0 && g.sy != 0.0 {
-            let angle = g.rotation.to_radians();
-            let undo = g.turn.map_or_else(|| Affine::rotate(angle), |t| Affine::rotate_about(angle, Point::new(t.own, -t.up)));
-            placed.inverse() * undo * placed
-        } else {
-            Affine::IDENTITY
-        };
+        let (pivot, turn_center, unturned) = turn_points(g, shift, placed, local);
         let mut m = pre * local;
         // Vertical type: this glyph shares the cell of the upright glyph before it (a combining mark).
         let mut in_cell_before = false;

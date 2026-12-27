@@ -14,7 +14,9 @@ use super::{
     is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::is_format_control;
-use crate::shape::{hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
+use crate::shape::{
+    Turn, hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range,
+};
 use std::cell::Cell;
 
 mod mojikumi;
@@ -1841,6 +1843,33 @@ fn line_end_gap(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, justific
     }
 }
 
+/// The last turned cluster of a line: its byte and length, its fitted scale and, once its base is
+/// drawn, the center it turns about.
+type TurnedScale = ((usize, usize), f64, Option<f64>);
+
+/// Turned word space `glyph` with `extra` of justification in its cell, half on each side of its
+/// center. `None` for another glyph, and for one drawn at a `scale` of its own.
+fn widened_space(glyph: &SGlyph, scale: f64, extra: f64) -> Option<SGlyph> {
+    let mut turn = glyph.turn.filter(|_| scale == 1.0 && is_word_space(glyph))?;
+    turn.cell += extra * 0.5;
+    turn.width += extra;
+    let mut widened = glyph.clone();
+    widened.turn = Some(turn);
+    Some(widened)
+}
+
+/// Where the pen of `glyph`, turned by `turn` and drawn at `scale`, starts, for a pen at `x`. A base
+/// is noted in `turned`. A mark of a scaled base starts at its own pen but turns around the base's
+/// center.
+fn turned_start(turned: &mut Option<TurnedScale>, glyph: &SGlyph, turn: Turn, scale: f64, x: f64, base_center: Option<f64>) -> f64 {
+    let offset = scale * (turn.cell + glyph.kern_shift - glyph.lead);
+    if turn.width != 0.0 {
+        *turned = Some(((glyph.byte, glyph.len), scale, Some(x + offset)));
+        return x;
+    }
+    base_center.filter(|_| scale != 1.0).map_or(x, |center| center - offset)
+}
+
 /// Lay out `line` of `paragraph` as `justification` aligns it: each glyph placed along the
 /// baseline (tabs as [`tab_glyph`] sets them), its hyphen, and the line's record, then the pen
 /// moved on past it.
@@ -1886,7 +1915,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let flex = flow_line_flex(j, &paragraph.flex, &line.held, &line.hung, custom.is_some());
         (custom, flex)
     };
-    let mut turned_scale = None;
+    let mut turned_scale: Option<TurnedScale> = None;
     for (order_index, &offset) in order.iter().enumerate() {
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
@@ -1946,31 +1975,13 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
             .map(|item| item.1);
         advance += kashida.unwrap_or(0.0);
         let y = line.position.baseline - align_shift(glyph, cx.style_at(glyph.byte).char_align, line_em, cx.vertical);
-        let widened;
-        let glyph = if let Some(mut turn) = glyph.turn.filter(|_| scale == 1.0 && is_word_space(glyph)) {
-            let extra = advance - glyph.adv - start_gap - edge_after;
-            turn.cell += extra * 0.5;
-            turn.width += extra;
-            let mut adjusted = glyph.clone();
-            adjusted.turn = Some(turn);
-            widened = adjusted;
-            &widened
-        } else {
-            glyph
-        };
+        let widened = widened_space(glyph, scale, advance - glyph.adv - start_gap - edge_after);
+        let glyph = widened.as_ref().unwrap_or(glyph);
         // Keep Insert Aki at its own width when stretching a glyph.
         let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
         let mut draw_x = x + start_gap + aki;
         if let Some(turn) = glyph.turn.filter(|_| !is_word_space(glyph)) {
-            let offset = scale * (turn.cell + glyph.kern_shift - glyph.lead);
-            if turn.width != 0.0 {
-                turned_scale = Some(((glyph.byte, glyph.len), scale, Some(draw_x + offset)));
-            } else if scale != 1.0
-                && let Some(center) = base_center
-            {
-                // The mark starts at its own pen but turns around the base's center.
-                draw_x = center - offset;
-            }
+            draw_x = turned_start(&mut turned_scale, glyph, turn, scale, draw_x, base_center);
         }
         let transform = Affine::translate((draw_x, y)) * Affine::scale_non_uniform(scale, 1.0);
         if glyph_index < paragraph.marker {
