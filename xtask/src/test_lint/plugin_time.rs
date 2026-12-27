@@ -17,17 +17,19 @@
 //! every hit in the crate counts ([`shortened`]).
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 
 use super::flow::path_start;
 use super::loops::test_only;
 use super::{
-    File, Hit, MAX_FILE, Rule, allows, calls_at, can_run_in_tests, cfgs_at, contains, crate_of, find, git, in_regions, mask_parts, matching, norm,
-    norm_words, read_git_blob, read_small, skip_turbofish, skip_ws, statement_end, use_leaves, words,
+    File, Hit, MAX_FILE, Rule, allows, calls_at, can_run_in_tests, cfgs_at, contains, crate_of, enclosing_block, find, git, in_regions, mask_parts,
+    matching, norm, norm_words, read_git_blob, read_small, skip_turbofish, skip_ws, statement_end, use_leaves, words,
 };
 
-/// The package that has the feature, its folder, and the feature.
+/// The package that has the feature, its name in code, its folder, and the feature.
 const PLUGINS: &str = "vectorcraft-plugins";
+const PLUGINS_LIB: &str = "vectorcraft_plugins";
 const PLUGINS_DIR: &str = "crates/plugins";
 const FEATURE: &str = "test-steady";
 
@@ -50,21 +52,38 @@ pub(super) fn shortened(root: &Path, base: &str) -> Result<HashSet<String>, Stri
 /// Whether the manifest names a non-build dependency in the workspace and leaves the feature off
 /// in the plain `[dev-dependencies]` table.
 fn is_short(manifest: &str) -> bool {
+    let entries = entries(manifest);
+    // `dev-dependencies.NAME`, `target.'cfg(unix)'.dependencies.NAME.features`.
+    let dependencies: Vec<(&str, &str, &str, &str)> = entries
+        .iter()
+        .filter_map(|(key, value)| {
+            let (kind, dependency) = key.rsplit_once("dependencies.")?;
+            let (name, field) = dependency.split_once('.').unwrap_or((dependency, ""));
+            (!kind.ends_with("build-")).then_some((kind, name, field, value.as_str()))
+        })
+        .collect();
     let mut in_workspace = false;
-    for (key, value) in entries(manifest) {
-        // `dev-dependencies.NAME`, `target.'cfg(unix)'.dependencies.NAME.features`.
-        let Some((kind, dependency)) = key.rsplit_once("dependencies.") else { continue };
-        if kind.ends_with("build-") {
-            continue;
-        }
-        let name = dependency.split('.').next().unwrap_or_default().trim_matches(['"', '\'']);
+    for &(kind, name, _, value) in &dependencies {
+        // `package` can be on another line than the features.
+        let renamed = dependencies.iter().filter(|other| (other.0, other.1) == (kind, name)).find_map(|other| package_of(other.2, other.3));
+        let package = renamed.unwrap_or(name.trim_matches(['"', '\'']));
         // The plain table enables the feature in the crate's own test builds on every target.
-        if name == PLUGINS && kind == "dev-" && value.split(['"', '\'']).any(|part| part == FEATURE) {
+        if package == PLUGINS && kind == "dev-" && value.split(['"', '\'']).any(|part| part == FEATURE) {
             return false;
         }
-        in_workspace |= name.starts_with("vectorcraft-");
+        in_workspace |= package.starts_with("vectorcraft-");
     }
     in_workspace
+}
+
+/// The package that a dependency's entry names: `package = "NAME"` in its table, or the value of its field `package`.
+fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
+    let parts: Vec<&str> = value.split(['"', '\'']).collect();
+    if field == "package" {
+        return parts.get(1).copied();
+    }
+    let names_package = |before: &str| before.trim_end().strip_suffix('=').is_some_and(|key| key.trim_end().ends_with("package"));
+    parts.windows(2).find(|pair| names_package(pair[0])).map(|pair| pair[1])
 }
 
 /// The entries of a manifest, with each key prefixed by its table name. Arrays and inline tables can span
@@ -145,11 +164,12 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], short: &HashSet<String>)
     let mut places = places(file);
     // An exemption is for its own place: the others of the file still count.
     let allows = allows(std::str::from_utf8(file.src).unwrap_or_default(), &file.m);
-    let allowed = |line: usize| allows.iter().any(|&(above, rule)| rule == Rule::PluginTime && (above..=above + 1).contains(&line));
+    let exempt: Vec<_> = allows.iter().filter(|(_, rule)| *rule == Rule::PluginTime).map(|&(above, _)| exempt(file, above)).collect();
+    let allowed = |at: usize| exempt.iter().any(|bytes| bytes.contains(&at));
     places.retain(|&(at, _)| {
         (loaded_by_tests || in_regions(&file.regions, at))
             && cfgs_at(&file.cfgs, at).iter().all(|(pred, _, _)| can_run_in_tests(pred))
-            && !allowed(file.lines.of(at))
+            && !allowed(at)
     });
     let Some(&(first, _)) = places.iter().min() else { return vec![] };
     let note = format!("runs events of a plug-in with the 200 ms that the app gives them: {name}/Cargo.toml does not turn on `{FEATURE}`");
@@ -199,56 +219,106 @@ fn tool_kind_end(code: &[u8], at: usize) -> Option<usize> {
     quoted(text).map(|_| code.len() - text.len())
 }
 
-/// The names under which a file imports `vectorcraft_plugins::wat` and its [`BUILDERS`].
+/// The bytes that an exemption on the line `above` covers: that line, the next one, and the rest of a string
+/// that is still open there, because a comment cannot stand inside a string.
+fn exempt(file: &File, above: usize) -> Range<usize> {
+    let after = file.lines.0.get(above + 1).copied().unwrap_or(file.m.len());
+    // The mask keeps the quotes and blanks what is between them, so the string ends at the next other byte.
+    let end = file.m[after..].iter().position(|c| !c.is_ascii_whitespace()).map_or(file.m.len(), |blank| after + blank);
+    file.lines.0[above - 1]..end
+}
+
+/// Whether the path is `super`, `super::super` and so on.
+fn is_ancestor(module: &str) -> bool {
+    module.split("::").all(|part| part == "super")
+}
+
+/// What an import of [`Imports`] names.
+#[derive(Clone, Copy, PartialEq)]
+enum Named {
+    /// `vectorcraft_plugins` under another name.
+    Crate,
+    /// Its module `wat`.
+    Module,
+    /// One of the [`BUILDERS`].
+    Builder,
+    /// All of an ancestor module, which can bring `wat` in.
+    Glob,
+    /// Something else.
+    Other,
+}
+
+/// The imports of a file: each name, what it is, and the block that holds the import. A name counts in the
+/// whole block, also in the modules inside it, up to a block that imports something else under it.
 struct Imports {
-    modules: HashSet<String>,
-    builders: HashSet<String>,
+    found: Vec<(String, Named, (usize, usize))>,
     /// Whether the file is in the crate that has the module.
     own: bool,
 }
 
 impl Imports {
     fn of(m: &[u8], own: bool) -> Imports {
-        let mut imports = Imports { modules: HashSet::new(), builders: HashSet::new(), own };
-        // A glob from an ancestor can bring `wat` in, unless another import has that name.
-        let (mut glob, mut elsewhere) = (false, false);
+        let mut leaves = vec![];
         for at in words(m, b"use", 0, m.len()) {
+            let open = enclosing_block(m, at).map(|(open, _)| open);
+            let scope = open.map_or((0, m.len()), |open| (open, matching(m, open).unwrap_or(m.len())));
             for leaf in use_leaves(&norm_words(&m[at + "use".len()..statement_end(m, at)])) {
                 let (source, alias) = leaf.split_once(" as ").map_or((leaf.as_str(), None), |(source, alias)| (source, Some(alias)));
                 let source = source.trim_end_matches("::self");
-                let (module, item) = source.rsplit_once("::").unwrap_or(("", source));
-                let name = alias.unwrap_or(item).to_owned();
-                if imports.is_wat(source) {
-                    imports.modules.insert(name);
-                } else if imports.is_wat(module) {
-                    if item == "*" {
-                        imports.builders.extend(BUILDERS.iter().map(|&builder| builder.to_owned()));
-                    } else if BUILDERS.contains(&item) {
-                        imports.builders.insert(name);
-                    }
-                } else {
-                    glob |= item == "*" && module.split("::").all(|part| part == "super");
-                    elsewhere |= name == "wat";
-                }
+                let name = alias.unwrap_or_else(|| source.rsplit("::").next().unwrap_or(source));
+                leaves.push((source.to_owned(), name.to_owned(), at, scope));
             }
         }
-        if glob && !elsewhere {
-            imports.modules.insert("wat".to_owned());
+        // The other imports can use an alias of the crate, also above the line that makes it.
+        let what = |source: &str| if source.trim_start_matches("::") == PLUGINS_LIB { Named::Crate } else { Named::Other };
+        // `use super::tpl` repeats the name of the block around it, which `named` finds there.
+        let repeats = |source: &str, name: &str| source.rsplit_once("::").is_some_and(|(module, item)| item == name && is_ancestor(module));
+        let other = leaves.iter().filter(|(source, name, ..)| !repeats(source, name));
+        let found = other.map(|(source, name, _, scope)| (name.clone(), what(source), *scope)).collect();
+        let mut imports = Imports { found, own };
+        for (source, name, at, scope) in leaves {
+            let (module, item) = source.rsplit_once("::").unwrap_or(("", &source));
+            if imports.is_wat(&source, at) {
+                imports.found.push((name, Named::Module, scope));
+            } else if imports.is_wat(module, at) {
+                if item == "*" {
+                    imports.found.extend(BUILDERS.iter().map(|&builder| (builder.to_owned(), Named::Builder, scope)));
+                } else if BUILDERS.contains(&item) {
+                    imports.found.push((name, Named::Builder, scope));
+                }
+            } else if item == "*" && is_ancestor(module) {
+                imports.found.push(("wat".to_owned(), Named::Glob, scope));
+            }
         }
         imports
     }
 
-    /// Whether the path names `vectorcraft_plugins::wat`, which is `crate::wat` or `super::wat` in its own crate.
-    fn is_wat(&self, path: &str) -> bool {
-        path.trim_start_matches("::") == "vectorcraft_plugins::wat" || (self.own && path.rsplit("::").next() == Some("wat"))
+    /// What `name` is at `at`: the import in the innermost block. A glob gives way to an import by name,
+    /// and [`Named::Other`] to the others in its block.
+    fn named(&self, name: &str, at: usize) -> Option<Named> {
+        let visible = self.found.iter().filter(|(known, _, (from, to))| known == name && (*from..*to).contains(&at));
+        visible
+            .map(|&(_, what, (from, _))| (what, from))
+            .max_by_key(|&(what, from)| (what != Named::Glob, from, what != Named::Other))
+            .map(|(what, _)| what)
+    }
+
+    /// Whether the path at `at` names `vectorcraft_plugins::wat`, which is `crate::wat` or `super::wat` in its
+    /// own crate.
+    fn is_wat(&self, path: &str, at: usize) -> bool {
+        let of_crate = |name: &str| name == PLUGINS_LIB || self.named(name, at) == Some(Named::Crate);
+        path.trim_start_matches("::").strip_suffix("::wat").is_some_and(of_crate) || (self.own && path.rsplit("::").next() == Some("wat"))
     }
 
     /// Whether the call of `name` at `at` is one of a builder.
     fn builds(&self, m: &[u8], at: usize, name: &str) -> bool {
         let path = norm(&m[path_start(m, at)..at]);
         match path.trim_end_matches("::") {
-            "" => self.builders.contains(name),
-            module => BUILDERS.contains(&name) && (self.modules.contains(module) || self.is_wat(module)),
+            "" => self.named(name, at) == Some(Named::Builder),
+            module => {
+                let imported = || matches!(self.named(module, at), Some(Named::Module | Named::Glob));
+                BUILDERS.contains(&name) && (imported() || self.is_wat(module, at))
+            }
         }
     }
 }
@@ -291,6 +361,9 @@ mod tests {
             ("use vectorcraft_plugins::wat::*;\n", "load(&tool(&manifest, &[]));"),
             ("use super::*;\n", "load(&wat::tool(&manifest, &[]));"),
             ("use super::super::*;\n", "load(&wat::tool(&manifest, &[]));"),
+            ("use vectorcraft_plugins as plugins;\n", "load(&plugins::wat::tool(&manifest, &[]));"),
+            ("use plugins::wat::tool;\nuse vectorcraft_plugins::{self as plugins, Limits};\n", "load(&tool(&manifest, &[]));"),
+            ("", "use vectorcraft_plugins::wat as tpl;\nload(&tpl::tool(&manifest, &[]));"),
         ] {
             assert_eq!(hits(&format!("{uses}#[test]\nfn t() {{\n{body}\n}}\n")).len(), 1, "{uses}{body}");
         }
@@ -312,9 +385,38 @@ mod tests {
             ("use super::*;\nuse crate::wat;\n", "assert!(wat::tool(\"pen\").is_some());"),
             ("use crate::wat::tool;\n", "assert!(tool(\"pen\").is_some());"),
             ("use vectorcraft_plugins::wat as tpl;\n", "app.tool(\"pen\");\ntpl::string(\"a\");"),
+            ("use crate::menus as plugins;\n", "assert!(plugins::wat::tool(\"pen\").is_some());"),
+            ("use vectorcraft_plugins as plugins;\n", "use crate::menus as plugins;\nassert!(plugins::wat::tool(\"pen\").is_some());"),
         ] {
             assert_eq!(hits(&format!("{uses}#[test]\nfn t() {{\n{body}\n}}\n")), [], "{uses}{body}");
         }
+    }
+
+    #[test]
+    fn an_import_counts_in_its_own_block() {
+        let import = "use vectorcraft_plugins::wat::tool as make;";
+        let test = "#[test]\nfn t() {\nload(&make());\n}";
+        let sibling = format!("mod a {{\n{import}\n}}\nmod b {{\nuse crate::menus::make;\n{test}\n}}\n");
+        assert_eq!(hits(&sibling), [], "the import of a sibling module");
+        for src in [
+            format!("mod a {{\n{import}\n{test}\n}}\n"),
+            format!("{import}\nmod a {{\nuse super::*;\n{test}\n}}\n"),
+            format!("{import}\nmod a {{\nuse super::make;\n{test}\n}}\n"),
+        ] {
+            assert_eq!(hits(&src).len(), 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn an_exemption_above_a_string_of_several_lines_covers_the_string() {
+        let allow = "// test-lint: allow plugin-time the time of the app is under test\n";
+        let event = "load(r#\"(module\n  (memory 1)\n  (func (export \"vc_event\")))\"#);\n";
+        let test = |body: &str| format!("#[test]\nfn t() {{\n{body}}}\n");
+        assert_eq!(hits(&test(&format!("{allow}{event}"))), []);
+        let lines = |body: &str| hits(&test(body)).iter().map(|h| h.line).collect::<Vec<_>>();
+        assert_eq!(lines(event), [5]);
+        assert_eq!(lines(&format!("{allow}{event}{event}")), [9], "the next string has no exemption");
+        assert_eq!(lines(&format!("{allow}run();\n{event}")), [7], "the comment is above another line");
     }
 
     #[test]
@@ -354,6 +456,8 @@ mod tests {
             format!(
                 "{SHORT}[dev-dependencies]\nvectorcraft-plugins = {{ workspace = true, features = [\n  \"other\", # a ] in a comment\n  'test-steady',\n] }}\n"
             ),
+            format!("[dev-dependencies]\nplugins = {{ package = \"vectorcraft-plugins\", path = \"../plugins\", {on} }}\n"),
+            format!("{SHORT}[dev-dependencies.plugins]\n{on}\npath = \"../plugins\"\npackage = 'vectorcraft-plugins'\n"),
         ] {
             assert!(!is_short(&manifest), "{manifest}");
         }
@@ -367,6 +471,8 @@ mod tests {
             format!("{SHORT}[target.x86_64-unknown-linux-gnu.dev-dependencies]\nvectorcraft-plugins = {{ workspace = true, {on} }}\n"),
             format!("{SHORT}[dev-dependencies]\nvectorcraft-other = {{ workspace = true, {on} }}\n"),
             format!("{SHORT}[features]\ntesting = [\"vectorcraft-plugins/test-steady\"]\n"),
+            "[dev-dependencies]\nplugins = { package = \"vectorcraft-plugins\", path = \"../plugins\" }\n".to_owned(),
+            format!("{SHORT}[dev-dependencies]\nvectorcraft-plugins = {{ package = \"other\", version = \"1\", {on} }}\n"),
         ] {
             assert!(is_short(&manifest), "{manifest}");
         }
