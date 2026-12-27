@@ -1294,16 +1294,6 @@ struct MountedNames {
     images: BTreeSet<String>,
 }
 
-/// The names of the resources that mounting placed documents added to a prepared document. A
-/// document can hold resources of its own whose names start with [`RESOURCE_PREFIX`] too: a save
-/// for a version before placed documents writes the art they show with such names.
-#[derive(Clone, Default)]
-struct MountedNames {
-    symbols: BTreeSet<String>,
-    patterns: BTreeSet<String>,
-    images: BTreeSet<String>,
-}
-
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
 /// to a swatch the document defines the same way stays, and one to a swatch the document defines
 /// differently is dropped, so the color keeps its look.
@@ -4870,39 +4860,6 @@ pub(crate) mod tests {
         let group = older.node(NodeId(7)).unwrap();
         assert!(matches!(group.kind, NodeKind::Group { .. }));
         assert_eq!(group.appearance.effects, kept);
-    }
-
-    /// A document can hold resources of its own under names that placed documents' take, as a save for
-    /// a version before placed documents writes them. Only the mounted ones are dropped.
-    #[test]
-    fn dropping_mounted_resources_leaves_the_documents_own() {
-        fn give(d: &mut Document, name: &str) {
-            let art = Arc::new(Node::group(NodeId(60), vec![]));
-            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: art.clone() });
-            d.patterns.push(PatternDef::new(name, vec![art]));
-            d.images.insert(name.into(), ImageBlob::new("image/png", vec![1, 2, 3]));
-        }
-        fn names(d: &Document) -> [Vec<String>; 3] {
-            [
-                d.symbols.iter().map(|s| s.name.clone()).collect(),
-                d.patterns.iter().map(|p| p.name.clone()).collect(),
-                d.images.keys().cloned().collect(),
-            ]
-        }
-        let mut file = Document::new(40.0, 20.0);
-        give(&mut file, "Own");
-        give(&mut file, "Added");
-        let mut d = Document::new(200.0, 200.0);
-        give(&mut d, "placed:doc1-1/Own");
-        let own = names(&d);
-        // Nothing is mounted.
-        d.drop_placed_resources();
-        assert_eq!(names(&d), own);
-        // The file's `Own` has a name that the document uses, and `Added` is mounted.
-        add_resources(&mut d, &file, "doc1-1", &prefix("doc1-1"));
-        assert_eq!(names(&d).map(|names| names.len()), own.each_ref().map(|names| names.len() + 1));
-        d.drop_placed_resources();
-        assert_eq!(names(&d), own);
     }
 
     #[test]
