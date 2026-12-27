@@ -121,7 +121,12 @@ fn shallow_strokes_reach_their_ends() {
         let found = art.darkest_along(&plane, half);
         let dark = |across: isize, down: isize| found[((10 + down) * w as isize + 15 + across) as usize] == 0;
         assert!(dark(end.0, end.1) && dark(-end.0, -end.1), "{half:?}");
-        assert!(!dark(end.0, -end.1), "{half:?}");
+        // Everything it darkens lies within a pixel of the line.
+        let length = half.0.hypot(half.1);
+        for (k, _) in found.iter().enumerate().filter(|(_, v)| **v == 0) {
+            let (across, down) = ((k % w) as f64 - 15.0, (k / w) as f64 - 10.0);
+            assert!((across * half.1 - down * half.0).abs() / length <= 1.0, "{half:?}: {across}, {down}");
+        }
     }
 }
 

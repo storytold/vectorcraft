@@ -129,17 +129,16 @@ impl Place {
             let q = self.to_rel * Point::new(x as f64 + dx, y as f64 + dy);
             cell(q.x).zip(cell(q.y)).map_or(0.0, |(i, j)| field(i, j))
         };
-        let own = at(0.5, 0.5);
-        if self.px <= 1.0 {
-            return own;
-        }
-        let side = self.px.ceil().min(4.0) as u32;
-        let step = |n: u32| (f64::from(n) + 0.5) / f64::from(side);
-        let sum: f64 = (0..side * side).map(|n| at(step(n % side), step(n / side))).sum();
-        let mean = sum / f64::from(side * side);
-        // No sudden change in strength as a view zooms past a point to a pixel.
-        let share = (self.px - 1.0).min(1.0);
-        (own + (mean - own) * share) / (0.25 * self.px).max(1.0)
+        let mean = |side: u32| {
+            let step = |n: u32| (f64::from(n) + 0.5) / f64::from(side);
+            (0..side * side).map(|n| at(step(n % side), step(n / side))).sum::<f64>() / f64::from(side * side)
+        };
+        // Between two whole sizes it blends their means, so the grain doesn't jump as a view zooms.
+        let size = self.px.clamp(1.0, 4.0);
+        let (side, between) = (size as u32, size.fract());
+        let shown = mean(side);
+        let shown = if between > 0.0 { shown + (mean(side + 1) - shown) * between } else { shown };
+        shown / (0.25 * self.px).max(1.0)
     }
 
     /// The index of the pixel holding point `p`; `None` outside the raster.

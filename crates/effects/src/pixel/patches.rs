@@ -7,6 +7,8 @@
 //! outside the object or the raster enters the result. Window sizes are in document units
 //! ([`PixelSpace::px`]) and at least a pixel; the time per pixel hardly depends on them.
 
+use std::collections::VecDeque;
+
 use super::texture::{premultiply, straight};
 use super::{Channels, PixelSpace};
 
@@ -183,39 +185,45 @@ impl Canvas {
     }
 
     /// The darkest covered value of `plane` on the line through each pixel that reaches `half`
-    /// (columns, rows) to either side; a pixel with none covered there keeps its own. A line that
-    /// is neither level, upright nor halfway between is up to a pixel wider on either side.
+    /// (columns, rows) to either side; a pixel with none covered there keeps its own. The time per
+    /// pixel doesn't depend on the length.
     pub(super) fn darkest_along(&self, plane: &[u8], half: (f64, f64)) -> Plane {
-        let far = half.0.abs().max(half.1.abs());
-        let reach = far.round().clamp(0.0, self.w.max(self.h) as f64) as isize;
-        let mut out: Plane = plane.iter().zip(&self.covered).map(|(v, covered)| if *covered { *v } else { 255 }).collect();
-        // Each pass reads the lines found so far on both sides, one pixel past their own reach at
-        // most, so they stay whole and get twice as long. Its shift is what is left to the point
-        // they reach after it, so the passes' rounding doesn't add up.
-        let mut done = 0;
-        while done < reach {
-            let step = (done + 1).min(reach - done);
-            let at = |length: f64, n: isize| (length / far * n as f64).round() as isize;
-            let shift = |length: f64| at(length, done + step) - at(length, done);
-            let (across, down) = (shift(half.0), shift(half.1));
-            let read = |x: usize, y: usize, across: isize, down: isize| {
-                let x = x.checked_add_signed(across).filter(|x| *x < self.w)?;
-                let y = y.checked_add_signed(down).filter(|y| *y < self.h)?;
-                Some(out[y * self.w + x])
-            };
-            let next = (0..self.w * self.h)
-                .map(|k| {
-                    let (x, y) = (k % self.w, k / self.w);
-                    let ends = [read(x, y, across, down), read(x, y, -across, -down)];
-                    ends.into_iter().flatten().fold(out[k], u8::min)
-                })
-                .collect();
-            out = next;
-            done += step;
+        let steep = half.1.abs() > half.0.abs();
+        let (far, side) = if steep { (half.1, half.0) } else { (half.0, half.1) };
+        let reach = far.abs().round().clamp(0.0, self.w.max(self.h) as f64) as usize;
+        let mut out = plane.to_vec();
+        if reach == 0 {
+            return out;
         }
-        for ((v, own), covered) in out.iter_mut().zip(plane).zip(&self.covered) {
-            if *v == 255 && !covered {
-                *v = *own;
+        // Lines of pixels at the stroke's slope, side by side, hold each pixel once.
+        let (long, wide) = if steep { (self.h, self.w) } else { (self.w, self.h) };
+        let shifts: Vec<isize> = (0..long).map(|n| (side / far * n as f64).round() as isize).collect();
+        let drift = shifts.last().copied().unwrap_or(0);
+        let mut line = Vec::with_capacity(long);
+        // The pixels of the line, by their place on it, that no darker one follows.
+        let mut darkest: VecDeque<usize> = VecDeque::new();
+        for start in -drift.max(0)..wide as isize - drift.min(0) {
+            line.clear();
+            line.extend(shifts.iter().enumerate().filter_map(|(n, shift)| {
+                let across = usize::try_from(start + shift).ok().filter(|across| *across < wide)?;
+                Some(if steep { n * self.w + across } else { across * self.w + n })
+            }));
+            let read = |n: usize| if self.covered[line[n]] { plane[line[n]] } else { 255 };
+            darkest.clear();
+            for n in 0..line.len() + reach {
+                if n < line.len() {
+                    while darkest.back().is_some_and(|last| read(*last) >= read(n)) {
+                        darkest.pop_back();
+                    }
+                    darkest.push_back(n);
+                }
+                let Some(at) = n.checked_sub(reach).filter(|at| *at < line.len()) else { continue };
+                while darkest.front().is_some_and(|first| first + reach < at) {
+                    darkest.pop_front();
+                }
+                if let Some(v) = darkest.front().map(|first| read(*first)).filter(|v| *v < 255) {
+                    out[line[at]] = v;
+                }
             }
         }
         out
