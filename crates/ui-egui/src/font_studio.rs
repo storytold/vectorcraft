@@ -705,7 +705,7 @@ impl Studio {
                         telling(write, drawing, COMMAND, export_name("fea"))
                     };
                     // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
-                    if let Some((uid, source)) = imports_replaced(app, &path, &params) {
+                    if let Some(source) = imports_replaced(app, &path, &params) {
                         let mut params = params.clone();
                         params["acknowledgeLoss"] = true.into();
                         let (mut write, target) = (writing(params), path.clone());
@@ -714,7 +714,7 @@ impl Studio {
                             fileio::settle_new(&target);
                             write(app, &target)
                         });
-                        if let Some(asked) = crate::io::save::ask_before_losing_then(app, uid, Some(&source), &path, replace) {
+                        if let Some(asked) = crate::io::save::ask_before_losing_then(app, Some(&source), &path, replace) {
                             return Ok(asked);
                         }
                     }
@@ -1327,21 +1327,21 @@ fn export_name(ext: &str) -> &'static str {
     }
 }
 
-/// The first open drawing that writing `path` takes something from for good, because the drawing was imported from that
-/// file or from the folder around it, and what the imports of all such drawings left out. One answer counts for them all.
-fn imports_replaced(app: &VectorcraftApp, path: &str, params: &serde_json::Value) -> Option<(u64, vectorcraft_engine::cmd::fileio::LossySource)> {
+/// What the imports of all open drawings left out that writing `path` takes away for good, because the drawings were
+/// imported from that file or from the folder around it. One answer counts for them all.
+fn imports_replaced(app: &VectorcraftApp, path: &str, params: &serde_json::Value) -> Option<vectorcraft_engine::cmd::fileio::LossySource> {
     use vectorcraft_engine::cmd::fileio;
 
     let mut sources = app.session.documents().iter().filter_map(|st| {
         let source = fileio::lossy_source(st, params)?;
         fileio::source_overwrite_losses(&source, path)?;
-        Some((st.uid, source))
+        Some(source)
     });
-    let (uid, mut all) = sources.next()?;
-    for (_, source) in sources {
+    let mut all = sources.next()?;
+    for source in sources {
         all.add_losses(path, &source);
     }
-    Some((uid, all))
+    Some(all)
 }
 
 /// Shows the error of the save named `export` in the open Create Font panel.
@@ -2811,6 +2811,11 @@ mod tests {
             let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
             app.ui.font_studio = Some(Studio { open: true, uid: Some(uid), ..Default::default() });
             studio.perform_action(&mut app, "fea-export");
+            // A save of the drawing that is being written meanwhile goes on.
+            let saving = (!proceed).then(|| {
+                crate::io::save::start_unfinished_write(&mut app, uid, &folder.join("Drawing.vcraft"));
+                crate::io::save::running_write(&app, uid)
+            });
             picker.answer_saved(&path, None);
             file_asks::poll(&mut app);
             assert_eq!(app.ui.font_import_error, None);
@@ -2819,6 +2824,10 @@ mod tests {
                 picks::answer_dialog(&mut app, question, &[], true);
             } else {
                 picks::cancel_dialog(&mut app, question);
+            }
+            if let Some(saving) = saving {
+                assert!(saving.is_some());
+                assert_eq!(crate::io::save::running_write(&app, uid), saving);
             }
             let written = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
             assert_eq!(written.contains("-20"), proceed, "{written}");
@@ -2834,7 +2843,6 @@ mod tests {
         std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
         std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
         let mut app = app_with_artboards(&[]);
-        let first = app.session.active().ok_or("Missing drawing")?.uid;
         app.session.add_document(Document::new(275., 275.), None);
         for (index, losses) in [["OpenType features", "Anchors"], ["Images", "Anchors"]].into_iter().enumerate() {
             app.session.set_active(index);
@@ -2843,8 +2851,7 @@ mod tests {
             state.import_losses = losses.map(String::from).to_vec();
         }
         let params = serde_json::json!({});
-        let (uid, found) = imports_replaced(&app, &path, &params).ok_or("No losses")?;
-        assert_eq!(uid, first);
+        let found = imports_replaced(&app, &path, &params).ok_or("No losses")?;
         let losses = vectorcraft_engine::cmd::fileio::source_overwrite_losses(&found, &path).ok_or("No losses of the file")?;
         assert_eq!(losses, ["OpenType features", "Anchors", "Images"]);
         assert!(imports_replaced(&app, &other, &params).is_none());

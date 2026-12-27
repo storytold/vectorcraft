@@ -828,7 +828,9 @@ links from the current artwork and numeric metrics. Use **Save Settings** to
 keep the updated rules and values in the drawing. Linked values keep the
 measured ink width fixed. In a font that positions marks, a combining
 mark with a link of only one side keeps an advance of 0, and its other side
-changes. An update with a missing or undrawn source, a cycle,
+changes. When that link follows the mark's own other side, the update keeps the
+other side and calculates the advance from the link. An update with an advance
+other than 0 for such a mark, a missing or undrawn source, any other cycle,
 an inconsistent set of three links or an out-of-range result leaves the previous
 metrics and rules intact. Removing a link keeps its last numeric values. Resetting
 custom metrics for its target also removes that target's links. Export uses the
