@@ -78,11 +78,11 @@
 //!
 //! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
 //!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
-//!   floating picture ([`floating`]) is one where its anchor (U+0008) is.
+//!   floating picture ([`floating`]) is one where its anchor (U+0008) is, and so are the pictures of a
+//!   group of shapes and one that fills a shape.
 //!
-//! Hidden text, deleted revisions, field instructions, drawn shapes, pictures in a group of shapes
-//! or filling a shape, symbols that can't be read, comment references and the comments are left out.
-//! The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
+//! Hidden text, deleted revisions, field instructions, drawn shapes, symbols that can't be read,
+//! comment references and the comments are left out. The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
 //! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
 //! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, note
 //! numbers that differ from the document's, headers and footers, comments, tracked changes and
@@ -1916,7 +1916,6 @@ impl<'a> Reader<'a> {
                 self.seen.unmarked_symbols |= symbol.is_some();
                 self.end_paragraph(para, chars);
             }
-            '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
             '\u{1}' => {
@@ -1924,8 +1923,10 @@ impl<'a> Reader<'a> {
                 self.put_picture(picture, chars);
             }
             '\u{8}' => {
-                let picture = self.floating.show(self.at, &mut self.pictures);
-                self.put_picture(picture, chars);
+                let boxed = self.boxes.iter_mut().any(|b| boxes::show(b, self.at));
+                for picture in self.floating.show(self.at, boxed, &mut self.pictures) {
+                    self.put_picture(Some(picture), chars);
+                }
             }
             // A symbol (`sprmCSymbol`).
             '(' if chars.special => match symbol.and_then(|s| self.symbol(s)) {
@@ -2045,7 +2046,7 @@ impl<'a> Reader<'a> {
     fn warnings(&self, fib: &Fib) -> Vec<String> {
         let mut out = vec![];
         if self.pictures.shapes {
-            out.push("the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out".to_string());
+            out.push("the Word document's drawn shapes were left out".to_string());
         }
         if self.floating.unread {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
