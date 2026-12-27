@@ -1578,6 +1578,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Notes an object that is a blend's key object or spine.
+    fn blend_role(&mut self, o: &Obj) {
+        if let Some(kind) = o.text("ShapeBlendPathType")
+            && let Some(id) = self.last_object().map(|n| n.id)
+            && self.blend_roles.len() < 100_000
+        {
+            let detail = match kind.as_str() {
+                "K" => o.text("ShapeBlendPathID"),
+                "S" if matches!(o.get(EVEN_ALONG_CURVES_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool") => {
+                    Some(EVEN_ALONG_CURVES_KEY.to_string())
+                }
+                _ => None,
+            };
+            self.blend_roles.insert(id, (kind, detail));
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1621,20 +1638,7 @@ impl<'a> Reader<'a> {
         self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
-        // A blend's key object or spine.
-        if let Some(kind) = o.text("ShapeBlendPathType")
-            && let Some(id) = self.last_object().map(|n| n.id)
-            && self.blend_roles.len() < 100_000
-        {
-            let detail = match kind.as_str() {
-                "K" => o.text("ShapeBlendPathID"),
-                "S" if matches!(o.get(EVEN_ALONG_CURVES_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool") => {
-                    Some(EVEN_ALONG_CURVES_KEY.to_string())
-                }
-                _ => None,
-            };
-            self.blend_roles.insert(id, (kind, detail));
-        }
+        self.blend_role(o);
         // An envelope (a distortion, `AIDeformStyle` / `DeformValue`) is written on `%_` lines as
         // a group holding the mesh that shapes it (or its contents, while they are being edited);
         // the distorted art the file's PDF part draws follows on plain lines. That group isn't
