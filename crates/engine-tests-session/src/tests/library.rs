@@ -1973,6 +1973,25 @@ fn a_library_graphic_is_edited_and_saved_back() {
     assert_eq!((s.documents().len(), objects(&s)), (2, 2));
 }
 
+/// The document of a graphic that moves to another library saves to the graphic there.
+#[test]
+fn a_moved_library_graphic_is_saved_back_where_it_is_now() {
+    let (mut s, g, ..) = brand();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "library.editGraphic", json!({"library": from, "item": g}));
+    run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "graphic", "item": g}], "to": to}));
+    let before = graphic(&s, "Other");
+    assert!(!s.doc().unwrap().is_dirty(), "the library still holds the art");
+    run(&mut s, "shape.ellipse", json!({"x": 100, "y": 0, "width": 40, "height": 30}));
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), r["item"].as_str()), (Some(to.as_str()), Some(before.id.as_str())));
+    assert_eq!(stored(&graphic(&s, "Other")).layers[0].children().unwrap().len(), 2);
+    // Asked for in its library now, the document that is open comes to the front.
+    s.set_active(0);
+    assert_eq!(run(&mut s, "library.editGraphic", json!({"library": to, "item": before.id}))["index"], 1);
+}
+
 /// A graphic opens in the color mode of the document its art came from, and keeps the mode its
 /// document has when it is saved.
 #[test]
@@ -2820,8 +2839,9 @@ fn a_moved_text_style_keeps_its_pattern() {
     assert_eq!(s.libraries.get(&to).unwrap().char_styles[1].data, moved);
 }
 
-/// A graphic open for editing that moves to another library leaves its document as one that was never
-/// saved: Save there changes neither library. A copied one stays open for editing where it was.
+/// A graphic open for editing that moves to a library that has it already leaves its document as one
+/// that was never saved: Save there changes neither library. A copied one stays open for editing where
+/// it was.
 #[test]
 fn a_moved_graphic_leaves_the_document_it_is_edited_in() {
     let (mut s, g, ..) = brand();
@@ -2978,6 +2998,8 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
         (json!({"library": 42, "items": a, "to": to}), "`library` must be a string"),
         (json!({"library": from, "items": a, "to": 42}), "`to` must be a string"),
+        // The current library, `To`, has the item.
+        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` must be a string"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
@@ -3139,6 +3161,39 @@ fn deleting_a_library_leaves_the_link_of_another_listed_one() {
     assert!(std::fs::symlink_metadata(&file).is_err(), "the deleted library's file is gone");
 }
 
+/// Another program can make one library's file a link to another's after both were read. Neither
+/// command writes then: each library would write over the other's items.
+#[cfg(unix)]
+#[test]
+fn items_do_not_go_to_a_library_that_shares_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-one-file");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
+    let before = std::fs::read(file(&from)).unwrap();
+    let item = |name: &str| json!([{"kind": "charStyle", "item": name}]);
+    for (from, name, to) in [(&from, "A", &to), (&to, "C", &from)] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let e = s.execute(command, &json!({"library": from, "items": item(name), "to": to})).unwrap_err().to_string();
+            assert!(e.contains("are kept in one file"), "{command} {from}: {e}");
+        }
+    }
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["A", "B"]);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C"]);
+    assert_eq!(std::fs::read(file(&from)).unwrap(), before);
+    // A link to a file of its own is another library.
+    let own = vectorcraft_testkit::TempDir::new("library-own-file");
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
+}
+
 /// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
 /// to an item one after another, or out of the library, all or none.
 #[test]
@@ -3167,6 +3222,10 @@ fn several_items_are_placed_or_deleted_at_once() {
         ("library.moveItem", json!({"items": []})),
         ("library.moveItem", json!({"items": [c("A"), p], "group": false})),
         ("library.moveItem", json!({"items": [c("A")], "before": 1})),
+        // Left out, `group` takes `A` out of its group, and `before` leaves it where it is.
+        ("library.moveItem", json!({"items": [c("A")], "group": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "before": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "after": ["D"]})),
         ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
         ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.removeItem", json!({"items": []})),

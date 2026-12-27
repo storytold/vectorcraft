@@ -1589,12 +1589,13 @@ pub struct PlaceJob {
     /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
     /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, or
-    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB.
+    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB and for an
+    /// HP-GL plot, whose pages are chosen again where it is placed.
     bytes: Option<GivenBytes>,
     /// Whether [`Self::read`] reads the bytes at `path`.
     read_path_bytes: bool,
-    /// The bytes [`PlaceJob::read`] read of a drawing or plot that placing it can read again
-    /// ([`Self::read_again`]), for when the file can't be read then.
+    /// The bytes [`PlaceJob::read`] read of a drawing that placing it can read again
+    /// ([`Self::read_again`]), for when the file can't be read then. Those of a plot are in `bytes`.
     first_bytes: Option<GivenBytes>,
     /// The external references of such a drawing.
     xrefs: KeptXrefs,
@@ -1652,8 +1653,8 @@ impl PlaceJob {
             self.read_path_bytes = self.bytes.is_some();
         }
         let (loaded, psd, inks) = self.decode()?;
-        if !given && inks.is_none() {
-            self.first_bytes = self.bytes.take().filter(|_| loaded.board.is_some() || loaded.format.id == "hpgl");
+        if !given && inks.is_none() && loaded.format.id != "hpgl" {
+            self.first_bytes = self.bytes.take().filter(|_| loaded.board.is_some());
         }
         let reader_warnings = loaded.warnings.len();
         PlaceRead { job: self, loaded, slices: psd.slices, psd_uses_cmyk_context: psd.uses_cmyk_context, before: None, reader_warnings, inks }
@@ -1759,15 +1760,30 @@ fn lost_images(first: &Art, second: &Art, path: Option<&str>) -> bool {
 impl PlaceRead {
     /// The art fitted into `room` when its natural size is wider or higher than that, as `rect` fits it. Art that fits
     /// already keeps its size, and so does a place that says where or in whose place the art goes (`at`, `rect`,
-    /// `replace`).
-    pub fn shrunk_into(mut self, room: Rect) -> Self {
-        let size = self.loaded.natural.size();
-        let larger = size.width > room.width() || size.height > room.height();
+    /// `replace`). An HP-GL plot is measured with every page, also those that [`PlaceJob::read`] left out at the canvas's
+    /// edge, and is read again for that. An error when it can't be, or when the work is canceled.
+    pub fn shrunk_into(mut self, room: Rect) -> Result<Self> {
+        let is_larger = |natural: Rect| natural.width() > room.width() || natural.height() > room.height();
         let placed = self.job.old.is_some() || ["at", "rect"].iter().any(|key| self.job.params.get(key).is_some_and(|v| !v.is_null()));
-        if larger && !placed {
-            self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
+        let plot = self.loaded.format.id == "hpgl";
+        if placed || !(plot || is_larger(self.loaded.natural)) {
+            return Ok(self);
         }
-        self
+        self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
+        if plot {
+            // With `rect` the reader keeps every page, as it does when the journal is replayed.
+            crate::cancel::check()?;
+            let (loaded, psd, inks) = self.job.decode()?;
+            crate::cancel::check()?;
+            if is_larger(loaded.natural) {
+                self.reader_warnings = loaded.warnings.len();
+                self.psd_uses_cmyk_context = psd.uses_cmyk_context;
+                (self.loaded, self.slices, self.inks) = (loaded, psd.slices, inks);
+            } else if let Some(params) = self.job.params.as_object_mut() {
+                params.remove("rect");
+            }
+        }
+        Ok(self)
     }
 
     /// Whether the art comes into a document as `policies` take it, so that

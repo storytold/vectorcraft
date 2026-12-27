@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, PathSeg, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::hit::{drawn_document, outermost, placed_within};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
@@ -2390,7 +2391,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if rows {
             let reach = if self.symbols.has_effects(symbol) { farthest_side(extent, b) } else { 0.0 };
             let grown = extent.inflate(reach, reach);
-            let rows = n.appearance.items.iter().filter(|i| paints(i)).map(|i| item_raster(n, i));
+            // The renderer counts each row with a paint, whatever the weight of a stroke.
+            let rows = n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()).map(|i| item_raster(n, i));
             return Some(rows.map(|fx| self.grown_extent(grown, &fx)).fold(grown, |acc, r| acc.union(r)));
         }
         let reach = farthest_side(extent, b);
@@ -2580,12 +2582,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         // The path counts too when each of its fills and strokes has a geometry effect of its own.
         let own = g.bounds().map(|b| plain.stroked_bounds(b, || g.to_bezpath()));
         let b = n.appearance.items.iter().filter(|i| reshaped(i)).fold(own, |b, i| {
-            let reach = match i {
-                AppearanceItem::Stroke(s) => s.reach(),
-                AppearanceItem::Fill(f) => f.paint.contour_outset(),
-            };
             let row = apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i));
-            union_opt(b, row.bounds().map(|r| r.inflate(reach, reach)))
+            let painted = row.bounds().map(|r| match i {
+                AppearanceItem::Stroke(s) => r.inflate(s.reach(), s.reach()),
+                AppearanceItem::Fill(f) => f.paint.contour().map_or(r, |contour| painted_box(contour, r, || row.to_bezpath())),
+            });
+            union_opt(b, painted)
         })?;
         // The raster effects follow only the Transform effects that ran.
         let mut owner = n.appearance.effects.clone();
@@ -3428,7 +3430,7 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     if pieces.is_empty() {
         return None;
     }
-    if plain.appearance.items.iter().any(paints) {
+    if plain.appearance.items.iter().any(draws) {
         pieces.push(Arc::new(plain));
     }
     Some(Node::group(n.id, pieces))
@@ -3507,7 +3509,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
+            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))

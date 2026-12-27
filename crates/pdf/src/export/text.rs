@@ -11,9 +11,9 @@ use super::{
     Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
 };
 use crate::tags::{Shown, Tag, Tagging};
-use vectorcraft_doc::FillLayer;
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_effects::glyphs_overlap;
+use vectorcraft_doc::{FillLayer, NodeId};
+use vectorcraft_effects::{TypePaths, glyphs_overlap, type_outline, whole_type_outline};
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
@@ -78,17 +78,16 @@ impl Exporter<'_> {
         // row under the characters, the others over them.
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty() && fill_stroke.is_none()).then(|| {
-            let mut all = layout.to_bezpath();
-            for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
-                all.extend(bar.iter());
-            }
-            let source = source_xf.map(|xf| xf * all.clone());
+            let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+            let mut all = whole_type_outline(&layout, &bars, &n.appearance.items);
+            let source = source_xf.map(|xf| xf * all.stroke());
             all.apply_affine(t.xf);
-            let path = to_path(s, &all);
-            (all, source, path)
+            (all, source)
         });
-        if let Some((bp, source, Some(path))) = &all {
-            self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
+        // Brush art can paint any distance from its stroke.
+        let brushes = if vectorcraft_brush::reach(&self.symbols, n) > 0.0 { f64::INFINITY } else { 0.0 };
+        if let Some((all, source)) = &all {
+            self.own_items(s, below, (all, source.as_ref(), brushes), page, tb);
         }
         // A see-through solid fill of the object's own right over characters without paint is
         // written as the characters' fill, in a group with its opacity: as text, not as outlines
@@ -99,11 +98,6 @@ impl Exporter<'_> {
         let filled = faded.map(|fl| filled_with(t, &fl.paint));
         let t = filled.as_ref().unwrap_or(t);
         let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
-        if let Some((bp, _, None)) = &all {
-            // Brush art can paint any distance from its stroke.
-            let brushes = if vectorcraft_brush::reach(&self.symbols, n) > 0.0 { f64::INFINITY } else { 0.0 };
-            self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
-        }
         if let Some(fl) = faded {
             let overprints = self.overprints_on(s, BlendMode::Normal);
             self.push_paint_opacity(s, page, fl.opacity, overprints);
@@ -128,16 +122,17 @@ impl Exporter<'_> {
         let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
         let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
         for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
+            let stroked = run.style.has_stroke();
+            let mut outlined = TypePaths::default();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
-                bp.extend(g.outline.iter());
+                outlined.push(&g.outline, stroked);
             }
             // Underline and strikethrough bars are paths, with real text too (#847).
             let mut run_bars = BezPath::new();
             for (_, (_, bar)) in bars.of(i) {
                 run_bars.extend(bar.iter());
+                outlined.push(bar, stroked);
             }
-            bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
                 let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), shown, None, true);
@@ -163,7 +158,7 @@ impl Exporter<'_> {
                         }
                         Cow::Owned(left)
                     }
-                    None => Cow::Borrowed(&bp),
+                    None => Cow::Borrowed(outlined.fill_with_stroke()),
                 };
                 let style = (1.0, BlendMode::Normal, overprint);
                 let rule = krilla::paint::FillRule::NonZero;
@@ -223,10 +218,10 @@ impl Exporter<'_> {
             if run.style.has_stroke() {
                 let st = run.style.stroke_layer();
                 s.push_transform(&text_space);
-                let path = self.art_path(s, &bp, st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
+                let path = self.art_path(s, outlined.stroke(), st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
                 s.pop();
                 if let Some(path) = path {
-                    self.character_stroke(s, (&bp, &path), &st, page, layout.bounds, t.xf);
+                    self.character_stroke(s, (outlined.stroke(), &path), &st, page, layout.bounds, t.xf);
                 }
             }
         }
@@ -263,16 +258,17 @@ impl Exporter<'_> {
                 }
                 self.node(s, &node, page, true);
                 if let Tagging::Inside(shown) = &mut self.tagging {
-                    shown.inline.push((ig.byte, std::mem::take(&mut shown.nested)));
+                    let text = shown.nested.drain(..).map(|(_, text)| text).collect::<Vec<_>>().join(" ");
+                    shown.inline.push((ig.byte, text));
                 }
             }
             self.inline_depth -= 1;
         }
-        if let Some((bp, source, Some(path))) = &all {
-            self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
+        if let Some((all, source)) = &all {
+            self.own_items(s, above, (all, source.as_ref(), brushes), page, tb);
         }
         if let Some(outer) = outer {
-            self.end_tag(s, outer, t, &layout);
+            self.end_tag(s, outer, n.id, t, &layout);
         }
     }
 
@@ -281,23 +277,25 @@ impl Exporter<'_> {
     /// the type can't be marked. `real`: its characters are written as text where their fonts
     /// allow it.
     fn start_tag(&mut self, s: &mut Surface, n: &Node, t: &TextObject, layout: &TextLayout, real: bool) -> Option<Tagging> {
-        match self.tagging {
+        // The index of the tag this pass uses again, if any.
+        let again = match self.tagging {
             Tagging::Off => return None,
-            Tagging::On => {
-                let Some(index) = u32::try_from(self.tags.len()).ok().filter(|index| crate::tags::mark(s, false, *index)) else {
-                    self.warn("some text couldn't be tagged and is left out of the structure tree");
-                    return None;
-                };
+            Tagging::Again(index) => Some(index),
+            Tagging::Reserved(ref tags) | Tagging::AgainFrom(ref tags) => tags.get(&n.id).copied(),
+            Tagging::Inside(ref shown) if shown.skip_nested.contains(&n.id) => return Some(std::mem::take(&mut self.tagging)),
+            Tagging::On | Tagging::Inside(_) => None,
+        };
+        let mut tag = None;
+        if !matches!(self.tagging, Tagging::Inside(_)) {
+            tag = again.or_else(|| u32::try_from(self.tags.len()).ok());
+            if !tag.is_some_and(|index| crate::tags::mark(s, false, index)) {
+                self.warn("some text couldn't be tagged and is left out of the structure tree");
+                return None;
+            }
+            if let Some(index) = tag.filter(|_| again.is_none()) {
                 self.linked.add_text(index);
                 self.tags.push(Tag { node: n.id, actual: None });
             }
-            Tagging::Again(index) => {
-                if !crate::tags::mark(s, false, index) {
-                    self.warn("some text couldn't be tagged and is left out of the structure tree");
-                    return None;
-                }
-            }
-            Tagging::Inside(_) => {}
         }
         // Characters with a stroke alone are drawn as their stroked outlines.
         let written = real
@@ -315,24 +313,20 @@ impl Exporter<'_> {
                     self.writes_as_text(layout, gi, g)
                 }
             });
-        Some(std::mem::replace(&mut self.tagging, Tagging::Inside(Shown { written, ..Default::default() })))
+        Some(std::mem::replace(&mut self.tagging, Tagging::Inside(Shown { tag, written, ..Default::default() })))
     }
 
     /// End the type object that [`Self::start_tag`] started, `outer` being what it returned. When
     /// its characters aren't all written as text in character order, are bent along a path, or
     /// stand in an inline graphic, its element spells them all out ([`shown_text`]).
-    fn end_tag(&mut self, s: &mut Surface, outer: Tagging, t: &TextObject, layout: &TextLayout) {
+    fn end_tag(&mut self, s: &mut Surface, outer: Tagging, id: NodeId, t: &TextObject, layout: &TextLayout) {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
             Tagging::Off => {}
-            Tagging::On | Tagging::Again(_) => {
-                let index = match self.tagging {
-                    Tagging::Again(index) => Some(index),
-                    _ => self.tags.len().checked_sub(1).and_then(|i| u32::try_from(i).ok()),
-                };
-                if let Some(index) = index {
+            Tagging::On | Tagging::Reserved(_) | Tagging::Again(_) | Tagging::AgainFrom(_) => {
+                if let Some(index) = shown.tag {
                     // A second pass can write the same characters again.
-                    if (!shown.written || matches!(self.tagging, Tagging::Again(_)))
+                    if (!shown.written || matches!(self.tagging, Tagging::Again(_) | Tagging::AgainFrom(_)))
                         && let Some(tag) = self.tags.get_mut(index as usize)
                     {
                         tag.actual = Some(shown_text(&t.plain_text(), layout, shown.inline));
@@ -348,10 +342,7 @@ impl Exporter<'_> {
                 }
                 // Inline graphics are drawn after the text around them, out of its reading order.
                 around.written = false;
-                if !around.nested.is_empty() {
-                    around.nested.push(' ');
-                }
-                around.nested.push_str(&characters);
+                around.nested.push((id, characters));
             }
         }
     }
@@ -384,6 +375,28 @@ impl Exporter<'_> {
         };
         if let Some(reach) = items.into_iter().filter(|i| self.item_shows(i)).map(reach).reduce(f64::max) {
             self.outline_past_limits(s, bp, reach, Some(page));
+        }
+    }
+
+    /// Some of a type object's own fills and strokes (`items`) on the outline `all` of the whole type
+    /// (`tb`: its bounds). `source` is the path of its strokes before a mounted document moved it.
+    /// Outlines that can't be written are noted ([`Self::items_past_limits`], which takes `brushes`).
+    fn own_items(
+        &mut self,
+        s: &mut Surface,
+        items: &[AppearanceItem],
+        (all, source, brushes): (&TypePaths, Option<&BezPath>, f64),
+        page: Rect,
+        tb: Rect,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        for (bp, items) in all.rows(items) {
+            match to_path(s, bp) {
+                Some(path) => self.text_items(s, items, (bp, source), &path, page, tb),
+                None => self.items_past_limits(s, items, bp, brushes, page),
+            }
         }
     }
 
@@ -492,7 +505,7 @@ impl Exporter<'_> {
             let line = glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi));
             if !drawn && stands_in {
                 for g in line {
-                    rest.extend(g.outline.iter());
+                    rest.extend(type_outline(&g.outline, stroke.is_some()).iter());
                 }
             } else if !written {
                 ex.glyphs_past_limits(s, line, fill, shown);
