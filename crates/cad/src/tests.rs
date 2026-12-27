@@ -3037,6 +3037,47 @@ fn a_clipping_path_above_its_art_exports_the_same() {
     assert_eq!(of(&above), of(&below));
 }
 
+/// A marked clipping path with a blue stroke lies above the red rectangle it clips, in a layer and in
+/// a group. The rectangle crosses the region. When only the stroke of the path reaches the region, a
+/// cropped drawing holds the stroke, without the rectangle and the note about clipping masks. It holds
+/// all of them when the path reaches the region. A clipping path below the rectangle gives the same.
+#[test]
+fn crop_tests_a_clipping_path_above_its_art() {
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let case = format!("path to {right}, layer={layer}");
+            let mut above = doc_with(|d| {
+                let clip = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue.clone(), 10.0);
+                let member = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red.clone(), Paint::None, 0.0);
+                if layer {
+                    vec![clip, member]
+                } else {
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+                }
+            });
+            if layer {
+                let id = above.layers[0].id;
+                clip_layer(&mut above, id);
+            }
+            above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+            let top = &above.layers[0];
+            let holder = if layer { top } else { &top.children().unwrap()[0] };
+            assert_eq!(holder.clipping_path_index(), Some(1), "{case}");
+            let mut below = above.clone();
+            below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+
+            let out = export(&above, &DxfOptions { crop: true, ..opts(&above) }).unwrap();
+            let colors: Vec<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+            assert!(colors.iter().any(|c| c == "255"), "{case}: {colors:?}");
+            assert_eq!(colors.iter().any(|c| c == "16711680"), reaches, "{case}: {colors:?}");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), reaches, "{case}: {:?}", out.warnings);
+            let same = export(&below, &DxfOptions { crop: true, ..opts(&below) }).unwrap();
+            assert_eq!((entities(&out), &out.warnings), (entities(&same), &same.warnings), "{case}");
+        }
+    }
+}
+
 /// Editable ordinary area text exports its frame once, including when the characters are empty.
 #[test]
 fn review11_editable_text_keeps_frame() {

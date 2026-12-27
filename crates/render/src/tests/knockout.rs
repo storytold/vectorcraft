@@ -989,6 +989,37 @@ fn a_nested_knockout_clip_group_keeps_the_frame_of_the_clipping_type() {
     }
 }
 
+/// Clipping type that lies between the members of a knockout clip group or above them, marked as its
+/// clipping path, shows its frame below a Multiply member as it does under them, also when the clip
+/// group is an element of another knockout group.
+#[test]
+fn a_knockout_clip_group_shows_the_frame_wherever_its_clipping_type_lies() {
+    let want = mixed(ORANGE, [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]), 1.0);
+    let plain: Tweak = |_, _| {};
+    for index in [0, 1, 2] {
+        for levels in [0, 1] {
+            let mut d = Document::new(100.0, 100.0);
+            let all = Rect::new(0.0, 0.0, 100.0, 100.0);
+            let (red, mut violet) = (square(&mut d, all, [1.0, 0.0, 0.0]), square(&mut d, all, VIOLET));
+            violet.blend = Blend::Multiply;
+            let (mut g, (x, y)) = in_framed_type(&mut d, Knockout::On, Blend::Normal, vec![red, violet]);
+            let members = g.children_mut().unwrap();
+            let mut clip = members.remove(0);
+            Arc::make_mut(&mut clip).set_clipping_path(true);
+            members.insert(index, clip);
+            assert_eq!(g.clipping_path_index(), Some(index));
+            let n = in_knockout_groups(&mut d, g, levels, plain);
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &opts);
+            let (inside, outside) = (r.pixel(x, y), r.pixel(12, 88));
+            assert_eq!(channels_near(inside, want), 3, "at {index}, {levels} levels: {inside:?}, want {want:?}");
+            let frame = mixed(ORANGE, ORANGE, 1.0);
+            assert_eq!(channels_near(outside, frame), 3, "at {index}, {levels} levels: the frame outside the letter is {outside:?}");
+        }
+    }
+}
+
 /// In an element of an isolated knockout group, on its own and inside seven more knockout groups,
 /// the same objects multiply with the orange square below them in the element. A half-opaque element
 /// whose opacity defines its knockout shape leaves half of the red square below it.

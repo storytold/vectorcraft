@@ -1662,6 +1662,40 @@ fn a_file_linked_from_a_filter_is_held_by_the_filter() {
     }
 }
 
+/// The filter of an object that a `<use>` shows from another SVG file holds the PNG file that its
+/// `<feImage>` links to, from the folder of that other file: the document draws it, also saved and opened
+/// again without the files, and a warning names the PNG file. A link that leads to no file from there is
+/// left out with a warning.
+#[test]
+fn a_file_linked_from_a_filter_of_another_svg_is_held_by_the_filter() {
+    let picture = png(2, 2);
+    let data = format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(&picture));
+    let linked = "images linked from filters were left out: a filter shows only the images it holds";
+    for (href, held) in [("a.png", true), ("img/a.png", false)] {
+        let dir = folder("filterotherfile");
+        std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+        let other = format!(
+            r##"<filter id="f"><feImage href="{href}"/><feComposite in2="SourceGraphic" operator="in"/></filter>
+            <rect id="art" width="50" height="50" filter="url(#f)"/>"##
+        );
+        std::fs::write(dir.join("img").join("other.svg"), svg(&other)).unwrap();
+        let (d, w) = open_in(&dir, r##"<use href="img/other.svg#art"/>"##);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(w.iter().any(|w| w == EMBEDDED), held, "{href}: {w:?}");
+        assert_eq!(left_out(&w).contains(&linked), !held, "{href}: {w:?}");
+        assert_eq!(w.iter().any(|w| vectorcraft_svg::is_loss(w)), !held, "{href}: {w:?}");
+        let back: Document = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        let filters = kept_filters(&back);
+        assert_eq!(filters.len(), usize::from(held), "{href}");
+        assert!(filters.iter().all(|xml| xml.contains(&format!(r#"href="{data}""#))), "{href}: {filters:?}");
+        if held {
+            let drawn = render_artboard(&back);
+            assert_pixel(&drawn, 10, 10, [10, 200, 30, 255], 12);
+            assert_pixel(&drawn, 60, 60, [255; 4], 0);
+        }
+    }
+}
+
 /// The warning names a file only when the document holds it: a group nested too deep is merged into the
 /// one around it, and its filter goes with it.
 #[test]
