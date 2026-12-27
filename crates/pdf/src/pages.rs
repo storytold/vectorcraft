@@ -894,7 +894,8 @@ fn repeats_a_notice(page: &Page<'_>) -> bool {
     let is_form = dict.get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Form");
     let sets_type = dict.get::<Dict<'_>>(b"Resources").is_some_and(|r| r.contains_key(b"Font") && !r.contains_key(b"XObject"));
     let centered = dict.get::<[f32; 4]>(b"BBox").is_some_and(|[x0, y0, x1, y1]| (x0 + x1).abs() < 0.1 && (y0 + y1).abs() < 0.1);
-    if !is_form || !sets_type || !centered || dict.contains_key(b"Group") || dict.contains_key(b"OC") {
+    let turned = dict.get::<[f64; 6]>(b"Matrix").is_some_and(|m| m != Affine::IDENTITY.as_coeffs());
+    if !is_form || !sets_type || !centered || turned || dict.contains_key(b"Group") || dict.contains_key(b"OC") {
         return false;
     }
     let Some(content) = page.raw().get::<Stream<'_>>(b"Contents").and_then(|s| inflated(&s, NOTICE_CONTENT).ok()) else { return false };

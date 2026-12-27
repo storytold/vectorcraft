@@ -1812,7 +1812,12 @@ fn a_notice_repeated_over_a_page_with_art_boxes_is_not_the_art() {
 #[test]
 fn a_form_of_type_that_is_no_notice_opens_as_the_page() {
     let layers = "/Properties << /MC0 << /Type /OCG /Name (Art) >> >>";
-    for (turn, resources, form) in [("1 0 0 1", "", ""), (NOTICE_TURN, layers, ""), (NOTICE_TURN, "", "/Group << /S /Transparency >>")] {
+    for (turn, resources, form) in [
+        ("1 0 0 1", "", ""),
+        (NOTICE_TURN, "", "/Matrix [1 0 0 -1 0 0]"),
+        (NOTICE_TURN, layers, ""),
+        (NOTICE_TURN, "", "/Group << /S /Transparency >>"),
+    ] {
         let file = repeated_form_ai(b"%AI12_CompressedData not zlib", turn, resources, form);
         let mut s = Session::new();
         let r = open(&mut s, "text.ai", &file, json!({})).unwrap();
