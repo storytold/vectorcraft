@@ -7462,10 +7462,12 @@ fn painted_linked_areas_used_as_a_mask_clip_and_paint_in_every_output() {
         l.doc.color_mode = ColorMode::Rgb;
         l
     };
-    // Rows of `doc` on white, three pixels to a point.
+    // Rows of `doc` on white, three pixels to a point, from the place of (0, 100) in the file, which is
+    // (18, 680) on the page.
     let picture = |doc: &Document| -> Vec<[u8; 3]> {
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
-        let r = vectorcraft_render::Renderer::new().render(doc, 600, 300, craft_geom::Affine::scale(3.0), &opts);
+        let view = craft_geom::Affine::scale(3.0) * craft_geom::Affine::translate((-18.0, -680.0));
+        let r = vectorcraft_render::Renderer::new().render(doc, 600, 300, view, &opts);
         (0..300).flat_map(|y| (0..600).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)).map(|p| [p[0], p[1], p[2]]).collect()
     };
     let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 48);
@@ -7486,7 +7488,9 @@ fn painted_linked_areas_used_as_a_mask_clip_and_paint_in_every_output() {
 
         let svg = vectorcraft_svg::import(&vectorcraft_svg::export(&l.doc, &Default::default())).unwrap();
         let pdf = vectorcraft_engine::export_pdf(&l.doc, &vectorcraft_pdf::PdfOptions::default()).unwrap();
-        let pdf = vectorcraft_pdf::import(&pdf).unwrap();
+        let mut pdf = vectorcraft_pdf::import(&pdf).unwrap();
+        // The file has black in process colors, and a document of process colors shows another blue.
+        pdf.color_mode = ColorMode::Rgb;
         for (output, doc) in [("canvas", &l.doc), ("SVG", &svg), ("PDF", &pdf)] {
             // How many pixels show the stroke, the square in a letter, the fill or nothing in a letter, and what is around.
             let (mut seen, mut wrong) = ([0_usize; 4], [0_usize; 4]);
