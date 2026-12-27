@@ -83,11 +83,11 @@ pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Opt
     let art = page_layer.children()?.clone();
     let symbols = data.doc.symbol_boxes();
     let bounds = |n: &Node| n.visual_bounds_with(&symbols).map(|r| to_page.transform_rect_bbox(r));
-    let type_of = SlotType { data, texts, to_page, read: HashMap::new(), left: MAX_TEXT };
+    let type_of = SlotType { data, texts, to_page, sizes: HashMap::new(), read: HashMap::new(), left: MAX_TEXT };
     let mut read = Read { bounds: &bounds, type_of, objects: vec![], left_empty: false };
     let entries = read.entries(&data.doc.layers, true, false);
     let (objects, left_empty) = (read.objects, read.left_empty);
-    let drawn: Vec<Object> = art.iter().map(|n| object_of(n, &|n| n.visual_bounds(), &mut |_| None)).collect();
+    let drawn: Vec<Object> = art.iter().map(|n| object_of(n, &|n| n.visual_bounds(), &mut |_| None, false)).collect();
     let matched = in_order(&drawn, &objects)?;
     let mut pieces: Vec<Pieces> = objects.iter().map(|_| vec![]).collect();
     for (node, (place, fits)) in art.into_iter().zip(matched) {
@@ -143,9 +143,16 @@ fn is_slot(n: &Node) -> bool {
 }
 
 /// `n` as an object to match. `bounds` gives the box of a node in the page's coordinates, and `slot` the
-/// text of a text object of the layers, `None` for one that can't be read.
-fn object_of(n: &Node, bounds: &dyn Fn(&Node) -> Option<Rect>, slot: &mut dyn FnMut(&Node) -> Option<Text>) -> Object {
-    fn collect(n: &Node, bounds: &dyn Fn(&Node) -> Option<Rect>, slot: &mut dyn FnMut(&Node) -> Option<Text>, object: &mut Object) {
+/// text of a text object of the layers, `None` for one that can't be read. Only drawn descendants
+/// contribute artwork and type, with `non_printing` as in [`undrawn`].
+fn object_of(n: &Node, bounds: &dyn Fn(&Node) -> Option<Rect>, slot: &mut dyn FnMut(&Node) -> Option<Text>, non_printing: bool) -> Object {
+    fn collect(
+        n: &Node,
+        bounds: &dyn Fn(&Node) -> Option<Rect>,
+        slot: &mut dyn FnMut(&Node) -> Option<Text>,
+        object: &mut Object,
+        non_printing: bool,
+    ) {
         if let NodeKind::Text(t) = &n.kind {
             object.texts.push(Text { letters: letters(&t.plain_text()), region: bounds(n) });
         } else if is_slot(n) {
@@ -158,15 +165,18 @@ fn object_of(n: &Node, bounds: &dyn Fn(&Node) -> Option<Rect>, slot: &mut dyn Fn
         } else if vectorcraft_pdf::is_glyph_outlines(n) {
             object.unread_type = true;
         } else if let Some(children) = n.children() {
+            let non_printing = non_printing_in(n, non_printing);
             for c in children {
-                collect(c, bounds, slot, object);
+                if !undrawn(c, non_printing) {
+                    collect(c, bounds, slot, object, non_printing);
+                }
             }
         } else if !matches!(n.kind, NodeKind::Path { clipping: true, .. }) {
             object.other_art = true;
         }
     }
     let mut object = Object { bounds: bounds(n), ..Object::default() };
-    collect(n, bounds, slot, &mut object);
+    collect(n, bounds, slot, &mut object, non_printing);
     object
 }
 
@@ -175,9 +185,11 @@ struct SlotType<'a> {
     data: &'a Structure,
     texts: Option<&'a Texts>,
     to_page: Affine,
+    sizes: HashMap<u32, Option<usize>>,
     /// The stories read so far, by their numbers, with their [`letters`].
     read: HashMap<u32, Option<(Story, Arc<str>)>>,
-    /// The bytes of text that may still be read. A story past them counts as one that can't be read.
+    /// The remaining text budget, charged for each object that names a story. An object that exceeds
+    /// the budget counts as unread type.
     left: usize,
 }
 
@@ -187,10 +199,10 @@ impl SlotType<'_> {
     fn of(&mut self, slot: &Node) -> Option<Text> {
         let number = slot_of(slot.name.as_deref())??;
         let texts = self.texts?;
-        let left = &mut self.left;
+        let size = self.sizes.entry(number).or_insert_with(|| texts.story_size(number as usize).map(|(_, size)| size));
+        let size = (*size)?;
+        self.left = self.left.checked_sub(size)?;
         let story = self.read.entry(number).or_insert_with(|| {
-            let (_, size) = texts.story_size(number as usize)?;
-            *left = left.checked_sub(size)?;
             let story = texts.story(number as usize)?;
             let letters = letters(story.characters());
             Some((story, letters))
@@ -228,7 +240,7 @@ impl Read<'_> {
                 let inside = self.entries(children, drawn_here, non_printing_in(n, non_printing));
                 out.push(Entry::Layer(Box::new(without_art(n)), inside));
             } else if drawn_here {
-                let object = object_of(n, self.bounds, &mut |slot| self.type_of.of(slot));
+                let object = object_of(n, self.bounds, &mut |slot| self.type_of.of(slot), non_printing);
                 self.objects.push(object);
                 let is_type = is_slot(n);
                 out.push(Entry::Place { name: n.name.clone().filter(|_| !is_type), locked: n.locked, is_type });
@@ -473,6 +485,16 @@ mod tests {
     }
 
     #[test]
+    fn group_with_only_hidden_text_has_no_type() {
+        let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Label", vectorcraft_doc::CharStyle::default());
+        let mut label = Node::new(NodeId(1), NodeKind::Text(Box::new(label)));
+        label.visible = false;
+        let group = Node::group(NodeId(2), vec![Arc::new(label)]);
+        let object = object_of(&group, &|_| None, &mut |_| None, false);
+        assert!(object.texts.is_empty() && !object.unread_type);
+    }
+
+    #[test]
     fn matching_text_can_place_a_clipped_label_but_not_a_group_with_other_art() {
         let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Label", vectorcraft_doc::CharStyle::default());
         let label = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(label))));
@@ -481,7 +503,7 @@ mod tests {
         let target = Object { bounds: Some(Rect::new(0.0, 0.0, 10.0, 10.0)), ..text("Label", Some(0.0)) };
         let page = |path| {
             let group = Node::group(NodeId(3), vec![Arc::new(path), label.clone()]);
-            object_of(&group, &|_| Some(bounds), &mut |_| None)
+            object_of(&group, &|_| Some(bounds), &mut |_| None, false)
         };
         assert_eq!(in_order(&[page(path.clone())], std::slice::from_ref(&target)), None);
         path.set_clipping_path(true);
