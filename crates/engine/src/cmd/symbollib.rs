@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock};
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice, VariantLookup};
 
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
@@ -123,8 +123,9 @@ impl SymbolLibrary {
             return Err(format!("no symbol `{n}`"));
         }
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let variants = VariantLookup::default();
         let picked = src.symbols.iter().filter(|s| match names.is_empty() {
-            true => src.variant_base(&s.name).is_none(),
+            true => variants.base(src, &s.name).is_none(),
             false => wanted.contains(s.name.as_str()),
         });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
