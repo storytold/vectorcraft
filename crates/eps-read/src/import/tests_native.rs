@@ -8319,14 +8319,19 @@ fn the_page_type_of_an_eps_goes_on_the_layer_with_its_text() {
     assert_eq!(kinds, [["text"], ["path"]], "{:?}", r.warnings);
 }
 
-/// Page art that lies on no object of the layers stays on a layer above them.
+/// Page art that lies on no object of the layers stays on a layer above them, and so does the art of a
+/// file whose editing data doesn't say where its art is.
 #[test]
 fn page_art_of_an_eps_that_its_layers_dont_have_stays_above_them() {
-    let r = import(&eps(&page_square(30, 80), &native(&layer("Back", true, &square(10, 10))))).unwrap();
-    assert_eq!(names(&r.document), ["Back", "Layer 1"], "{:?}", r.warnings);
-    assert!(r.document.layers[0].children().unwrap().is_empty());
-    assert_eq!(kinds(&r.document.layers[1]), ["path"]);
-    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.contains("on a layer above its layers")), "{:?}", r.warnings);
+    let art = native(&layer("Back", true, &square(10, 10)));
+    let unplaced = art.replace("%%BoundingBox: 0 0 100 100\n%%HiResBoundingBox: 0 0 100 100\n", "");
+    for (what, page, art) in [("other art", page_square(30, 80), art), ("no box", page_square(10, 10), unplaced)] {
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Back", "Layer 1"], "{what}: {:?}", r.warnings);
+        assert!(r.document.layers[0].children().unwrap().is_empty(), "{what}");
+        assert_eq!(kinds(&r.document.layers[1]), ["path"], "{what}");
+        assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.contains("on a layer above its layers")), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// The art of a large canvas editing copy is matched at the page's size.

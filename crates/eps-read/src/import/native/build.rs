@@ -52,6 +52,8 @@ impl Page {
         matches!(self, Page::Art | Page::ExportedArt | Page::Program)
     }
 
+    /// Does the page draw the layers whose Print option is off? Only that of an editable EPS we
+    /// exported does.
     pub(super) fn includes_non_printing(self) -> bool {
         matches!(self, Page::ExportedArt)
     }

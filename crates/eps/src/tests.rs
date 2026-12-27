@@ -133,6 +133,39 @@ fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
     }
 }
 
+/// The page art of an EPS whose editing data has one more object goes on the layers its page draws: on one
+/// that doesn't print too in our own editable EPS, and not in another app's, where it comes in empty.
+#[test]
+fn page_art_goes_on_nonprinting_layers_only_where_the_page_draws_them() {
+    let blue = |doc: &mut Document, layer, bounds| {
+        let art = path(doc, shapes::rectangle(bounds), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+    };
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, .. } = &mut notes.kind else { panic!("the notes must be a layer") };
+    *printable = false;
+    let notes = doc.insert(None, usize::MAX, notes).unwrap();
+    blue(&mut doc, notes, Rect::new(10.0, 110.0, 90.0, 190.0));
+    let mut edited = doc.clone();
+    let art = edited.layers[0].id;
+    blue(&mut edited, art, Rect::new(110.0, 110.0, 190.0, 190.0));
+    let mut printed = doc.clone();
+    printed.node_mut(notes).unwrap().visible = false;
+
+    let creator = concat!("%%Creator: VectorCraft ", env!("CARGO_PKG_VERSION"));
+    for (page, writer, on_notes) in [(&doc, creator, 1), (&printed, "%%Creator: Print-to-file fixture", 0)] {
+        let options = opts(page);
+        let (editing, _) = eps_editing_data(&edited, &AiEditingOptions::default(), options.region).unwrap();
+        let file = export(page, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+        let read = import_with(text(&file).replacen(creator, writer, 1).as_bytes(), true).unwrap();
+        assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{writer}: {:?}", read.warnings);
+        let layers: Vec<_> = read.document.layers.iter().map(|l| (l.name.as_deref().unwrap(), l.children().unwrap().len())).collect();
+        assert_eq!(layers, [("Layer 1", 1), ("Notes", on_notes)], "{writer}: {:?}", read.warnings);
+        assert_eq!(read.warnings.iter().any(|w| w.ends_with("the layers its page doesn't draw come in empty")), on_notes == 0, "{writer}");
+    }
+}
+
 #[test]
 fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
     let mut doc = doc_with(|d| vec![red_rect(d)]);
