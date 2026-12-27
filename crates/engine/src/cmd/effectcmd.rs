@@ -1743,9 +1743,10 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
             }
         }
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
+            let clip_at = n.clipping_path_index();
             for (i, (c, drawn)) in children.iter().zip(drawn.children().into_iter().flatten()).enumerate() {
                 if !(direct && Arc::ptr_eq(c, drawn)) {
-                    look((d, shown, direct), c, drawn, clip || (n.clips() && i == 0), out);
+                    look((d, shown, direct), c, drawn, clip || clip_at == Some(i), out);
                 }
             }
         }

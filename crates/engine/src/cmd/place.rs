@@ -1431,6 +1431,8 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
         children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
     }
     let mut node = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    // Clipping paths go on top of the art they clip, as in an opened document.
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
     Ok(node)
 }

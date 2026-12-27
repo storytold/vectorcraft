@@ -441,8 +441,7 @@ impl<'a> Finder<'a> {
         }
         (self.in_hidden, self.in_wrap) = around;
         // Without its clipping path, the group would be clipped by its next object.
-        let clip = n.children().and_then(|c| c.first()).filter(|_| n.clips());
-        if clip.is_some_and(|c| self.instances.found.contains_key(&c.id)) {
+        if n.clipping_path().is_some_and(|c| self.instances.found.contains_key(&c.id)) {
             return None;
         }
         if self.targets.len() > targets_before && top.is_none() && n.is_layer() && draws_as_one {

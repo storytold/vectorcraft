@@ -660,7 +660,7 @@ pub fn has_closed_part(n: &Node) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             if n.clips() {
                 // The fill paints the region that a clip group clips to.
-                return children.first().is_some_and(|c| clips_to_area(c) || has_closed_part(c));
+                return n.clipping_path().is_some_and(|c| clips_to_area(c) || has_closed_part(c));
             }
             joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
         }
@@ -918,8 +918,8 @@ fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -
         }
         _ if joins_members(n) => None,
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let clips = n.clips();
-            let form = |(i, c): (usize, &Arc<Node>)| expandable_form(c, Within { clip: at.clip || (clips && i == 0), ..at }, inner, how, unseen);
+            let clip_at = n.clipping_path_index();
+            let form = |(i, c): (usize, &Arc<Node>)| expandable_form(c, Within { clip: at.clip || clip_at == Some(i), ..at }, inner, how, unseen);
             let made: Vec<Option<Node>> = children.iter().enumerate().map(form).collect();
             // The fills of the group paint its members as their own effects leave them.
             // A fill that paints none of the members makes an image of nothing, and there is no closed

@@ -234,7 +234,7 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
 pub(super) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
-    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    d.position(id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).and_then(Node::clipping_path_index) == Some(i))
 }
 
 /// The clipping paths that the art of a layer or group is in.
@@ -541,7 +541,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
-    let layer_insert_index = usize::from(n.clips());
+    // The bottom of the layer, over a clipping path that lies there.
+    let layer_insert_index = usize::from(n.clipping_path_index() == Some(0));
     // Its objects, bottom first (sublayers, ruler guides and a layer's clipping path stay as they are).
     let (objects, wraps): (Vec<Arc<Node>>, bool) = if group {
         let (members, wraps) = group_members(&st.doc, n);

@@ -1821,19 +1821,22 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         let mut m = n.clone();
         walk_mask(out, &mut m, report);
-        // The first member of a clip group gives the region it clips to: an image in its place would
+        // The clipping path of a clip group gives the region it clips to: an image in its place would
         // clip to the image's frame.
-        let clip = usize::from(n.clips());
         if is_container(&m) {
-            let members = n.children()?.get(clip..).unwrap_or_default();
+            let clip = n.clipping_path_index().zip(n.clipping_path().cloned());
+            let members: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip.is_some())).cloned().collect();
             let enclosing = report.knocked_out;
             report.knocked_out = n.knocks_out(enclosing);
-            let ch = walk_all(out, members, report);
+            let ch = walk_all(out, &members, report);
             report.knocked_out = enclosing;
-            if let Some(ch) = ch
+            if let Some(mut ch) = ch
                 && let Some(slot) = m.children_mut()
             {
-                slot.splice(clip.., ch);
+                if let Some((at, clip)) = clip {
+                    ch.insert(at.min(ch.len()), clip);
+                }
+                *slot = ch;
             }
         }
         return Some(m);
@@ -2046,20 +2049,24 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
 }
 
 /// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
-/// The first member of a clip group defines the clip region, so stage only its opacity mask and
-/// only when that member is visible.
+/// The clipping path of a clip group defines the clip region, so stage only its opacity mask and
+/// only when it is visible.
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
-    let clip = usize::from(n.clips());
+    let clip_at = n.clipping_path_index();
+    let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
     let enclosing = report.knocked_out;
     let knocked_out = n.knocks_out(enclosing);
     let Some(members) = n.children_mut() else { return false };
     report.knocked_out = knocked_out;
     let mut changed = false;
-    if let Some(first) = members.first_mut().filter(|c| clip == 1 && c.visible && c.extras().mask.is_some()) {
-        changed = staged_mask(out, Arc::make_mut(first), report);
+    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
+        changed = staged_mask(out, Arc::make_mut(clip), report);
     }
-    if let Some(ch) = staged_all(out, members.get(clip..).unwrap_or_default(), report) {
-        members.splice(clip.., ch);
+    if let Some(mut ch) = staged_all(out, &clipped, report) {
+        if let Some((at, clip)) = clip_at.and_then(|at| Some((at, members.get(at)?.clone()))) {
+            ch.insert(at.min(ch.len()), clip);
+        }
+        *members = ch;
         changed = true;
     }
     report.knocked_out = enclosing;

@@ -325,7 +325,7 @@ fn holds_any(n: &Node, ids: &HashSet<NodeId>) -> bool {
 /// Does the clipping mask of `n` stay put while the nodes in `moving` are dragged? One that is moved,
 /// resized or reshaped hides nothing: where it stood is not where it will be.
 fn mask_stays(n: &Node, moving: &HashSet<NodeId>) -> bool {
-    moving.is_empty() || !n.clips() || !n.children().and_then(|c| c.first()).is_some_and(|mask| holds_any(mask, moving))
+    moving.is_empty() || n.clipping_path().is_none_or(|mask| !holds_any(mask, moving))
 }
 
 /// [`walk_but`] from the children of `holder` (`None` for the layers), with the containers of each node,

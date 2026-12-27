@@ -46,7 +46,7 @@ impl Step {
             look: group && changes_members_look(n),
             closed: group && stay_outside(n),
             fixed: !group,
-            clip: n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned(),
+            clip: n.clipping_path().cloned(),
             clip_paint: n.clip_paint_bounds().is_some(),
             combined: false,
         }

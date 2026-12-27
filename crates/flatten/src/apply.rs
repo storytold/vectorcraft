@@ -5773,8 +5773,8 @@ fn object_paint_paths(d: &Document, id: NodeId, clips: &mut EnclosingClips) -> O
     let n = d.node(id)?;
     let mut paint = path_paint(n, n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && i.visible() && !i.paint().is_none()))?;
     for ancestor in clip_ancestors(d, id) {
-        let Some(clip) = d.node(ancestor).and_then(Node::clipping_path) else { return Some(vec![]) };
-        let outline = clips.outlines.entry(clip.id).or_insert_with(|| clip_outline_path(clip, &mut clips.left));
+        let Some(clip) = clips.outlines.paths.get(d, ancestor).and_then(|id| d.node(id)) else { return Some(vec![]) };
+        let outline = clips.outlines.outlines.entry(clip.id).or_insert_with(|| clip_outline_path(clip, &mut clips.left));
         let (outline, clip_rule) = match outline {
             Ok(Some(outline)) => node_path(outline)?,
             Ok(None) => return Some(vec![]),

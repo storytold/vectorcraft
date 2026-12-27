@@ -3228,8 +3228,9 @@ pub(crate) fn can_close(e: &vectorcraft_doc::Effect) -> bool {
 /// The members of the group or layer `n` whose own effects can close a subpath that its fill leaves
 /// out: not the clipping path of a clip group, nor the members that a Pathfinder operation joins.
 fn parted_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    let members = if is_container(n) { n.children() } else { None };
-    members.into_iter().flatten().skip(usize::from(n.clips())).filter(|c| !open_fills::joins_members(c))
+    let (members, clip_at) = if is_container(n) { (n.children(), n.clipping_path_index()) } else { (None, None) };
+    let parted = move |(i, c): &(usize, &Arc<Node>)| clip_at != Some(*i) && !open_fills::joins_members(c);
+    members.into_iter().flatten().enumerate().filter(parted).map(|(_, c)| c)
 }
 
 /// Has an object in the group or layer `n`, or in a live object there, an effect that can close an
@@ -3345,12 +3346,12 @@ fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
         whole.visible = false;
         whole
     });
-    let clips = n.clips();
+    let clip_at = n.clipping_path_index();
     let Some(members) = n.children_mut() else { return };
     // A plug-in's effect can close a clipping path too.
     let area = |c: &Node| open_fills::clips_to_area(c) || c.appearance.effects.iter().any(|e| can_close(e) && !open_fills::keeps_open(&e.id));
     for (i, c) in members.iter_mut().enumerate() {
-        if !open_fills::joins_members(c) && !(clips && i == 0 && area(c)) {
+        if !open_fills::joins_members(c) && !(clip_at == Some(i) && area(c)) {
             keep_closed_parts(doc, Arc::make_mut(c));
         }
     }

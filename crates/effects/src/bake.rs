@@ -2380,9 +2380,9 @@ fn settle(doc: &Document, art: &mut Node, clipping: bool, bent: Option<bool>) ->
     if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
         one_object |= settle(doc, Arc::make_mut(&mut mask.art), false, bent.map(|_| false));
     }
-    let clips = art.clips();
+    let clip_at = art.clipping_path_index();
     for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-        let clipping = if clips { index == 0 } else { clipping };
+        let clipping = clip_at.map_or(clipping, |at| at == index);
         one_object |= settle(doc, Arc::make_mut(child), clipping, bent.map(|solid| solid && !clipping));
     }
     one_object

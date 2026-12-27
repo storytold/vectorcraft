@@ -978,7 +978,7 @@ impl MappedBounds<'_, '_> {
         }
         match &n.kind {
             NodeKind::Path { path, .. } => self.add_path(path),
-            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.first().map_or(Some(()), |clip| self.add_clip(clip)),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => n.clipping_path().map_or(Some(()), |clip| self.add_clip(clip)),
             _ => self.add_whole(n),
         }
     }
@@ -1011,8 +1011,8 @@ impl MappedBounds<'_, '_> {
     /// box that the mapped boxes of the shapes of all of them ([`Self::add_clip_shapes`]) and of
     /// [`Node::clip_box`] share.
     fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
-        if let NodeKind::Group { children, clip: true } = &clip.kind {
-            return children.first().map_or(Some(()), |c| self.add_clip(c));
+        if let NodeKind::Group { clip: true, .. } = &clip.kind {
+            return clip.clipping_path().map_or(Some(()), |c| self.add_clip(c));
         }
         if clip.clips_by_overlap() {
             let Some(overlap) = clip.clip_box(Some(self.symbols)) else { return Some(()) };
@@ -1035,8 +1035,8 @@ impl MappedBounds<'_, '_> {
     /// by their mapped curves, type by the corners it is drawn at, images and placed documents by their
     /// frame, other objects by the corners of [`Node::clip_box`].
     fn add_clip_shapes(&mut self, clip: &Arc<Node>) -> Option<()> {
-        if let NodeKind::Group { children, clip: true } = &clip.kind {
-            return children.first().map_or(Some(()), |c| self.add_clip_shapes(c));
+        if let NodeKind::Group { clip: true, .. } = &clip.kind {
+            return clip.clipping_path().map_or(Some(()), |c| self.add_clip_shapes(c));
         }
         for c in clip.clip_objects() {
             match c.kind {

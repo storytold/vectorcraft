@@ -180,7 +180,7 @@ fn holds_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && !n.is_compound_shape()
         && !needs_own_bake(n)
-        && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
+        && n.clipping_path().is_none_or(|clip| !copies_art(clip))
 }
 
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
@@ -293,16 +293,16 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             NodeKind::Text(_) => 0,
             _ => own.saturating_sub(paint_lines(art)),
         };
-        let clips = art.clips();
+        let clip_at = art.clipping_path_index();
         // A path, a compound path with its members, a compound shape and type with outlines are one shape each.
         let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
         let mut shapes = usize::from(whole && (!matches!(art.kind, NodeKind::Text(_)) || shape > 0));
         let group_paint = has_plain_group_paint(art);
         let separated = art.clip_paint_bounds();
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            // A clip group's shape is that of its clipping path, its first member. Paint separated from
-            // a clipping path is no part of the group's shape.
-            let shown = if clips { i == 0 } else { separated.is_none_or(|bounds| !bounds.excludes_node(c)) };
+            // A clip group's shape is that of its clipping path. Paint separated from a clipping path is
+            // no part of the group's shape.
+            let shown = clip_at.map_or_else(|| separated.is_none_or(|bounds| !bounds.excludes_node(c)), |at| at == i);
             let before = *total;
             let (member, members) = add(doc, c, instances, most, total, (painted || group_paint) && shown);
             // The art in place of an instance counted its mask alone.
@@ -313,7 +313,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
                 shape = shape.saturating_add(member);
                 if !whole {
                     // The members of a clipping path clip as one region.
-                    shapes = shapes.saturating_add(if clips { members.min(1) } else { members });
+                    shapes = shapes.saturating_add(if clip_at.is_some() { members.min(1) } else { members });
                 }
             }
         }

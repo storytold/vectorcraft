@@ -559,7 +559,7 @@ fn holds_group_paint(n: &Node) -> bool {
         && n.appearance.effects.is_empty()
         && (n.is_compound_shape()
             || n.appearance.items.iter().any(vectorcraft_render::effects::paints)
-            || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
+            || n.children_over_clipping_path().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
 }
 
 /// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends, each with whether
@@ -710,8 +710,8 @@ fn in_group_paint(n: &Node, painted: bool, pick: &impl Fn(&Node) -> bool) -> boo
         return painted;
     }
     let painted = (painted || paints_members(n)) && !matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
-    let clips = n.clips();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && !(clips && i > 0), pick))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && clip_at.is_none_or(|at| at == i), pick))
 }
 
 /// Whether, in or at `n`, a group with fills or strokes of its own paints a live object in which another
@@ -728,8 +728,8 @@ pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
     }
     // A compound shape becomes the area of the same shapes.
     let painted = !clipped && (painted || paints_members(n) || n.is_compound_shape());
-    let clips = n.clips();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && !(clips && i > 0)))
+    let clip_at = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && clip_at.is_none_or(|at| at == i)))
 }
 
 /// Whether [`paints_around_effects`] holds for one of `roots`.

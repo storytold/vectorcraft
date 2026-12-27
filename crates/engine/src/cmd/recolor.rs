@@ -877,10 +877,10 @@ fn without_template_layers(d: &Document, n: &Node, left: &mut usize) -> Option<N
     } else {
         n.clone()
     };
-    let clip = usize::from(art.clips());
+    let clip_at = art.clipping_path_index();
     if let Some(children) = art.children_mut() {
         for (i, c) in std::mem::take(children).into_iter().enumerate() {
-            if i < clip {
+            if clip_at == Some(i) {
                 children.push(c);
             } else if !c.is_template() {
                 children.push(without_template_layers(d, &c, left).map_or(c, std::sync::Arc::new));

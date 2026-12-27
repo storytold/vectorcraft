@@ -541,10 +541,10 @@ impl Document {
         }
         /// Does `n`, in a clipping path or not, hold a placed document that is replaced by its art?
         fn shows(n: &Node, clipping: bool) -> bool {
-            let clips = n.clips();
+            let clip_at = n.clipping_path_index();
             !clipping && matches!(n.kind, NodeKind::PlacedDocument(_))
                 || n.extras().mask.as_ref().is_some_and(|m| shows(&m.art, false))
-                || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, if clips { i == 0 } else { clipping }))
+                || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, clip_at.map_or(clipping, |at| at == i)))
         }
         /// The next free id, how many more objects the steps of blends may add, and how many more the
         /// graph design being updated holds.

@@ -457,10 +457,10 @@ fn group_operands(d: &Document, n: &Node) -> Node {
         set_rows_aside(&mut m);
         return m;
     } else {
-        let clips = n.clips();
-        let operand = |(i, c): (usize, &Arc<Node>)| if clips && i == 0 { Some(clipping_operand(c)) } else { member_operand(d, c) };
+        let clip_at = n.clipping_path_index();
+        let operand = |(i, c): (usize, &Arc<Node>)| if clip_at == Some(i) { Some(clipping_operand(c)) } else { member_operand(d, c) };
         let shown: Vec<Arc<Node>> = members(n).iter().enumerate().filter_map(operand).map(Arc::new).collect();
-        if !clips && n.extras().shaper.is_some() {
+        if !n.clips() && n.extras().shaper.is_some() {
             m.extras_mut().shaper = None;
         }
         if let Some(children) = m.children_mut() {

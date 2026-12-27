@@ -4774,8 +4774,8 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
             }
         }
         let clip = match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if n.clips() => {
-                children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if n.clips() => {
+                n.clipping_path().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
             }
             _ => None,
         };
