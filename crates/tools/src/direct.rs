@@ -2425,39 +2425,12 @@ impl Tool for DirectSelectionTool {
                 self.drag_move_anchors(cx, ev, p, (start, grab, began, segment))
             }
             (PointerKind::Drag, State::Segment { id, si, seg, t, start, began, with }) => {
-                let mut out = vec![];
-                if !began {
-                    if p.distance(start) < cx.tol(3.0) {
-                        return out;
-                    }
-                    out.push(Action::Begin("Reshape".into()));
-                }
-                let d = p - start;
-                let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
-                let params = shared::with_segments(params, &with);
-                let ids = std::iter::once(id).chain(with.iter().map(|s| s.id));
-                out.push(Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, ids, params)));
-                self.state = State::Segment { id, si, seg, t, start, began: true, with };
-                out
+                self.drag_segment(cx, ev, p, (id, si, seg, t), (start, began), with)
             }
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
                 self.drag_move_object(cx, ev, p, (start, grab, hold, edge, began))
             }
-            (PointerKind::Drag, State::TypeArea { items, start, began, deselect }) => {
-                let mut out = vec![];
-                let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
-                if !began {
-                    if p.distance(start) < cx.tol(3.0) {
-                        return out;
-                    }
-                    out.push(Action::Begin(if on_path { "Reshape Type Path" } else { "Reshape Type Area" }.into()));
-                }
-                let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
-                let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
-                out.push(Action::Preview(cmd.into(), self.drag_frame_params(cx, &items, d)));
-                self.state = State::TypeArea { items, start, began: true, deselect };
-                out
-            }
+            (PointerKind::Drag, State::TypeArea { items, start, began, deselect }) => self.drag_type_area(cx, ev, p, items, (start, began), deselect),
             (PointerKind::Drag, State::Handles { handle, from, start, items, began }) => {
                 self.drag_handles(cx, ev, p, handle, (from, start, began), items)
             }
@@ -3139,6 +3112,57 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
         self.frame.clear();
         Some(vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))])
+    }
+
+    /// A drag of a curved segment: it follows the pointer, with the segments of other paths that bend with it.
+    fn drag_segment(
+        &mut self,
+        cx: &ToolContext,
+        ev: &PointerEvent,
+        p: Point,
+        (id, si, seg, t): (NodeId, usize, usize, f64),
+        (start, began): (Point, bool),
+        with: Vec<SharedSegment>,
+    ) -> Vec<Action> {
+        let mut out = vec![];
+        if !began {
+            if p.distance(start) < cx.tol(3.0) {
+                return out;
+            }
+            out.push(Action::Begin("Reshape".into()));
+        }
+        let d = p - start;
+        let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
+        let params = shared::with_segments(params, &with);
+        let ids = std::iter::once(id).chain(with.iter().map(|s| s.id));
+        out.push(Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, ids, params)));
+        self.state = State::Segment { id, si, seg, t, start, began: true, with };
+        out
+    }
+
+    /// A drag of area type's frame anchors, or of an anchor of type on a path's path.
+    fn drag_type_area(
+        &mut self,
+        cx: &ToolContext,
+        ev: &PointerEvent,
+        p: Point,
+        items: FrameAnchors,
+        (start, began): (Point, bool),
+        deselect: Option<NodeId>,
+    ) -> Vec<Action> {
+        let mut out = vec![];
+        let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
+        if !began {
+            if p.distance(start) < cx.tol(3.0) {
+                return out;
+            }
+            out.push(Action::Begin(if on_path { "Reshape Type Path" } else { "Reshape Type Area" }.into()));
+        }
+        let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
+        let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
+        out.push(Action::Preview(cmd.into(), self.drag_frame_params(cx, &items, d)));
+        self.state = State::TypeArea { items, start, began: true, deselect };
+        out
     }
 
     /// A press at `p` on a segment of a selected blend's spine: a curved one reshapes, as a path's
