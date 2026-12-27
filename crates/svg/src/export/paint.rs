@@ -340,7 +340,7 @@ impl Writer<'_> {
                 self.warn(UNDECODED);
                 return;
             };
-            let href = self.blob_href(&ImageBlob::png(png));
+            let href = self.made_href(&ImageBlob::png(png));
             let image = self.image_tag(href, &im.width.to_string(), &im.height.to_string());
             if im.pixels.is_none() {
                 self.colorized.insert(key, (image.clone(), bilevel));
@@ -879,6 +879,18 @@ impl Writer<'_> {
         name
     }
 
+    /// The `href` of `b`, an image made for the art (a gradient drawn as pixels for one placement, a
+    /// colorized image, a bitmap glyph). A new file written next to the SVG for it counts toward the
+    /// limit on copied symbol art; a `data:` URI counts when it is drawn ([`Self::image_tag`]).
+    pub(super) fn made_href(&mut self, b: &ImageBlob) -> String {
+        let files = self.linked.len();
+        let href = self.blob_href(b);
+        if self.linked.len() > files {
+            self.images.made += b.bytes.len();
+        }
+        href
+    }
+
     /// A gradient `g` painted over `bounds` (the space [`Self::xf`] maps into user space) that is
     /// drawn as pixels ([`GradientPaint::draws_as_pixels`]) when it paints a fill (`fill`) or a
     /// stroke: an `<image>` over its painted box and over `area` (a stroke's outline, whose miters,
@@ -966,7 +978,7 @@ impl Writer<'_> {
             } else {
                 "linear and radial gradients drawn as pixels are written as images clipped to their shapes"
             });
-            Some(self.blob_href(&ImageBlob::new("image/png", png)))
+            Some(self.made_href(&ImageBlob::new("image/png", png)))
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
@@ -1132,7 +1144,7 @@ impl Writer<'_> {
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
-        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let href = self.made_href(&ImageBlob::new("image/png", png));
         let [x, y, w, h, tr] = self.image_rect(raster.bounds);
         let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
