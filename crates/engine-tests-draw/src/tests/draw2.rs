@@ -1993,6 +1993,27 @@ fn dragging_an_existing_curvature_point_reflows_the_bend_in_one_undo_step() {
     assert_eq!(path(&s, id).subpaths[0], after);
 }
 
+/// Dragging a newly inserted point on a Curvature path reflows the existing curvature points of
+/// the run too, far from the insertion, in one undo step.
+#[test]
+fn dragging_a_new_curvature_point_reflows_existing_points_far_away() {
+    let mut s = session();
+    let points = [(100, 300), (170, 180), (260, 260), (350, 150), (460, 260), (560, 180)];
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x": x, "y": y})).collect();
+    let id = NodeId(s.execute("path.curvature", &json!({"points": points})).unwrap()["id"].as_u64().unwrap());
+    let before = path(&s, id).subpaths[0].clone();
+    s.select_tool("curvature", view()).unwrap();
+    let on = kurbo::ParamCurve::eval(&before.segment(2), 0.5);
+    assert_eq!(gesture(&mut s, &[(on.x, on.y), (on.x + 25.0, on.y + 60.0), (on.x + 40.0, on.y + 90.0)], Mods::default()), 1);
+    let after = path(&s, id).subpaths[0].clone();
+    assert_eq!(after.anchors.len(), before.anchors.len() + 1);
+    assert!(near(after.anchors[3].p, Point::new(on.x + 40.0, on.y + 90.0)));
+    assert_ne!(after.anchors[1].h_in, before.anchors[1].h_in, "an existing point far before the insertion relaxes");
+    assert_ne!(after.anchors[5].h_in, before.anchors[4].h_in, "an existing point far after the insertion relaxes");
+    assert_ne!(after.segment(0), before.segment(0), "a far segment before the insertion changes");
+    assert_ne!(after.segment(5), before.segment(4), "a far segment after the insertion changes");
+}
+
 #[test]
 fn add_and_delete_anchor_tools() {
     let mut s = session();

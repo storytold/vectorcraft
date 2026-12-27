@@ -23,8 +23,8 @@ use crate::{Action, PenPose, Tool, ToolContext, drawn};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
-    curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_insert_move, curvature_move, curvature_move_reflow,
+    curvature_remove, curvature_smooth,
 };
 pub use family::{FamilyTool, ease_arc_ends};
 pub use gesture::{GestureTool, can_smooth};

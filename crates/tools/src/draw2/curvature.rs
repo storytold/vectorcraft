@@ -693,13 +693,25 @@ fn reflow_curvature(sp: &mut SubPath, style: &[bool], moved: usize) {
 }
 
 fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
+    let style = reflow.then(|| curvature_style_flags(sp));
+    move_point_with_style(sp, i, q, reflow, style.as_deref())
+}
+
+fn move_point_with_style(sp: &mut SubPath, i: usize, q: Point, reflow: bool, style: Option<&[bool]>) -> bool {
     let Some(&a) = sp.anchors.get(i) else { return false };
     if reflow && a.p == q {
         return true;
     }
     let mut own = [a.h_in - a.p, a.h_out - a.p];
     let adjacent = neighbours(sp, i);
-    let curvature_style: Vec<bool> = if reflow { curvature_style_flags(sp) } else { Vec::new() };
+    let curvature_style: Vec<bool> = if reflow {
+        match style.filter(|s| s.len() == sp.anchors.len()) {
+            Some(s) => s.to_vec(),
+            None => curvature_style_flags(sp),
+        }
+    } else {
+        Vec::new()
+    };
     let previous_fits = if reflow { adjacent.map(|j| j.and_then(|j| neighbor_fit(sp, j).map(|fit| (sp.anchors[j], fit)))) } else { [None, None] };
     for (side, j) in adjacent.into_iter().enumerate() {
         let Some(b) = j.and_then(|j| sp.anchors.get_mut(j)) else { continue };
@@ -863,6 +875,34 @@ pub fn curvature_insert(sp: &mut SubPath, seg: usize, t: f64) -> Option<usize> {
         curvature_smooth(sp, i);
     }
     Some(i)
+}
+
+/// Insert a smooth anchor at `t` on segment `seg` and drag it to `q` as one Curvature edit. The new
+/// anchor joins the curvature run beside the segment when either end belongs to one, so the whole
+/// run (the existing curvature points too) is solved as a cubic spline through the new point. On a
+/// segment away from curvature-style points it moves as [`curvature_move`] does. Returns the new
+/// anchor's index; None when there is no such segment.
+pub fn curvature_insert_move(sp: &mut SubPath, seg: usize, t: f64, q: Point) -> Option<usize> {
+    let n = sp.anchors.len();
+    let style = curvature_style_flags(sp);
+    let joins = n >= 2 && (style.get(seg).copied().unwrap_or(false) || style.get((seg + 1) % n).copied().unwrap_or(false));
+    let ai = curvature_insert(sp, seg, t)?;
+    if !joins {
+        curvature_move(sp, ai, q);
+        return Some(ai);
+    }
+    let mut new_style = vec![false; sp.anchors.len()];
+    for (old, &flagged) in style.iter().enumerate() {
+        let at = if old < ai { old } else { old + 1 };
+        if let Some(slot) = new_style.get_mut(at) {
+            *slot = flagged;
+        }
+    }
+    if let Some(slot) = new_style.get_mut(ai) {
+        *slot = true;
+    }
+    move_point_with_style(sp, ai, q, true, Some(&new_style));
+    Some(ai)
 }
 
 /// Make anchor `i` of `sp` smooth as the Curvature tool curves a point: [`smooth_handles`] from its

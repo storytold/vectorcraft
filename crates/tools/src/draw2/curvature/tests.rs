@@ -358,6 +358,24 @@ fn reflow_keeps_the_same_run_on_a_second_drag() {
     assert_ne!(edited.segment(3), first.segment(3), "far segment changes again on the closed run");
 }
 
+/// Dragging a different point next still recognizes the whole spline run and re-solves it.
+#[test]
+fn reflow_after_dragging_a_different_point_keeps_relaxing_the_run() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0), (520.0, 60.0)];
+    let original = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), false);
+    let mut edited = original.clone();
+    assert!(curvature_move_reflow(&mut edited, 2, pt(130.0, 42.0)));
+    let first = edited.clone();
+    assert!(curvature_move_reflow(&mut edited, 5, pt(390.0, 150.0)));
+    let knots: Vec<usize> = (0..edited.anchors.len()).collect();
+    let want = spline_knot_handles(&edited, &knots).unwrap();
+    for (j, (h_in, h_out)) in (1..edited.anchors.len() - 1).zip(want) {
+        assert!(handles_match(edited.anchors[j], h_in, h_out), "point {j} after dragging another point: {:?}", edited.anchors[j]);
+    }
+    assert_ne!(edited.segment(0), first.segment(0), "far segment near the start relaxes when a different point is dragged");
+    assert_ne!(edited.segment(6), first.segment(6), "far segment near the end relaxes when a different point is dragged");
+}
+
 #[test]
 fn reflow_fits_the_dragged_point_to_the_new_neighbor_tangents() {
     let original = wave();
@@ -639,6 +657,48 @@ fn inserting_a_point_keeps_the_shape() {
     assert!(sp.anchors[i].has_in() && sp.anchors[i].has_out());
     assert!(lies_on(&sp, &rect) && lies_on(&rect, &sp));
     assert_eq!(curvature_insert(&mut sp, 99, 0.5), None);
+}
+
+/// Dragging a newly inserted point on a curvature run solves the whole run, existing points far
+/// from the insertion included, through the cubic spline with the new point.
+#[test]
+fn inserting_and_dragging_a_point_reflows_the_curvature_run() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0)];
+    let original = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), false);
+    let mut edited = original.clone();
+    let moved = pt(190.0, 180.0);
+    assert_eq!(curvature_insert_move(&mut edited, 2, 0.5, moved), Some(3));
+    assert_eq!(edited.anchors.len(), 7);
+    assert_eq!(edited.anchors[3].p, moved);
+    assert_eq!(edited.anchors[3].kind, AnchorKind::Smooth);
+    let knots: Vec<usize> = (0..edited.anchors.len()).collect();
+    let want = spline_knot_handles(&edited, &knots).unwrap();
+    for (j, (h_in, h_out)) in (1..edited.anchors.len() - 1).zip(want) {
+        assert!(handles_match(edited.anchors[j], h_in, h_out), "point {j} is not on the spline: {:?}", edited.anchors[j]);
+    }
+    // Existing points on both sides of the insertion, and segments far from it, relax too.
+    assert_ne!(edited.anchors[1], original.anchors[1], "an existing point far before the insertion changes");
+    assert_ne!(edited.anchors[5], original.anchors[4], "an existing point far after the insertion changes");
+    assert_ne!(edited.segment(0), original.segment(0), "far segment before the insertion changes");
+    assert_ne!(edited.segment(5), original.segment(4), "far segment after the insertion changes");
+}
+
+/// On a segment away from curvature-style points, inserting and dragging adds a smooth point
+/// locally without changing the other handles, as an authored path expects.
+#[test]
+fn inserting_and_dragging_on_an_authored_segment_keeps_the_other_handles() {
+    let original = wave();
+    let mut edited = original.clone();
+    let moved = pt(300.0, 260.0);
+    assert_eq!(curvature_insert_move(&mut edited, 2, 0.5, moved), Some(3));
+    assert_eq!(edited.anchors[3].p, moved);
+    assert_eq!(edited.anchors[3].kind, AnchorKind::Smooth);
+    for (old, new) in [(0, 0), (1, 1), (4, 5)] {
+        assert_eq!(edited.anchors[new], original.anchors[old], "anchor {new} keeps its kind and handles");
+    }
+    for (old, new) in [(0, 0), (1, 1), (3, 4)] {
+        assert_eq!(edited.segment(new), original.segment(old), "segment {new} away from the insertion keeps its shape");
+    }
 }
 
 /// On a straight side the inserted point's handles lie along it, each a third of its own part
