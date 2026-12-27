@@ -181,8 +181,8 @@ mod tests {
         }
     }
 
-    /// Whether the whole window shows the Document Bar in its next frames.
-    fn window_shows_it(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    /// Whether the whole window shows the bar labeled `label` in its next frames.
+    fn window_shows_bar(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str) -> bool {
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0)));
         let mut nodes = Vec::new();
         for _ in 0..2 {
@@ -190,7 +190,12 @@ mod tests {
             nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
         }
         assert!(!nodes.is_empty(), "the frame reports its controls");
-        nodes.iter().any(|(_, node)| node.label() == Some("Document Bar"))
+        nodes.iter().any(|(_, node)| node.label() == Some(label))
+    }
+
+    /// Whether the whole window shows the Document Bar in its next frames.
+    fn window_shows_it(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+        window_shows_bar(app, ctx, "Document Bar")
     }
 
     #[test]
@@ -247,6 +252,9 @@ mod tests {
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].level, Level::Info);
         assert_eq!(toasts[0].message, "Document Bar hidden. You can show it again via Window › Document Bar.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Document Bar"), "full window hides Document Bar");
 
         // Status Bar: right-click on a button or trailing readout does not open the menu; empty space hides it + toasts;
         // `window.statusBar` toggles it back on.
@@ -270,6 +278,9 @@ mod tests {
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].level, Level::Info);
         assert_eq!(toasts[0].message, "Status Bar hidden. You can show it again via Window › Status Bar.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Status Bar"), "full window hides Status Bar");
         let toggled = crate::menus::run_ui_command(&mut panel.app(), "window.statusBar", &serde_json::Value::Null).unwrap().unwrap();
         assert_eq!(toggled, json!(true));
         assert!(panel.app().ui.status_bar);
@@ -285,5 +296,8 @@ mod tests {
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].level, Level::Info);
         assert_eq!(toasts[0].message, "Help Bar hidden. You can show it again via Window › Help Bar.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Help Bar"), "full window hides Help Bar");
     }
 }
