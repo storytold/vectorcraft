@@ -93,6 +93,30 @@ fn near_pointer_overrides_the_preference_and_the_other_bends_win_over_it() {
     assert_eq!(bent(&mut s, 0.2, json!({})), bent(&mut session(false), 0.2, json!({"keepAngles": true})), "with both preferences on");
 }
 
+/// The segments `with` lists bend as the dragged one does: one that runs the other way (`reversed`) moves its handle
+/// nearer the same place more, which is that of its other anchor.
+#[test]
+fn listed_segments_bend_most_near_the_same_place() {
+    let mut s = session(false);
+    let (id, same) = (segment(&mut s, true), segment(&mut s, true));
+    let anchors = json!([{"x": 300, "y": 300, "out": [280, 220]}, {"x": 100, "y": 300, "in": [150, 200]}]);
+    let turned = NodeId(s.execute("path.create", &json!({ "anchors": anchors })).unwrap()["id"].as_u64().unwrap());
+    let before = subpath(&s, turned);
+    let with = json!([{"id": same.0, "segment": 0}, {"id": turned.0, "segment": 0, "reversed": true}]);
+
+    s.execute("path.reshapeSegment", &params(id, 0.2, &json!({"nearPointer": true, "with": with}))).unwrap();
+
+    let dragged = subpath(&s, id);
+    assert_eq!(dragged, bent(&mut session(false), 0.2, json!({"nearPointer": true})));
+    assert_eq!(subpath(&s, same), dragged);
+    let after = subpath(&s, turned);
+    let (start, end) = moves(&before, &after);
+    assert!(end > start * 1.5, "the handle at (100, 300) moves more: {end} {start}");
+    for (a, b) in [(after.anchors[0].h_out, dragged.anchors[1].h_in), (after.anchors[1].h_in, dragged.anchors[0].h_out)] {
+        assert!(a.distance(b) < 1e-9, "both bend alike: {a:?} {b:?}");
+    }
+}
+
 /// Handles pulled straight out of a line's anchors would curl its ends (#9225).
 #[test]
 fn a_straight_segment_bows_evenly_with_the_preference_on() {

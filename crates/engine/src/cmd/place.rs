@@ -49,6 +49,8 @@
 mod adopt_tests;
 pub(crate) mod dcs;
 pub(crate) mod document;
+#[cfg(test)]
+mod live_art_tests;
 mod pictures;
 mod text_options;
 
