@@ -72,17 +72,17 @@ pub(crate) fn is_postscript(bytes: &[u8]) -> bool {
 /// The editing data of the `.ai` file `name` (`bytes`) when its PDF part is only a placeholder, or
 /// can't be read:
 /// the document its pages are read from ([`super::pdf_art`]), with the files it links. `None` for
-/// other files.
-pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
+/// other files. The file is read without a copy of it.
+pub(crate) fn editing_data(name: &str, bytes: &Arc<Vec<u8>>) -> Option<Document> {
     if !is_pdf(name, bytes) {
         return None;
     }
     let opts = fileio::LoadOptions::default();
     vectorcraft_doc::cancel::check().ok()?;
-    let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, None).ok();
     let read = match &opened {
         Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
-        None => fileio::page_document(bytes, 0, &opts),
+        None => fileio::shared_page_document(bytes, 0, &opts),
     };
     match fileio::page_or_editing_data(name, bytes.into(), opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
@@ -325,7 +325,7 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
 /// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
 /// draw the placed documents in it, whose files can place others.
-pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
     // The document model keeps what is read, its type as measured here: in the installed fonts.
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();

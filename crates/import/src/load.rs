@@ -1,6 +1,8 @@
 //! An image file's bytes as an image a document keeps: which files are images, the pixels and ICC
 //! profile each is stored with, and the clipping path and plate timestamps its PNG or TIFF carries.
 
+use std::borrow::Cow;
+
 use super::psdread::SpotError;
 use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
@@ -159,8 +161,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     read_raster(bytes, None)
 }
 
-/// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
-/// `file` instead of copying it.
+/// [`raster_image`] of `file`. A PNG, JPEG, GIF, WebP or CMYK TIFF image that keeps its own bytes
+/// shares `file` instead of copying it.
 pub fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
     read_raster(file, Some(file))
 }
@@ -234,7 +236,12 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
     let kept = match kind {
         _ if turned => None,
         F::Png | F::Jpeg | F::Gif | F::WebP => Some(shared.cloned().unwrap_or_else(|| bytes.to_vec().into())),
-        F::Tiff => vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, ppi).map_err(err)?.map(Into::into),
+        F::Tiff => match (vectorcraft_doc::cmyk::kept_cmyk_tiff(bytes, ppi).map_err(err)?, shared) {
+            (Some(Cow::Borrowed(_)), Some(shared)) => Some(shared.clone()),
+            (Some(Cow::Borrowed(same)), None) => Some(vectorcraft_doc::cmyk::copied(same).map_err(err)?.into()),
+            (Some(Cow::Owned(written)), _) => Some(written.into()),
+            (None, _) => None,
+        },
         _ => None,
     };
     if let Some(kept) = kept {

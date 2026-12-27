@@ -6,6 +6,7 @@
 //! one of 32-bit or 64-bit unsigned integers is read at 16 bits). [`ImageBlob::cmyk_tiff`] writes the latter, inks together, Deflate-compressed. Every other image
 //! decodes to RGB(A) only.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -1750,15 +1751,25 @@ pub const CLIP_KEYWORD: &str = "VectorCraft clip";
 /// The TIFF must have a known color type or recognized deep CMYK inks.
 /// Returns `None` if the inks can't be read. Returns an error if there isn't enough memory.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
+    match kept_cmyk_tiff(bytes, ppi)? {
+        Some(Cow::Borrowed(same)) => copied(same).map(Some),
+        Some(Cow::Owned(written)) => Ok(Some(written)),
+        None => Ok(None),
+    }
+}
+
+/// [`stored_cmyk_tiff`] without a copy of a file it keeps as it is, which is `bytes` borrowed.
+pub fn kept_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Cow<'_, [u8]>>, TooLarge> {
+    // For a file kept as it is, the inks are decoded only to check that they read.
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
     let Some(mut d) = tiff_with_color(bytes) else { return Ok(None) };
     if !planar(&mut d) && later_shown_page(bytes).is_none() {
-        // Decoded only to check that they read: their memory is free for the copy.
-        drop(source);
-        return copied(bytes).map(Some);
+        return Ok(Some(Cow::Borrowed(bytes)));
     }
     let description = clip_json(&mut d).map(|json| format!("{CLIP_KEYWORD}\n{json}"));
-    write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()
+    let written =
+        write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()?;
+    Ok(written.map(Cow::Owned))
 }
 
 /// The clipping path a TIFF's ImageDescription holds ([`CLIP_KEYWORD`]), as JSON.

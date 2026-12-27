@@ -991,11 +991,12 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
 /// `placed:<key>/<name>`.
 pub const RESOURCE_PREFIX: &str = "placed:";
 
-/// Reads a placed document's file (its bytes) into what it shows: a document holding the
-/// resources (no layers), the art as one group in the file's coordinates, and the frame shown
-/// (the artboard, or the art's bounds). The native format lives above this crate, so the engine
-/// registers one with [`set_loader`].
-pub type Loader = fn(&PlacedDocument, &[u8]) -> Option<(Document, Node, Rect)>;
+/// Reads a placed document's file (its bytes, in the buffer the caller holds, which a reader that
+/// needs the whole file shares) into what it shows: a document holding the resources (no layers),
+/// the art as one group in the file's coordinates, and the frame shown (the artboard, or the art's
+/// bounds). The native format lives above this crate, so the engine registers one with
+/// [`set_loader`].
+pub type Loader = fn(&PlacedDocument, &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)>;
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
 
@@ -5183,9 +5184,15 @@ pub(crate) mod tests {
         assert_eq!(shown(&d, &private), (1.0, "placed:private/Badge".to_string()));
     }
 
+    std::thread_local! {
+        /// The buffer [`stub_loader`] was given last on this thread.
+        static LOADED: RefCell<Option<Arc<Vec<u8>>>> = const { RefCell::new(None) };
+    }
+
     /// Whatever the bytes: a 40×20 artboard showing a symbol instance and, when the bytes say
     /// `nest`, a placed document of key `inner`.
-    fn stub_loader(_: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    fn stub_loader(_: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+        LOADED.set(Some(bytes.clone()));
         let mut d = Document::new(40.0, 20.0);
         d.layers.clear();
         let art = Node::new(
@@ -5291,6 +5298,18 @@ pub(crate) mod tests {
         host.drop_placed_resources();
         assert_eq!(host.symbol_nine_slice("placed:sliced/Panel"), None);
         assert!(host.symbols.is_empty());
+    }
+
+    /// A file read for drawing is given to the loader in the buffer the document holds, and the read
+    /// keeps that buffer.
+    #[test]
+    fn a_file_is_loaded_from_the_buffer_the_document_holds() {
+        set_loader(stub_loader);
+        let p = placed("loaded-buffer");
+        let bytes = Arc::new(b"leaf: loaded buffer".to_vec());
+        let read = read(&p, &bytes).unwrap();
+        assert!(LOADED.take().is_some_and(|loaded| Arc::ptr_eq(&loaded, &bytes)));
+        assert!(Arc::ptr_eq(&read.bytes, &bytes));
     }
 
     /// The resources of the files read are added under the names their art asks for, those of a file

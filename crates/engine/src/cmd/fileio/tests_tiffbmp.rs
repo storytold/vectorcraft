@@ -301,6 +301,20 @@ fn a_placed_image_keeps_the_buffer_it_was_given() {
     assert_eq!(image.capacity(), image.len());
 }
 
+/// The image of a CMYK TIFF kept as it is holds the buffer of a file the caller shares, and a copy of
+/// one it lends.
+#[test]
+fn a_cmyk_tiff_kept_as_it_is_shares_its_files_buffer() {
+    use std::sync::Arc;
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 4, [188, 0, 91, 23].repeat(16)).unwrap();
+    let file = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap().bytes;
+    let shared = FileBytes::Shared(&file).raster_image().unwrap();
+    assert!(Arc::ptr_eq(&shared.blob.bytes, &file));
+    let lent = FileBytes::Borrowed(&file).raster_image().unwrap();
+    assert!(!Arc::ptr_eq(&lent.blob.bytes, &file));
+    assert_eq!(lent.blob.bytes, file);
+}
+
 /// A file held past its read is the shared buffer itself, except one with much spare room at its end.
 #[test]
 fn to_shared_copies_borrowed_bytes_and_buffers_with_excess_capacity() {
