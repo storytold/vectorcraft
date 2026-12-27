@@ -797,6 +797,10 @@ pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working
     /// directory when it isn't absolute). Without it they can't be read.
     pub folder: Option<&'a str>,
+    /// The SVG's own file, taken from the working directory when it isn't absolute. A `<use>` that links to
+    /// this path, however it is written, shows the SVG's own art. Without it, the first file in `folder` with
+    /// the SVG's text is taken for the SVG's own. The path is only compared: `read` still reads the file.
+    pub file: Option<&'a str>,
     /// Reads a linked file. Without it no file is read.
     pub read: Option<ReadFile<'a>>,
 }

@@ -612,3 +612,37 @@ fn placing_an_svg_reads_its_linked_images() {
     let doc = &s.documents()[s.active_index().unwrap()].doc;
     assert!(!doc.images[&ims[0].key].is_proxy(), "the file's pixels");
 }
+
+/// Open, Revert, New from Template and Place show the art of a file beside the SVG that has the same text. The
+/// link in that file leads back to itself and is left out.
+#[test]
+fn a_file_with_the_same_text_beside_the_svg_shows_its_art() {
+    let dir = Folder::new("same-text");
+    let path = dir.file("main.svg");
+    let text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+        <g id="a"><rect width="8" height="8"/><use href="copy.svg#a" x="20"/></g></svg>"##;
+    for name in ["main.svg", "copy.svg"] {
+        std::fs::write(dir.file(name), text).unwrap();
+    }
+    let paths = |s: &Session| {
+        let mut count = 0;
+        s.doc().unwrap().doc.walk(|n| count += usize::from(n.path_data().is_some()));
+        count
+    };
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(paths(&s), 2, "opened");
+    s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    assert_eq!(paths(&s), 3, "changed");
+    s.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(paths(&s), 2, "reverted");
+    s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
+    assert_eq!(paths(&s), 2, "opened as a template");
+    // The name of SVG data is no path to its file: the first file with its text is taken for it.
+    s.execute("document.open", &json!({"name": path, "dataBase64": vectorcraft_format::base64_encode(text.as_bytes())})).unwrap();
+    assert_eq!(paths(&s), 1, "opened from data");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    assert_eq!(paths(&s), 2, "placed");
+}

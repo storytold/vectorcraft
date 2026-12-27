@@ -16,8 +16,8 @@ use usvg::roxmltree;
 
 use super::super::foreign_object::usvg_reads;
 use super::{
-    CLIP, DISPLAY, FILTER, INHERITED, MARKER_MID, MASK, PAINTS, Place, Reader, Shows, XNode, is_drawn, is_hidden, is_part, is_shape, is_span,
-    link_of, spans, svg_name,
+    CLIP, DECORATION, DISPLAY, FILTER, INHERITED, MARKER_MID, MASK, PAINTS, Place, Reader, Shows, XNode, is_drawn, is_hidden, is_part, is_shape,
+    is_span, lines, link_of, spans, svg_name,
 };
 
 /// Limits the sum of children examined and elements added to the worklist by repeat visits.
@@ -248,13 +248,27 @@ fn effect_end(clip: bool, span: bool) -> usize {
     }
 }
 
+/// Whether usvg reads the paints of span `n`: its text is displayed, or it may give the spans in it a line.
+fn is_painted_span<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, n: XNode<'a, 'i>) -> bool {
+    let own = reader.own(n);
+    let line = own[DECORATION];
+    !is_hidden(&own) || spans(n).next().is_some() && (line.inherits || line.value.is_some_and(|v| lines(v) > 0))
+}
+
 /// The resources usvg converts for this visit to `at`.
 fn taken<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, followed: &mut HashSet<(roxmltree::NodeId, usize)>, at: At<'a, 'i>) -> Vec<XNode<'a, 'i>> {
     let span = at.place == Place::Text;
     let inherited = match svg_name(at.node) {
         _ if at.clip => 0,
         Some(name) if is_shape(name) => INHERITED,
-        name if matches!(name, Some("text" | "use")) || span => PAINTS,
+        _ if span => {
+            if is_painted_span(reader, at.node) {
+                PAINTS
+            } else {
+                0
+            }
+        }
+        Some("text" | "use") => PAINTS,
         _ => 0,
     };
     // usvg drops the `filter` of this element, but not that of a copy or of what inherits it.
@@ -478,6 +492,17 @@ mod tests {
         let defs = r#"<defs><mask id="m"><use href="other.svg#a"/></mask></defs>"#;
         assert_eq!(counted(&format!(r#"{defs}<text><tspan mask="url(#m)">Text</tspan></text>"#)), 0);
         assert_eq!(counted(&format!(r#"{defs}<text mask="url(#m)"><tspan>Text</tspan></text>"#)), 1);
+    }
+
+    /// The first and third counts are 1 when a hidden span takes its paint for the text in it.
+    #[test]
+    fn an_undisplayed_span_takes_a_paint_only_for_what_is_shown_in_it() {
+        let defs = r#"<defs><pattern id="p" width="1" height="1"><use href="other.svg#a"/></pattern></defs>"#;
+        let red = r#"<tspan fill="red">y</tspan>"#;
+        for (line, inside, count) in [("", "y", 0), ("", "<tspan>y</tspan>", 1), ("", red, 0), (r#"text-decoration="underline""#, red, 1)] {
+            let body = format!(r#"{defs}<text>x<tspan display="none" fill="url(#p)" {line}>{inside}</tspan></text>"#);
+            assert_eq!(counted(&body), count, "{body}");
+        }
     }
 
     #[test]

@@ -1691,7 +1691,7 @@ mod tests {
         std::fs::write(dir.join("a.png"), &picture).unwrap();
         let folder = dir.to_string_lossy();
         let read = |path: &str| Some((std::fs::read(path).ok()?, vectorcraft_doc::LinkInfo::new(path)));
-        let opts = crate::ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let opts = crate::ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
         let past = (64 << 20) / data_url("image/png", &picture).len() + 1;
         let filter = r#"<filter id="f"><feImage href="a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
         let found = [1, 3, past].map(|uses| {
@@ -1715,7 +1715,7 @@ mod tests {
         let mut tiff = Vec::new();
         rgb.write_to(&mut std::io::Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
         let read = |path: &str| path.ends_with("a.tiff").then(|| (tiff.clone(), vectorcraft_doc::LinkInfo::new(path)));
-        let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let opts = crate::ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
         let cases = [(data_url("image/tiff", &tiff), 0, false), ("a.tiff".into(), 0, true), (data_url("image/png", &png(3, 2, 1)), 1, false)];
         for (href, checks, linked) in cases {
             let svg = svg_of(&format!(r#"<image href="{href}" width="100" height="100"/>"#));
@@ -1767,7 +1767,7 @@ mod tests {
         image::RgbImage::new(width, 2).write_to(&mut std::io::Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
         for (file, bytes, reads) in [("a.png", png(width, 2, 1), (1, 0)), ("a.tiff", tiff, (0, 1))] {
             let read = |path: &str| path.ends_with(file).then(|| (bytes.clone(), vectorcraft_doc::LinkInfo::new(path)));
-            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            let opts = crate::ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
             PREVIEWS.set(0);
             let (doc, _, checks) = import_counting_pixel_checks(&in_filtered_guide_layer(file), &opts);
             assert_eq!((checks, PREVIEWS.get()), reads, "{file}");
@@ -1914,7 +1914,7 @@ mod tests {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             path.ends_with("a.png").then(|| (png.clone(), vectorcraft_doc::LinkInfo::new(path)))
         };
-        let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let opts = crate::ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
         for (name, missing) in [("a.png", false), ("gone.png", true)] {
             let body: String = (0..5).map(|i| format!(r#"<image href="{name}" x="{}" width="4" height="2"/>"#, i * 10)).collect();
             reads.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1988,7 +1988,7 @@ mod tests {
             let href = if linked { "a.tif".to_string() } else { data_url("image/tiff", file) };
             let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
             let read = |path: &str| path.ends_with("a.tif").then(|| (file.to_vec(), vectorcraft_doc::LinkInfo::new(path)));
-            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            let opts = crate::ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
             let (doc, mut warnings) = vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &opts, crate::MAX_NODES)).unwrap();
             warnings.retain(|w| w.contains("left out") || w.contains("placeholder"));
             (image_objects(&doc).iter().map(|o| doc.images[&o.key].is_proxy()).collect::<Vec<_>>(), warnings)

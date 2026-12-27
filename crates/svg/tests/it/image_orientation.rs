@@ -27,7 +27,7 @@ fn import_one(body: &str, dir: Option<&PathBuf>) -> (Document, ImageObject) {
     let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
     let folder = dir.map(|d| d.to_string_lossy().into_owned());
     let (d, w) = match &folder {
-        Some(f) => import_with(&svg(body), &ImportOptions { folder: Some(f), read: Some(&read) }).unwrap(),
+        Some(f) => import_with(&svg(body), &ImportOptions { folder: Some(f), file: None, read: Some(&read) }).unwrap(),
         None => import_with_report(&svg(body)).unwrap(),
     };
     assert!(w.is_empty(), "{w:?}");
@@ -298,6 +298,7 @@ fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
     let dir = folder("oversized");
     let read = |path: &str| std::fs::read(path).ok().map(|b| (b, LinkInfo::new(path)));
     let f = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&f), file: None, read: Some(&read) };
     for (rows, linked, embedded) in [
         (1 << 31 | 1, "is too large for the available memory", "images were left out: they are too large for the available memory"),
         (3_000_000, "is not an image VectorCraft reads", "images were left out: their data URLs are damaged"),
@@ -307,8 +308,7 @@ fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
         tif[PLANAR_AT..PLANAR_AT + 2].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), Some((3, rows)));
         std::fs::write(dir.join("huge.tif"), &tif).unwrap();
-        let (d, w) =
-            import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &ImportOptions { folder: Some(&f), read: Some(&read) }).unwrap();
+        let (d, w) = import_with(&svg(r#"<image href="huge.tif" width="20" height="40"/>"#), &opts).unwrap();
         assert!(w.iter().any(|w| w.contains("huge.tif") && w.contains(linked)), "{rows}: {w:?}");
         let [(_, im)] = images(&d)[..] else { panic!("{rows}: {} images", images(&d).len()) };
         assert!(d.images[&im.key].is_proxy(), "{rows}: a placeholder");
@@ -327,7 +327,7 @@ fn a_tiff_of_too_many_pixels_is_called_too_large_linked_or_not() {
         let tif = tiff(40_000, 40_000, 1, &[0; 30], orientation);
         assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), None, "its strips can be counted");
         let read = |path: &str| path.ends_with("large.tif").then(|| (tif.clone(), LinkInfo::new(path)));
-        let opts = ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let opts = ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
         let import = |href: &str| import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &opts).unwrap();
         let (d, w) = import("large.tif");
         assert_eq!(

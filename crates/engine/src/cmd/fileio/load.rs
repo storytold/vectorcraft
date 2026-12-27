@@ -1489,7 +1489,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
             let (mut doc, warnings, restored) = restore_or_import(editing, || {
-                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), file.as_deref(), opts.svg_sizing))?;
                 svg_placeholders = read.placeholders;
                 Ok((read.document, read.warnings))
             })?;
@@ -1904,17 +1904,17 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
 /// own): rasters stay linked, SVG files become art, missing ones placeholders (see
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
-    import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
+    import_svg_finding(text, folder, None, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
         .map(|read| (read.document, read.warnings))
 }
 
-/// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
-/// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
-/// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
+/// [`import_svg`] for a document opened from an SVG, at `file` when it has a path: with the variable data
+/// the file carries (SVG Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`]
+/// says. Variable data that can't be read is left out with a warning; the art opens either way.
+fn open_svg(text: &str, folder: Option<&str>, file: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
-    let mut read = import_svg_finding(text, folder, &ids, sizing)?;
+    let mut read = import_svg_finding(text, folder, file, &ids, sizing)?;
     match library {
         Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
         Some(Err(error)) => read.warnings.push(format!("{VARIABLE_DATA_UNREAD}: {error}")),
@@ -1923,11 +1923,12 @@ fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSiz
     Ok(read)
 }
 
-/// [`import_svg`], also returning the object made of each element whose id `ids` lists and the
-/// placeholders of the linked images SVG import didn't read.
+/// [`import_svg`] of the SVG at `file`, when it has a path, also returning the object made of each
+/// element whose id `ids` lists and the placeholders of the linked images SVG import didn't read.
 fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
+    file: Option<&str>,
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<vectorcraft_svg::Imported> {
@@ -1960,7 +1961,7 @@ fn import_svg_finding(
             }
         })
     };
-    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
+    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, file, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -2609,7 +2610,7 @@ impl TemplatePrefs {
 pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
     let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
     let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
-    let opts = LoadOptions { svg_sizing, load_document_fonts, ..Default::default() };
+    let opts = LoadOptions { svg_sizing, load_document_fonts, path: path.map(str::to_string), ..Default::default() };
     let loaded = load_to_open(name, bytes, &opts)?;
     if loaded.preview_only {
         return Err(err(

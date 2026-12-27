@@ -333,8 +333,10 @@ fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
         let before = value.get(..at)?.trim_end();
         let quote = before.chars().next_back().filter(|c| matches!(c, '"' | '\''));
         let before = before.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
-        let word = before.len().checked_sub(4).and_then(|from| before.get(from..))?;
-        if !word.eq_ignore_ascii_case("url(") {
+        // A `filter` may have spaces before its `(`.
+        let before = before.strip_suffix('(')?.trim_end();
+        let word = before.len().checked_sub(3).and_then(|from| before.get(from..))?;
+        if !word.eq_ignore_ascii_case("url") {
             return None;
         }
         let rest = value.get(at + 1..)?;
@@ -395,6 +397,29 @@ struct Element {
     /// Is it copied with what it holds, though usvg doesn't show it there, for the warning about HTML content? It
     /// is an unchosen branch of a `<switch>` with that content, or it has some and is `rejected`.
     for_html: bool,
+    /// Does usvg draw nothing for it, as a child or shown by a `<use>`, because its own `display` is `none`?
+    undisplayed: bool,
+}
+
+/// Is `n` an element that usvg leaves out because its own `display` is `none`? A symbol, a resource and a span
+/// show whatever theirs are.
+fn is_undisplayed(n: XNode) -> bool {
+    let drawn = matches!(
+        svg_name(n),
+        Some("a" | "circle" | "ellipse" | "g" | "image" | "line" | "path" | "polygon" | "polyline" | "rect" | "svg" | "switch" | "text" | "use")
+    );
+    if !drawn || is_span(n) {
+        return false;
+    }
+    // Read as in the walk of [`super::circles`], which reads the declarations as usvg does.
+    let (mut hidden, mut fixed) = (n.attribute("display") == Some("none"), false);
+    for d in simplecss::DeclarationTokenizer::from(n.attribute("style").unwrap_or_default()) {
+        // usvg replaces an `!important` value by no later one.
+        if d.name == "display" && !fixed {
+            (hidden, fixed) = (d.value == "none", d.important);
+        }
+    }
+    hidden
 }
 
 impl Element {
@@ -431,6 +456,7 @@ impl Element {
             rejected: false,
             unshown_text: false,
             for_html: false,
+            undisplayed: is_undisplayed(n),
         }
     }
 
@@ -624,12 +650,33 @@ impl File {
     }
 }
 
+/// The [`identity`] of the file at `path`, made absolute against the working directory, and of the folder it is in.
+fn own_path(path: &str) -> Option<(Arc<str>, Arc<str>)> {
+    let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    let folder = path.parent()?;
+    Some((identity(&path.to_string_lossy()), identity(&folder.to_string_lossy())))
+}
+
+/// Do the paths `a` and `b`, each an [`identity`], name one file? On Unix two hard links to a file do.
+fn is_one_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    Path::new(a) == Path::new(b)
+}
+
 /// The art of other files that is copied.
 struct Art<'o> {
     opts: &'o ImportOptions<'o>,
-    /// The imported SVG, and the number of the file with the same text in its folder: a link to that file
-    /// is one to the imported SVG itself.
+    /// The imported SVG, and the [`identity`] of its file and of the folder that is in, when the path is known.
     text: &'o str,
+    own_path: Option<(Arc<str>, Arc<str>)>,
+    /// The number of the imported SVG's own file, or without `own_path` that of the first file with its text
+    /// in its folder: a link to that file is one to the imported SVG itself.
     own: Option<usize>,
     /// What each id written starts with.
     prefix: String,
@@ -654,6 +701,7 @@ impl<'o> Art<'o> {
         Art {
             opts,
             text,
+            own_path: opts.file.and_then(own_path),
             own: None,
             prefix: format!("{MADE_UP_ID}file-{:x}-", fnv1a(text.as_bytes())),
             files: vec![],
@@ -698,6 +746,15 @@ impl<'o> Art<'o> {
         file.elements.get(element)?.can_be_used().then_some((at, element))
     }
 
+    /// Is the file at `path`, with [`identity`] `id`, the imported SVG's own? Another path to it in another
+    /// folder, whose relative links lead elsewhere, is not.
+    fn is_own(&self, path: &str, id: &str) -> bool {
+        self.own_path.as_ref().is_some_and(|(own, folder)| {
+            let is_in = |parent: &Path| Path::new(&*identity(&parent.to_string_lossy())) == Path::new(&**folder);
+            is_one_file(own, id) && Path::new(path).parent().is_some_and(is_in)
+        })
+    }
+
     /// The number of the file at `path`, read the first time.
     fn file(&mut self, path: &str, link: Cow<'_, str>) -> Option<usize> {
         let folder = Path::new(path).parent().map(Path::to_path_buf);
@@ -707,10 +764,12 @@ impl<'o> Art<'o> {
         }
         let id = (identity(path), folder);
         let known = self.known.get(&id).copied();
+        let is_own = known.is_none() && self.is_own(path, &id.0);
         let at = match known {
             Some(known) => known,
+            None if is_own && self.own.is_some() => self.own,
             None if self.is_full() => return None,
-            None => self.read(path, link.into_owned()).map(|file| {
+            None => self.read(path, link.into_owned(), is_own).map(|file| {
                 self.files.push(file);
                 self.files.len() - 1
             }),
@@ -720,15 +779,17 @@ impl<'o> Art<'o> {
         at
     }
 
-    fn read(&mut self, path: &str, link: String) -> Option<File> {
+    /// Read the file at `path`. The text of the imported SVG's own file (`is_own`) is the one being imported.
+    fn read(&mut self, path: &str, link: String, is_own: bool) -> Option<File> {
         let read = self.opts.read?;
         self.before.read.files += 1;
         let (bytes, _) = read(path)?;
-        self.before.read.text = self.before.read.text.saturating_add(bytes.len() as u64);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT || image::guess_format(&bytes).is_ok() {
+        let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
+        self.before.read.text = self.before.read.text.saturating_add(size as u64);
+        if self.before.read.text > MAX_NESTED_SVG_TEXT || (!is_own && image::guess_format(&bytes).is_ok()) {
             return None;
         }
-        let text = crate::text_within(&bytes, &self.before.read.unpacked).ok()?;
+        let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
         let mut texts = Texts::default();
         // A file that can't be read costs the selector tests made for it.
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
@@ -749,7 +810,7 @@ impl<'o> Art<'o> {
             Cow::Owned(text) => Some(super::parse(text).ok()?),
         };
         let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
-        let more = made.saturating_sub(bytes.len()) as u64;
+        let more = made.saturating_sub(size) as u64;
         self.before.read.text = self.before.read.text.saturating_add(more);
         if self.before.read.text > MAX_NESTED_SVG_TEXT {
             return None;
@@ -757,9 +818,12 @@ impl<'o> Art<'o> {
         let new: Vec<String> = warnings.into_iter().filter(|w| !self.before.warnings.contains(w)).collect();
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
-        // The path of the imported SVG isn't known, only its folder and text.
-        let beside = target("-", self.opts.folder).1;
-        if self.own.is_none() && *text == *self.text && beside.is_some_and(|beside| Path::new(&beside).parent() == Path::new(path).parent()) {
+        // When the path of the imported SVG isn't known, only its folder and text are.
+        let is_alike = || {
+            let beside = target("-", self.opts.folder).1;
+            *text == *self.text && beside.is_some_and(|beside| Path::new(&beside).parent() == Path::new(path).parent())
+        };
+        if is_own || (self.own_path.is_none() && self.own.is_none() && is_alike()) {
             self.own = Some(self.files.len());
         }
         Some(file)
@@ -770,16 +834,35 @@ impl<'o> Art<'o> {
         Some((file, file.elements.get(element)?))
     }
 
-    /// What the element at `place` shows of what it holds, and what it links to in its own file.
-    fn near(&self, place: Place) -> Vec<Place> {
-        let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected) else { return vec![] };
+    /// What the element at `place` shows of what it holds, and what it links to in its own file. Then those of
+    /// them that aren't displayed there.
+    fn near(&self, place: Place) -> (Vec<Place>, Vec<Place>) {
+        let Some((file, element)) = self.element(place).filter(|(_, element)| !element.rejected) else { return (vec![], vec![]) };
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
-            (!child.unshown_branch && !child.for_html && child.is_reached_child()).then_some(*n)
+            (!child.unshown_branch && !child.for_html && child.is_reached_child()).then_some((*n, true))
         });
         let linked = if element.unshown_text { vec![] } else { file.linked(element) };
-        held.chain(linked.into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
+        // A resource, and what the image of a filter names, show whatever their `display` is.
+        let (undisplayed, shown): (Vec<_>, Vec<_>) =
+            held.chain(linked).partition(|(n, by_display)| *by_display && file.elements.get(*n).is_some_and(|e| e.undisplayed));
+        let places = |of: Vec<(usize, bool)>| of.into_iter().map(|(n, _)| (place.0, n)).collect();
+        (places(shown), places(undisplayed))
+    }
+
+    /// Take the elements of `linked`, which `<use>`s show, that aren't displayed and move them to `unfollowed`.
+    /// Gives the others.
+    fn without_undisplayed(&mut self, linked: Vec<Place>, unfollowed: &mut Vec<Place>) -> Vec<Place> {
+        let (undisplayed, shown): (Vec<_>, Vec<_>) =
+            linked.into_iter().partition(|place| self.own != Some(place.0) && self.element(*place).is_some_and(|(_, e)| e.undisplayed));
+        for place in &undisplayed {
+            if let Some(file) = self.files.get_mut(place.0) {
+                file.taken.insert(place.1);
+            }
+        }
+        unfollowed.extend(undisplayed);
+        shown
     }
 
     /// The element at `place`, or what it holds, that is copied only for the warning about HTML content.
@@ -798,7 +881,7 @@ impl<'o> Art<'o> {
 
     /// Take the elements `todo` with what they hold and link to in their own files. Their links to other files
     /// aren't followed, as nothing shows them.
-    fn take_for_html(&mut self, mut todo: Vec<Place>, around: &mut HashSet<Place>) {
+    fn take_unfollowed(&mut self, mut todo: Vec<Place>, around: &mut HashSet<Place>) {
         let mut seen = HashSet::new();
         while let Some(place) = todo.pop() {
             if !seen.insert(place) {
@@ -856,14 +939,17 @@ impl<'o> Art<'o> {
     /// Take the art that the shown `<use>`s of `own` link to and all it needs, reading the files that leads to.
     /// The files of one depth come before those of the next, so each element is reached by its shortest way.
     fn gather<'a, 'i: 'a>(&mut self, own: &mut Own<'a, 'i>) {
-        let mut todo = self.take_own(own.xml.root_element(), own);
+        let mut next = self.take_own(own.xml.root_element(), own);
         let mut seen = HashSet::new();
         let mut around = HashSet::new();
-        let mut for_html = vec![];
+        // Copied without following their links to other files: art that isn't displayed, or is only for the
+        // warning about HTML content.
+        let mut unfollowed = vec![];
         for depth in 1..=MAX_FILE_DEPTH {
             // The last depth reads no more files. Its links to elements taken anyway are followed.
             self.stopped |= depth == MAX_FILE_DEPTH;
-            let mut next = vec![];
+            let mut todo = self.without_undisplayed(next, &mut unfollowed);
+            next = vec![];
             while let Some(place) = todo.pop() {
                 if !seen.insert(place) {
                     continue;
@@ -876,23 +962,25 @@ impl<'o> Art<'o> {
                 }
                 let Some(file) = self.files.get_mut(place.0) else { continue };
                 file.taken.insert(place.1);
-                todo.extend(self.near(place).into_iter().filter(|to| !seen.contains(to)));
-                for_html.extend(self.for_html(place));
+                let (shown, undisplayed) = self.near(place);
+                todo.extend(shown.into_iter().filter(|to| !seen.contains(to)));
+                unfollowed.extend(undisplayed);
+                unfollowed.extend(self.for_html(place));
                 self.take_around(place, &mut around, &mut todo);
                 if let Some(to) = self.follow(place) {
                     self.uses.insert(place, to);
                     next.push(to);
                 }
             }
-            todo = next;
         }
+        // First, as a link at the last depth may lead to art copied here.
+        self.take_unfollowed(unfollowed, &mut around);
         let mut uses = std::mem::take(&mut self.uses);
         uses.retain(|_, to| self.is_taken(*to, own));
         self.uses = uses;
         let mut links = std::mem::take(&mut own.links);
         links.retain(|link| self.is_taken(link.to, own));
         own.links = links;
-        self.take_for_html(for_html, &mut around);
     }
 
     /// Follow the external links shown by `start`, returning the elements to visit in other files.
@@ -1165,7 +1253,7 @@ mod tests {
         ] {
             let sheet = format!(r#"<svg xmlns="{SVG_NS}"><switch id="art">{branches}</switch></svg>"#);
             let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
-            let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+            let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
             let (copied, _) = joined(&main, &opts).unwrap();
             let xml = super::super::parse(&copied).unwrap();
             assert_eq!(foreign_object::note(&xml).as_deref(), warning);
@@ -1179,7 +1267,7 @@ mod tests {
         let links = ["#details", "help.html", "https://example.com/x", "/top.html"].map(link).concat();
         let sheet = format!(r#"<svg xmlns="{SVG_NS}"><g id="art">{links}</g></svg>"#);
         let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
-        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
         let text = format!(r##"<svg xmlns="{SVG_NS}"><use href="icons/sheet.svg#art"/></svg>"##);
         let (copied, _) = joined(&text, &opts).unwrap();
         let xml = super::super::parse(&copied).unwrap();
@@ -1192,10 +1280,10 @@ mod tests {
         let links = r##"<a href="#details"><rect/></a>"##.repeat(100);
         let sheet = format!(r#"<svg xmlns="{SVG_NS}">{links}</svg>"#);
         let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
-        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
         let copy = |link: &str| {
             let mut art = Art::new("", &opts);
-            let mut file = art.read("/art/sheet.svg", link.into()).unwrap();
+            let mut file = art.read("/art/sheet.svg", link.into(), false).unwrap();
             file.taken.extend(0..file.elements.len());
             art.files.push(file);
             let mut written = String::new();
@@ -1237,6 +1325,8 @@ mod tests {
         let ids = |value: &str| url_ids(value).map(|id| value[id].to_string()).collect::<Vec<_>>();
         assert_eq!(ids("fill:url(#a);stroke:URL( '#b' ) #c"), ["a", "b"]);
         assert_eq!(ids(r##"fill:url('#a)b');stroke:url( "#c d " )"##), ["a)b", "c d"]);
+        assert_eq!(ids("filter:url (#a) url  ( '#b' )"), ["a", "b"]);
+        assert!(ids("(#a) ur (#b)").is_empty(), "no url");
         assert!(ids("url('#a)").is_empty(), "no closing quote");
         assert_eq!(ids(r##"font-family:"url('#x";fill:url(#a);font-family:'serif'"##), ["a"]);
         assert_eq!(ids("url(#url(#a) url(#b)"), ["url(#a", "b"]);
@@ -1253,9 +1343,9 @@ mod tests {
         let rects = "<rect/>".repeat(9);
         let deep = format!(r#"<svg xmlns="{SVG_NS}"><style>g rect{{fill:red}}</style>{rects}{chain}{rects}</svg>"#);
         let read = |path: &str| Some((deep.clone().into_bytes(), LinkInfo::new(path.to_string())));
-        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
         let mut art = Art::new("", &opts);
-        assert!(art.read("/art/deep.svg", "deep.svg".into()).is_none());
+        assert!(art.read("/art/deep.svg", "deep.svg".into(), false).is_none());
         assert!(!art.stopped);
         let Cost { tests, rule_tests, .. } = art.spent;
         assert!(tests + rule_tests > 0);

@@ -1935,7 +1935,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let svg_open_sizing = st.svg_open_sizing;
     let text_as = st.opened_text_as;
     let bytes = read_document_file(&path).map_err(|e| super::access::naming_in_error(e, &path))?;
-    let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, ..Default::default() };
+    let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
     let Loaded {
         mut doc, native_pdf_compatible, native_has_preview, format, restored, svg_physical_size, editing_data, editor_copy, warnings, ..
     } = load_with(&path, &bytes, &opts)?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);

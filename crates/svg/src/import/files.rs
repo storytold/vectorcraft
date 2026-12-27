@@ -2310,7 +2310,7 @@ mod tests {
         };
         let folder = std::env::temp_dir().join("vectorcraft-svg-limits");
         let folder = folder.to_string_lossy();
-        let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let opts = ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
         let svg = String::from_utf8(linking(hrefs)).unwrap();
         let xml = super::super::parse(&svg).unwrap();
         let mut warnings = vec![];
@@ -2698,7 +2698,7 @@ mod tests {
         };
         let dir = folder_of(served);
         let folder = dir.to_string_lossy();
-        let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let opts = ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
         let xml = super::super::parse(svg).unwrap();
         let mut edits = Edits::default();
         let files = Files::read(svg, &xml, &opts, Spent::default(), &mut edits, &mut vec![]);
@@ -2819,7 +2819,7 @@ mod tests {
         let left = text.len() + 2 * png().len() - 1;
         let dir = folder_of(&[("text.png", text), ("a.png", png()), ("b.png", png()), ("c.png", png())]);
         let folder = dir.to_string_lossy();
-        let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let opts = ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
         let mut warnings = vec![];
         let reading = Reading {
             opts: &opts,
@@ -2859,7 +2859,7 @@ mod tests {
         let file = dir.join("a.png");
         let path = file.to_str().unwrap();
         let read = |path: &str| Some((png(), LinkInfo::new(path)));
-        let opts = ImportOptions { folder: dir.to_str(), read: Some(&read) };
+        let opts = ImportOptions { folder: dir.to_str(), file: None, read: Some(&read) };
         let mut warnings = vec![];
         let reading = Reading {
             opts: &opts,

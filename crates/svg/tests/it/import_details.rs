@@ -76,7 +76,7 @@ fn read(path: &str) -> Option<(Vec<u8>, LinkInfo)> {
 
 fn open_in(dir: &Path, body: &str) -> (Document, Vec<String>) {
     let folder = dir.to_string_lossy();
-    import_with(&svg(body), &ImportOptions { folder: Some(&folder), read: Some(&read) }).unwrap()
+    import_with(&svg(body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&read) }).unwrap()
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn hrefs_spelling_one_file_differently_read_it_once() {
     };
     let folder = dir.to_string_lossy();
     let body = r#"<image href="img/a.png" width="4" height="4"/><image href="./img/a.png" width="4" height="4"/><image href="img/%61.png" width="4" height="4"/>"#;
-    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), read: Some(&counting) }).unwrap();
+    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&counting) }).unwrap();
     assert!(w.is_empty(), "{w:?}");
     assert_eq!(images(&d).len(), 3);
     assert_eq!(reads.into_inner(), 1, "one read for the three spellings");
@@ -154,7 +154,7 @@ fn placeholders_are_returned_with_their_warnings() {
     std::fs::write(dir.join("img").join("read.png"), png(4, 4)).unwrap();
     let body = r#"<defs><image href="img/unused.png" width="10" height="10"/></defs><image href="img/read.png" width="10" height="10"/><image href="img/gone.png" x="20" width="10" height="10"/><image href="./img/gone.png" x="40" width="10" height="10"/>"#;
     let folder = dir.to_string_lossy();
-    let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+    let opts = ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
     let r = import_noting_placeholders(&svg(body), &opts, &Default::default(), ImportSizing::Legacy).unwrap();
     let [_, (_, gone), (_, again)] = images(&r.document)[..] else { panic!("{:?}", art(&r.document)) };
     assert_eq!(gone.key, again.key, "one file, one key");
@@ -194,7 +194,7 @@ fn hrefs_spelling_one_missing_file_differently_each_warn_and_keep_their_own_link
     };
     let folder = dir.to_string_lossy();
     let body = r#"<image href="img/gone.png" width="4" height="4"/><image href="./img/gone.png" width="4" height="4"/>"#;
-    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), read: Some(&counting) }).unwrap();
+    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&counting) }).unwrap();
     assert_eq!(w.iter().filter(|w| w.contains("gone.png") && w.contains("not found")).count(), 2, "{w:?}");
     assert_eq!(reads.into_inner(), 1, "the failed read is cached");
     let found = images(&d);
@@ -306,7 +306,7 @@ fn a_missing_raster_linked_from_a_linked_svg_file_keeps_a_placeholder() {
     let refusing = |path: &str| if path.ends_with("secret.png") { None } else { read(path) };
     let folder = dir.to_string_lossy();
     let body = r#"<image href="img/inner.svg" x="10" y="10" width="20" height="20"/>"#;
-    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), read: Some(&refusing) }).unwrap();
+    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&refusing) }).unwrap();
     for name in ["gone.png", "secret.png"] {
         assert!(w.iter().any(|w| w.contains(&format!("'{name}' not found"))), "{name}: {w:?}");
     }
@@ -331,7 +331,7 @@ fn svg_files_that_link_back_keep_a_placeholder_where_they_lead_back() {
         let reads = std::sync::Mutex::new(vec![]);
         let counted = counting(&reads);
         let body = format!(r#"<image href="{body}" width="20" height="20"/><image href="./{body}" x="50" width="20" height="20"/>"#);
-        let (d, w) = import_with(&svg(&body), &ImportOptions { folder: Some(&folder), read: Some(&counted) }).unwrap();
+        let (d, w) = import_with(&svg(&body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&counted) }).unwrap();
         assert_eq!(*reads.lock().unwrap(), [files.clone(), files.clone()].concat());
         let warning = format!("linked image '{back}' leads back to an SVG file that shows it: a placeholder keeps its place until it is relinked");
         assert_eq!(w, [warning.clone(), warning]);
@@ -375,7 +375,7 @@ fn a_repeated_linked_svg_file_is_read_once() {
     let counted = counting(&reads);
     let folder = dir.to_string_lossy();
     let body = r#"<image href="img/a.svg" width="20" height="20"/><image href="./img/a.svg" width="20" height="20"/><image href="img/b.svg" width="20" height="20"/>"#;
-    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), read: Some(&counted) }).unwrap();
+    let (d, w) = import_with(&svg(body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&counted) }).unwrap();
     assert!(w.is_empty(), "{w:?}");
     let mut reads = reads.lock().unwrap().clone();
     reads.sort();
@@ -398,9 +398,8 @@ fn a_chain_of_linked_svg_files_stops_at_the_depth_cap() {
     let reads = std::sync::Mutex::new(vec![]);
     let counted = counting(&reads);
     let folder = dir.to_string_lossy();
-    let (d, w) =
-        import_with(&svg(r#"<image href="img/0.svg" width="20" height="20"/>"#), &ImportOptions { folder: Some(&folder), read: Some(&counted) })
-            .unwrap();
+    let opts = ImportOptions { folder: Some(&folder), file: None, read: Some(&counted) };
+    let (d, w) = import_with(&svg(r#"<image href="img/0.svg" width="20" height="20"/>"#), &opts).unwrap();
     let reads = reads.lock().unwrap().len();
     assert!(reads <= levels / 2 + 4, "{reads} reads");
     assert!(rects(&d) < levels / 2, "{}", rects(&d));
@@ -1393,7 +1392,7 @@ fn broken_nested_svg_images_do_not_use_up_the_image_allowance() {
         r#"<image href="img/broken.svg" width="10" height="10"/>"#.repeat(MAX_NESTED_SVG_IMAGES + 10)
     );
     let folder = dir.to_string_lossy();
-    let (d, w) = import_with(&svg(&body), &ImportOptions { folder: Some(&folder), read: Some(&counted) }).unwrap();
+    let (d, w) = import_with(&svg(&body), &ImportOptions { folder: Some(&folder), file: None, read: Some(&counted) }).unwrap();
     assert_eq!(rects(&d), 1, "{w:?}");
     assert_eq!(left_out(&w), [NOT_SVG]);
     assert_eq!(reads.into_inner(), 2, "each file is read once");
@@ -1727,7 +1726,7 @@ fn a_filter_holds_only_files_in_the_folder_of_the_svg() {
     let image = r#"<image href="../other.png" width="9" height="9"/>"#;
     let (d, _) = open_in(&own, &format!("{image}{}", filtered("../other.png")));
     assert_eq!((images(&d).len(), kept_filters(&d).len()), (1, 0));
-    let (d, w) = import_with(&svg(&filtered(&inside)), &ImportOptions { folder: None, read: Some(&read) }).unwrap();
+    let (d, w) = import_with(&svg(&filtered(&inside)), &ImportOptions { folder: None, file: None, read: Some(&read) }).unwrap();
     assert!(kept_filters(&d).is_empty());
     assert_eq!(left_out(&w), [linked]);
 }

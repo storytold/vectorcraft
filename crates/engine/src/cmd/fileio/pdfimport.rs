@@ -78,8 +78,8 @@ pub struct LoadOptions {
     /// the file (`loadDocumentFonts`; see [`crate::cmd::documentfonts`]). Only opening a file reads
     /// it.
     pub load_document_fonts: bool,
-    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
-    /// found from its folder.
+    /// The path of the file being read, when available. DXF and DWG use its folder to find external
+    /// references. SVG uses the path to recognize links to its own file.
     pub path: Option<String>,
 }
 
