@@ -112,7 +112,7 @@ const MAX_PAGE_SIDE: f64 = 16383.0 * 10.0;
 const PAGE_GAP: f64 = 36.0;
 /// The most objects, subpaths, path segments and dashes, and text paragraphs, runs, text bytes and
 /// font name bytes, copied from master layers onto pages, all pages together: the `.af` importer's
-/// budget for its master pages (`affinity/master_copies.rs`).
+/// budget for its master pages (`affinity/master_copies.rs`). Text paths have their own limit.
 const MAX_MASTER_COPIES: usize = 1 << 23;
 /// The most guides and guide paths made, the master page's copied onto every page included.
 const MAX_GUIDES: usize = 100_000;
@@ -465,9 +465,9 @@ impl shapes::Builder {
 /// What one copy of `objects` takes: each object, each subpath and segment of its path, each dash
 /// of its outline, and each paragraph of its text and each run with its text bytes, font name
 /// bytes and dashes, since every copy builds its own path, dash pattern, text and font family.
+/// Text paths have their own limit.
 fn copy_cost(objects: &[cd::Object]) -> usize {
     let mut n: usize = 0;
-    let mut text_path_costs = HashMap::new();
     let mut stack: Vec<&cd::Object> = objects.iter().collect();
     while let Some(o) = stack.pop() {
         n = n.saturating_add(1);
@@ -476,7 +476,7 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
             // A bitmap takes one image object; its copies share one stored image.
             cd::Object::Image(_) => {}
-            cd::Object::Text(t) => n = n.saturating_add(text_cost(t, &mut text_path_costs)),
+            cd::Object::Text(t) => n = n.saturating_add(text_cost(t)),
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.
@@ -499,12 +499,10 @@ fn shape_cost(s: &cd::Shape) -> usize {
     path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len()))
 }
 
-/// What one copy of text `t` takes past the object itself: the path it is set along, each paragraph
-/// with the line break before it, and each run, its text bytes, font name bytes and its outline's
-/// dashes.
-fn text_cost(t: &cd::Text, path_costs: &mut HashMap<*const cd::Geometry, usize>) -> usize {
-    let path = t.on_path.as_ref().map_or(0, |p| text_path_cost(&p.geometry, path_costs));
-    t.paragraphs.iter().fold(path, |n, p| {
+/// What one copy of text `t` takes past the object itself: each paragraph with its line break,
+/// and each run with its text bytes, font name bytes and outline dashes.
+fn text_cost(t: &cd::Text) -> usize {
+    t.paragraphs.iter().fold(0usize, |n, p| {
         p.runs.iter().fold(n.saturating_add(1), |n, r| {
             n.saturating_add(1)
                 .saturating_add(r.text.len())
@@ -517,16 +515,6 @@ fn text_cost(t: &cd::Text, path_costs: &mut HashMap<*const cd::Geometry, usize>)
 /// The subpaths and segments of shape `s`'s path.
 fn path_cost(s: &cd::Shape) -> usize {
     geometry_cost(&s.geometry)
-}
-
-/// Cache the path cost, including closing segments. Rectangles and ellipses count as one subpath
-/// with up to eight segments.
-fn text_path_cost(geometry: &Arc<cd::Geometry>, costs: &mut HashMap<*const cd::Geometry, usize>) -> usize {
-    // The drawing is borrowed throughout import, so its geometry pointers stay valid.
-    *costs.entry(Arc::as_ptr(geometry)).or_insert_with(|| match geometry.as_ref() {
-        cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len() + usize::from(sp.closed))),
-        cd::Geometry::Rect { .. } | cd::Geometry::Ellipse { .. } => 9,
-    })
 }
 
 /// The subpaths and segments of a path; none for a shape made from its sides.

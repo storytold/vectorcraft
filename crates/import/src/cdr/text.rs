@@ -182,7 +182,7 @@ impl Builder {
             return None;
         }
         let scale = upright_scale(&t.matrix)?;
-        let cost = super::text_path_cost(&on.geometry, &mut self.text_path_costs);
+        let cost = self.text_path_cost(&on.geometry);
         self.text_paths_left = self.text_paths_left.checked_sub(cost)?;
         let (path, _) = shapes::outline_of(&on.geometry, to_doc * affine(&on.matrix))?;
         if path.is_empty() || !shapes::in_range(&path) {
@@ -196,6 +196,16 @@ impl Builder {
             (false, _) => (at, Justify::Left),
         };
         Some(Along { path, start, exact, justify, distance: on.distance, scale })
+    }
+
+    /// Cache the path cost, including closing segments. Rectangles and ellipses count as one subpath
+    /// with up to eight segments.
+    fn text_path_cost(&mut self, geometry: &Arc<cd::Geometry>) -> usize {
+        // The drawing is borrowed throughout import, so its geometry pointers stay valid.
+        *self.text_path_costs.entry(Arc::as_ptr(geometry)).or_insert_with(|| match geometry.as_ref() {
+            cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len() + usize::from(sp.closed))),
+            cd::Geometry::Rect { .. } | cd::Geometry::Ellipse { .. } => 9,
+        })
     }
 
     /// The leading of a run of `style` in a paragraph whose lines lie `spacing` of the font's line
@@ -650,8 +660,8 @@ mod tests {
         }
     }
 
-    /// Every text on a path takes its path's subpaths and segments from the budget for the copies,
-    /// and copies of master text count them too; text past the budget opens straight.
+    /// Text paths use their own budget for subpaths and segments. Text past that budget opens
+    /// straight. Master copies cost the same for text with or without a path.
     #[test]
     fn copies_of_text_paths_are_bounded() {
         let t = on(text(None, cd::Matrix::IDENTITY, vec![para(cd::Align::None, vec![run("one")])]), level(), 0.0, 0.0, false);
@@ -667,14 +677,15 @@ mod tests {
         let sides = [(40.0, 0.0), (0.0, 40.0)].map(|(x, y)| cd::Segment::Line(pt(x, y))).to_vec();
         let triangle = part(pt(0.0, 0.0), sides, true);
         let cost = |t: &cd::Text| super::super::copy_cost(&[cd::Object::Text(Box::new(t.clone()))]);
-        assert_eq!(cost(&t), cost(&plain) + 2);
+        assert_eq!(cost(&t), cost(&plain));
         for geometry in [rounded, triangle] {
             let t = on(plain.clone(), geometry, 0.0, 0.0, false);
             let mut b = Builder::new();
             let n = b.text(&t, PAGE).unwrap();
             let TextKind::OnPath { path, .. } = &type_of(&n).kind else { panic!("straight") };
             let held = path.subpaths.iter().map(|part| 1 + part.segment_count()).sum::<usize>();
-            assert!(MAX_TEXT_PATHS - b.text_paths_left >= held && cost(&t) >= cost(&plain) + held, "{held}");
+            assert!(MAX_TEXT_PATHS - b.text_paths_left >= held, "{held}");
+            assert_eq!(cost(&t), cost(&plain));
         }
     }
 
