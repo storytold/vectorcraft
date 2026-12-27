@@ -430,6 +430,8 @@ mod tests {
 
     #[test]
     fn a_variable_font_has_one_vertical_origin_for_all_its_weights() -> Result<(), String> {
+        use skrifa::{MetadataProvider, raw::TableProvider};
+
         for format in ["ttf", "otf"] {
             let mut letters = Letters::from([('A', block(0., 700.)), ('B', block(0., 800.))]);
             let vertical_writing = VerticalWriting { enabled: true, ..Default::default() };
@@ -441,6 +443,18 @@ mod tests {
             assert_eq!((face.glyph_ver_advance(glyph), face.glyph_ver_side_bearing(glyph)), (Some(1000), Some(100)), "{format}");
             face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or("Missing weight axis")?;
             assert_eq!(face.glyph_ver_advance(glyph), Some(1000), "{format}");
+            if format == "ttf" {
+                // The origin of a TrueType glyph is the top phantom point, which stays while the top of the outline moves.
+                let bounds = face.glyph_bounding_box(glyph).ok_or("Missing outline")?;
+                assert_eq!(bounds.y_max, 800);
+                let error = |error: skrifa::raw::ReadError| error.to_string();
+                let font = skrifa::FontRef::new(&bytes).map_err(error)?;
+                let (glyf, loca) = (font.glyf().map_err(error)?, font.loca(None).map_err(error)?);
+                let black = font.axes().location([("wght", 900.)]);
+                let points = font.gvar().map_err(error)?.phantom_point_deltas(&glyf, &loca, black.coords(), skrifa::GlyphId::new(glyph.0.into()));
+                let points = points.map_err(error)?.ok_or("Missing variations")?;
+                assert_eq!(points[2..].iter().map(|point| (point.x.to_f64(), point.y.to_f64())).collect::<Vec<_>>(), [(0., 0.); 2]);
+            }
         }
         Ok(())
     }
@@ -456,11 +470,18 @@ mod tests {
             assert!(tables(&expected, 12, 16).iter().any(|name| name == tag));
             assert!(tables(&bytes, 44, 20).iter().any(|name| name == tag), "WOFF {}", String::from_utf8_lossy(tag));
         }
-        // A WOFF2 directory names a table outside its list of known tables by its tag.
+        // A WOFF2 directory names its known tables by number: 23 is `vhea`, 24 is `vmtx`, and 63 stands before a tag.
+        // The length of the table follows, in bytes whose high bit is set on all but the last one.
         let woff2 = built(settings(), "woff2")?;
-        for tag in [b"vhea", b"vmtx"] {
-            assert!(woff2.windows(4).take(400).any(|name| name == tag), "WOFF2 {}", String::from_utf8_lossy(tag));
+        let mut at = 48;
+        let mut numbers = Vec::new();
+        for _ in 0..u16::from_be_bytes([woff2[12], woff2[13]]) {
+            let number = woff2[at] & 63;
+            numbers.push(number);
+            at += if number == 63 { 5 } else { 1 };
+            at += woff2[at..].iter().take_while(|&&byte| byte >= 128).count() + 1;
         }
+        assert!([23, 24].iter().all(|number| numbers.contains(number)), "WOFF2 {numbers:?}");
         Ok(())
     }
 

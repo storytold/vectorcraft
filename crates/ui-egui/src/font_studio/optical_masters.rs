@@ -7,8 +7,10 @@ use super::*;
 /// What the fields of the section hold before their buttons use them.
 #[derive(Clone, Debug)]
 pub(super) struct State {
-    master: LocationMaster,
+    pub(super) master: LocationMaster,
     instance: LocationInstance,
+    /// The last error of the two buttons, which their next success takes away.
+    pub(super) refused: String,
 }
 
 impl Default for State {
@@ -17,6 +19,23 @@ impl Default for State {
         Self {
             master: LocationMaster { weight, optical_size, rules: String::new() },
             instance: LocationInstance { weight, optical_size, name: String::new() },
+            refused: String::new(),
+        }
+    }
+}
+
+impl Studio {
+    /// Shows why a master or an instance was refused.
+    fn refuse_location(&mut self, error: String) {
+        self.fail(error.clone());
+        self.optical_masters.refused = error;
+    }
+
+    /// Takes the error of [`Studio::refuse_location`] away, also where the settings stay as they are.
+    fn accept_location(&mut self) {
+        let refused = std::mem::take(&mut self.optical_masters.refused);
+        if self.error == refused {
+            self.error.clear();
         }
     }
 }
@@ -58,8 +77,9 @@ fn master_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
             Ok(()) => {
                 changed |= before != studio.features.location_masters;
                 studio.optical_masters.master.rules.clear();
+                studio.accept_location();
             }
-            Err(error) => studio.fail(error),
+            Err(error) => studio.refuse_location(error),
         }
     }
 
@@ -122,8 +142,9 @@ fn instance_fields(ui: &mut egui::Ui, studio: &mut Studio, rules: egui::Id, lang
             Ok(()) => {
                 changed |= before != studio.features.location_instances;
                 studio.optical_masters.instance.name.clear();
+                studio.accept_location();
             }
-            Err(error) => studio.fail(error),
+            Err(error) => studio.refuse_location(error),
         }
     }
 
@@ -236,6 +257,37 @@ mod tests {
         assert!(after.error.ends_with("\nPoster"), "{}", after.error);
         assert!(after.features.location_instances.is_empty());
         assert_eq!(after.optical_masters.instance.name, "Poster");
+    }
+
+    #[test]
+    fn a_master_or_an_instance_set_again_unchanged_takes_the_error_away() {
+        let mut panel = opened();
+        set_master(&mut panel, "72", "A=B");
+        set_master(&mut panel, "12", "A=B");
+        assert!(!studio(&panel).error.is_empty());
+        set_master(&mut panel, "72", "A=B");
+        assert_eq!(studio(&panel).error, "");
+        assert_eq!(studio(&panel).features.location_masters, [master(400, 72, "A=B")]);
+
+        let set_instance = |panel: &mut Panel, size: &str| {
+            panel.set_text("Instance size (pt)", size);
+            panel.set_text("Instance name", "Display");
+            panel.click("Set named instance");
+            panel.frame();
+        };
+        set_instance(&mut panel, "72");
+        set_instance(&mut panel, "100");
+        assert!(!studio(&panel).error.is_empty());
+        set_instance(&mut panel, "72");
+        assert_eq!(studio(&panel).error, "");
+        assert_eq!(studio(&panel).features.location_instances.len(), 1);
+
+        // The same error of another action stays.
+        set_instance(&mut panel, "100");
+        let error = studio(&panel).error;
+        panel.app().ui.font_studio.as_mut().unwrap().fail(error.clone());
+        set_instance(&mut panel, "72");
+        assert_eq!(studio(&panel).error, error);
     }
 
     #[test]

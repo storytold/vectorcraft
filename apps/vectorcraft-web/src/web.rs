@@ -17,7 +17,7 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::recovery::{self, Hold, RecoveryStore};
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::i18n;
-use vectorcraft_ui_egui::place::{DropTarget, PlaceArrival, PlaceInbox};
+use vectorcraft_ui_egui::place::{DropTarget, FontDrop, FontInbox, PlaceArrival, PlaceInbox};
 use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
@@ -30,7 +30,7 @@ use crate::read_budget::{ReadBudget, UnreadFiles};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// The files waiting to open, by where they came from (`Services::inbox` and `page_inbox`). The
+/// The files waiting to open, by where they came from (`Services::inbox`, `page_inbox` and `font_inbox`). The
 /// browser's file chooser answers through the host's file service ([`BrowserFiles`]), not here.
 #[derive(Clone, Default)]
 struct OpenInboxes {
@@ -38,6 +38,8 @@ struct OpenInboxes {
     dropped: Inbox,
     /// Handed over by the page's script (`window.vectorcraft.openFile`).
     page: Inbox,
+    /// Dropped on Create Font.
+    fonts: FontInbox,
 }
 
 /// Where the pointer was over the canvas during the last file drag (CSS px from its top-left) and
@@ -510,44 +512,44 @@ impl eframe::App for WebShell {
                 app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
-                let mut reads = Vec::new();
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     // The size the browser reports is checked before any byte is read; the files of a drop and the
                     // reads still running share one cap.
                     let size = f.web_file().map_or(f64::NAN, |file| file.size());
-                    if app.refuse_large_font(&name, size) {
-                        continue;
-                    }
+                    let font = match app.font_drop(&name, size) {
+                        FontDrop::Refused => continue,
+                        FontDrop::Reads(row) => Some(row),
+                        FontDrop::Other => None,
+                    };
                     let reserved = match self.host.reads.reserve(size) {
                         Ok(reserved) => reserved,
                         Err(why) => {
                             unread.push(&name, why);
+                            if let Some(row) = font {
+                                app.font_unread(row);
+                            }
                             continue;
                         }
                     };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
-                    reads.push((f, name, reserved, target));
-                }
-                if !reads.is_empty() {
-                    let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
+                    let (inbox, place_inbox, repaint) = (self.host.inbox.clone(), self.host.place_inbox.clone(), ctx.clone());
+                    // Each file is read on its own, so a slow one holds up no other. A font has its row in the list.
                     wasm_bindgen_futures::spawn_local(async move {
-                        for (f, name, reserved, target) in reads {
-                            let read = f.bytes_async().await;
-                            drop(reserved);
-                            match read {
-                                Ok(bytes) => {
-                                    match target {
-                                        DropTarget::Place(d) => {
-                                            place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
-                                        }
-                                        DropTarget::Open => inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
-                                    }
-                                    repaint.request_repaint();
+                        let read = f.bytes_async().await;
+                        drop(reserved);
+                        let bytes = read.inspect_err(|e| log::error!("couldn't read dropped file {name}: {e}")).ok();
+                        match (font, bytes) {
+                            (Some(row), bytes) => inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes)),
+                            (None, Some(bytes)) => match target {
+                                DropTarget::Place(d) => {
+                                    place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
                                 }
-                                Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
-                            }
+                                DropTarget::Open => inbox.dropped.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
+                            },
+                            (None, None) => return,
                         }
+                        repaint.request_repaint();
                     });
                 }
             }
@@ -572,6 +574,7 @@ fn services(inbox: OpenInboxes, place_inbox: PlaceInbox, locks: Option<WebLocks>
         download: Some(Box::new(|name: &str, bytes: &[u8]| download(name, bytes).inspect_err(|e| log::error!("couldn't save {name}: {e}")))),
         inbox: Some(inbox.dropped),
         page_inbox: Some(inbox.page),
+        font_inbox: Some(inbox.fonts),
         // Files dropped on the canvas to place.
         place_inbox: Some(place_inbox),
         recovery_store: Some(Arc::new(BrowserStore { locks })),

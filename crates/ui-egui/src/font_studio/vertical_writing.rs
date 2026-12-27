@@ -293,6 +293,7 @@ mod tests {
         let mut bounds = Vec::new();
         art.walk(|node| {
             if node.path_data().is_some()
+                && node.appearance.has_drawn_fill()
                 && let Some(rect) = node.geometric_bounds()
             {
                 bounds.push(rect);
