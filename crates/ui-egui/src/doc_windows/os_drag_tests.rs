@@ -503,7 +503,7 @@ fn escape_and_injected_input_start_no_drag_into_another_app() {
     let ctx = h.ctx();
     let host = WindowHost::of(&ctx);
     let none = craft::keymap::Mods::NONE;
-    host.inject_click(ViewportId::ROOT, press, PointerButton::Primary, 1, none, true);
+    host.inject_click(ViewportId::ROOT, press, craft::behavior::PointerButton::Primary, 1, none, true);
     host.inject_move(ViewportId::ROOT, press + vec2(10.0, 5.0), none, 0.0);
     host.inject_move(ViewportId::ROOT, h.point_in(ViewportId::ROOT, DESKTOP), none, 0.0);
     h.frames(20);
