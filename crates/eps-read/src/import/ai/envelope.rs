@@ -2876,7 +2876,7 @@ pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
 /// Does the weighed paint change any pixels where the reader compares the group with its look?
 pub(super) fn weighed_compares(weighed: &WeighedStroke, layer: NodeId) -> bool {
     let drawn = &weighed.with;
-    let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 72.0 };
+    let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
     compared_region(effects_reach(drawn, layer, &shared), drawn)
         .is_some_and(|region| weighed.shown(layer, &shared, region, compare_scale(region)) > 0)
 }
@@ -2909,7 +2909,7 @@ mod tests {
 
     #[test]
     fn comparison_document_uses_the_shared_raster_effects_resolution() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 300.0 };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 300.0 };
         let node = square_node(1, Some(1.0));
         assert_eq!(alone(&node, NodeId(2), &shared).raster_effects_ppi, 300.0);
     }

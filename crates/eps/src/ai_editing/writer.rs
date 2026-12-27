@@ -2314,9 +2314,7 @@ impl<'a> Writer<'a> {
             self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
         let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let writable = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.pattern_writable(pattern));
-        let patterns: Vec<Paint> = crate::ai_graph::series_patterns(n).into_iter().filter(writable).collect();
-        let form = crate::ai_graph::EditingForm { kept_instances: kept, gradient_strokes: self.version.holds(16), patterns };
+        let form = self.graph_form(n, kept);
         let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&form))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
             self.designs.give_back(&records);
@@ -2338,6 +2336,13 @@ impl<'a> Writer<'a> {
             return None;
         };
         Some(LiveGraph { records, patterns: form.patterns, definitions, objects, outlined })
+    }
+
+    /// What this data writes of graph `n` as it is, with the symbol instances in `kept_instances`.
+    fn graph_form(&self, n: &Node, kept_instances: HashSet<NodeId>) -> crate::ai_graph::EditingForm {
+        let writable = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.pattern_writable(pattern));
+        let patterns = crate::ai_graph::series_patterns(n).into_iter().filter(writable).collect();
+        crate::ai_graph::EditingForm { kept_instances, gradient_strokes: self.version.holds(16), patterns }
     }
 
     /// Is `n` where a graph is written as a graph, without an art style in it that keeps it from that
@@ -2366,7 +2371,8 @@ impl<'a> Writer<'a> {
             }
         });
         let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let Some(records) = crate::ai_graph::records(n, self.to_art, cmyk, designs, Some(&instances)) else { return false };
+        let form = self.graph_form(n, instances);
+        let Some(records) = crate::ai_graph::records(n, self.to_art, cmyk, designs, Some(&form)) else { return false };
         let graph = (records.designs.is_empty() || self.designs_live) && records.labels_as_text(n, &|label, t| texts::holds(label, t, false));
         if !graph {
             designs.give_back(&records);

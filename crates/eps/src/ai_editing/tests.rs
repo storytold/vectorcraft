@@ -24739,7 +24739,7 @@ fn pattern_tile_style_links_count_toward_lost_links() {
     }
     let back = read_back(&made(false));
     let tile = back.pattern("Linked").and_then(|p| p.art.iter().find_map(|a| mask_art_in(a))).expect("a masked square in the tile");
-    assert_eq!(linked_style(&back, tile), Some("Solid"), "the tile's mask art keeps its link");
+    assert_eq!(linked_style(&back, &tile), Some("Solid"), "the tile's mask art keeps its link");
 }
 
 /// An opacity mask's art linked to a graphic style reads back linked to it.
@@ -24829,9 +24829,9 @@ fn mask_art_links_in_unused_definitions_are_not_reported_lost() {
     assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
     let back = read_back(&doc);
     let symbol = back.symbols.iter().find(|s| s.name == "Unused").and_then(|s| mask_art_in(&s.art)).expect("the unused symbol's mask art");
-    assert_eq!(linked_style(&back, symbol), Some("Solid"), "the symbol's mask art keeps its link");
+    assert_eq!(linked_style(&back, &symbol), Some("Solid"), "the symbol's mask art keeps its link");
     let tile = back.pattern("Swatch only").and_then(|p| p.art.iter().find_map(|a| mask_art_in(a))).expect("the swatch's mask art");
-    assert_eq!(linked_style(&back, tile), Some("Solid"), "the pattern's mask art keeps its link");
+    assert_eq!(linked_style(&back, &tile), Some("Solid"), "the pattern's mask art keeps its link");
 }
 
 #[test]
@@ -35976,11 +35976,6 @@ fn opened_beside_page(doc: &Document, data: &[u8]) -> (Document, Vec<String>) {
     let (read, notes, layers) = crate::layered_ai(data, page, vec![], false, false, 1.0).unwrap();
     assert!(layers, "{notes:?}");
     (read, notes)
-}
-
-/// The name of the graphic style in `doc` that `n` is linked to.
-fn linked_style<'d>(doc: &'d Document, n: &Node) -> Option<&'d str> {
-    doc.graphic_style_by_id(n.extras().graphic_style?).map(|g| g.name.as_str())
 }
 
 /// The names of the graphic styles that the type in the contents of `doc`'s one envelope is linked to,

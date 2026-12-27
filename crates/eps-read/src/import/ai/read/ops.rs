@@ -1130,7 +1130,7 @@ impl<'a> Reader<'a> {
         if more {
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
-            letchecks = (&mut self.move_checks, &mut self.copy_checks);
+            let checks = (&mut self.move_checks, &mut self.copy_checks);
             appearance = appearance
                 .filter(|ap| !self.in_brush_art && moved_as_look(object, ap, (look, hidden), centered, (ids, states), (layer, &shared), checks));
             if appearance.is_none() {
@@ -1170,7 +1170,7 @@ impl<'a> Reader<'a> {
             }
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
-            letlooks = &mut self.member_looks;
+            let looks = &mut self.member_looks;
             let mut alike = |group: &Node| looks.can_compare(group, look) && painted_alike(group, ap, look, ids, states, hidden, layer, &shared);
             let mut drawn = group.clone();
             alike(&group) && (!draw_envelopes(&mut drawn, &self.envelopes_drawn) || alike(&drawn))

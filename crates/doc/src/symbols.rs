@@ -2732,7 +2732,7 @@ impl<'a> SymbolBoxes<'a> {
     pub fn brushed_art(&self, inst: &Node, name: &str) -> Option<(Arc<Node>, bool)> {
         self.instance_brush_width(inst, name)?;
         let art = self.symbol_art(name)?;
-        let whole = self.shown_art(inst, name).is_some_and(|shown| shown.brush.is_some());
+        let whole = self.shown_art(inst, name, true).is_some_and(|shown| shown.brush.is_some());
         Some((if whole { Arc::clone(art) } else { self.drawn_art(name, art) }, whole))
     }
 

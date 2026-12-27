@@ -135,7 +135,7 @@ pub fn each_brushed_stroke(
 /// False, without building the solids, when no stroke in `n` can have a brush.
 pub fn solid_hides_brushes(doc: &Document, n: &Node) -> bool {
     effects::exports_three_d(n)
-        && can_hold_brush(n)
+        && can_hold_brush(&doc.symbol_boxes(), n)
         && effects::three_d_bounds_art_in(Some(doc), n).is_some_and(|art| {
             let mut brushed = false;
             each_brushed_piece(&art, true, &mut |_, _| brushed = true);
@@ -144,14 +144,14 @@ pub fn solid_hides_brushes(doc: &Document, n: &Node) -> bool {
 }
 
 /// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one.
-fn can_hold_brush(n: &Node) -> bool {
+fn can_hold_brush(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut found = false;
     n.walk(&mut |c| {
         found = found
             || match &c.kind {
                 NodeKind::SymbolInstance { .. } => true,
                 NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
-                _ => vectorcraft_brush::reach(c) > 0.0,
+                _ => vectorcraft_brush::reach(symbols, c) > 0.0,
             };
     });
     found
@@ -2509,7 +2509,6 @@ mod tests {
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
-            contours: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
             contours: Default::default(),
         };
