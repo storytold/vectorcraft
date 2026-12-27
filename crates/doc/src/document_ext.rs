@@ -15,6 +15,22 @@ impl Document {
         im.pixels.as_deref().or_else(|| self.images.get(&im.key))
     }
 
+    /// The process inks (C, M, Y, K, 0..1) spot plate `plate` of an image prints as in `cms`'s
+    /// working CMYK when it has no plate of its own: those of the swatch of its ink, as
+    /// [`Self::brush_plate`] converts it, or without one the equivalent its file gives.
+    pub fn plate_equivalent(&self, plate: &crate::separated::InkPlate, cms: &vectorcraft_color::cms::Cms) -> [f32; 4] {
+        use vectorcraft_color::Paint;
+        let Some((color, spot)) = self.swatch(&plate.name).and_then(|w| Some((w.paint.color()?, w.spot))) else { return plate.cmyk };
+        // The document's conversion separates a CMYK color again without Preserve Numbers.
+        let fill = Paint::solid(self.linked_color(color, spot));
+        let mut swatch = Node::path(crate::NodeId(0), Default::default(), Appearance::basic(fill, Paint::None, 0.0));
+        if let Some(convert) = &self.brush_plate {
+            convert.convert(&mut swatch);
+        }
+        let inks = swatch.appearance.fill_paint().color().map_or(plate.cmyk, |c| cms.to_cmyk(&c, cms.settings().intent));
+        inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+    }
+
     /// Take the pixels the images in `n` (its opacity masks' art included) hold themselves (art
     /// made outside a document) into [`Self::images`]: under the image's key, or a free one when
     /// the key shows other pixels.
@@ -314,6 +330,8 @@ impl Document {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut d = self.clone();
+        // The emptied layers count in the size that type gives a symbol in it.
+        d.keep_inline_sizes_of(self);
         for (root, new) in d.art_roots_mut().zip(changed) {
             if let Some(new) = new {
                 *root = new;
@@ -403,6 +421,7 @@ impl Document {
                 self.set_symbol_nine_slice(&copy, guides);
                 self.copy_symbol_natural_size(drawn, name, &copy);
             }
+            self.copy_kept_inline_size(drawn, name, &copy);
             copies.insert(name, copy.clone());
             added.push(Symbol { name: copy, ..symbol.clone() });
         }
@@ -555,10 +574,13 @@ impl Document {
     /// areas, in the layers, symbol definitions, graph designs, pattern swatches (the one being
     /// edited included), opacity masks and the brushes kept as foreign data. Colors, transforms,
     /// opacity, live shapes' own sizes, meshes and type (its frames and paths included) are left
-    /// as they are.
+    /// as they are. The art of a symbol whose natural size ([`Self::symbol_natural_xf`]) is larger
+    /// than the square its art is kept in gets the extra places that keep an instance of that size
+    /// within `decimals` places.
     pub fn round_geometry(&mut self, decimals: u8) {
-        let scale = 10f64.powi(i32::from(decimals));
-        let round = |v: f64| {
+        let decimals = i32::from(decimals);
+        let round = |v: f64, decimals: i32| {
+            let scale = 10f64.powi(decimals);
             let r = (v * scale).round() / scale;
             if !r.is_finite() {
                 v
@@ -569,14 +591,14 @@ impl Document {
                 r
             }
         };
-        let round_path = |path: &mut craft_geom::PathData| {
-            for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
-                for p in [&mut a.p, &mut a.h_in, &mut a.h_out] {
-                    *p = Point::new(round(p.x), round(p.y));
+        let fix = |n: &mut Node, decimals: i32| {
+            let round_path = |path: &mut craft_geom::PathData| {
+                for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
+                    for p in [&mut a.p, &mut a.h_in, &mut a.h_out] {
+                        *p = Point::new(round(p.x, decimals), round(p.y, decimals));
+                    }
                 }
-            }
-        };
-        let mut fix = |n: &mut Node| {
+            };
             match &mut n.kind {
                 NodeKind::Path { path, live, .. } => {
                     round_path(path);
@@ -603,20 +625,29 @@ impl Document {
                 }
             }
         };
+        let symbol_decimals: Vec<i32> = self
+            .symbols
+            .iter()
+            .map(|s| {
+                let [w, _, _, h, ..] = self.symbol_natural_xf(&s.name).as_coeffs();
+                decimals + w.max(h).max(1.0).log10().ceil() as i32
+            })
+            .collect();
         let roots = self
             .layers
             .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
-            placed_document::each_mut(Arc::make_mut(root), &mut fix);
+            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()))
+            .map(|root| (root, decimals))
+            .chain(self.symbols.iter_mut().map(|s| &mut s.art).zip(symbol_decimals));
+        for (root, decimals) in roots {
+            placed_document::each_mut(Arc::make_mut(root), &mut |n| fix(n, decimals));
         }
         if self.unknown.contains_key("brushes")
             && let Some(brushes) = self.unknown.get_mut("brushes")
         {
-            round_json_paths(brushes, &round);
+            round_json_paths(brushes, &|v| round(v, decimals));
         }
     }
 
@@ -957,10 +988,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
     };
+    let clip_at = n.clipping_path_index();
     let members = match &n.kind {
-        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => 1..children.len(),
-        NodeKind::Repeat(r) => 0..r.repeated().len(),
-        _ => 0..children.len(),
+        NodeKind::Repeat(r) => r.repeated().len(),
+        _ => children.len(),
     };
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
     if n.is_template() && (read || all) {
@@ -1007,7 +1038,11 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
     let (paint, effect) = visible_appearance(n);
     let read = read || paint || effect;
     with_changed_children(n, |i, c| {
-        if members.contains(&i) { with_template_sublayers_emptied(c, read, all, sliced) } else { with_templates_emptied_in_masks_alone(c, all) }
+        if i < members && Some(i) != clip_at {
+            with_template_sublayers_emptied(c, read, all, sliced)
+        } else {
+            with_templates_emptied_in_masks_alone(c, all)
+        }
     })
 }
 
@@ -1264,7 +1299,7 @@ fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> 
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
         if has_clipping_path(n) {
             clips.push(n);
-            paints |= i == 0;
+            paints |= n.clipping_path_index() == Some(i as usize);
         }
         n = c;
     }
@@ -1294,9 +1329,9 @@ impl<'a> crate::SymbolBoxes<'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                let Some((clip, clipped)) = children.split_first() else { return false };
+                let Some((clip, mut clipped)) = crate::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
-                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.iter().any(|c| self.holds_art(c, known))
+                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.any(|c| self.holds_art(c, known))
             }
             NodeKind::Layer { clip: false, .. }
             | NodeKind::Group { clip: false, .. }

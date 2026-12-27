@@ -1,6 +1,60 @@
 //! Holding the installed plug-ins and the deferred stages' results steady while a test counts what
 //! a cache keyed on [`crate::registry::revision`] and [`crate::deferred::revision`] keeps: tests run
 //! in parallel, and a count must not include a refresh that another test's install caused.
+//!
+//! Test builds also give more time to the events of tools and event handlers
+//! ([`EVENT_WALL_TIME_MS`]), to the loads of plug-in files ([`LOAD_DEADLINE`]) and to live effects
+//! ([`OPENING_BUDGET_MS`], [`EFFECT_WALL_TIME_MS`]).
+
+/// How long one job of [`crate::loader::Loads`] may take in a test build, instead of
+/// [`crate::loader::LOAD_DEADLINE`].
+pub const LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The time that the plug-in effects of a first view or a refresh share in a test build, in
+/// milliseconds, instead of [`crate::deferred::OPENING_BUDGET_MS`]. A [`crate::deferred::Deferrals`]
+/// with a clock of its own keeps the app's budget on that clock, and the real time of each run that
+/// shares the budget is longer by the difference.
+pub const OPENING_BUDGET_MS: u64 = 60_000;
+
+/// The wall-clock budget of one live-effect run in a test build, in milliseconds, instead of
+/// [`crate::effect::WALL_TIME_MS`]. It is longer than [`OPENING_BUDGET_MS`], as in the app.
+pub const EFFECT_WALL_TIME_MS: u64 = 120_000;
+
+/// The least wall-clock budget above 0 of one tool event or one event handler in a test build, in
+/// milliseconds. The app's budgets ([`crate::tool::WALL_TIME_MS`],
+/// [`crate::events::EVENT_WALL_TIME_MS`]) can pass on a machine that also compiles or runs other
+/// tests. A plug-in that never returns still ends with its instruction budget.
+pub const EVENT_WALL_TIME_MS: u64 = 60_000;
+
+/// The time an event with a budget of `wall_time_ms` gets in a test build: at least
+/// [`EVENT_WALL_TIME_MS`], and none for a budget of 0, with which a test runs out of time.
+pub(crate) fn event_wall_time_ms(wall_time_ms: u64) -> u64 {
+    if wall_time_ms == 0 { 0 } else { wall_time_ms.max(EVENT_WALL_TIME_MS) }
+}
+
+std::thread_local! {
+    /// How far [`with_time_passed`] has moved this thread's clocks, in milliseconds.
+    static TIME_PASSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls `f` with each plug-in run on this thread `ms` milliseconds older than it is when its time
+/// budget is checked, as on a machine that is busy with something else. The clock that times the
+/// loads of plug-in files also reads `ms` later on this thread, so start the load before the call.
+pub fn with_time_passed<R>(ms: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TIME_PASSED.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(TIME_PASSED.with(|t| t.replace(ms)));
+    f()
+}
+
+/// The time [`with_time_passed`] adds to the clocks on this thread.
+pub(crate) fn time_passed() -> std::time::Duration {
+    std::time::Duration::from_millis(TIME_PASSED.with(std::cell::Cell::get))
+}
 
 /// Who holds [`SteadyPlugins`] and who changes the revisions ([`plugin_change`]), guarded by
 /// [`steadiness`] and signaled through [`STEADINESS_CHANGED`].

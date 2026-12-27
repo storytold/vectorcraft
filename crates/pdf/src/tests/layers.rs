@@ -6,7 +6,7 @@ use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Knockout, LayerColor, Node, NodeKind, TextObject};
 
 use crate::*;
 
@@ -211,6 +211,105 @@ fn sublayers_are_nested_pdf_layers_and_import_back() {
     // Paint order, as it was.
     let fill = |depth, c: Color| format!("{depth} {:?}", Some(c));
     assert_eq!(got, ["0 Main true".to_string(), fill(1, RED), "1 Sub false".into(), fill(2, BLUE), "2 Deep true".into(), fill(3, GREEN)]);
+}
+
+/// The clip path of a clipping layer goes round all its sublayers in the PDF. The art of each one
+/// imports back on its own sublayer, a hidden one's too, under the clipping path of their layer.
+#[test]
+fn the_sublayers_of_a_clipping_layer_import_back_with_their_art() {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let mut layer = |name: &str, visible: bool, clips: bool, children: Vec<Node>| {
+        let mut l = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        l.visible = visible;
+        if let NodeKind::Layer { children: c, clip, .. } = &mut l.kind {
+            *clip = clips;
+            c.extend(children.into_iter().map(std::sync::Arc::new));
+        }
+        l
+    };
+    let fill = |id: u64, x: f64, c: Color| {
+        let r = shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0));
+        Node::path(vectorcraft_doc::NodeId(id), r, Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    let below = layer("Below", true, false, vec![fill(1001, 20.0, RED)]);
+    let above = layer("Above", false, false, vec![fill(1002, 60.0, BLUE)]);
+    let oval = shapes::ellipse(Rect::new(10.0, 0.0, 100.0, 45.0));
+    let oval = NodeKind::Path { path: oval, rule: craft_geom::FillRule::NonZero, live: None, clipping: true, guide: false };
+    let oval = Node::new(vectorcraft_doc::NodeId(1003), oval);
+    let main = layer("Main", true, true, vec![oval, below, above]);
+    d.layers.push(main.into());
+    let r = export(&d, json!({"createLayers": true}));
+    let mut got = vec![];
+    tree(&import(&r.bytes).unwrap().layers, 0, &mut got);
+    // The clipping path has no fill of its own.
+    let fill = |c: Color| format!("2 {:?}", Some(c));
+    assert_eq!(got, ["0 Main true".to_string(), "1 None".into(), "1 Below true".into(), fill(RED), "1 Above false".into(), fill(BLUE)]);
+    let back = import(&r.bytes).unwrap();
+    assert!(matches!(back.layers[0].kind, NodeKind::Layer { clip: true, .. }));
+    assert!(back.layers[0].children().unwrap()[0].is_clipping_path());
+}
+
+/// The sublayers in a clipping group are PDF layers, except when the group is hidden: their art is
+/// not written, so a layer for it would show nothing.
+#[test]
+fn sublayers_in_a_hidden_clipping_group_are_not_pdf_layers() {
+    for (visible, expected) in [(true, vec!["Main", "Sub"]), (false, vec!["Main"])] {
+        let mut d = Document::new(200.0, 100.0);
+        d.layers.clear();
+        let mut sub = Node::layer(d.alloc_id(), "Sub", LayerColor::Preset(0));
+        sub.children_mut().unwrap().push(rect(&mut d, 50.0, BLUE).into());
+        let clip = rect(&mut d, 40.0, GREEN);
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), sub.into()], clip: true });
+        group.visible = visible;
+        let mut main = Node::layer(d.alloc_id(), "Main", LayerColor::Preset(0));
+        *main.children_mut().unwrap() = vec![rect(&mut d, 10.0, RED).into(), group.into()];
+        d.layers.push(main.into());
+        let r = export(&d, json!({"createLayers": true}));
+        oc_properties(&r.bytes, None, |props, xref| {
+            assert_eq!(names(xref, props.expect("/OCProperties").get(b"OCGs")), expected, "visible: {visible}");
+        });
+    }
+}
+
+/// A sublayer whose clipping path is off the page has its content in the file also in a layer whose
+/// members knock each other out: one in a clip group that does not, and one that clips itself.
+#[test]
+fn a_sublayer_clipped_off_the_page_is_written_in_a_knockout_layer() {
+    for in_group in [true, false] {
+        let fills = [Knockout::Off, Knockout::On].map(|knockout| {
+            let mut d = Document::new(200.0, 100.0);
+            d.layers.clear();
+            let clip = rect(&mut d, 400.0, GREEN);
+            let art = rect(&mut d, 50.0, BLUE);
+            let mut sub = Node::layer(d.alloc_id(), "Sub", LayerColor::Preset(0));
+            let member = if in_group {
+                *sub.children_mut().unwrap() = vec![art.into()];
+                let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), sub.into()], clip: true });
+                group.knockout = Knockout::Off;
+                group
+            } else {
+                *sub.children_mut().unwrap() = vec![clip.into(), art.into()];
+                sub.set_clips(true);
+                sub
+            };
+            let mut main = Node::layer(d.alloc_id(), "Main", LayerColor::Preset(0));
+            main.knockout = knockout;
+            *main.children_mut().unwrap() = vec![rect(&mut d, 10.0, RED).into(), member.into()];
+            d.layers.push(main.into());
+            let r = export(&d, json!({"createLayers": true, "compression": {"compressText": false}}));
+            let what = format!("{knockout:?}, in a clip group: {in_group}");
+            oc_properties(&r.bytes, None, |props, xref| {
+                assert_eq!(names(xref, props.expect("/OCProperties").get(b"OCGs")), ["Main", "Sub"], "{what}");
+            });
+            // The resource that marks the second layer's content is there only where content uses it.
+            let text = String::from_utf8_lossy(&r.bytes);
+            assert!(text.contains("/VCoc1 "), "{what}: the sublayer has content");
+            text.matches("\nf\n").count()
+        });
+        // The red rectangle and the sublayer's blue one.
+        assert_eq!(fills, [2, 2], "filled paths, in a clip group: {in_group}");
+    }
 }
 
 #[test]

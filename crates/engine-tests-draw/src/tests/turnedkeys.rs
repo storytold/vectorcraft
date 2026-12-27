@@ -11,6 +11,7 @@ use vectorcraft_doc::{Node, NodeKind};
 use crate::*;
 
 mod boxes;
+mod drawing;
 mod keys;
 
 include!("../../../engine/src/tests/support/turnedkeys.rs");
@@ -661,6 +662,31 @@ fn average_leaves_the_rest_of_a_turned_key_in_place() {
     assert_eq!(([bar, plain].map(|id| stored(&s, id)), undo_steps(&s)), (before, steps), "level already");
 }
 
+/// The curvature circle of a turned key touches it where it is stored, or with `drawn` where the
+/// canvas shows it. A `drawn` that is not true or false is refused, and draws nothing.
+#[test]
+fn a_curvature_circle_touches_a_turned_key_where_it_is_drawn() {
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let oval = id_of(&s.execute("shape.ellipse", &json!({"x": 210, "y": 240, "width": 80, "height": 20})).unwrap());
+    let center = Point::new(250.0, 250.0);
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (oval, center), &[Point::new(250.0, 50.0)]);
+    let stored_at = stored(&s, oval).path_data().unwrap().subpaths[0].anchors[0].p;
+    let drawn_at = drawn(&s, oval)[0];
+    assert!(stored_at.distance(drawn_at) > 1.0, "the blend turns the oval");
+    for (on_canvas, at) in [(false, stored_at), (true, drawn_at)] {
+        let v = s.execute("shape.curvatureCircle", &json!({"id": oval.0, "segment": 0, "t": 0, "drawn": on_canvas})).unwrap();
+        let (middle, radius) = (Point::new(v["cx"].as_f64().unwrap(), v["cy"].as_f64().unwrap()), v["radius"].as_f64().unwrap());
+        // The circle lies inside the bend, on the line from where it touches to the oval's center.
+        let want = at + (center - at).normalize() * radius;
+        assert!(middle.distance(want) < 1e-6, "drawn {on_canvas}: {v}, touching {at:?}");
+    }
+    let steps = undo_steps(&s);
+    let refused = s.execute("shape.curvatureCircle", &json!({"id": oval.0, "segment": 0, "t": 0, "drawn": "yes"})).unwrap_err();
+    assert!(refused.to_string().contains("`drawn` must be true or false"), "{refused}");
+    assert_eq!(undo_steps(&s), steps);
+}
+
 /// A key that its blend does not turn averages as a path outside a blend does.
 #[test]
 fn average_of_a_key_that_is_not_turned_is_that_of_a_plain_path() {
@@ -819,6 +845,22 @@ fn half_an_offset_on_a_turned_key_is_read_as_without_the_turn() {
     let from = bottom(&s);
     s.execute("path.reshapeSegment", &json!({"id": bar.0, "segment": 1, "t": 0.5, "dy": 12, "drawn": true})).unwrap();
     assert!((bottom(&s) - from - 12.0).abs() < 1e-3, "the edge drawn lowest bends down by 12, not {}", bottom(&s) - from);
+}
+
+/// `path.reshapeSegment` with `drawn` bends the segments `with` lists by the offset the canvas shows,
+/// those of a turned key too.
+#[test]
+fn segments_bent_together_move_alike_on_the_canvas() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (400.0, 400.0), (60.0, 20.0));
+    let bottom = |s: &Session, id: NodeId| drawn_object(&s.doc().unwrap().doc, id).unwrap().path_data().unwrap().bounds().unwrap().y1;
+    let from = [bottom(&s, plain), bottom(&s, bar)];
+    let p = json!({"id": plain.0, "segment": 2, "t": 0.5, "dy": 12, "drawn": true, "with": [{"id": bar.0, "segment": 1}]});
+    s.execute("path.reshapeSegment", &p).unwrap();
+    for (id, from) in [plain, bar].into_iter().zip(from) {
+        assert!((bottom(&s, id) - from - 12.0).abs() < 1e-3, "object {id} bends down by {}", bottom(&s, id) - from);
+    }
 }
 
 /// A mesh point of a turned key slides to the canvas place it is sent to, along its line.

@@ -21,20 +21,38 @@ use vectorcraft_text::{FontDb, layout as layout_text};
 use crate::bbox::Handle;
 use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 
+/// What decides, besides the document and the selection, which points and segments a press can
+/// take: Outline view, the isolated object, and the stroke settings
+/// ([`trim_key`](vectorcraft_effects::stroke::trim_key)), which can change what a clipping mask
+/// shows. A hover mark is shown only while this is as it was when the mark was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HoverScope {
+    outline: bool,
+    isolation: Option<NodeId>,
+    trim: u64,
+}
+
+impl HoverScope {
+    pub(crate) fn of(cx: &ToolContext) -> Self {
+        Self { outline: cx.outline, isolation: cx.isolation, trim: vectorcraft_effects::stroke::trim_key() }
+    }
+}
+
 /// A hit-tested direction handle whose smart guide label can be reused until the view,
-/// document, selection or handle display changes.
+/// document, selection, handle display or [`HoverScope`] changes.
 #[derive(Clone, Copy)]
 pub(crate) struct HandleHover {
     point: Point,
     revision: (u64, u64),
     screen: Option<ScreenFrame>,
+    scope: HoverScope,
     multiple: bool,
     zoom: f64,
 }
 
 impl HandleHover {
     pub(crate) fn new(cx: &ToolContext, point: Point) -> Self {
-        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, zoom: cx.zoom }
+        Self { point, revision: cx.revision, screen: cx.screen, scope: HoverScope::of(cx), multiple: cx.handles_multiple, zoom: cx.zoom }
     }
 
     pub(crate) fn label(self, cx: &ToolContext) -> Option<Overlay> {
@@ -42,6 +60,7 @@ impl HandleHover {
             && cx.anchor_path_labels
             && self.revision == cx.revision
             && self.screen == cx.screen
+            && self.scope == HoverScope::of(cx)
             && self.multiple == cx.handles_multiple
             && self.zoom == cx.zoom)
             .then(|| Overlay::Label { p: self.point, text: "handle".into(), color: cx.smart_guide_color })

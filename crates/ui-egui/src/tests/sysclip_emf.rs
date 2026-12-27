@@ -23,12 +23,10 @@ use crate::tests_sysclip::{
     defer_reads, host_paste, pasted, run, set_busy, system_read,
 };
 
+include!("../tests/support/tests/sysclip_emf.rs");
+
 /// Formats another app copied, by type.
 type Offer = Vec<(&'static str, Vec<u8>)>;
-
-/// An EPS whose program the reader doesn't know, with an EPSI preview of 4 by 2 pixels.
-const PREVIEW_EPS: &[u8] = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
-    %%BeginPreview: 4 2 1 2\n% C0\n% C0\n%%EndPreview\nfrobnicate\n";
 
 /// The same EPS without its preview.
 const UNREADABLE_EPS: &[u8] = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\nfrobnicate\n";
@@ -102,19 +100,6 @@ fn paste_says(app: &mut VectorcraftApp, way: Way) -> String {
         None
     };
     error.unwrap_or_else(|| app.ui.status.clone())
-}
-
-/// The user's Paste, waited for when it reads on the paste worker.
-fn user_pastes(app: &mut VectorcraftApp) {
-    crate::tests_background::threaded(app);
-    app.placing.off_the_ui_thread = true;
-    crate::menus::invoke(app, "edit.paste", json!({}));
-    while !app.placing.pending.is_empty() {
-        let waiting = app.placing.pending.len();
-        crate::placing::wait(app);
-        crate::placing::poll(app);
-        assert!(app.placing.pending.len() < waiting, "the paste that was read is done");
-    }
 }
 
 impl Pasting {
@@ -317,29 +302,6 @@ fn a_picture_metafile_after_unreadable_art_pastes_ahead_of_text() {
         assert_eq!(p.paths_and_images().1, 1, "{way:?}");
         assert!(p.said.starts_with(PICTURE_INSTEAD), "{way:?}: {}", p.said);
     }
-}
-
-/// A clipboard replaced while the worker looks for better art stops the paste: the preview of the
-/// old copy is not pasted.
-#[test]
-fn a_clipboard_replaced_during_the_search_pastes_nothing() {
-    let (mut app, board) = app();
-    copy_rect(&mut app);
-    // Another app's copy, so that Paste reads it instead of pasting the app's own.
-    copy_elsewhere(&board, vec![(EPS, PREVIEW_EPS.to_vec())]);
-    app.services.clipboard_read_later = Some(Box::new(|_| {
-        let mut first = true;
-        Some(Box::new(move |mimes: &[&str]| {
-            if std::mem::take(&mut first) {
-                return Ok(Some(Flavor::new(EPS, PREVIEW_EPS.to_vec())));
-            }
-            // The copy has no text beside the EPS. It is replaced before the search for better art.
-            if mimes == [TEXT] { Ok(None) } else { Err(ClipboardReadError::OfferChanged) }
-        }))
-    }));
-    user_pastes(&mut app);
-    assert_eq!(count(&app), 1, "only the copied rectangle");
-    assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: the system clipboard changed"), "{}", app.ui.status);
 }
 
 /// Another app's copy between the read of a format that is passed over and the read of the next one

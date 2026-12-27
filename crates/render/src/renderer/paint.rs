@@ -502,7 +502,7 @@ impl Renderer {
                 let mut fallback = st.clone();
                 fallback.paint = vectorcraft_color::Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
                 fallback.opacity *= stop.opacity;
-                self.stats.contour_fallbacks += 1;
+                self.stats.add_contours(crate::contour::ContourCounts::FALLBACK);
                 self.draw_stroke(ctx, f, xf, bp, rule, &fallback, chars, bounds);
             }
             return true;
@@ -547,14 +547,24 @@ impl Renderer {
         // frame and swatch kinds can change the colors of the slices.
         let mixed = f.spot_mixes(g);
         let in_inks = mixed.is_some() && f.ink.is_plane();
-        let mixes = mixed.as_ref().map_or(0, |g| stops_key(g, in_inks));
+        // Runs written along the curves of Smooth midpoints keep the amounts of ink on a plane.
+        let keeps_inks = f.ink.is_plane() && g.is_spread() && !g.painted_midpoints().is_straight() && g.has_ink_colors();
+        let on_screen = matches!(f.ink.base(), Ink::Display | Ink::RichBlack) && f.opts.proof.is_none();
+        let own = u64::from(keeps_inks) + 2 * u64::from(on_screen);
+        let mixes = mixed.as_ref().map_or(own, |g| stops_key(g, in_inks).wrapping_add(own));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
             let tol = 2f64.powi(level);
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
-            let unrolled = mixed.as_ref().unwrap_or(g).unrolled();
+            let run = mixed.as_ref().unwrap_or(g);
+            let mut unrolled =
+                if in_inks || keeps_inks { run.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS) } else { run.unrolled() };
+            // On screen no slice needs its inks, so the curve between two swatches stays.
+            if on_screen && unrolled.straightens(run) {
+                unrolled = std::borrow::Cow::Owned(run.without_links().unrolled().into_owned());
+            }
             Arc::new(
                 slices
                     .into_iter()
@@ -840,7 +850,7 @@ impl Renderer {
 fn stops_key(g: &vectorcraft_color::Gradient, in_inks: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    in_inks.hash(&mut h);
+    (in_inks, g.painted_midpoints()).hash(&mut h);
     for s in &g.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut h);
     }
@@ -856,10 +866,15 @@ const CUT_TOLERANCE: f64 = 0.05;
 
 /// The clipping tolerance in document units, based on the view's largest stretch.
 fn cut_tolerance(f: &Frame) -> f64 {
-    let [a, b, c, d, _, _] = f.view.as_coeffs();
+    view_cut_tolerance(f.view).unwrap_or(f.px * CUT_TOLERANCE)
+}
+
+/// The clipping tolerance in the units that `view` draws, `None` for a view without a finite stretch.
+pub(crate) fn view_cut_tolerance(view: Affine) -> Option<f64> {
+    let [a, b, c, d, _, _] = view.as_coeffs();
     // The largest singular value of the linear part.
     let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
-    if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE }
+    (stretch.is_finite() && stretch > 0.0).then_some(CUT_TOLERANCE / stretch)
 }
 
 /// The fill and stroke guard bands and their shared flattening tolerance in document units.

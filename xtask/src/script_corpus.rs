@@ -70,7 +70,7 @@ const ROW_PREFIX: &str = "script-corpus-row ";
 const UI_CALLS: &[&str] = &["alert", "confirm", "prompt", "Window"];
 const UI_NAMES: &[&str] = &["openDialog", "saveDialog", "selectDialog", "openDlg", "saveDlg", "selectDlg"];
 /// The script host's errors for a file dialog with nobody to answer it, and for file access it
-/// refuses (`crates/engine/src/script/files.rs`, `crates/engine/src/file_access.rs`).
+/// refuses (`crates/script/src/files.rs`, `crates/engine-base/src/file_access.rs`).
 const NO_PICKER: &str = "Script file dialogs need a person to answer them";
 const DENIED: &[&str] = &["Script file access denied", "automation path rejected", "automation filesystem access is not granted"];
 

@@ -1551,7 +1551,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let (_, _, face) = browsed_face(app);
     let cats = categories(face.as_deref());
     let current = current_category(app, &cats);
-    let words = app.ui_ctx.as_ref().map(|ctx| Env::of_root(ctx).words::<GlyphsWords>());
+    let words = app.ui_ctx.as_ref().filter(|_| crate::i18n::current() != crate::i18n::Lang::EN).map(|ctx| Env::of_root(ctx).words::<GlyphsWords>());
     for id in CATEGORIES {
         let title = words.as_ref().map_or(*id, |w| w.category_name(id)).to_string();
         states.set(show_ref(id), CommandState::new().title(title).checked(current == *id));
@@ -1560,7 +1560,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         states.set(show_ref(id), CommandState::new().title(label.clone()).checked(current == *id));
     }
     for (form, enabled, checked) in form_states(app) {
-        states.set(form_ref(form), CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled).checked(checked));
+        let state = CommandState::new().title(tl!(glyph_form_label(form))).enabled(enabled);
+        // Revert To Default Forms is an action and has no check.
+        states.set(form_ref(form), if form == GlyphForm::Default { state } else { state.checked(checked) });
     }
 }
 

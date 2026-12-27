@@ -686,7 +686,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             Some(w) => Some(b.intersect(w)).filter(|i| i.width() > 0.0 && i.height() > 0.0),
             None => Some(b),
         };
-        let painted = || vectorcraft_render::painted_bounds_with(&symbols, node).and_then(cut);
+        let painted = || vectorcraft_render::painted_extent_with(&symbols, node).and_then(cut);
         if node.id == source {
             obstacles.extend(painted());
             continue;
@@ -701,7 +701,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             if clips && let Some(path) = node.children().into_iter().flatten().next() {
                 let paint = path.clip_paint();
                 for part in [paint.background, paint.fill, paint.stroke].into_iter().flatten() {
-                    if let Some(b) = vectorcraft_render::painted_bounds_with(&symbols, &part).and_then(cut) {
+                    if let Some(b) = vectorcraft_render::painted_extent_with(&symbols, &part).and_then(cut) {
                         obstacles.push(b);
                     }
                 }

@@ -151,9 +151,11 @@ fn pages_changed_elsewhere_open_as_artwork_with_a_warning() {
 /// `pdf` with its editing file's description rewritten by another app in UTF-16BE with a byte
 /// order mark: "hash " and the hash it held, padded with spaces to its length.
 fn utf16_described(pdf: &[u8]) -> Vec<u8> {
-    let from = b"(VectorCraft editing data; page hash ";
+    // A `.ai` file's description says the active artboard before the hash.
+    let from = b"(VectorCraft editing data; ";
     let at = pdf.windows(from.len()).position(|w| w == from).unwrap_or_else(|| panic!("no description"));
-    let (hash, len) = (&pdf[at + from.len()..at + from.len() + 16], from.len() + 17);
+    let len = 1 + pdf[at..].iter().position(|b| *b == b')').unwrap();
+    let hash = &pdf[at + len - 17..at + len - 1];
     let mut desc = b"(\xFE\xFF".to_vec();
     desc.extend(b"hash ".iter().chain(hash).flat_map(|&c| [0, c]));
     desc.push(b')');
@@ -824,7 +826,8 @@ fn gradient_session() -> Session {
     let rect = |s: &mut Session, x: f64, y: f64, w: f64, h: f64| {
         id(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
     };
-    let three = json!({"kind": "linear", "stops": [
+    // Smooth midpoints, as the copy draws them: Straight ones would be stops in it.
+    let three = json!({"kind": "linear", "midpoints": "smooth", "stops": [
         {"offset": 0, "color": "#ff0000", "midpoint": 0.3},
         {"offset": 0.4, "color": "#00ff00", "opacity": 0.5},
         {"offset": 1, "color": "#0000ff"}
@@ -855,7 +858,7 @@ fn gradient_session() -> Session {
     let outer = rect(&mut s, 190.0, 70.0, 90.0, 40.0);
     let hole = rect(&mut s, 210.0, 80.0, 40.0, 20.0);
     let ring = id(s.execute("object.compoundPath.make", &json!({"ids": [outer, hole]})).unwrap());
-    let mixed = json!({"kind": "linear", "stops": [
+    let mixed = json!({"kind": "linear", "midpoints": "smooth", "stops": [
         {"offset": 0, "color": {"gray": 0.8}},
         {"offset": 0.5, "color": {"c": 1, "m": 0, "y": 0, "k": 0}, "midpoint": 0.7},
         {"offset": 1, "swatch": "Ink", "tint": 70}

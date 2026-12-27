@@ -226,6 +226,22 @@ fn the_panel_commands_set_the_next_segment_and_close_or_join() {
     assert!(path(&s, c).subpaths[0].closed);
 }
 
+/// A failed batch puts back the next segment its step set, in the chosen Smart Pen and for the next one.
+#[test]
+fn a_failed_batch_puts_back_the_next_segment() {
+    let mut s = session();
+    s.select_tool("smartPen", view()).unwrap();
+    let steps = json!([
+        {"command": "addon.pen.nextSegment", "params": {"curved": true}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.tool_options()["next"], json!("straight"));
+    s.select_tool("pen", view()).unwrap();
+    s.select_tool("smartPen", view()).unwrap();
+    assert_eq!(s.tool_options()["next"], json!("straight"), "chosen again");
+}
+
 fn view() -> ViewInfo {
     ViewInfo { smart_guides: false, ..ViewInfo::default() }
 }

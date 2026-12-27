@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::writer::{Sheet, Writer, date_time};
@@ -94,6 +96,8 @@ fn export_with_report_inner(
         hidden: set.writes_layers() && !doc.page_knockout,
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
+        masks: true,
+        tiles: true,
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
@@ -103,6 +107,11 @@ fn export_with_report_inner(
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
+    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
+    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
+    let links = !set.standard.is_pdfx();
+    let links_from = opts.links_from.as_ref().map(|from| if links { baked_for_links(from, layers) } else { Cow::Borrowed(from) });
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
 
     // The file's Title is File Info's; the page information names the document, as its tab does.
     let title = crate::pdfx::title(set.standard, opts.title.clone().unwrap_or_else(|| doc.info_title().to_owned()));
@@ -136,7 +145,8 @@ fn export_with_report_inner(
             crate::pages::decoded_size(large.len())
         ));
     } else if let Some(native) = native {
-        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
+        let active = opts.private_data.as_ref().map(|p| p.active_artboard);
+        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, active, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
     }
@@ -157,11 +167,9 @@ fn export_with_report_inner(
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
-    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
-    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
-    let links = !set.standard.is_pdfx();
+    ex.links_from = links_from.as_deref().map(|from| (from, super::exporter::art_boxes(from)));
     let mut linked = false;
-    for layer in doc.layers.iter().filter(|_| !links) {
+    for layer in links_from.as_deref().unwrap_or(doc).layers.iter().filter(|_| !links) {
         layer.walk(&mut |n| linked |= !n.is_ruler_guide() && n.url().is_some());
     }
     if linked {
@@ -219,6 +227,7 @@ fn export_with_report_inner(
     }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     let tags = std::mem::take(&mut ex.tags);
+    let link_tags = w.tag_links();
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
@@ -226,7 +235,7 @@ fn export_with_report_inner(
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
     // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -242,6 +251,28 @@ fn export_with_report_inner(
     warnings.dedup();
     settings.dedup();
     Ok(Some(ExportReport { bytes, warnings, setting_notes: settings }))
+}
+
+/// Prepares `from` ([`PdfOptions::links_from`]) like the exported document so links cover the art
+/// it draws. A document without linked objects and placed documents stays as it is.
+fn baked_for_links(from: &Document, layers: vectorcraft_effects::WrittenLayers) -> Cow<'_, Document> {
+    let mut holds_links = false;
+    let mut look = |n: &vectorcraft_doc::Node| holds_links |= n.url().is_some() || matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_));
+    from.layers.iter().for_each(|l| l.walk(&mut look));
+    from.symbols.iter().for_each(|s| s.art.walk(&mut look));
+    if !holds_links {
+        return Cow::Borrowed(from);
+    }
+    let drawn = from.with_open_fills_hidden();
+    let changed = {
+        let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+        let baked = vectorcraft_effects::bake_document_placing_symbols(&scoped, true, layers);
+        baked.or(match scoped {
+            Cow::Owned(scoped) => Some(scoped),
+            Cow::Borrowed(_) => None,
+        })
+    };
+    changed.map_or(drawn, Cow::Owned)
 }
 
 /// The artboards `opts` exports, in page order, with the boxes of their pages: Marks and Bleeds
@@ -263,6 +294,13 @@ fn pages(doc: &Document, opts: &PdfOptions) -> Result<Vec<(usize, PageBoxes)>, P
 /// artboard with the bleed and the printer's marks), in page order.
 pub fn page_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
     Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.media).collect())
+}
+
+/// What each page of `doc` exported with `opts` draws of the art, in document space (its bleed
+/// box: the artboard with the bleed; the art is clipped there, and the printer's marks lie
+/// outside it), in page order.
+pub fn page_art_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
+    Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.bleed).collect())
 }
 
 /// The largest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)
@@ -396,6 +434,7 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     native: None,
                     private_data: None,
                     thumbnails: vec![],
+                    links_from: None,
                 };
                 let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
                 matches!(written, Err(PdfError::BadSetting(_)))

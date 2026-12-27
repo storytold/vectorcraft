@@ -1033,18 +1033,28 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
 }
 
-/// What [`art_doc`] makes: a red letter, or an image of 7 × 7 pixels over 10..30 pt, each of a color
-/// of its own.
+/// What [`art_doc`] makes: a red letter, an image of 7 × 7 pixels over 10..30 pt, each of a color of
+/// its own, or an instance of the symbol "Mark" over 10..30 pt, a red square with a blue corner.
 #[derive(Clone, Copy, Debug)]
 enum Art {
     Type,
     Image,
+    Symbol,
 }
 
-const ARTS: [Art; 2] = [Art::Type, Art::Image];
+const ARTS: [Art; 3] = [Art::Type, Art::Image, Art::Symbol];
 
-/// [`stacked`] for type or an image: one object of `art` for each list of effects in `each`, the
-/// first lowest.
+/// The [`ARTS`] that these tests give a stroke with effects of its own.
+const STROKED_ARTS: [Art; 2] = [Art::Type, Art::Image];
+
+/// A rectangle from the origin to (`w`, `h`), filled with `color`.
+fn filled_box(d: &mut Document, (w, h): (f64, f64), color: Color) -> Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, w, h));
+    Arc::new(Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+}
+
+/// [`stacked`] for type, an image or a symbol instance: one object of `art` for each list of effects
+/// in `each`, the first lowest.
 fn art_doc(art: Art, each: &[Vec<(&str, Value)>]) -> Document {
     let mut d = Document::new(100.0, 100.0);
     d.raster_effects_ppi = 72.0;
@@ -1055,9 +1065,13 @@ fn art_doc(art: Art, each: &[Vec<(&str, Value)>]) -> Document {
         &craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap(),
     );
     d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let members = vec![filled_box(&mut d, (10.0, 10.0), Color::rgb(1.0, 0.0, 0.0)), filled_box(&mut d, (4.0, 6.0), Color::rgb(0.0, 0.0, 1.0))];
+    let mark = Arc::new(Node::group(d.alloc_id(), members));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: mark });
     let l = d.layers[0].id;
     for (i, fx) in each.iter().enumerate() {
         let kind = match art {
+            Art::Symbol => NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((10.0, 10.0)) * Affine::scale(2.0) },
             Art::Type => {
                 let style = CharStyle { size: 30.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
                 NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 30.0), "R", style)))
@@ -1097,9 +1111,9 @@ fn white_raster() -> (&'static str, Value) {
     ("rasterize", hard(json!({"background": "white", "addAround": 1})))
 }
 
-/// A Transform effect after a Rasterize effect of type or an image turns or stretches the image that
-/// effect makes, its pixel grid included: the canvas draws what the object without the Transform
-/// effect draws, moved by a map about the center of the art.
+/// A Transform effect after a Rasterize effect of type, an image or a symbol instance turns or
+/// stretches the image that effect makes, its pixel grid included: the canvas draws what the object
+/// without the Transform effect draws, moved by a map about the center of the art.
 #[test]
 fn a_transform_after_rasterize_moves_the_image_of_type_and_images() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
@@ -1142,7 +1156,7 @@ fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about()
         vec![away(json!({"moveH": 40, "patterns": true}))],
         vec![hard_shadow(), away(json!({"moveH": 40, "copies": 1}))],
     ];
-    for art in ARTS {
+    for art in STROKED_ARTS {
         let plain = art_doc(art, &[vec![white_raster(), turn()]]);
         let (_, maps) = crate::rasterize_stage(&plain, &first(&plain)).unwrap();
         let [map] = maps[..] else { panic!("{art:?}: one place, {maps:?}") };
@@ -1175,8 +1189,9 @@ fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about()
     }
 }
 
-/// A Rasterize effect after a Transform effect makes its image of the moved type or image, as one on
-/// a group around it does, and a hidden Transform effect after it leaves its image where it is.
+/// A Rasterize effect after a Transform effect makes its image of the moved type, image or symbol
+/// instance, as one on a group around it does, and a hidden Transform effect after it leaves its
+/// image where it is.
 #[test]
 fn rasterize_after_a_transform_makes_its_image_of_the_moved_type_and_images() {
     let turn = ("distort.transform", json!({"rotate": 30}));
@@ -1195,8 +1210,8 @@ fn rasterize_after_a_transform_makes_its_image_of_the_moved_type_and_images() {
     }
 }
 
-/// Each copy that a Transform effect after Rasterize makes of type or an image carries the one image
-/// made before it, as one object moved once for each copy draws it.
+/// Each copy that a Transform effect after Rasterize makes of type, an image or a symbol instance
+/// carries the one image made before it, as one object moved once for each copy draws it.
 #[test]
 fn copies_of_rasterized_type_and_images_share_one_image() {
     let moved = |params: Value| vec![white_raster(), ("distort.transform", params)];
@@ -1218,9 +1233,9 @@ fn copies_of_rasterized_type_and_images_share_one_image() {
     }
 }
 
-/// Raster effects after the Transform effects that place the image of type or an image paint around
-/// the placed images, as they do on a group of the object without them, and the bounds are the
-/// group's.
+/// Raster effects after the Transform effects that place the image of type, an image or a symbol
+/// instance paint around the placed images, as they do on a group of the object without them, and the
+/// bounds are the group's.
 #[test]
 fn raster_effects_paint_around_the_placed_images_of_type_and_images() {
     let turn = || ("distort.transform", json!({"rotate": 30, "copies": 1}));
@@ -1248,8 +1263,8 @@ fn raster_effects_paint_around_the_placed_images_of_type_and_images() {
     }
 }
 
-/// The places of the image of type or an image share the art that the image is made of, in a layer
-/// and as the art of a symbol.
+/// The places of the image of type, an image or a symbol instance share the art that the image is made
+/// of, in a layer and as the art of a symbol.
 #[test]
 fn the_places_of_rasterized_type_and_images_share_their_art() {
     for art in ARTS {
@@ -1263,6 +1278,372 @@ fn the_places_of_rasterized_type_and_images_share_their_art() {
             assert_eq!(made(10), few, "{art:?}, in a symbol: {symbol}");
         }
     }
+}
+
+/// Puts the art of the symbol "Mark" of [`art_doc`] in a symbol of its own, "Inner", which "Mark" then
+/// shows an instance of.
+fn nest_mark(d: &mut Document) {
+    let art = d.symbols[0].art.clone();
+    let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+    d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(inner)]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art });
+}
+
+/// Changes a document of [`art_doc`].
+type Change = fn(&mut Document);
+
+/// The first object of `d`, to change.
+fn first_mut(d: &mut Document) -> &mut Node {
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0])
+}
+
+/// The image that a Transform effect after Rasterize turns shows the symbol's art as the instance shows
+/// it: with the parts that a dynamic instance changes, stained by the instance's fill, and with the art
+/// of a symbol nested in it.
+#[test]
+fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() {
+    let changed_part: Change = |d| {
+        let part = vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
+        first_mut(d).extras_mut().symbol_overrides = vec![part];
+    };
+    let stained: Change = |d| {
+        let fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
+    };
+    let cases: [(&str, Change, [u8; 4]); 3] = [
+        ("a changed part", changed_part, [0, 255, 0, 255]),
+        ("a stain", stained, [0, 255, 0, 255]),
+        ("a nested symbol", nest_mark, [255, 0, 0, 255]),
+    ];
+    let map = Affine::translate((20.0, 20.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-20.0, -20.0));
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (what, change, center) in cases {
+        let made = |fx: Vec<(&str, Value)>| {
+            let mut d = art_doc(Art::Symbol, &[fx]);
+            change(&mut d);
+            d
+        };
+        let r = draw(&made(vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]), 5.0, 200);
+        let want = Renderer::new().render(&made(vec![white_raster()]), 200, 200, Affine::scale(5.0) * map, &opts);
+        assert_same_picture(&r, &want, what);
+        // The center of the art, (20, 20), in its square.
+        assert_eq!(pixel(&r, 102, 102), center, "{what}");
+    }
+}
+
+/// A symbol edited between two frames, or one nested in it, changes the turned image of its instance,
+/// also when the image turns about another center: the frame draws what a new renderer does.
+#[test]
+fn the_turned_image_of_a_symbol_instance_follows_an_edit_of_its_symbol() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    for nested in [false, true] {
+        for around in [vec![], vec![hard_shadow()], vec![("stylize.feather", json!({"radius": 2}))]] {
+            let what = format!("nested: {nested}, {around:?}");
+            let mut d = art_doc(Art::Symbol, &[[white_raster(), turn()].into_iter().chain(around).collect()]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let was = renderer.render(&d, 200, 200, Affine::scale(4.0), &opts);
+            let grown = filled_box(&mut d, (16.0, 12.0), Color::rgb(0.0, 1.0, 0.0));
+            d.symbols[usize::from(nested)].art = grown;
+            let r = renderer.render(&d, 200, 200, Affine::scale(4.0), &opts);
+            let fresh = Renderer::new().render(&d, 200, 200, Affine::scale(4.0), &opts);
+            assert!(r.pixels != was.pixels, "{what}: the edit shows");
+            assert_same_picture(&r, &fresh, &what);
+        }
+    }
+}
+
+/// A symbol instance whose art the frame has no room for paints nothing: neither the white image of a
+/// Rasterize effect after its Transform effect, nor a shadow.
+#[test]
+fn a_symbol_instance_past_the_symbol_budget_paints_nothing_around_its_placed_image() {
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    for (what, last) in [("a shadow", hard_shadow()), ("a white image", white_raster())] {
+        let d = art_doc(Art::Symbol, &[vec![white_raster(), turn(), last]]);
+        // The symbol holds a group of two boxes.
+        for (room, draws) in [(3, true), (2, false)] {
+            let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - room);
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let r = draw_with(&mut renderer, &d);
+            SYMBOL_START.set(start);
+            assert_eq!(r.pixels.iter().any(|p| *p != 0), draws, "{what}, with room for {room} objects");
+            if draws {
+                let [red, green, _, alpha] = pixel(&r, 20, 20);
+                assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows in the middle of its image");
+            }
+            if draws && what == "a shadow" {
+                // Just past the turned image, on the side its shadow falls.
+                let [red, green, _, alpha] = pixel(&r, 26, 30);
+                assert!(alpha == 255 && red < 50 && green > 200, "{what} shows beside the image");
+            }
+        }
+    }
+}
+
+/// A symbol instance and the shadows and glows around it charge its symbol, and one nested in it, to the
+/// frame once. With room for one charge it is drawn as with room for many, and with less it is left out
+/// together with its effects.
+#[test]
+fn the_effects_around_a_symbol_instance_charge_its_symbol_once() {
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let far_shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 9, "y": 9, "blur": 0, "color": "#0000ff"}));
+    let glow = |id| (id, json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#00ff00"}));
+    let limited = |d: &Document, room: u64| {
+        let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - room);
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let r = draw_with(&mut renderer, d);
+        SYMBOL_START.set(start);
+        (r, renderer.symbol_nodes - (vectorcraft_doc::MAX_SYMBOL_NODES - room))
+    };
+    // The symbol holds a group of two boxes, and with a nested symbol also a group and the instance in it.
+    for (nested, once) in [(false, 3), (true, 5)] {
+        for (what, effects) in [
+            ("a shadow of the image", vec![white_raster(), turn(), hard_shadow()]),
+            ("two shadows of the image", vec![white_raster(), turn(), hard_shadow(), far_shadow()]),
+            ("an outer glow of the image", vec![white_raster(), turn(), glow("stylize.outerGlow")]),
+            ("an inner glow of the image", vec![white_raster(), turn(), glow("stylize.innerGlow")]),
+            ("shadows of the art and of the image", vec![hard_shadow(), white_raster(), turn(), far_shadow()]),
+            ("two shadows of the art", vec![hard_shadow(), far_shadow()]),
+        ] {
+            let what = format!("{what}, nested: {nested}");
+            let mut d = art_doc(Art::Symbol, &[effects]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let (roomy, charged) = limited(&d, 1_000);
+            assert_eq!(charged, once, "{what}: the symbol is charged once");
+            let (exact, charged) = limited(&d, once);
+            assert_eq!(charged, once, "{what}: the last of the room is taken");
+            let [red, green, _, alpha] = pixel(&exact, 20, 20);
+            assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
+            assert!(exact.pixels == roomy.pixels, "{what}: all of it is drawn with room for one charge");
+            let (short, _) = limited(&d, once - 1);
+            let [red, green, ..] = pixel(&short, 20, 20);
+            assert!(!(red > 200 && green < 50), "{what}: the red art does not fit");
+            if !nested {
+                assert_eq!(short.pixels.iter().filter(|p| **p != 0).count(), 0, "{what}: nor do its effects");
+            }
+        }
+    }
+}
+
+/// The draws that stacked shadows add to a symbol instance are counted apart from the frame's symbol
+/// budget, up to a limit of their own. Past it, each draw is charged to the frame, which stops them.
+#[test]
+fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
+    use crate::renderer::{REPEAT_SYMBOL_START, SYMBOL_START};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let limited = |d: &Document, room: u64, repeats: u64| {
+        let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - room);
+        let repeat_start = REPEAT_SYMBOL_START.replace(MAX_SYMBOL_NODES - repeats);
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let image = draw_with(&mut renderer, d);
+        SYMBOL_START.set(start);
+        REPEAT_SYMBOL_START.set(repeat_start);
+        let counts = (renderer.symbol_nodes - (MAX_SYMBOL_NODES - room), renderer.repeat_symbol_nodes - (MAX_SYMBOL_NODES - repeats));
+        (image, counts)
+    };
+    let counted = |d: &Document, room: u64, repeats: u64| limited(d, room, repeats).1;
+    let shadows = 40;
+    let stack = || (0..shadows).map(|_| hard_shadow()).collect::<Vec<_>>();
+
+    let mut d = art_doc(Art::Symbol, &[stack()]);
+    nest_mark(&mut d);
+    // A group and the instance in it, and the group of two boxes that one shows.
+    let each = 2 + 3;
+    assert_eq!(counted(&d, 1_000, 1_000), (each, shadows * each), "every shadow draws the symbols again");
+    assert_eq!(counted(&d, 1_000, 10 * each), ((1 + 30) * each, 10 * each), "the frame is charged for 30 of the 40 shadows");
+    assert_eq!(counted(&d, 3 * each, 0), (3 * each, 0), "the frame has room for three draws");
+
+    // The shadows of an instance nested in another one with a shadow: the frame is charged for its
+    // symbol, and their draws are counted.
+    let mut d = art_doc(Art::Symbol, &[vec![hard_shadow()]]);
+    nest_mark(&mut d);
+    let mut art = (*d.symbols[0].art).clone();
+    Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.effects =
+        stack().into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    d.symbols[0].art = Arc::new(art);
+    assert_eq!(counted(&d, 1_000, 1_000), (each, each + 2 * shadows * 3), "the outer shadow draws every nested one again");
+
+    let turn = ("distort.transform", json!({"rotate": 30}));
+    for (effects, shared) in
+        [(vec![hard_shadow()], false), (vec![white_raster(), turn, hard_shadow()], false), (vec![white_raster(), hard_shadow()], true)]
+    {
+        let what = format!("{effects:?}");
+        let d = art_doc(Art::Symbol, &[effects]);
+        let (image, counts) = limited(&d, 3, 0);
+        assert_eq!(counts, (3, 0), "{what}: only the instance is charged");
+        let [red, green, _, alpha] = pixel(&image, 20, 20);
+        assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
+        let green_pixels = image.pixels.as_chunks::<4>().0.iter().filter(|p| p[1] > 200 && p[0] < 50).count();
+        if shared {
+            assert!(green_pixels > 0, "{what}: the shadow uses the same image as the red art");
+        } else {
+            assert_eq!(green_pixels, 0, "{what}: the shadow has no room");
+        }
+    }
+
+    // A shadow in the darkened colors of the image, 40 points to its right, is cast by an image of its own.
+    let darkness = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 40, "y": 0, "blur": 0, "shade": "darkness", "darkness": 25}));
+    let d = art_doc(Art::Symbol, &[vec![white_raster(), darkness]]);
+    let beside = |r: &Rendered| r.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
+    let (denied, _) = limited(&d, 3, 0);
+    let [red, green, _, alpha] = pixel(&denied, 20, 20);
+    assert!(alpha == 255 && red > 200 && green < 50, "the red art shows");
+    assert_eq!(beside(&denied), 0, "a shadow without room leaves no white patch");
+    let (admitted, _) = limited(&d, 3, 1_000);
+    assert!(beside(&admitted) > 0, "the shadow shows when it has room");
+}
+
+/// Symbols nested in each other, each instance with a shadow: every level doubles the draws of the levels
+/// in it. The outermost four levels share a charge between their draws and count the ones that the
+/// shadows add, and the levels in them charge the frame for every draw.
+#[test]
+fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    for effects in [vec![hard_shadow()], vec![white_raster(), ("distort.transform", json!({"moveH": 1})), hard_shadow()]] {
+        let what = format!("{effects:?}");
+        let mut d = art_doc(Art::Symbol, &[effects]);
+        let applied = first(&d).appearance.effects.clone();
+        let levels = 6;
+        let mut inner = "Mark".to_string();
+        for level in 1..=levels {
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: inner, xf: Affine::IDENTITY });
+            instance.appearance.effects = applied.clone();
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(instance)]));
+            inner = format!("Level {level}");
+            d.symbols.push(Symbol { dynamic: false, name: inner.clone(), art });
+        }
+        first_mut(&mut d).kind = NodeKind::SymbolInstance { symbol: inner, xf: Affine::translate((10.0, 10.0)) };
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        draw_with(&mut renderer, &d);
+        let (charged, repeated) = (renderer.symbol_nodes, renderer.repeat_symbol_nodes);
+        assert!(charged + repeated >= 1 << levels, "{what}: {charged} objects charged and {repeated} counted as repeated");
+        // Each of the six symbols holds a group and an instance, and "Mark" a group of two boxes.
+        let once = 2 * levels + 3;
+        assert!(charged > once && charged < 1 << levels, "{what}: {charged} objects charged, {once} of them in one draw");
+    }
+}
+
+/// An instance nested in the art of a symbol instance with a placed image is charged also when a file gives
+/// both the same id.
+#[test]
+fn a_nested_symbol_instance_with_the_id_of_the_outer_one_is_charged() {
+    let charged = |same_id: bool| {
+        let mut d = art_doc(Art::Symbol, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30})), hard_shadow()]]);
+        nest_mark(&mut d);
+        let mut art = (*d.symbols[0].art).clone();
+        let inner = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        // With an effect, the nested instance draws as the outer one does.
+        inner.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 1}), visible: true }];
+        let id = inner.id;
+        d.symbols[0].art = Arc::new(art);
+        if same_id {
+            first_mut(&mut d).id = id;
+        }
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        draw_with(&mut renderer, &d);
+        renderer.symbol_nodes
+    };
+    let apart = charged(false);
+    assert_eq!(apart, 5, "a group, the instance in it and the group of two boxes it shows");
+    assert_eq!(charged(true), apart);
+}
+
+/// The places of the image of a symbol instance charge the objects of its symbol, and of one nested in
+/// it, to the frame once.
+#[test]
+fn the_places_of_a_symbol_instance_charge_its_symbol_once() {
+    for nested in [false, true] {
+        let charged = |copies: u32| {
+            let mut d = art_doc(Art::Symbol, &[vec![white_raster(), ("distort.transform", json!({"moveH": 2, "copies": copies}))]]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let (_, maps) = crate::rasterize_stage(&d, &first(&d)).expect("the image is placed");
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let before = crate::fx::RASTERIZED.with(std::cell::Cell::get);
+            draw_with(&mut renderer, &d);
+            (maps.len(), crate::fx::RASTERIZED.with(std::cell::Cell::get) - before, renderer.symbol_nodes)
+        };
+        let (places, images, once) = charged(1);
+        assert_eq!((places, images), (2, 1), "nested: {nested}");
+        // A group of two boxes, and the group around the nested instance.
+        assert!(once >= 3, "nested: {nested}, {once}");
+        assert_eq!(charged(10), (11, 1, once), "nested: {nested}");
+    }
+}
+
+/// An image placed inside another image charges the symbol once and draws when that charge fits.
+#[test]
+fn nested_images_of_a_symbol_instance_charge_its_symbol_once() {
+    use crate::fx::RASTERIZE_BUDGET;
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let single = art_doc(Art::Symbol, &[vec![white_raster(), turn()]]);
+    let nested = |last, resolution| {
+        let clear_raster = ("rasterize", hard(json!({"background": "transparent", "resolution": resolution})));
+        art_doc(Art::Symbol, &[vec![white_raster(), turn(), clear_raster, last]])
+    };
+    let copies = || ("distort.transform", json!({"moveH": 30, "copies": 2}));
+
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    draw_with(&mut renderer, &single);
+    let once = renderer.symbol_nodes;
+
+    for (what, d, places, budget) in [
+        ("one placement", nested(turn(), 72), 1, RASTERIZE_BUDGET.get()),
+        ("three placements", nested(copies(), 72), 3, RASTERIZE_BUDGET.get()),
+        // The inner image fits this budget at 72 ppi. The outer image at 300 ppi uses the canvas grid.
+        ("three placements on the canvas grid", nested(copies(), 300), 3, 1_000.0),
+    ] {
+        let budget = RASTERIZE_BUDGET.replace(budget);
+        draw_with(&mut renderer, &d);
+        let charged = renderer.symbol_nodes;
+
+        let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - once);
+        let mut limited = Renderer::new();
+        limited.threads = 1;
+        let r = draw_with(&mut limited, &d);
+        SYMBOL_START.set(start);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(charged, once, "{what}: all placements charge one symbol");
+        for place in 0..places {
+            let left = 5 + 30 * place;
+            assert!(
+                (0..r.height as usize).any(|y| (left..left + 30).any(|x| {
+                    let p = pixel(&r, x, y);
+                    p[3] != 0 && p[0] != p[2]
+                })),
+                "{what}: placement {place} draws with room for one symbol charge"
+            );
+        }
+    }
+}
+
+/// Draws `d` with `renderer` over 100 × 100 device pixels, one a point.
+fn draw_with(renderer: &mut Renderer, d: &Document) -> Rendered {
+    renderer.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() })
 }
 
 /// Area type whose frame has two fills keeps its image square to the page: a Transform effect after
@@ -1762,6 +2143,35 @@ fn stroked(fx: &[(&str, Value)]) -> Document {
     d
 }
 
+#[test]
+fn expanding_a_strokes_white_rasterize_preserves_row_transparency() {
+    // The image has the blend mode of its stroke: white over the black fill, or multiplied with it.
+    let blends = [(vectorcraft_color::BlendMode::Normal, [255; 4]), (vectorcraft_color::BlendMode::Multiply, [0, 0, 0, 255])];
+    for (width, opacity) in [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)] {
+        for (blend, inside) in blends {
+            let mut d = on_item(stroked(&[("rasterize", json!({"background": "white"}))]), &[]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            let st = n.appearance.stroke_mut().unwrap();
+            st.width = width;
+            st.opacity = opacity;
+            st.blend = blend;
+            n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+
+            let canvas = draw(&d, 1.0, 40);
+            assert_eq!(pixel(&canvas, 20, 18), inside, "width {width}, opacity {opacity}, {blend:?}: the white background is opaque");
+            if width > 0.0 && opacity > 0.0 && blend == vectorcraft_color::BlendMode::Normal {
+                assert!(pixel(&canvas, 10, 18)[1] < pixel(&canvas, 20, 18)[1], "the stroke tints the image");
+            }
+            let source = d.node(id).unwrap().clone();
+            let mut stroke_art = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &StrokeLayer| None;
+            let expanded = vectorcraft_effects::expand_leaf(&mut d, &source, &mut stroke_art).unwrap();
+            *d.node_mut(id).unwrap() = expanded;
+            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}, {blend:?}");
+        }
+    }
+}
+
 /// A Transform effect after a fill's or a stroke's own Rasterize effect turns or stretches the image
 /// that effect makes, its pixel grid included, and so does the object's own Transform effect, which
 /// comes after the effects of its fills and strokes: the canvas draws what the object without the
@@ -1787,6 +2197,286 @@ fn a_transform_after_a_fills_or_strokes_own_rasterize_moves_its_image() {
             let object = on_item(art(&[white_raster()]), &[transform]);
             assert_same_picture(&draw(&object, 10.0, 400), &want, &format!("fill {fill}, the object's {params}"));
         }
+    }
+}
+
+/// `d` with its first object in a group with the Transform effect `params`, and the id of that group.
+fn in_transform_group(mut d: Document, params: Value) -> (Document, vectorcraft_doc::NodeId) {
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let children = d.children_mut(Some(l)).unwrap();
+    let mut group = Node::group(id, vec![children.remove(0)]);
+    group.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    children.insert(0, Arc::new(group));
+    (d, id)
+}
+
+/// The image that a fill's, a stroke's or an object's own Rasterize effect makes turns with the Transform
+/// effect after it in a group with a geometry effect as it does outside the group, and then moves and
+/// turns with the group's Transform effect. Use Preview Bounds measures the image where it is drawn.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let groups = [
+        (json!({"moveH": 0}), Affine::IDENTITY),
+        (json!({"moveH": 5}), Affine::translate((5.0, 0.0))),
+        (json!({"rotate": 30, "reference": 0}), Affine::rotate(-30f64.to_radians())),
+    ];
+    let list = |params: Value| vec![white_raster(), ("distort.transform", params)];
+    let turn = list(json!({"rotate": 90}));
+    // The image of a turned image, stretched.
+    let nested: Vec<_> = turn.iter().cloned().chain(list(json!({"scaleH": 150}))).collect();
+    let cases = [
+        ("a nested image", doc(triangle(), &nested, 72.0), (5.0, 10.0)),
+        ("a fill's nested image", on_item(doc(triangle(), &nested, 72.0), &[]), (5.0, 10.0)),
+        ("a fill", on_item(doc(triangle(), &turn, 72.0), &[]), (10.0, 10.0)),
+        ("a stroke", on_item(stroked(&turn), &[]), (12.0, 8.0)),
+        ("an object", doc(triangle(), &turn, 72.0), (10.0, 10.0)),
+        ("a stretched fill", on_item(doc(triangle(), &list(json!({"scaleH": 150})), 72.0), &[]), (5.0, 10.0)),
+    ];
+    for (name, d, corner) in cases {
+        let id = d.layers[0].children().unwrap()[0].id;
+        let alone = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        for (params, map) in &groups {
+            // The group turns about the top left corner of the turned path.
+            let map = Affine::translate(corner) * *map * Affine::translate((-corner.0, -corner.1));
+            let want = Renderer::new().render(&d, 400, 400, Affine::scale(10.0) * map, &opts);
+            let (grouped, id) = in_transform_group(d.clone(), params.clone());
+            assert_same_picture(&draw(&grouped, 10.0, 400), &want, &format!("{name}, {params}"));
+            if params.get("rotate").is_none() {
+                let b = crate::effects::preview::bounds_of(&grouped, &[id], true).unwrap();
+                let (b, want) = ([b.x0, b.y0, b.x1, b.y1], map.transform_rect_bbox(alone));
+                let off = b.iter().zip([want.x0, want.y0, want.x1, want.y1]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{name}, {params}: {b:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// The image that a Rasterize effect makes of type turns with the Transform effect after it in a group
+/// with geometry effects as the image of a path of the type's outline does, and Use Preview Bounds
+/// measures it where it is drawn. In a group that only moves it, it is the picture drawn without the
+/// group, moved.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let typed = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let l = typed.layers[0].id;
+    let outlines = crate::effects::outline_text(&first(&typed)).unwrap();
+    let Some([outline]) = outlines.children().map(Vec::as_slice) else { panic!("one run") };
+    let mut outlined = typed.clone();
+    let path = Arc::make_mut(&mut outlined.children_mut(Some(l)).unwrap()[0]);
+    path.kind = outline.kind.clone();
+    path.appearance.items = outline.appearance.items.clone();
+    let groups = [
+        ("moved", vec![("distort.transform", json!({"moveH": 5}))]),
+        ("offset", vec![("path.offsetPath", json!({"offset": 2}))]),
+        ("offset and turned", vec![("path.offsetPath", json!({"offset": 2})), ("distort.transform", json!({"rotate": 45}))]),
+    ];
+    for (name, effects) in groups {
+        let grouped = |d: &Document| {
+            let (mut d, id) = in_transform_group(d.clone(), json!({}));
+            d.node_mut(id).unwrap().appearance.effects =
+                effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            (d, id)
+        };
+        let ((typed, id), (outlined_group, _)) = (grouped(&typed), grouped(&outlined));
+        let drawn = draw(&typed, 5.0, 300);
+        assert_same_picture(&drawn, &draw(&outlined_group, 5.0, 300), name);
+        if name == "moved" {
+            let want = Renderer::new().render(&outlined, 300, 300, Affine::scale(5.0) * Affine::translate((5.0, 0.0)), &opts);
+            assert_same_picture(&drawn, &want, "moved, beside the path without a group");
+        }
+        let [b, want] = [&typed, &outlined_group].map(|d| crate::effects::preview::bounds_of(d, &[id], true).unwrap());
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{name}: {b:?}, not {want:?}");
+    }
+}
+
+/// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
+/// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
+/// what it does without the Transform effect, moved.
+#[test]
+fn a_moved_strokes_own_effects_cut_to_the_outline_of_the_stroke() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let glow = json!({"color": "#0000ff", "mode": "normal", "opacity": 100, "blur": 1, "source": "center"});
+    let cases = [
+        vec![("rasterize", hard(json!({"background": "transparent", "clippingMask": true})))],
+        vec![raster.clone(), ("stylize.feather", json!({"radius": 1}))],
+        vec![raster, ("stylize.innerGlow", glow)],
+    ];
+    let transform = ("distort.transform", json!({"moveH": 6}));
+    for fx in cases {
+        let what = fx.last().map(|(id, _)| *id);
+        let want = Renderer::new().render(&on_item(stroked(&fx), &[]), 400, 400, Affine::scale(10.0) * Affine::translate((6.0, 0.0)), &opts);
+        // On the left side of the rectangle, outside its path: half of the stroke lies there.
+        assert!(pixel(&want, 155, 180)[3] > 0, "{what:?}");
+        let listed: Vec<_> = fx.iter().cloned().chain([transform.clone()]).collect();
+        for (whose, d) in [("its own", on_item(stroked(&listed), &[])), ("the object's", on_item(stroked(&fx), std::slice::from_ref(&transform)))] {
+            let drawn = draw(&d, 10.0, 400);
+            let off = drawn.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+            assert_eq!(off, 0, "{what:?}, {whose}");
+        }
+    }
+}
+
+/// The moved image of a brushed stroke's own Rasterize with Create Clipping Mask is cut to the outline
+/// of the brush art, here 6 pt wide because the 2 pt stroke scales the 3 pt nib. The mask clears the
+/// white padding outside the brush outline.
+#[test]
+fn a_moved_brushed_strokes_clipped_image_holds_its_brush_art() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true, "addAround": 3})));
+    let mut d = on_item(stroked(&[raster, ("distort.transform", json!({"moveH": 6}))]), &[]);
+    set_nib(&mut d, 3.0);
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let drawn = draw(&d, 10.0, 400);
+    // The left side of the path is moved to x 16: the brush art starts at 13 and the plain stroke at 15.
+    assert!(pixel(&drawn, 140, 180)[3] > 200, "the brush art past the plain stroke");
+    assert_eq!(pixel(&drawn, 115, 180)[3], 0, "inside the image padding past the brush art");
+}
+
+/// The image of an inside or outside stroke's own Rasterize with Create Clipping Mask is cut to the side
+/// of the path that the stroke paints, in place and moved by a Transform effect: its white background
+/// doesn't show on the other side.
+#[test]
+fn an_aligned_strokes_clipped_image_stays_on_its_side() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true})));
+    for (align, painted, clear) in [(vectorcraft_doc::StrokeAlign::Outside, 90, 110), (vectorcraft_doc::StrokeAlign::Inside, 110, 90)] {
+        for moved in [false, true] {
+            let fx = [raster.clone(), ("distort.transform", json!({"moveH": 6}))];
+            let mut d = on_item(stroked(&fx[..1 + usize::from(moved)]), &[]);
+            let l = d.layers[0].id;
+            Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().align = align;
+            let drawn = draw(&d, 10.0, 400);
+            // The left side of the path is at x 10, and the stroke is 2 pt wide on one side of it.
+            let right = if moved { 60 } else { 0 };
+            assert!(pixel(&drawn, painted + right, 180)[3] > 200, "{align:?} moved {moved}: the stroke");
+            assert_eq!(pixel(&drawn, clear + right, 180)[3], 0, "{align:?} moved {moved}: the other side of the path");
+        }
+    }
+}
+
+/// A stroke's own Rasterize with Create Clipping Mask, Feather and Inner Glow keep its arrowhead, in
+/// place and moved by a Transform effect.
+#[test]
+fn a_clipped_strokes_arrowhead_stays_in_its_image() {
+    let raster = ("rasterize", hard(json!({"background": "transparent", "clippingMask": true})));
+    let feather = ("stylize.feather", json!({"radius": 0.5}));
+    let glow = ("stylize.innerGlow", json!({"color": "#00ff00", "mode": "normal", "opacity": 100, "blur": 1, "source": "edge"}));
+    for effect in [raster, feather, glow] {
+        for moved in [false, true] {
+            let fx = [effect.clone(), ("distort.transform", json!({"moveH": 5}))];
+            let mut d = on_item(doc(shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), &fx[..1 + usize::from(moved)], 72.0), &[]);
+            let l = d.layers[0].id;
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+            stroke.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+            stroke.arrow_align = vectorcraft_doc::ArrowAlign::Tip;
+            let n = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+            stroke.effects = n.appearance.items[0].effects().to_vec();
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            let drawn = draw(&d, 10.0, 400);
+            // The head reaches from x 22 to its tip at x 30, 4 pt to either side at its back.
+            let right = if moved { 50 } else { 0 };
+            for y in [180, 200, 220] {
+                assert!(pixel(&drawn, 238 + right, y)[3] > 100, "{} moved {moved}, y {y}: {:?}", effect.0, pixel(&drawn, 238 + right, y));
+            }
+        }
+    }
+}
+
+/// The pixel grid of the image that a stroke's own Rasterize with Create Clipping Mask makes turns with
+/// a Transform effect, in the stroke's list or the object's: inside the turned stroke, whose gradient
+/// shows the pixels, the canvas draws what it does without the clipping mask.
+#[test]
+fn a_transform_turns_the_pixel_grid_of_a_strokes_clipped_image() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let graded = |fx: &[(&str, Value)]| {
+        let mut d = stroked(fx);
+        let l = d.layers[0].id;
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().paint = ramp;
+        d
+    };
+    let raster = |clip: bool| ("rasterize", hard(json!({"background": "transparent", "clippingMask": clip})));
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let center = Affine::translate((20.0, 18.0));
+    let back = (Affine::scale(10.0) * center * Affine::rotate(-30f64.to_radians()) * center.inverse()).inverse();
+    // Inside the stroke of 2 pt along the rectangle, a margin away from its edges.
+    let in_stroke = |x: usize, y: usize| {
+        let p = back * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+        Rect::new(9.4, 9.4, 30.6, 26.6).contains(p) && !Rect::new(10.6, 10.6, 29.4, 25.4).contains(p)
+    };
+    for own in [true, false] {
+        let drawn = |clip: bool| {
+            let d = if own { on_item(graded(&[raster(clip), turn()]), &[]) } else { on_item(graded(&[raster(clip)]), &[turn()]) };
+            draw(&d, 10.0, 400)
+        };
+        let (clipped, whole) = (drawn(true), drawn(false));
+        let (mut seen, mut off) = (0, 0);
+        for (x, y) in (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|(x, y)| in_stroke(*x, *y)) {
+            let (a, b) = (pixel(&clipped, x, y), pixel(&whole, x, y));
+            seen += usize::from(b[3] == 255);
+            off += usize::from(a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2));
+        }
+        assert!(seen > 5000, "the stroke's own list {own}: {seen} pixels of the stroke");
+        assert_eq!(off, 0, "the stroke's own list {own}");
+    }
+}
+
+/// The bounds kept for a path with a brushed stroke follow the brush art: a symbol in the brush that
+/// grows is in the image that the path's or the stroke's Rasterize effect makes in the next frame. A
+/// frame with nothing changed measures nothing.
+#[test]
+fn kept_bounds_of_a_brushed_path_follow_a_symbol_in_its_brush() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let square = |d: &mut Document, half: f64| {
+        let art = shapes::rectangle(craft_geom::Rect::new(-half, -half, half, half));
+        Arc::new(Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let raster = || Effect { id: "rasterize".into(), params: hard(json!({"background": "transparent"})), visible: true };
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+    for (own, on_object) in [(vec![raster()], vec![moved]), (vec![], vec![raster()])] {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        let small = square(&mut d, 2.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: small });
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some("Stamps".into());
+        st.effects = own;
+        let mut n = Node::path(d.alloc_id(), shapes::line((30.0, 50.0).into(), (50.0, 50.0).into()), ap);
+        n.appearance.effects = on_object.clone();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut grown = d.clone();
+        grown.symbols[0].art = square(&mut grown, 35.0);
+        let (measured, warm) = super::widelayer::with_bounds_kept(|| {
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let mut measured = vec![];
+            let mut frame = |d: &Document| {
+                let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
+                measured.push(renderer.brushes.measured);
+                drawn
+            };
+            frame(&d);
+            frame(&d);
+            let warm = frame(&grown);
+            (measured, warm)
+        });
+        let what = &on_object[0].id;
+        assert_eq!(measured, [1, 1, 2], "{what}");
+        // The line's brush art reaches 24 pt from it at most without the symbol.
+        assert!(pixel(&warm, 45, 20)[3] > 200, "{what}");
+        assert!(warm.pixels == Renderer::new().render(&grown, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
     }
 }
 
@@ -1969,6 +2659,183 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
         *guide = false;
     }
     assert!(art(&path).is_some());
+}
+
+/// The images in the art of an inline graphic count those around its type, the type's own or those of a
+/// symbol instance that shows it. Eight images around the type leave room for one more: a Transform
+/// effect turns the white image in the graphic. With nine, it turns the art, and the image is upright.
+#[test]
+fn an_image_in_an_inline_graphic_counts_the_images_around_its_type() {
+    use vectorcraft_doc::{InlineArt, NodeKind, Symbol, TextObject, TextRun};
+
+    let list = |fx: &[(&str, Value)]| -> Vec<Effect> {
+        fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect()
+    };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let inside = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"rotate": 45}))];
+    for in_instance in [false, true] {
+        for (images, upright) in [(8, false), (9, true)] {
+            let mut d = Document::new(200.0, 200.0);
+            d.raster_effects_ppi = 72.0;
+            let square = shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let mut mark = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            mark.appearance.effects = list(&inside);
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let style = CharStyle { size: 60.0, ..Default::default() };
+            let mut text = TextObject::point(Point::new(60.0, 130.0), "", style.clone());
+            text.runs = vec![TextRun::inline(InlineArt::new("Mark"), style)];
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            if in_instance {
+                d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(n) });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+            }
+            let pairs: Vec<_> = std::iter::repeat_with(around).take(images).flatten().collect();
+            n.appearance.effects = list(&pairs);
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            d.resolve_inline_art();
+
+            let shown = if in_instance { &d.symbols[1].art } else { &d.layers[0].children().unwrap()[0] };
+            let NodeKind::Text(text) = &shown.kind else { panic!("type") };
+            let geom = crate::text_geom::text_geom(text);
+            let [graphic] = &geom.inlines[..] else { panic!("one inline graphic") };
+            let placed = d.inline_placement("Mark", text.xf * graphic.xf).xf;
+            // The center of the graphic, and half the side of its square.
+            let (center, half) = (placed * Point::ZERO + Vec2::new(images as f64, 0.0), 10.0 * placed.determinant().abs().sqrt());
+            assert!(half > 10.0, "the graphic is large enough to tell the two apart: {half}");
+            let r = draw(&d, 1.0, 200);
+            let alpha = |p: Point| pixel(&r, p.x as usize, p.y as usize)[3];
+            let what = format!("{images} images around, in an instance: {in_instance}");
+            assert_eq!(alpha(center), 255, "{what}: the art is drawn");
+            // In the corner of the upright image, past the edge of the turned one.
+            let corner = alpha(center + Vec2::new(0.9 * half, 0.9 * half));
+            assert_eq!(corner, if upright { 255 } else { 0 }, "{what}");
+        }
+    }
+}
+
+/// The images in the file of a placed document count those around the symbol instance that shows the placed
+/// document, on screen and drawn exactly. Eight images around it leave room for one more: a Transform effect
+/// turns the white image in the file. With nine, it turns the art, and the image is upright.
+#[test]
+fn an_image_in_a_placed_file_counts_the_images_around_the_placed_document() {
+    use vectorcraft_doc::{LinkInfo, NodeKind, PlacedDocument, Symbol};
+
+    let effect = |(id, params): (&str, Value)| Effect { id: id.into(), params, visible: true };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let inside = || [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"rotate": 45}))];
+    for (images, upright) in [(8_u32, false), (9, true)] {
+        let mut file = Document::new(60.0, 60.0);
+        file.raster_effects_ppi = 72.0;
+        let square = shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 40.0, 40.0));
+        let mut mark = Node::path(file.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        mark.appearance.effects = inside().map(effect).to_vec();
+        let art = Node::group(file.alloc_id(), vec![Arc::new(mark)]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("images-around.vectorcraft"),
+            key: format!("images-around-{images}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: 60.0,
+            height: 60.0,
+            xf: Affine::translate((70.0, 70.0)),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (file, art, craft_geom::Rect::new(0.0, 0.0, 60.0, 60.0)));
+
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects_ppi = 72.0;
+        d.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(shown) });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        // The center of the square, and a corner of the upright image, past the edge of the turned one.
+        let center = Point::new(100.0 + f64::from(images), 100.0);
+        let corner = center + Vec2::new(9.0, 9.0);
+        for progressive_placed in [false, true] {
+            let opts = RenderOptions { background: None, artboards: false, progressive_placed, ..Default::default() };
+            let r = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+            let what = format!("{images} images around, bitmaps on screen: {progressive_placed}");
+            let alpha = |p: Point| pixel(&r, p.x as usize, p.y as usize)[3];
+            assert_eq!([alpha(center), alpha(corner)], [255, if upright { 255 } else { 0 }], "{what}");
+        }
+    }
+}
+
+/// A Transform effect after Rasterize turns the image of type in the art of a symbol instance with a
+/// raster effect, as it does in a group with that effect.
+#[test]
+fn the_turned_image_of_type_in_an_instance_with_a_raster_effect_stays_turned() {
+    let (id, params) = hard_shadow();
+    let turned = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let mut d = in_symbol(&turned);
+    first_mut(&mut d).appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    let want = grouped(turned, &[hard_shadow()]);
+    assert_same_picture(&draw(&d, 4.0, 300), &draw(&want, 4.0, 300), "a shadow");
+}
+
+/// The image of type in the art of a symbol instance counts the images around the instance. Eight leave
+/// room for one more: a Transform effect turns the white image. With nine, it turns the type, and the
+/// image is upright.
+#[test]
+fn an_image_of_type_in_a_symbol_counts_the_images_around_its_instance() {
+    let effect = |(id, params): (&str, Value)| Effect { id: id.into(), params, visible: true };
+    let around = || [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1}))];
+    let turn = || ("distort.transform", json!({"rotate": 45}));
+    let letter = art_doc(Art::Type, &[vec![turn()]]);
+    let b = crate::drawn_bounds(&letter, &first(&letter)).unwrap();
+    let white = ("rasterize", hard(json!({"background": "white"})));
+    let typed = art_doc(Art::Type, &[vec![white, turn()]]);
+    for (images, upright) in [(8_u32, false), (9, true)] {
+        let mut d = in_symbol(&typed);
+        first_mut(&mut d).appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
+        let r = draw(&d, 1.0, 100);
+        // The bottom left corner of the box of the turned letter, which only the upright image covers. The
+        // turned image reaches past the letter and covers the top left one.
+        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y1 - 2.0);
+        assert!(r.pixels.chunks(4).any(|p| p[3] == 255 && p[0] > p[1]), "{images} images around: the red letter is drawn");
+        assert_eq!(pixel(&r, corner.x as usize, corner.y as usize)[3], if upright { 255 } else { 0 }, "{images} images around");
+    }
+}
+
+/// In a group with a Transform effect of its own, Use Preview Bounds measures a member's stroke as wide as
+/// it is in the image that the member's Transform effect makes smaller, as outside the group. A stroke
+/// beside it that is not rasterized counts at its full width.
+#[test]
+fn preview_bounds_shrink_a_group_members_stroke_with_its_image() {
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 0, "color": "#00ff00"}));
+    let mut beside = on_item(stroked(&[raster(), shrink()]), &[]);
+    let l = beside.layers[0].id;
+    let plain = stroked(&[]).layers[0].children().unwrap()[0].appearance.items[0].clone();
+    Arc::make_mut(&mut beside.children_mut(Some(l)).unwrap()[0]).appearance.items.push(plain);
+    // The group moves its member 5 pt to the right. The 2 pt stroke is 1 pt wide in the smaller image.
+    let small = Rect::new(19.5, 13.5, 30.5, 22.5);
+    let cases = [
+        ("the stroke's effects", on_item(stroked(&[raster(), shrink()]), &[]), small),
+        ("the object's Transform", on_item(stroked(&[raster()]), &[shrink()]), small),
+        ("the object's effects", stroked(&[raster(), shrink()]), small),
+        ("a later shadow", stroked(&[raster(), shrink(), shadow()]), small),
+        ("a plain stroke beside it", beside, Rect::new(14.0, 9.0, 36.0, 27.0)),
+    ];
+    for (what, member, want) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        d.alloc_id();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(first(&member))]);
+        let id = group.id;
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
+    }
 }
 
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or

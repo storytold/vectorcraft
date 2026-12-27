@@ -223,7 +223,7 @@ pub(crate) fn finish(pdf: Vec<u8>, opts: &PdfOptions, editing: bool, settings: &
         }
         None => pdf,
     };
-    let pdf = if editing { crate::editing::seal(pdf)? } else { pdf };
+    let pdf = if editing { crate::editing::seal(pdf, opts.private_data.as_ref().map(|p| p.active_artboard))? } else { pdf };
     if !set.fast_web_view {
         return crate::encrypt::protect(pdf, set);
     }

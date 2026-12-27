@@ -7,7 +7,7 @@ use craft_geom::{Point, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
-use vectorcraft_doc::{Appearance, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, ColorMode, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol};
 
 use crate::*;
 
@@ -143,6 +143,30 @@ fn an_embedded_image_is_recoloured_and_the_original_pixels_stay() {
     assert_eq!(d.images.get("red"), Some(&blob), "non-destructive");
 }
 
+/// A recoloured CMYK image starts from the colours the canvas shows its inks in: through the profile
+/// it embeds when it is marked to in an RGB document, and always through the document's in a CMYK one.
+#[test]
+fn a_cmyk_image_is_recoloured_from_the_colours_its_document_shows() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(30, 30, [0, 255, 0, 0].repeat(900)).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let shown = |mode: ColorMode, embedded: bool| {
+        let mut d = Document::new_with_mode(100.0, 100.0, mode);
+        d.images.insert("ink".into(), blob.clone());
+        let image =
+            ImageObject { key: "ink".into(), width: 30, height: 30, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        n.appearance.effects.push(hue());
+        n.extras_mut().embedded_profile = embedded;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        render(&d).pixel(15, 15)
+    };
+    assert_ne!(shown(ColorMode::Rgb, true), shown(ColorMode::Rgb, false), "the profiles differ");
+    assert_eq!(shown(ColorMode::Cmyk, true), shown(ColorMode::Cmyk, false));
+}
+
 #[test]
 fn a_symbol_instance_recolours_its_art() {
     let mut d = Document::new(100.0, 100.0);
@@ -154,4 +178,84 @@ fn a_symbol_instance_recolours_its_art() {
     n.id = d.alloc_id();
     d.insert(Some(l), 0, n).unwrap();
     assert_eq!(render(&d).pixel(50, 50), [0, 255, 0, 255]);
+}
+
+/// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
+/// it shows the instance without them: an adjustment recolors its own inks before the plate takes
+/// them, and its copy 45 pt below it is on the plate too.
+#[test]
+fn separations_show_an_adjusted_instance_inside_its_crop_marks_as_without_them() {
+    let invert = || fx("adjust.curves", json!({"points": [[0, 255], [255, 0]]}));
+    let copies = || fx("distort.transform", json!({"moveV": 45, "copies": 1}));
+    // Red holds magenta and no cyan, and inverted red is cyan.
+    for (plate, effects) in [("Cyan", vec![invert()]), ("Magenta", vec![copies()]), ("Cyan", vec![invert(), copies()])] {
+        let copied = effects.iter().any(|e| e.id == "distort.transform");
+        let drawn = |marked: bool| {
+            let mut d = Document::new(100.0, 100.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(red_square(-15.0, -15.0)) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::translate((50.0, 25.0)) });
+            n.appearance.effects.clone_from(&effects);
+            if marked {
+                n.appearance.effects.push(fx("cropMarks", json!({})));
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+            Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts)
+        };
+        let (marked, plain) = (drawn(true), drawn(false));
+        let what = format!("{plate}, copied: {copied}");
+        assert_ne!(marked.pixel(17, 10), [255; 4], "{what}: the mark beside the upper edge");
+        assert!(plain.pixel(50, 25)[0] < 160, "{what}: the instance has ink on the plate: {:?}", plain.pixel(50, 25));
+        for y in [25, 70] {
+            assert_eq!(marked.pixel(50, y), plain.pixel(50, y), "{what}, {y} down");
+            assert_eq!(plain.pixel(50, y) == plain.pixel(50, 25), y == 25 || copied, "{what}, {y} down");
+        }
+    }
+}
+
+/// An adjustment that inverts colors recolors a red object (35..65 across, 10..40 down) and its copy
+/// 45 pt below it once, and leaves the crop marks around each of them or around both as they are
+/// without it: the ones to their left are drawn 8..26 across.
+#[test]
+fn an_adjustment_recolours_an_object_once_and_leaves_its_crop_marks() {
+    let invert = || fx("adjust.curves", json!({"points": [[0, 255], [255, 0]]}));
+    let copies = || fx("distort.transform", json!({"moveV": 45, "copies": 1}));
+    let marks = || fx("cropMarks", json!({}));
+    let orders = [
+        (vec![marks(), invert(), copies()], vec![marks(), copies()]),
+        (vec![invert(), marks(), copies()], vec![marks(), copies()]),
+        (vec![invert(), copies(), marks()], vec![copies(), marks()]),
+    ];
+    for (i, (adjusted, plain)) in orders.into_iter().enumerate() {
+        for kind in ["path", "group", "instance"] {
+            let what = format!("order {i}, {kind}");
+            let drawn = |effects: &[Effect]| {
+                let mut d = Document::new(100.0, 100.0);
+                d.symbols.push(Symbol { dynamic: false, name: "Red".into(), art: Arc::new(red_square(-15.0, -15.0)) });
+                let mut square = red_square(35.0, 10.0);
+                square.id = d.alloc_id();
+                let mut n = match kind {
+                    "path" => square,
+                    "group" => Node::group(d.alloc_id(), vec![Arc::new(square)]),
+                    _ => Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::translate((50.0, 25.0)) }),
+                };
+                n.appearance.effects = effects.to_vec();
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, n).unwrap();
+                render(&d)
+            };
+            let (adjusted, plain) = (drawn(&adjusted), drawn(&plain));
+            for y in [25, 70] {
+                assert_eq!(plain.pixel(50, y), [255, 0, 0, 255], "{what}, {y} down");
+                assert_eq!(adjusted.pixel(50, y), [0, 255, 255, 255], "{what}, {y} down");
+            }
+            // A mark is a line 0.3 pt wide on a pixel edge: it tints the pixels on both sides of it.
+            assert_ne!(plain.pixel(17, 10), [255, 255, 255, 255], "{what}: the mark beside the upper edge");
+            for y in 0..100 {
+                assert_eq!(adjusted.pixel(17, y), plain.pixel(17, y), "{what}: the marks, {y} down");
+            }
+        }
+    }
 }

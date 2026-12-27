@@ -653,3 +653,34 @@ fn shape_builder_pick_color_from_defaults_to_swatches_and_migrates_a_saved_artwo
         assert_eq!(later.tool_options()["pickColorFrom"], json!("artwork"), "picked after the update: {saved_text}");
     }
 }
+
+/// Display Bitmaps as Anti-aliased Images is off by default (#10712). Preferences saved without
+/// `defaultsVersion` hold the old default, on, whether or not it was chosen, so they read as off
+/// once and are then saved with the version. Turned on after that, it stays on at the next launch
+/// and when another preference changes.
+#[test]
+fn smooth_bitmaps_is_off_by_default_and_a_saved_on_is_turned_off_once() {
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    let mut fresh = session();
+    assert_eq!(fresh.prefs.to_json()["smoothBitmaps"], json!(false), "a fresh session");
+    fresh.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(load(fresh.prefs.to_json()).prefs.smooth_bitmaps, "turned on in a fresh session");
+
+    for saved in [true, false] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["smoothBitmaps"] = json!(saved);
+        prefs["cornerRadius"] = json!(7.0);
+        prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap();
+        let mut next = load(prefs);
+        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, 1), "saved {saved}");
+        assert_eq!(next.prefs.corner_radius, 7.0, "the other preferences are kept");
+
+        next.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
+        next.execute("prefs.set", &json!({"key": "cornerRadius", "value": 9.0})).unwrap();
+        assert!(load(next.prefs.to_json()).prefs.smooth_bitmaps, "turned on after the update, saved {saved}");
+    }
+}

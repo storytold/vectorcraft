@@ -25,6 +25,35 @@ fn a_text_item_closed_without_a_change_is_not_written() {
     assert_eq!(kept(&s), before);
 }
 
+/// A moved text item that the other library has already joins the one there. A document open for that
+/// one stays the only one that saves to it.
+#[test]
+fn a_text_item_moved_onto_one_open_elsewhere_leaves_its_document_without_a_file() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let items = json!([{"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+    let open = |s: &mut Session, library: &str| -> (u64, NodeId) {
+        run(s, "library.editText", json!({"library": library, "item": "Sale now"}));
+        (s.doc().unwrap().uid, type_object(s))
+    };
+    let (there, id) = open(&mut s, &to);
+    let (moved, _) = open(&mut s, &from);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(r["items"][0]["existing"], true);
+    let doc = |s: &Session, uid: u64| s.docs.iter().position(|d| d.uid == uid).unwrap();
+    let st = &s.docs[doc(&s, moved)];
+    assert!(st.is_dirty(), "no item is saved from it");
+    assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
+    let at = doc(&s, there);
+    s.set_active(at);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now")));
+}
+
 /// A library file that can't be written keeps the old item, and the document stays open with its
 /// change. Once it can be written, Save puts the text there.
 #[cfg(not(target_arch = "wasm32"))]
@@ -109,4 +138,122 @@ fn a_library_file_that_cannot_be_read_is_not_overwritten() {
         assert!(e.contains("changed or deleted in the library's file"), "{how} {kind}: {e}");
         assert_eq!(s.libraries.all(), other.libraries.all(), "{how} {kind}");
     }
+}
+
+/// A text item names flow lost around another object only when that object moves its lines.
+#[test]
+fn a_text_item_names_flow_around_wrap_objects_only_when_lines_move() {
+    for (x, moved) in [(150, true), (600, false)] {
+        let mut s = session();
+        let id = run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}))
+            ["id"]
+            .as_u64()
+            .unwrap();
+        let art = run(&mut s, "shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100}))["id"].clone();
+        run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+        let t = obj(&s, NodeId(id));
+        assert!(!t.wrap.is_empty(), "both objects have resolved wrap shapes");
+        assert!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().wrap.is_none());
+        let layout = |t: &TextObject| {
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+                .lines
+                .iter()
+                .map(|l| (l.start, l.end, l.baseline, l.x0))
+                .collect::<Vec<_>>()
+        };
+        let before = layout(&t);
+        let mut plain = t;
+        plain.wrap.clear();
+        assert_eq!(before != layout(&plain), moved);
+        run(&mut s, "library.create", json!({"name": "Wrap"}));
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [id]}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("flow around wrap objects"), moved, "{r}");
+        assert_eq!(warning.contains("together with the wrap objects as a graphic"), moved, "{r}");
+    }
+}
+
+/// Text threaded through a frame at the left and a taller one at its right, with a wrap object as wide
+/// as the first frame at height `y`: the session, the frames and the characters the first frame held
+/// before the wrap.
+fn wrapped_thread(y: f64) -> (Session, NodeId, NodeId, usize) {
+    let mut s = session();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(3);
+    let a = run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}}))["id"].clone();
+    let b = run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    run(&mut s, "text.thread.create", json!({}));
+    let (a, b) = (NodeId(a.as_u64().unwrap()), NodeId(b.as_u64().unwrap()));
+    let held = obj(&s, a).plain_text().len();
+    let art = run(&mut s, "shape.rectangle", json!({"x": 0, "y": y, "width": 170, "height": 30}))["id"].clone();
+    run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+    run(&mut s, "library.create", json!({"name": "Wrap"}));
+    (s, a, b, held)
+}
+
+/// A text item names flow lost around a wrap object that only pushes words of threaded text into the
+/// next frame, where each frame's own lines stay in their places.
+#[test]
+fn a_text_item_names_flow_that_pushes_words_into_the_next_frame() {
+    for (y, moved) in [(50.0, true), (300.0, false)] {
+        let (mut s, a, b, held) = wrapped_thread(y);
+        assert_eq!(obj(&s, a).plain_text().len() < held, moved, "{y}: words of the first frame moved on");
+        for id in [a, b] {
+            let mut t = obj(&s, id);
+            assert!(!t.wrap.is_empty(), "{y}: each frame has the wrap shape");
+            let lines = |t: &TextObject| {
+                let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+                layout.lines.iter().map(|l| (l.start, l.end, l.baseline, l.x0)).collect::<Vec<_>>()
+            };
+            let wrapped = lines(&t);
+            t.wrap.clear();
+            let plain = lines(&t);
+            assert_eq!(wrapped, plain, "{y}: the lines a frame holds stay in their places");
+        }
+        let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0]}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("flow around wrap objects"), moved, "{y}: {r}");
+        assert_eq!(warning.contains("Add all frames of the text together with the wrap objects as a graphic"), moved, "{y}: {r}");
+        let one = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0]}));
+        assert!(one.get("warning").is_none(), "{y}: the item holds the words of its one frame in the same lines: {one}");
+    }
+}
+
+/// The last word of frame `from` put at the start of the next frame `to` without the text flowing
+/// again, as a file can split it.
+fn split_a_word_earlier(s: &mut Session, from: NodeId, to: NodeId) {
+    let text = obj(s, from).plain_text();
+    let at = text.trim_end().rfind(' ').unwrap() + 1;
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(from).unwrap().kind else { panic!("the frame is type") };
+    assert_eq!(t.runs.len(), 1);
+    t.runs[0].text.truncate(at);
+    let NodeKind::Text(t) = &mut doc.node_mut(to).unwrap().kind else { panic!("the next frame is type") };
+    t.runs[0].text.insert_str(0, &text[at..]);
+}
+
+/// Threaded text that a file splits earlier than its frames need is not named as flow around a wrap
+/// object that splits nothing.
+#[test]
+fn a_text_item_does_not_name_a_files_own_split_as_flow() {
+    let (mut s, a, b, _) = wrapped_thread(300.0);
+    split_a_word_earlier(&mut s, a, b);
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0]}));
+    assert!(r.get("warning").is_none(), "{r}");
+}
+
+/// A split of the file's own between two later frames does not hide the words that a wrap object
+/// pushes out of the first one.
+#[test]
+fn a_text_item_names_flow_beside_a_files_own_split() {
+    let (mut s, a, b, held) = wrapped_thread(50.0);
+    let c = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 220, "width": 150, "height": 100}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [b.0, c]}));
+    run(&mut s, "text.thread.create", json!({}));
+    let c = NodeId(c.as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.story_of(a), [a, b, c], "one text in three frames");
+    assert!(obj(&s, a).plain_text().len() < held, "words of the first frame moved on");
+    split_a_word_earlier(&mut s, b, c);
+    let r = run(&mut s, "library.add", json!({"kind": "text", "ids": [a.0, b.0, c.0]}));
+    assert!(r["warning"].as_str().unwrap_or_default().contains("flow around wrap objects"), "{r}");
 }

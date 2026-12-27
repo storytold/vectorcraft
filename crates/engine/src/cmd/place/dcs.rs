@@ -106,7 +106,7 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
         .ok_or_else(|| EngineError::Other("the plates can't be kept".into()))?;
     let clip = clip.map(|path| (path, craft_geom::FillRule::NonZero));
     let (width, height) = (p.separated.width, p.separated.height);
-    let img = RasterImage { key: blob.content_key(), blob, width, height, ppi: p.ppi, clip, note: None, icc_left_out: false };
+    let img = RasterImage { key: blob.content_key(), blob, width, height, ppi: p.ppi, clip, note: None, icc_left_out: false, embedded_profile: None };
     let spots = p.separated.spots().map(|s| (s.name.clone(), s.cmyk)).collect();
     Ok(DcsArt { img, xf: p.xf, page: p.page, clip: p.clip, spots, warnings: p.warnings })
 }

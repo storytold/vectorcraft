@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
+use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
@@ -130,6 +131,16 @@ pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     out
 };
 const LINE_STYLE: &[(&str, &str)] = &[("lines", "Lines"), ("dots", "Dots")];
+/// The sets of Smart Guides › Construction Guide Angles (`constructionAngles`), as (value, label). The first one is the
+/// default.
+pub const CONSTRUCTION_ANGLES: &[(&str, &str)] = &[
+    ("90° & 45° Angles", "90° & 45° Angles"),
+    ("30° Angles", "30° Angles"),
+    ("45° Angles", "45° Angles"),
+    ("60° Angles", "60° Angles"),
+    ("90° Angles", "90° Angles"),
+    ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
+];
 /// Performance › Graphics Processor (`gpuPreference`), read by the desktop app at startup. The
 /// values are WebGPU's power preferences plus `automatic`; 0.5.0's default, `powerSaving`, reads as
 /// `automatic` (#502).
@@ -198,13 +209,19 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("interpolateControlPoints", "General", "Options", "Interpolate Control Points When Moving Anchors", bool),
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
-    p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
-    p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
-    p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
+    p!(at "Arc Segment Tool Options", "easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!(at "Ellipse Tool Options", "keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
+    p!(at "Paintbrush Tool Options", "paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
-    p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
-    p!("repeaterResizeChangesCount", "General", "Repeat", "Resize Repeater Grids by Changing the Copy Count", bool),
+    p!(
+        at "Repeater panel: Resize Changes Copy Count",
+        "repeaterResizeChangesCount",
+        "General",
+        "Repeat",
+        "Resize Repeater Grids by Changing the Copy Count",
+        bool
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -217,6 +234,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("repeaterReleaseSelectsShapes", "General", "Repeat", "Select Only the Shapes When Releasing a Repeater", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
+    p!("actionStudioAutoRecord", "General", "Options", "Start Action Studio Recording Automatically", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
@@ -231,12 +249,20 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleSymbolArtStrokes", "General", "Options", "Scale Strokes in Symbol Instances", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
-    p!("wireframesTraceStrokesAsLines", "General", "Options", "Expand as Wireframes Traces Strokes as Single Lines", bool),
+    p!(
+        at "3D and Materials panel: Trace Strokes as Single Lines",
+        "wireframesTraceStrokesAsLines",
+        "General",
+        "Options",
+        "Expand as Wireframes Traces Strokes as Single Lines",
+        bool
+    ),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
+    p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -244,6 +270,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
     p!("escapeDeselects", "General", "Options", "Escape Deselects", bool),
     p!("boundingBoxWhileMovingAndDrawing", "General", "Options", "Show Bounding Box While Moving and Drawing", bool),
+    p!("boundingBoxStaysSquare", "General", "Options", "Keep Bounding Box Square to the Page", bool),
     // Selection & Anchor Display
     p!("selectionTolerance", "Selection & Anchor Display", "Selection", "Tolerance", num(1.0, 8.0, "px")),
     p!(
@@ -266,7 +293,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
-    p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
+    p!(
+        at "Control bar with the Width tool: Start Arrow",
+        "widthToolStartArrow",
+        "Selection & Anchor Display",
+        "Selection",
+        "Show a Start Arrow with the Width Tool",
+        bool
+    ),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -287,6 +321,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
+    p!("reshapeBendsNearPointer", "Selection & Anchor Display", "Selection", "Bend Segments Most Near the Pointer", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
     p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
@@ -377,20 +412,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("objectHighlighting", "Smart Guides", "Display Options", "Object Highlighting", bool),
     p!("transformToolsGuides", "Smart Guides", "Display Options", "Transform Tools", bool),
     p!("constructionGuides", "Smart Guides", "Display Options", "Construction Guides", bool),
-    p!(
-        "constructionAngles",
-        "Smart Guides",
-        "Display Options",
-        "Construction Guide Angles",
-        choice(&[
-            ("90° & 45° Angles", "90° & 45° Angles"),
-            ("30° Angles", "30° Angles"),
-            ("45° Angles", "45° Angles"),
-            ("60° Angles", "60° Angles"),
-            ("90° Angles", "90° Angles"),
-            ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
-        ])
-    ),
+    p!("constructionAngles", "Smart Guides", "Display Options", "Construction Guide Angles", choice(CONSTRUCTION_ANGLES)),
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
@@ -440,20 +462,34 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[
             ("en-US", "English: USA"),
             ("en-GB", "English: UK"),
+            ("en-CA", "English: Canadian"),
             ("de", "German"),
             ("de-CH", "German: Swiss"),
             ("fr", "French"),
+            ("fr-CA", "French: Canadian"),
             ("it", "Italian"),
             ("es", "Spanish"),
             ("ca", "Catalan"),
             ("pt", "Portuguese"),
+            ("pt-BR", "Portuguese: Brazilian"),
             ("nl", "Dutch"),
             ("da", "Danish"),
             ("sv", "Swedish"),
             ("fi", "Finnish"),
             ("nb", "Norwegian"),
+            ("nn", "Norwegian: Nynorsk"),
+            ("is", "Icelandic"),
+            ("et", "Estonian"),
+            ("lv", "Latvian"),
+            ("lt", "Lithuanian"),
             ("pl", "Polish"),
             ("cs", "Czech"),
+            ("sk", "Slovak"),
+            ("sl", "Slovenian"),
+            ("hu", "Hungarian"),
+            ("ro", "Romanian"),
+            ("el", "Greek"),
+            ("uk", "Ukrainian"),
             ("ru", "Russian"),
             ("bg", "Bulgarian"),
             ("sr-Cyrl", "Serbian: Cyrillic"),
@@ -477,14 +513,17 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("ur", "Urdu"),
             ("ne", "Nepali"),
             ("kok", "Konkani"),
-            ("sd", "Sindhi")
+            ("sd", "Sindhi"),
+            ("mai", "Maithili"),
+            ("bho", "Bhojpuri"),
+            ("ks", "Kashmiri: Arabic"),
+            ("ks-Deva", "Kashmiri: Devanagari")
         ])
     ),
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
     p!("pluginZipArchives", "Plug-ins & Scratch Disks", "Plug-ins", "Look Inside ZIP Archives", bool),
-    p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
         "pluginInstructionBudget",
@@ -530,7 +569,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
     p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
-    p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
+    p!(at "Swatches panel menu", "swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
@@ -538,6 +577,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("toolIconSize", "User Interface", "", "Tool Icon Size", choice(&[("regular", "Regular"), ("large", "Large"), ("extraLarge", "Extra Large")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
+    p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
@@ -569,7 +609,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
-    p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
+    p!(
+        at "Export for Screens: More Options",
+        "exportForScreensExtended",
+        "File Handling",
+        "",
+        "Export for Screens: Show Extended Options",
+        bool
+    ),
     p!(
         at "File › Export Selection as Multiple Assets…",
         "exportSelectionPerObject",
@@ -578,6 +625,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Export Selection: One Asset Per Object",
         bool
     ),
+    p!("warnTypeOverArtboardEdge", "File Handling", "", "Warn When Type Runs Over an Artboard's Edge", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -973,6 +1021,17 @@ impl Session {
         std::mem::take(&mut self.prefs_resets)
     }
 
+    /// Give every open document the grid of the preferences, also one that opened with a grid of its own.
+    fn apply_grid_to_documents(&mut self) {
+        let grid = self.prefs.grid();
+        for st in &mut self.docs {
+            if st.doc.grid != grid {
+                std::sync::Arc::make_mut(&mut st.doc).grid = grid.clone();
+                st.revision += 1;
+            }
+        }
+    }
+
     /// Replace the preferences and push the ones with engine-side consumers into open documents
     /// and the renderer (grid, history depth, render threads).
     pub fn apply_prefs(&mut self, p: Prefs) {
@@ -988,8 +1047,9 @@ impl Session {
             log::warn!("{e}");
         }
         self.prefs.note_confined_folders(&mut p, &allowed);
-        // Tool settings saved by an earlier version are updated once.
+        // Tool settings and defaults saved by an earlier version are updated once.
         p.migrate_tool_settings();
+        p.migrate_defaults();
         // Saved gradient presets get names no built-in preset or other saved one has.
         for (old, new) in super::gradpresets::rename_clashing_presets(&mut p.gradient_presets) {
             log::warn!("saved gradient preset {old} is listed as {new}: another preset has its name");
@@ -1003,15 +1063,12 @@ impl Session {
         let grid_changed = p.gridline_every != self.prefs.gridline_every || p.grid_subdivisions != self.prefs.grid_subdivisions;
         let history_changed = p.history_states != self.prefs.history_states;
         let tile_edge_changed = p.pattern_tile_edge_color != self.prefs.pattern_tile_edge_color;
-        let fonts_folder_changed = p.fonts_folder != self.prefs.fonts_folder;
         if p.plugins_folder.trim().is_empty() && !self.prefs.plugins_folder.trim().is_empty() {
-            super::plugin::forget_prefs_folder(&self.prefs.plugins_folder);
+            super::plugin::forget_prefs_folder(self);
         }
-        let hyphen_exceptions_changed = p.hyphenation_exceptions != self.prefs.hyphenation_exceptions;
-        let corner_radius_changed = p.corner_radius != self.prefs.corner_radius;
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
         if publish {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes);
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(p.trim_inner_stroke_lobes, self.setter);
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
         }
@@ -1021,60 +1078,18 @@ impl Session {
         }
         self.note_export_presets(&p);
         let dimension_defaults_changed = self.prefs.dimension_options_per_document != p.dimension_options_per_document;
-        self.prefs = p;
+        let was = std::mem::replace(&mut self.prefs, p);
         if dimension_defaults_changed {
             self.refresh_dimension_style();
         }
-        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
-        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
-        // measured again.
-        self.clear_deferred_overlay_cache();
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.
         if lock_guides_changed {
             self.set_guides_locked(self.prefs.lock_guides_by_default);
         }
-        if corner_radius_changed {
-            // General › Corner Radius is the Rounded Rectangle tool's radius (#394): a tool already
-            // made (active, or lent a selection tool for a drag) takes the new value.
-            let r = serde_json::Value::from(self.prefs.corner_radius);
-            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
-                if t.id() == "roundedRectangle" {
-                    t.set_option("cornerRadius", &r);
-                }
-            }
-            // A press of the tool that is dropped keeps the new radius, also when the tool lent a
-            // selection tool for the press.
-            if self.press_taken_by("roundedRectangle")
-                && let Some((_, saved)) = self.press_options.as_mut()
-            {
-                saved.insert("cornerRadius".into(), r);
-            }
-        }
-        if fonts_folder_changed {
-            let folder = self.prefs.fonts_folder.trim();
-            // A folder an automation caller chose is read without following its links out of it, in
-            // later sessions too. It isn't read at all when it is now a link to another folder, or
-            // when where it was is not known.
-            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
-            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
-            if let Some(e) = &moved {
-                log::warn!("the Additional Fonts Folder is not read: {e}");
-            }
-            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
-            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some());
-            // Once the fonts were scanned, scan again now: the folder's fonts appear (or go) in the
-            // font menus, and type in them lays out again. The first scan reads it anyway.
-            if vectorcraft_text::FontDb::global().installed_fonts_changed() {
-                // Its result only counts the faces cataloged.
-                let _ = super::fonts::rescan(self, &serde_json::Value::Null);
-            }
-        }
-        if hyphen_exceptions_changed {
-            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
-            vectorcraft_text::set_hyphenation_exceptions(&self.prefs.hyphenation_exceptions);
-        }
-        vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok());
+        self.follow_prefs(&was);
+        self.publish_type_prefs(&was);
+        vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
@@ -1092,14 +1107,201 @@ impl Session {
                 d.grid = self.prefs.grid();
                 st.revision += 1;
             }
-            // Hyphenation exceptions change every text object's line breaks.
-            if hyphen_exceptions_changed {
-                st.revision += 1;
-            }
         }
         // Plug-ins in a newly set Additional Plug-ins Folder are installed.
         super::plugin::sync_prefs(self);
     }
+
+    /// Hand the preferences that replaced `was` to what this session keeps its own copy of them in:
+    /// the outline a drag previews and the Rounded Rectangle tool.
+    fn follow_prefs(&mut self, was: &Prefs) {
+        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
+        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
+        // measured again.
+        self.clear_deferred_overlay_cache();
+        if self.prefs.corner_radius != was.corner_radius {
+            // General › Corner Radius is the Rounded Rectangle tool's radius (#394): a tool already
+            // made (active, or lent a selection tool for a drag) takes the new value.
+            let r = serde_json::Value::from(self.prefs.corner_radius);
+            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+                if t.id() == "roundedRectangle" {
+                    t.set_option("cornerRadius", &r);
+                }
+            }
+            // A press of the tool that is dropped keeps the new radius, also when the tool lent a
+            // selection tool for the press.
+            if self.press_taken_by("roundedRectangle")
+                && let Some((_, saved)) = self.press_options.as_mut()
+            {
+                saved.insert("cornerRadius".into(), r);
+            }
+        }
+    }
+
+    /// Hand the fonts folder and the hyphenation exceptions that replaced those of `was` to the font
+    /// catalog and the layout, which the whole process shares.
+    fn publish_type_prefs(&mut self, was: &Prefs) {
+        // The record of who chose the folder can change alone: who set it last decides whether its links are followed.
+        if self.prefs.fonts_folder != was.fonts_folder || self.prefs.fonts_folder_confined != was.fonts_folder_confined {
+            let folder = self.prefs.fonts_folder.trim();
+            // A folder an automation caller chose is read without following its links out of it, in
+            // later sessions too. It isn't read at all when it is now a link to another folder, or
+            // when where it was is not known.
+            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
+            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
+            if let Some(e) = &moved {
+                log::warn!("the Additional Fonts Folder is not read: {e}");
+            }
+            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
+            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some(), Some(self.setter));
+            self.fonts_folder_changed();
+        }
+        if self.prefs.hyphenation_exceptions != was.hyphenation_exceptions {
+            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
+            vectorcraft_text::set_hyphenation_exceptions_by(&self.prefs.hyphenation_exceptions, self.setter);
+            self.hyphenation_changed();
+        }
+    }
+
+    /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
+    /// the font menus, and type in them lays out again. The first scan reads it anyway. The web has no
+    /// font folders.
+    fn fonts_folder_changed(&mut self) {
+        // Not only when the installed fonts changed: the same folder can be confined now, or no longer be, and then
+        // other fonts of it are listed.
+        if cfg!(not(target_arch = "wasm32")) && vectorcraft_text::FontDb::global().installed_fonts_ready() {
+            // Its result only counts the faces cataloged.
+            let _ = super::fonts::rescan(self, &serde_json::Value::Null);
+        }
+    }
+
+    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    fn hyphenation_changed(&mut self) {
+        for st in &mut self.docs {
+            st.revision += 1;
+        }
+    }
+}
+
+/// A time that a session can take what it sets from then on back to, of the settings the whole process shares: the
+/// stroke trimming, the render thread count, the fonts folder and the hyphenation exceptions. Another session can have
+/// changed them since this one read its own copies.
+struct SavedShared {
+    stroke_trimming: SavedSetting,
+    render_threads: SavedSetting,
+    fonts_folder: vectorcraft_text::SavedFontDirs,
+    hyphenation_exceptions: SavedSetting,
+}
+
+impl SavedShared {
+    fn now(s: &Session) -> Self {
+        Self {
+            stroke_trimming: vectorcraft_render::effects::stroke::save_trim_inner_lobes(s.setter),
+            render_threads: vectorcraft_render::save_default_threads(s.setter),
+            fonts_folder: vectorcraft_text::save_user_font_dirs(s.setter),
+            hyphenation_exceptions: vectorcraft_text::save_hyphenation_exceptions(s.setter),
+        }
+    }
+
+    /// Takes back what `s`, whose settings these are, set since, and nothing that another session set. What is in force
+    /// then stays the setting of the session that made it, which can take it back itself.
+    fn take_back(&self, s: &mut Session) {
+        vectorcraft_render::effects::stroke::take_back_trim_inner_lobes(&self.stroke_trimming);
+        vectorcraft_render::take_back_default_threads(&self.render_threads);
+        if vectorcraft_text::take_back_user_font_dirs(&self.fonts_folder) {
+            s.fonts_folder_changed();
+        }
+        if vectorcraft_text::take_back_hyphenation_exceptions(&self.hyphenation_exceptions) {
+            s.hyphenation_changed();
+        }
+    }
+}
+
+/// The id of the tool a press began with, and the options it had then.
+type PressOptions = (String, Map<String, Value>);
+
+/// The preferences before commands that may be taken back, with what the session notes about
+/// changes of them. [`SavedPrefs::restore`] puts them back.
+pub(crate) struct SavedPrefs {
+    prefs: Prefs,
+    pdf_presets: crate::store::SavedPdfPresets,
+    /// The options the tools have and did not store in the preferences yet
+    /// ([`Session::unstored_tool_options`]): commands that choose another tool or document store them.
+    tool_options: Vec<(&'static str, Map<String, Value>)>,
+    /// The options a dropped press puts back, and whether it stores them ([`Session::drop_tool_press`]).
+    press_options: (Option<PressOptions>, bool),
+    /// The resets a frontend had not taken yet ([`Session::take_prefs_resets`]).
+    resets: Vec<Option<&'static str>>,
+    /// The deletions a frontend had not taken yet ([`Session::take_deleted_export_presets`]).
+    deleted_export_presets: std::collections::BTreeSet<String>,
+    /// View › Guides › Lock Guides, which Lock Guides by Default sets when it changes.
+    guides_locked: bool,
+    /// How many times `view.guides.lock` had set it.
+    guide_locks_by_view: u64,
+    shared: SavedShared,
+    /// The plug-in folder last loaded.
+    plugin_folder: super::plugin::SavedFolder,
+    trace_presets_revision: u64,
+}
+
+impl SavedPrefs {
+    pub(crate) fn of(s: &Session) -> Self {
+        Self {
+            prefs: s.prefs.clone(),
+            pdf_presets: crate::store::SavedPdfPresets::save(s.setter),
+            tool_options: s.unstored_tool_options(),
+            press_options: (s.press_options.clone(), s.press_options_stored),
+            resets: s.prefs_resets.clone(),
+            deleted_export_presets: s.deleted_export_presets.clone(),
+            guides_locked: s.menu.guides_locked,
+            guide_locks_by_view: s.menu.guides_locked_by_view.0,
+            shared: SavedShared::now(s),
+            plugin_folder: super::plugin::SavedFolder::now(s),
+            trace_presets_revision: s.trace_presets_revision(),
+        }
+    }
+
+    /// Put the preferences back, and in what reads its own copy of them: the process-wide settings,
+    /// the font catalog and the PDF preset store. They were in force before, so the automation roots
+    /// in force now are not asked about their folders. The documents keep their grid and their undo
+    /// steps, which the caller puts back. Plug-ins that a folder set meanwhile installed stay.
+    ///
+    /// Ones still loading are not installed.
+    ///
+    /// Returns the preferences this replaced, for [`Session::put_back_tool_settings`] once the documents
+    /// are back.
+    pub(crate) fn restore(self, s: &mut Session) -> ReplacedPrefs {
+        s.prefs_resets = self.resets;
+        s.deleted_export_presets = self.deleted_export_presets;
+        s.trace_preset_changes.forget_since(self.trace_presets_revision);
+        // Each change of Lock Guides by Default set the lock, also when a later one changed it back. The last lock that
+        // `view.guides.lock` set meanwhile stays.
+        let (by_view, locked) = s.menu.guides_locked_by_view;
+        s.menu.guides_locked = if by_view == self.guide_locks_by_view { self.guides_locked } else { locked };
+        // A press that is still under way is dropped to the options it began with. One that ended meanwhile has none.
+        if s.press_options.is_some() {
+            (s.press_options, s.press_options_stored) = self.press_options;
+        }
+        // Also when the preferences are equal: the commands can have changed one and changed it back, which leaves the
+        // tools without the options they had not stored.
+        s.note_export_presets(&self.prefs);
+        let was = std::mem::replace(&mut s.prefs, self.prefs);
+        if s.prefs.trace_presets != was.trace_presets {
+            s.trace_preset_changes.replaced();
+        }
+        self.pdf_presets.restore();
+        s.follow_prefs(&was);
+        self.shared.take_back(s);
+        self.plugin_folder.put_back(s);
+        ReplacedPrefs { prefs: was, tool_options: self.tool_options }
+    }
+}
+
+/// What [`SavedPrefs::restore`] replaced, for [`Session::put_back_tool_settings`].
+pub(crate) struct ReplacedPrefs {
+    pub(crate) prefs: Prefs,
+    /// [`Session::unstored_tool_options`] before the commands.
+    pub(crate) tool_options: Vec<(&'static str, Map<String, Value>)>,
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1110,7 +1312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; gridlineEvery or gridSubdivisions, also when given the value it has, gives every open document the grid of both, without an undo step; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
             always,
             set
         ),
@@ -1130,7 +1332,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside, cornerToolUsesLastRadius) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside, cornerToolUsesLastRadius, repeatPreviewRadialMirror, showCenterlineCommand) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -1155,7 +1357,7 @@ pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPri
 pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
-const REMOVED_PREFS: [&str; 2] = ["addToolMenuBeside", "cornerToolUsesLastRadius"];
+const REMOVED_PREFS: [&str; 4] = ["addToolMenuBeside", "cornerToolUsesLastRadius", "repeatPreviewRadialMirror", "showCenterlineCommand"];
 
 /// The scratch disk choices that are not folders.
 pub const SCRATCH_CHOICES: [&str; 2] = ["Startup", "None"];
@@ -1266,14 +1468,17 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
-/// left out. An empty value (the default folder) and a scratch
+/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
+/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
     if let Some(all) = all.as_object_mut() {
         all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+        // Also for a script's command, which `webExport.settings` answers by the same rule.
+        super::webexport::leave_out_hidden_backgrounds(all);
     }
     if crate::file_access::current().is_none() {
         return all;
@@ -1352,6 +1557,10 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
     s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    // A grid set to the size the preferences already have still replaces the one a document was saved with.
+    if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
+        s.apply_grid_to_documents();
+    }
     // Units ▸ General is also the open document's units (as Document Setup sets them).
     if document_units && values.contains_key("unitsGeneral") && s.active().is_some() {
         s.set_document_units(s.default_units())?;

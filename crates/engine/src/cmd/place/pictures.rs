@@ -1,4 +1,4 @@
-//! The pictures in the text of a placed Word document ([`super::docx`], [`super::doc`]), as inline
+//! The pictures in the text of a placed Word document ([`vectorcraft_text_import`]), as inline
 //! graphics.
 //!
 //! Each picture is one character of the text ([`TextRun::inline`]) that shows a symbol of the
@@ -20,10 +20,12 @@ use std::sync::Arc;
 
 use craft_geom::Size;
 use vectorcraft_doc::text::{INLINE_MAX_SCALE, LEADING};
-use vectorcraft_doc::{CharPosition, CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
+use vectorcraft_doc::{CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
+use vectorcraft_engine_art::position_in;
+use vectorcraft_text_import::pictures::{self, LeftOut, Metafile, Picture, Pictures, Readers, Source};
 
-use super::{Affine, Document, Loaded, Node, NodeKind, Rect, Result, build, clip_path, placed};
-use crate::cmd::docsetup::position_in;
+use super::symbols::copied_bytes;
+use super::{Affine, Art, Document, Format, Loaded, Node, NodeKind, Rect, Result, build, clip_path, fileio, on_artboard, placed};
 use crate::cmd::unique_name_from;
 
 /// The base name of the symbols pictures are kept in.
@@ -35,110 +37,88 @@ const FILL: f64 = 0.999;
 /// points: within the coordinates of a standard canvas, however the picture is turned.
 const MAX_REACH: f64 = crate::MAX_COORD / 4.0;
 
-/// How a picture shows its art.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Picture {
-    /// The art's number in [`Pictures::art`].
-    pub(super) art: usize,
-    /// The width and height before it is turned, in points. None: the art's natural size.
-    pub(super) size: Option<(f64, f64)>,
-    /// The parts of the art's width and height left out at the left, top, right and bottom. A
-    /// negative one adds space.
-    pub(super) crop: [f64; 4],
-    /// The clockwise turn about the center, in degrees.
-    pub(super) turn: f64,
-    /// Mirrored left to right, and top to bottom.
-    pub(super) flip: (bool, bool),
-    /// From 0, which shows nothing, to 1.
-    pub(super) opacity: f32,
-}
+/// The readers of the files that the pictures in a Word document show.
+pub(super) const READERS: Readers = Readers { detect: |bytes| fileio::detect("", bytes), metafile };
 
-/// A file that pictures show.
-pub(super) struct Source {
-    pub(super) loaded: Loaded,
-    /// Turns the art, as it is loaded, the way the file stores it: a photo is loaded as its camera
-    /// was held, and a document's sizes, crops and turns are of the pixels as they are stored.
-    pub(super) stored: Affine,
-    /// About how many bytes a copy of the art takes. The copies of an image share its pixels.
-    pub(super) copy: u64,
-}
-
-/// The pictures of a text.
-#[derive(Default)]
-pub(super) struct Pictures {
-    /// The files the pictures show, each read once.
-    pub(super) art: Vec<Source>,
-    /// The different pictures.
-    pub(super) pictures: Vec<Picture>,
-    /// The number in `pictures` of the picture each inline graphic of the text shows, in order.
-    pub(super) shown: Vec<usize>,
-    /// The places in `shown` of the ones that are the marker of a list.
-    pub(super) markers: HashSet<usize>,
-}
-
-impl Pictures {
-    /// Adds the pictures to `d` as symbols, and shows them in the inline graphics of `runs`, whose
-    /// paragraphs have the attributes `paras` and which fill `frame`.
-    pub(super) fn place(self, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<()> {
-        if self.shown.is_empty() {
-            return Ok(());
-        }
-        let mut art = vec![];
-        for Source { loaded, stored, .. } in self.art {
-            let natural = stored.transform_rect_bbox(loaded.natural);
-            let node = placed(build(d, loaded, None)?, stored);
-            let (boxes, mut extent) = (d.symbol_boxes(), natural);
-            node.walk(&mut |n| {
-                if let Some(bounds) = n.geometric_bounds_with(&boxes) {
-                    extent = extent.union(bounds);
-                }
-            });
-            art.push((node, natural, extent));
-        }
-        let mut taken: HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
-        let (mut next, mut names, mut scales) = (HashMap::new(), vec![], vec![]);
-        for picture in &self.pictures {
-            let Some((node, natural, extent)) = art.get(picture.art) else { continue };
-            // A name the document keeps a natural size for would draw this symbol at that size.
-            let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
-            let (drawn, reduced) = picture.drawn(d, node, *natural, *extent);
-            d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
-            taken.insert(name.clone());
-            names.push(name);
-            scales.push(reduced);
-        }
-        let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
-        let descents = descents(runs, &d.setup);
-        let (mut shown, mut para) = (self.shown.into_iter().enumerate(), 0);
-        for run in runs {
-            let Some(inline) = &mut run.inline else {
-                para += run.text.matches('\n').count();
-                continue;
-            };
-            let Some((nth, i)) = shown.next() else { break };
-            if let (Some(name), Some(&bounds), Some(&reduced)) = (names.get(i), bounds.get(i), scales.get(i)) {
-                inline.symbol.clone_from(name);
-                inline.bounds = bounds;
-                let indents = paras.get(para).map_or(0.0, indents);
-                let descent = |para: Option<usize>| para.and_then(|p| descents.get(p)).copied().unwrap_or_default();
-                let (own, before) = (descent(Some(para)), descent(para.checked_sub(1)));
-                let Some(mut size) = bounds.map(|b| b.size() / reduced) else { continue };
-                if self.markers.contains(&nth) && size.height > run.style.size {
-                    size = size * (run.style.size / size.height);
-                }
-                stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
-            }
-        }
-        Ok(())
+/// The EMF, WMF or PICT picture `bytes` as vector art, with its frame.
+fn metafile(format: &'static Format, bytes: &[u8]) -> std::result::Result<Metafile, LeftOut> {
+    // Only this format's reader is used. Others, such as that of SVG, can read files outside the
+    // package.
+    let file = format!("picture.{}", format.id);
+    if fileio::detect(&file, bytes).is_none_or(|f| f.id != format.id) {
+        return Err(LeftOut::Format);
     }
+    let read = fileio::load_with(&file, bytes, &fileio::LoadOptions::default()).map_err(|_| LeftOut::Unreadable)?;
+    let mut doc = read.doc;
+    let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
+    let layers = std::mem::take(&mut doc.layers);
+    let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
+    let copy = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
+    Ok(Metafile { src: Box::new(doc), nodes, frame, copy, warnings: read.warnings })
 }
 
-/// The inline graphic of a picture among text of the formatting `style`, which raises or lowers it
-/// and draws no line through or under it. Its size and symbol are known when it is placed.
-pub(super) fn run(style: CharStyle) -> TextRun {
-    let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-    let plain = CharPosition::Normal;
-    TextRun::inline(art, CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style })
+/// The art of a picture's file as that of a placed file.
+fn placeable(file: pictures::Loaded) -> Loaded {
+    let art = match file.art {
+        pictures::Art::Image(img, clip) => Art::Image(img, clip),
+        pictures::Art::Vector { src, nodes, clip } => Art::Vector { src, nodes, clip: Some(clip) },
+    };
+    Loaded { name: file.name, format: file.format, art, natural: file.natural, warnings: vec![], link: None, board: None }
+}
+
+/// Adds `pictures` to `d` as symbols, and shows them in the inline graphics of `runs`, whose
+/// paragraphs have the attributes `paras` and which fill `frame`.
+pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<()> {
+    if pictures.shown.is_empty() {
+        return Ok(());
+    }
+    let mut art = vec![];
+    for Source { loaded, stored, .. } in pictures.art {
+        let natural = stored.transform_rect_bbox(loaded.natural);
+        let node = placed(build(d, placeable(loaded), None)?, stored);
+        let (boxes, mut extent) = (d.symbol_boxes(), natural);
+        node.walk(&mut |n| {
+            if let Some(bounds) = n.geometric_bounds_with(&boxes) {
+                extent = extent.union(bounds);
+            }
+        });
+        art.push((node, natural, extent));
+    }
+    let mut taken: HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
+    let (mut next, mut names, mut scales) = (HashMap::new(), vec![], vec![]);
+    for picture in &pictures.pictures {
+        let Some((node, natural, extent)) = art.get(picture.art) else { continue };
+        // A name the document keeps a natural size for would draw this symbol at that size.
+        let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
+        let (drawn, reduced) = drawn(picture, d, node, *natural, *extent);
+        d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
+        taken.insert(name.clone());
+        names.push(name);
+        scales.push(reduced);
+    }
+    let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
+    let descents = descents(runs, &d.setup);
+    let (mut shown, mut para) = (pictures.shown.into_iter().enumerate(), 0);
+    for run in runs {
+        let Some(inline) = &mut run.inline else {
+            para += run.text.matches('\n').count();
+            continue;
+        };
+        let Some((nth, i)) = shown.next() else { break };
+        if let (Some(name), Some(&bounds), Some(&reduced)) = (names.get(i), bounds.get(i), scales.get(i)) {
+            inline.symbol.clone_from(name);
+            inline.bounds = bounds;
+            let indents = paras.get(para).map_or(0.0, indents);
+            let descent = |para: Option<usize>| para.and_then(|p| descents.get(p)).copied().unwrap_or_default();
+            let (own, before) = (descent(Some(para)), descent(para.checked_sub(1)));
+            let Some(mut size) = bounds.map(|b| b.size() / reduced) else { continue };
+            if pictures.markers.contains(&nth) && size.height > run.style.size {
+                size = size * (run.style.size / size.height);
+            }
+            stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
+        }
+    }
+    Ok(())
 }
 
 /// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most,
@@ -199,38 +179,81 @@ fn stand_on_baseline(art: &mut InlineArt, size: Size, style: &mut CharStyle, (ro
     style.leading = Some(leading.clamp(*LEADING.start(), *LEADING.end()));
 }
 
-impl Picture {
-    /// The picture as one object of `d` centered on the origin: `art`, whose natural box is
-    /// `natural` and whose objects, cropped ones included, reach over `extent`, at the picture's
-    /// size, and 1. Art that would reach past [`MAX_REACH`] is reduced to it, and the scale it is
-    /// at is returned: the inline graphic makes up for it.
-    fn drawn(&self, d: &mut Document, art: &Node, natural: Rect, extent: Rect) -> (Node, f64) {
-        let [l, t, r, b] = self.crop;
-        let (across, down) = (1.0 - l - r, 1.0 - t - b);
-        let (w, h) = self.size.unwrap_or((natural.width() * across, natural.height() * down));
-        // The whole art's size when the part that shows is `w` by `h`.
-        let (full_w, full_h) = (w / across, h / down);
-        let scale = |to: f64, from: f64| if from > 0.0 { to / from } else { 1.0 };
-        let fit = Affine::translate((-w / 2.0 - l * full_w, -h / 2.0 - t * full_h))
-            * Affine::scale_non_uniform(scale(full_w, natural.width()), scale(full_h, natural.height()))
-            * Affine::translate((-natural.x0, -natural.y0));
-        let all = fit.transform_rect_bbox(extent);
-        let reach = [all.x0, all.y0, all.x1, all.y1].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
-        let k = if reach > MAX_REACH { MAX_REACH / reach } else { 1.0 };
-        let (w, h, fit) = (w * k, h * k, Affine::scale(k) * fit);
-        let mut node = placed(d.reid(art), fit);
-        let name = node.name.clone();
-        if self.crop != [0.0; 4] {
-            let shape = clip_path(d.alloc_id(), Rect::new(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0));
-            node = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(shape), Arc::new(node)], clip: true });
+/// `picture` as one object of `d` centered on the origin: `art`, whose natural box is
+/// `natural` and whose objects, cropped ones included, reach over `extent`, at the picture's
+/// size, and 1. Art that would reach past [`MAX_REACH`] is reduced to it, and the scale it is
+/// at is returned: the inline graphic makes up for it.
+fn drawn(picture: &Picture, d: &mut Document, art: &Node, natural: Rect, extent: Rect) -> (Node, f64) {
+    let [l, t, r, b] = picture.crop;
+    let (across, down) = (1.0 - l - r, 1.0 - t - b);
+    let (w, h) = picture.size.unwrap_or((natural.width() * across, natural.height() * down));
+    // The whole art's size when the part that shows is `w` by `h`.
+    let (full_w, full_h) = (w / across, h / down);
+    let scale = |to: f64, from: f64| if from > 0.0 { to / from } else { 1.0 };
+    let fit = Affine::translate((-w / 2.0 - l * full_w, -h / 2.0 - t * full_h))
+        * Affine::scale_non_uniform(scale(full_w, natural.width()), scale(full_h, natural.height()))
+        * Affine::translate((-natural.x0, -natural.y0));
+    let all = fit.transform_rect_bbox(extent);
+    let reach = [all.x0, all.y0, all.x1, all.y1].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
+    let k = if reach > MAX_REACH { MAX_REACH / reach } else { 1.0 };
+    let (w, h, fit) = (w * k, h * k, Affine::scale(k) * fit);
+    let mut node = placed(d.reid(art), fit);
+    let name = node.name.clone();
+    if picture.crop != [0.0; 4] {
+        let shape = clip_path(d.alloc_id(), Rect::new(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0));
+        node = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(shape), Arc::new(node)], clip: true });
+    }
+    let side = |mirrored: bool| if mirrored { -1.0 } else { 1.0 };
+    let turn = Affine::rotate(picture.turn.to_radians()) * Affine::scale_non_uniform(side(picture.flip.0), side(picture.flip.1));
+    if turn != Affine::IDENTITY {
+        node = placed(node, turn);
+    }
+    node.name = name;
+    node.opacity *= picture.opacity;
+    (node, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::Anchor;
+    use vectorcraft_metafile::Kind;
+
+    use super::*;
+
+    /// A metafile 100 by 100 points of `count` rectangles.
+    fn rectangles(count: usize, kind: Kind) -> Vec<u8> {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        for i in 0..count {
+            s.execute("shape.rectangle", &serde_json::json!({"x": 10 * i, "y": 10, "width": 5, "height": 30})).unwrap();
         }
-        let side = |mirrored: bool| if mirrored { -1.0 } else { 1.0 };
-        let turn = Affine::rotate(self.turn.to_radians()) * Affine::scale_non_uniform(side(self.flip.0), side(self.flip.1));
-        if turn != Affine::IDENTITY {
-            node = placed(node, turn);
+        vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes
+    }
+
+    #[test]
+    fn a_metafile_costs_what_a_copy_of_its_art_takes() {
+        for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+            let read = |count: usize| {
+                let bytes = rectangles(count, kind);
+                let format = (READERS.detect)(&bytes).unwrap();
+                assert_eq!(format.id, kind.id());
+                (READERS.metafile)(format, &bytes).unwrap_or_else(|why| panic!("{kind:?} is left out: {why:?}"))
+            };
+            let (one, three) = (read(1), read(3));
+            assert!(one.nodes.len() < three.nodes.len(), "{kind:?}");
+            // Each rectangle is an object with four anchors or more.
+            let least = |objects: usize| (objects * (size_of::<Node>() + 4 * size_of::<Anchor>())) as u64;
+            assert!(one.copy >= least(1), "{kind:?}: {} bytes", one.copy);
+            assert!(three.copy >= least(3) && three.copy > one.copy, "{kind:?}: {} bytes", three.copy);
         }
-        node.name = name;
-        node.opacity *= self.opacity;
-        (node, k)
+    }
+
+    #[test]
+    fn a_metafile_of_another_format_or_a_damaged_one_is_left_out() {
+        let format = |id: &str| fileio::format(id).unwrap();
+        let emf = rectangles(1, Kind::Emf);
+        for (id, bytes, why) in [("wmf", &emf[..], LeftOut::Format), ("emf", b"<svg/>", LeftOut::Format), ("emf", &emf[..90], LeftOut::Unreadable)] {
+            assert_eq!((READERS.metafile)(format(id), bytes).err(), Some(why), "{id}, {} bytes", bytes.len());
+        }
     }
 }

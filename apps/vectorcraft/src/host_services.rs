@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use craft::artcraft_account::{AccountConfig, ArtCraftAccount};
+use craft::artcraft_account::generate::Folders;
+use craft::artcraft_account::{AccountConfig, ArtCraftAccount, SuiteStore};
 use craft::artcraft_ui::Installation;
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
 use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
-use craft::suite_account::paths;
+use craft::suite_account::{Keychain, Store, paths};
 use craft::ui::runtime::pen::PenSource;
 use vectorcraft_ui_egui::artcraft_account::{ArtCraftHost, SharedStore};
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
@@ -898,8 +899,12 @@ fn read_file_head_reads_no_more_than_it_is_asked_for() {
     assert!(read_file_head(&std::env::temp_dir().to_string_lossy(), 4).is_err(), "a folder is not read");
 }
 
-/// Write a file the safe way: a failed write keeps the old file ([`fileio::write_atomic`]).
+/// Write a file the safe way: a failed write keeps the old file ([`fileio::write_atomic`]). A name
+/// that was free when it was picked is only created ([`fileio::expect_new`]).
 fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if fileio::expects_new(path) {
+        return fileio::write_file_with(path, &mut |f| f.write_all(bytes)).map_err(|e| e.to_string());
+    }
     fileio::write_atomic(std::path::Path::new(path), bytes).map_err(|e| e.to_string())
 }
 
@@ -987,7 +992,29 @@ pub(crate) fn artcraft() -> Option<ArtCraftHost> {
         }
     };
     let (folder, installation) = sign_in_folder(paths::resolve(&paths::Probe::default()), crate::prefs_dir::profile::portable_dir());
-    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation })
+    let folders = picture_folders(folder.clone(), dirs::picture_dir());
+    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation, folders })
+}
+
+/// Where the pictures made at ArtCraft go: the ArtCraft folder in the system's `pictures` folder, or without one a folder
+/// beside their records. The records are in the `suite` folder of the sign-in, and without it no picture can be made.
+fn picture_folders(suite: Option<PathBuf>, pictures: Option<PathBuf>) -> Option<Folders> {
+    let mut folders = Folders::in_suite(&SuiteStore::new(Store::at(suite, Keychain)), "vectorcraft", PathBuf::new())?;
+    folders.pictures = pictures.map_or_else(|| folders.records.join("pictures"), |pictures| pictures.join("ArtCraft"));
+    Some(folders)
+}
+
+#[cfg(test)]
+#[test]
+fn generated_pictures_go_to_the_pictures_folder_or_beside_their_records() {
+    let suite = || Some(PathBuf::from("/home/artcraft"));
+    let own = picture_folders(suite(), Some("/home/me/Pictures".into())).unwrap();
+    assert!(own.records.starts_with("/home/artcraft"));
+    assert_eq!(own.pictures, std::path::Path::new("/home/me/Pictures/ArtCraft"));
+    let beside = picture_folders(suite(), None).unwrap();
+    assert_eq!(beside.records, own.records);
+    assert!(beside.pictures.starts_with(&own.records) && beside.pictures != own.records);
+    assert!(picture_folders(None, Some("/home/me/Pictures".into())).is_none());
 }
 
 /// The folder of the account list and which Craft apps use it. A copy with `portable` settings keeps the list beside
@@ -1776,6 +1803,23 @@ fn exclusive_export_writes_preserve_existing_files_and_report_failures() {
     let missing = dir.path().join("missing").join("export.svg");
     assert!(write_new_file(&missing.to_string_lossy(), b"new export").is_err());
     assert!(!missing.exists());
+}
+
+/// The writer behind Save and Export keeps a file that appeared at a name that was free when it was picked.
+#[cfg(test)]
+#[test]
+fn a_name_picked_while_free_is_only_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let (taken, free) = (dir.path().join("taken.svg"), dir.path().join("free.svg"));
+    for path in [&taken, &free] {
+        fileio::expect_new(&path.to_string_lossy());
+    }
+    std::fs::write(&taken, b"theirs").unwrap();
+    assert!(write_file(&taken.to_string_lossy(), b"ours").is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");
+    write_file(&free.to_string_lossy(), b"first").unwrap();
+    write_file(&free.to_string_lossy(), b"second").unwrap();
+    assert_eq!(std::fs::read(&free).unwrap(), b"second", "once written, the name is replaced as usual");
 }
 
 #[cfg(test)]

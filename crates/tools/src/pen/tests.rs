@@ -99,7 +99,7 @@ fn raw_other_endpoint_wins_before_snapped_active_last_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -179,7 +179,7 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -338,6 +338,90 @@ fn a_turned_intertwine_tier_uncovers_an_end() {
         let paint = paint();
         let c = cx(&d, &s, &paint);
         assert_eq!(open_end_at(&c, m * end, c.point_tol(), Some((id, 0))), raised.then_some((line, 0, true)), "raised: {raised}");
+    }
+}
+
+/// Alt over a selected clip group converts an anchor or a segment only where the clipping mask shows
+/// it, so the cursor does not offer the corner and the edge that the mask hides.
+#[test]
+fn alt_converts_nothing_a_clipping_mask_hides() {
+    let (d, g, _, _) = doc_with_masked_square();
+    let mut s = Selection::default();
+    s.add(g);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let outline = ToolContext { outline: true, ..c };
+    let alt = Mods { alt: true, ..Mods::default() };
+    // The hidden corner and edge of the art, then those of the clipping path.
+    for (x, y, cursor) in
+        [(350.0, 350.0, Cursor::Pen), (350.0, 450.0, Cursor::Pen), (400.0, 400.0, Cursor::AnchorPoint), (400.0, 450.0, Cursor::ReshapeSegment)]
+    {
+        assert_eq!(alt_converts(&c, Point::new(x, y), alt), cursor != Cursor::Pen, "at ({x}, {y})");
+        assert_eq!(PenTool::default().cursor(&c, Point::new(x, y), alt), cursor, "at ({x}, {y})");
+        assert!(alt_converts(&outline, Point::new(x, y), alt), "Outline view, at ({x}, {y})");
+    }
+}
+
+/// The Pen continues or joins an open end inside a selected clip group only where the clipping mask
+/// shows it, and takes a shown end past a nearer hidden one. Outline view, and selecting the path
+/// itself, show every end.
+#[test]
+fn a_hidden_end_in_a_selected_clip_group_is_passed_over() {
+    let (mut d, g, _, art) = doc_with_masked_square();
+    let line = |points: &[Point]| craft_geom::SubPath::polyline(points, false);
+    let (hidden, shown) = (Point::new(350.0, 450.0), Point::new(450.0, 450.0));
+    // The second subpath starts just outside the mask's left edge and ends just inside it.
+    let mut path = craft_geom::PathData::single(line(&[hidden, shown]));
+    path.subpaths.push(line(&[Point::new(398.0, 420.0), Point::new(440.0, 470.0), Point::new(401.0, 420.0)]));
+    *d.node_mut(art).unwrap() = Node::path(art, path, vectorcraft_doc::Appearance::default_art());
+    let drawn = d.alloc_id();
+    let own = craft_geom::PathData::single(line(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)]));
+    d.insert(Some(d.layers[0].id), 2, Node::path(drawn, own, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let beside = Point::new(399.0, 420.0);
+    let paint = paint();
+    for (selected, outline, whole) in [(g, false, false), (g, true, true), (art, false, true)] {
+        let mut s = Selection::default();
+        s.set([selected, drawn]);
+        let c = ToolContext { outline, ..cx(&d, &s, &paint) };
+        for joining in [None, Some((drawn, 0))] {
+            let found = |p| open_end_at(&c, p, c.point_tol(), joining);
+            let name = format!("{selected:?}, outline: {outline}, joining: {joining:?}");
+            assert_eq!(found(hidden), whole.then_some((art, 0, true)), "the hidden end, {name}");
+            assert_eq!(found(shown), Some((art, 0, false)), "the shown end, {name}");
+            assert_eq!(found(beside), Some((art, 1, whole)), "the nearest end that shows, {name}");
+        }
+    }
+
+    let mut s = Selection::default();
+    s.set([g]);
+    let c = cx(&d, &s, &paint);
+    assert_eq!(PenTool::default().cursor(&c, hidden, Mods::default()), Cursor::Pen);
+    let press = PenTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, hidden.x, hidden.y));
+    assert!(matches!(&press[..], [Action::Begin(_), Action::Preview(cmd, _)] if cmd == "path.create"), "a new path begins: {press:?}");
+    assert_eq!(PenTool::default().cursor(&c, shown, Mods::default()), Cursor::PenContinue);
+}
+
+/// A click on the shown part of an unselected path, beside an end that a clipping mask cuts off,
+/// does not continue the path from that end, whether it stands alone or in a compound path.
+#[test]
+fn a_click_beside_a_hidden_end_of_an_unselected_path_does_not_continue_it() {
+    let end = Point::new(300.0, 400.0);
+    let (s, paint) = (Selection::default(), paint());
+    for (left, compound, shows) in [(290.0, false, true), (301.0, false, false), (290.0, true, true), (301.0, true, false)] {
+        let (mut d, _) = doc_with_rect();
+        let (id, whole) = (d.alloc_id(), d.alloc_id());
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(380.0, 400.0)], false));
+        let mut art = Node::path(id, line, vectorcraft_doc::Appearance::default_art());
+        if compound {
+            art = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(art)], rule: Default::default() });
+            art.appearance = vectorcraft_doc::Appearance::default_art().into();
+        }
+        add_masked_layer(&mut d, craft_geom::Rect::new(left, 350.0, 395.0, 450.0), art);
+        let c = cx(&d, &s, &paint);
+        let found = |c: &ToolContext| open_end_at(c, end + Vec2::new(2.0, 0.0), c.point_tol(), None);
+        let name = format!("a mask from x = {left}, compound: {compound}");
+        assert_eq!(found(&c), shows.then_some((id, 0, true)), "{name}");
+        assert_eq!(found(&ToolContext { outline: true, ..c }), Some((id, 0, true)), "Outline view, {name}");
     }
 }
 
@@ -763,7 +847,7 @@ fn a_press_smart_guides_land_on_another_paths_end_continues_or_joins_it() {
 
     let press = |cx: &ToolContext| PenTool { drawing: true, ..PenTool::default() }.pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
     let c = cx(&d, &drawn, &p);
-    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]});
+    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true});
     assert_eq!(press(&c), vec![Action::Exec("path.join".into(), join)]);
     let next = json!({"id": id.0, "x": raw.x, "y": raw.y, "subpath": 0});
     assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), next)]);

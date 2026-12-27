@@ -340,6 +340,38 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
 }
 
+/// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with
+/// a position of its own keeps that. A replay of the journal places the same.
+#[test]
+fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
+    let room = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let placed = |bytes: &[u8], extra: Value| {
+        let mut s = session();
+        let read = s.prepare_place(&with(file("Picture", bytes), extra)).unwrap().read().unwrap();
+        s.place_read(read.shrunk_into(room)).unwrap();
+        let (id, params) = s.journal.last().cloned().unwrap();
+        let mut again = session();
+        again.execute(&id, &params).unwrap();
+        let bounds = |s: &Session| {
+            let st = s.doc().unwrap();
+            let node = st.doc.node(st.selection.objects[0]).unwrap();
+            assert_eq!(node.name.as_deref(), Some("Picture"));
+            node.geometric_bounds().unwrap()
+        };
+        assert_eq!(bounds(&again), bounds(&s), "the replay");
+        bounds(&s)
+    };
+    // 800×100 fits at half its size, and 200×600 at half of its own; both centered.
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({})), Rect::new(0.0, 125.0, 400.0, 175.0));
+    assert_eq!(placed(&png(200, 600, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 0.0, 250.0, 300.0));
+    // At 144 pixels per inch, 700 pixels are 350 points wide, which fits. The file keeps whole pixels per meter.
+    let wide = placed(&png(700, 100, [9, 9, 9, 255], Some(144.0)), json!({})).width();
+    assert!((wide - 350.0).abs() < 0.1, "{wide}");
+    assert_eq!(placed(&png(100, 60, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 120.0, 250.0, 180.0));
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"rect": [0, 0, 80, 80]})), Rect::new(0.0, 35.0, 80.0, 45.0));
+    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"at": [200, 100]})), Rect::new(-200.0, 50.0, 600.0, 150.0));
+}
+
 /// Replace swaps the object selected when Place started, even when another one is selected by the
 /// time the file has been read, and the journal replays the same; when that object was deleted or
 /// changed meanwhile, nothing is placed.
@@ -1906,6 +1938,70 @@ fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
             assert_eq!(groups, want, "{what}, clip {clip}: {svg}");
         }
     }
+}
+
+/// The opacity, blend mode, fill and mask of a layer in an SVG saved with its editing data are
+/// placed once, on one group: also for a knockout layer, whose group takes them from the layer.
+#[test]
+fn a_layer_of_an_svg_is_placed_with_its_look_once() {
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let square = |d: &mut Document, inset: f64| {
+            let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look)
+        };
+        for inset in [10.0, 25.0] {
+            let art = square(&mut d, inset);
+            d.insert(Some(layer), usize::MAX, art).unwrap();
+        }
+        let mask = vectorcraft_doc::OpacityMask::new(square(&mut d, 20.0), true);
+        let l = Arc::make_mut(&mut d.layers[0]);
+        (l.opacity, l.blend, l.knockout) = (0.5, vectorcraft_color::BlendMode::Multiply, knockout);
+        l.appearance.set_fill(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        l.extras_mut().mask = Some(Box::new(mask));
+        let native = vectorcraft_format::save(&d, false);
+        let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+        let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+        let mut s = session();
+        let r = place(&mut s, "sheer.svg", svg.as_bytes(), json!({"link": false}));
+        let mut looks = vec![];
+        node(&s, &r["ids"][0]).walk(&mut |n| {
+            if let NodeKind::Group { children, .. } = &n.kind {
+                let own = (n.opacity, n.blend, n.knockout, n.appearance.items.len(), n.extras().mask.is_some());
+                looks.push((own, children.len()));
+            }
+        });
+        let plain = (1.0, vectorcraft_color::BlendMode::Normal, Knockout::Neutral, 0, false);
+        let dressed = (0.5, vectorcraft_color::BlendMode::Multiply, knockout, 1, true);
+        assert_eq!(looks, [(plain, 1), (dressed, 2)], "{knockout:?}: the placed group and that of the layer: {svg}");
+    }
+}
+
+/// The bounds an SVG saved with its editing data is placed by hold the shadow of its layer, with
+/// `crop: "bounding"` too. Those of the same document as a native file hold its objects alone.
+#[test]
+fn the_shadow_of_a_layer_is_in_the_bounds_of_a_placed_svg() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), look);
+    d.insert(Some(layer), usize::MAX, square).unwrap();
+    let params = json!({"mode": "normal", "opacity": 100, "x": 20, "y": 10, "blur": 0, "color": "#000000"});
+    let shadow = vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true };
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow);
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    for extra in [json!({}), json!({"crop": "bounding"})] {
+        let (w, h) = info_size(&mut s, "shadow.svg", svg.as_bytes(), extra.clone());
+        assert!(w > 49.0 && h > 39.0, "{extra}: {w} x {h}");
+    }
+    let (w, h) = info_size(&mut s, "shadow.vectorcraft", &vectorcraft_format::save_file(&d), json!({"crop": "bounding"}));
+    assert!(close(w, 30.0) && close(h, 30.0), "{w} x {h}");
 }
 
 /// Guides and template sublayers stay out of the group that takes the place of a knockout layer, as

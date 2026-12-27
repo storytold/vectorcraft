@@ -44,7 +44,7 @@ impl MarkRaised {
     }
 
     /// Is the art evaluated on this thread made for an object that takes its members as shapes?
-    pub(crate) fn on() -> bool {
+    pub fn on() -> bool {
         MARK_RAISED.get()
     }
 }
@@ -80,14 +80,21 @@ pub fn takes_shapes(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.id.starts_with("pathfinder.")))
 }
 
-/// `n` without the marked copies of raised members ([`crate::NodeExtras::raised_copy`]) at any depth.
+/// `n` without the marked copies of raised members ([`crate::NodeExtras::raised_copy`]) at any depth. A
+/// marked copy that is the clipping path of a clip group stays, as it still clips the group.
 pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     fn holds(n: &Node) -> bool {
-        n.children().into_iter().flatten().any(|c| c.extras().raised_copy || holds(c))
+        let clip = n.clipping_path_index();
+        n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.extras().raised_copy && Some(i) != clip) || holds(c))
     }
     fn drop_copies(n: &mut Node) {
+        let clip = n.clipping_path_index();
         let Some(children) = n.children_mut() else { return };
-        children.retain(|c| !c.extras().raised_copy);
+        let mut index = 0;
+        children.retain(|c| {
+            index += 1;
+            Some(index - 1) == clip || !c.extras().raised_copy
+        });
         for c in children.iter_mut().filter(|c| holds(c)) {
             drop_copies(Arc::make_mut(c));
         }
@@ -651,6 +658,25 @@ mod tests {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), crate::Appearance::default()))
     }
 
+    /// A marked copy that is the clipping path stays also where it is not the first member, and the
+    /// first member goes when it is a copy.
+    #[test]
+    fn dropping_raised_copies_keeps_the_marked_clipping_path() {
+        let copy = |id, clips| {
+            let mut n = (*square(id, 0.0)).clone();
+            n.extras_mut().raised_copy = true;
+            n.set_clipping_path(clips);
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(9), vec![copy(1, false), square(2, 5.0), copy(3, true)]);
+        if let NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
+        }
+        let left = without_raised_copies(&group);
+        let ids: Vec<_> = left.children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(ids, [NodeId(2), NodeId(3)]);
+    }
+
     #[test]
     fn members_without_areas_expand_to_themselves() {
         let kids = vec![square(1, 0.0), square(2, 5.0)];
@@ -754,6 +780,26 @@ mod tests {
         settle_raised_copies(&mut n, |_| false);
         assert_eq!(count(&n), (14, 0));
         assert!(matches!(without_raised_copies(&n), Cow::Borrowed(_)));
+    }
+
+    /// A marked copy that is the clipping path of a clip group stays, so the group still clips by it. One
+    /// that the group clips goes.
+    #[test]
+    fn a_marked_copy_that_clips_a_group_is_not_taken_out() {
+        let marked = |id: u64| {
+            let mut copy = Node::group(NodeId(id), vec![square(id + 1, 0.0), square(id + 2, 5.0)]);
+            if let NodeKind::Group { clip, .. } = &mut copy.kind {
+                *clip = true;
+            }
+            copy.extras_mut().raised_copy = true;
+            Arc::new(copy)
+        };
+        let clipped = |rest: Vec<Arc<Node>>| {
+            let children = std::iter::once(marked(10)).chain(rest).collect();
+            Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(2), NodeKind::Group { children, clip: true }))])
+        };
+        assert!(matches!(without_raised_copies(&clipped(vec![square(3, 0.0)])), Cow::Borrowed(_)));
+        assert_eq!(*without_raised_copies(&clipped(vec![marked(20), square(3, 0.0)])), clipped(vec![square(3, 0.0)]));
     }
 
     /// The expansion that keeps ids is the plain one, with the raised copy under its member's id.

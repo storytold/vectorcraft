@@ -11,7 +11,11 @@
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode};
 
-use super::{Document, Paint, PaintDefaults};
+use super::{Document, Paint, PaintDefaults, SwatchPlace};
+
+/// A current paint and the placement it takes from its swatch.
+#[derive(Clone, Debug, PartialEq)]
+struct PlacedPaint(Paint, Option<SwatchPlace>);
 
 /// The most paints [`Slot::seen`] and patterns [`Slot::absent`] hold.
 const MOST_KEPT: usize = 32;
@@ -22,8 +26,8 @@ const MOST_KEPT: usize = 32;
 /// compared.
 #[derive(Clone, Debug, Default)]
 pub struct KeptPatterns {
-    fill: Slot<Paint>,
-    stroke: Slot<Paint>,
+    fill: Slot<PlacedPaint>,
+    stroke: Slot<PlacedPaint>,
     template: Slot<Option<Appearance>>,
 }
 
@@ -83,7 +87,7 @@ impl KeptPatterns {
     /// Kept fills or strokes, including stand-ins. Convert only if the live paint changed.
     pub fn kept_paints_mut(&mut self, fill: bool) -> impl Iterator<Item = &mut Paint> {
         let slot = if fill { &mut self.fill } else { &mut self.stroke };
-        slot.values_mut()
+        slot.values_mut().map(|p| &mut p.0)
     }
 
     /// Kept templates, including stand-ins. Convert only if the live template changed.
@@ -94,9 +98,8 @@ impl KeptPatterns {
     /// About how many bytes it keeps on the heap.
     pub fn heap_bytes(&self) -> usize {
         let template = |a: &Option<Appearance>| a.as_ref().map_or(0, vectorcraft_doc::appearance_heap_bytes);
-        self.fill.heap_bytes(vectorcraft_doc::paint_heap_bytes)
-            + self.stroke.heap_bytes(vectorcraft_doc::paint_heap_bytes)
-            + self.template.heap_bytes(template)
+        let paint = |p: &PlacedPaint| vectorcraft_doc::paint_heap_bytes(&p.0);
+        self.fill.heap_bytes(paint) + self.stroke.heap_bytes(paint) + self.template.heap_bytes(template)
     }
 }
 
@@ -166,6 +169,18 @@ impl Patterned for Paint {
     }
 }
 
+impl Patterned for PlacedPaint {
+    const KEEPS_SEEN: bool = true;
+
+    fn any_pattern(&self, test: &dyn Fn(&str) -> bool) -> bool {
+        self.0.any_pattern(test)
+    }
+
+    fn restored(&self, now: &Self, stand_in: &Self) -> Option<Self> {
+        (now == stand_in).then(|| self.clone())
+    }
+}
+
 impl Patterned for Option<Appearance> {
     const KEEPS_SEEN: bool = false;
 
@@ -213,14 +228,25 @@ impl<T> Slot<T> {
     }
 }
 
-impl Slot<Paint> {
+impl Slot<PlacedPaint> {
     /// Give `now` the paint `shipped` when it is the untouched default in a color of the mode other
     /// than `mode`. The same paint kept behind a pattern changes with it.
-    fn follow(&mut self, now: &mut Paint, shipped: &Paint, mode: ColorMode) {
+    fn follow(&mut self, now: &mut Paint, place: &mut Option<SwatchPlace>, shipped: Paint, mode: ColorMode) {
         let in_mode = |p: &Paint| matches!(p, Paint::Solid { color: Color::Cmyk { .. }, .. }) == (mode == ColorMode::Cmyk);
-        let Some(old) = self.untouched.clone().filter(|u| *u == *now && !in_mode(u)) else { return };
-        now.clone_from(shipped);
-        self.values_mut().filter(|p| **p == old).for_each(|p| p.clone_from(shipped));
+        let Some(old) = self.untouched.clone().filter(|u| u.0 == *now && u.1 == *place && !in_mode(&u.0)) else { return };
+        let shipped = PlacedPaint(shipped, None);
+        self.values_mut().filter(|p| **p == old).for_each(|p| p.clone_from(&shipped));
+        (*now, *place) = (shipped.0, shipped.1);
+    }
+
+    /// Settle the current paint and its swatch placement together for the document in front.
+    fn settle_paint(&mut self, now: &mut Paint, place: &mut Option<SwatchPlace>, d: &Document, front: u64, redone: bool) -> bool {
+        let mut current = PlacedPaint(std::mem::replace(now, Paint::None), place.take());
+        let settled = self.settle(&mut current, d, front, redone, |seen, _| {
+            seen.iter().rev().find(|p| !p.lacks(d)).cloned().unwrap_or(PlacedPaint(Paint::None, None))
+        });
+        (*now, *place) = (current.0, current.1);
+        settled
     }
 }
 
@@ -313,24 +339,30 @@ impl PaintDefaults {
     /// Choose the fill or stroke for new art, including when taking it from a selected object,
     /// even if it already has this paint.
     pub fn choose(&mut self, fill: bool, paint: Paint) {
-        self.choose_keeping_default(fill, paint, false);
+        self.choose_placed(fill, paint, None);
+    }
+
+    /// Choose the fill or stroke for new art from a swatch that lies on art as `place` says.
+    pub fn choose_placed(&mut self, fill: bool, paint: Paint, place: Option<SwatchPlace>) {
+        self.choose_keeping_default(fill, paint, place, false);
     }
 
     /// Choose the fill or stroke that the selection shows. No kept pattern replaces it, as with
     /// [`PaintDefaults::choose`], but an untouched default stays one when the selection shows that
     /// same paint.
     pub fn choose_shown(&mut self, fill: bool, paint: Paint) {
-        self.choose_keeping_default(fill, paint, true);
+        self.choose_keeping_default(fill, paint, None, true);
     }
 
     /// Choose a paint. The untouched default behind a pattern stays the default, and so does the
     /// same paint when `same` is on.
-    fn choose_keeping_default(&mut self, fill: bool, paint: Paint, same: bool) {
+    fn choose_keeping_default(&mut self, fill: bool, paint: Paint, place: Option<SwatchPlace>, same: bool) {
         let (slot, now) = if fill { (&mut self.patterns.fill, &mut self.fill) } else { (&mut self.patterns.stroke, &mut self.stroke) };
-        let untouched = slot.untouched.take().filter(|u| paint.any_pattern(&|_| true) || (same && *u == paint));
+        let untouched = slot.untouched.take().filter(|u| paint.any_pattern(&|_| true) || (same && u.0 == paint && u.1 == place));
         slot.chosen();
         slot.untouched = untouched;
         *now = paint;
+        *self.places.slot_mut(fill) = place;
     }
 
     /// The shipped look in color mode `mode`: white fill, 1 pt black stroke, nothing else. Until
@@ -340,11 +372,12 @@ impl PaintDefaults {
         let look = Appearance::default_art_for_mode(mode);
         let (fill, stroke) = (look.fill_paint(), look.stroke_paint());
         let mut patterns = KeptPatterns::default();
-        patterns.fill.untouched = Some(fill.clone());
-        patterns.stroke.untouched = Some(stroke.clone());
+        patterns.fill.untouched = Some(PlacedPaint(fill.clone(), None));
+        patterns.stroke.untouched = Some(PlacedPaint(stroke.clone(), None));
         Self {
             fill,
             stroke,
+            places: Default::default(),
             stroke_width: 1.0,
             appearance: None,
             opacity: 1.0,
@@ -380,10 +413,10 @@ impl PaintDefaults {
         }
         let shipped = Appearance::default_art_for_mode(mode);
         if fill {
-            self.patterns.fill.follow(&mut self.fill, &shipped.fill_paint(), mode);
+            self.patterns.fill.follow(&mut self.fill, &mut self.places.fill, shipped.fill_paint(), mode);
         }
         if stroke {
-            self.patterns.stroke.follow(&mut self.stroke, &shipped.stroke_paint(), mode);
+            self.patterns.stroke.follow(&mut self.stroke, &mut self.places.stroke, shipped.stroke_paint(), mode);
         }
     }
 
@@ -399,9 +432,8 @@ impl PaintDefaults {
     /// An untouched default fill or stroke also takes the color mode of `d` when `d` has just come to
     /// the front, or when that paint has just taken a pattern's place ([`PaintDefaults::follow_color_mode`]).
     pub fn settle_patterns(&mut self, d: &Document, front: u64, redone: bool) {
-        let before = |seen: &[Paint], _: &Paint| seen.iter().rev().find(|p| !p.lacks(d)).cloned().unwrap_or(Paint::None);
-        let fill = self.patterns.fill.settle(&mut self.fill, d, front, redone, before);
-        let stroke = self.patterns.stroke.settle(&mut self.stroke, d, front, redone, before);
+        let fill = self.patterns.fill.settle_paint(&mut self.fill, &mut self.places.fill, d, front, redone);
+        let stroke = self.patterns.stroke.settle_paint(&mut self.stroke, &mut self.places.stroke, d, front, redone);
         self.follow_mode_in(d.color_mode, fill, stroke);
         let (fill, stroke) = (&self.fill, &self.stroke);
         self.patterns.template.settle(&mut self.appearance, d, front, redone, |_, now| {

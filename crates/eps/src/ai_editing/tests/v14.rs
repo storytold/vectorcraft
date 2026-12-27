@@ -92,6 +92,116 @@ fn type_symbols_and_blends_stay_live() {
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
 }
 
+/// Type with a gradient fill of its own stays type; type with a gradient stroke, which this form
+/// writes as its filled outline, is written as its outlines.
+#[test]
+fn type_with_a_gradient_fill_stays_type_and_with_a_gradient_stroke_does_not() {
+    for (item, typed) in [(graded_fill(sunset()), true), (graded_stroke(sunset(), 2.0), false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Graded");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let (program, back, warnings) = written(&doc);
+        assert_eq!(any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), typed, "{program}");
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), !typed, "{warnings:?}");
+    }
+}
+
+/// Type with a pattern fill or a pattern stroke of its own stays type in this form too, with the
+/// pattern where it was.
+#[test]
+fn type_with_a_pattern_fill_or_stroke_of_its_own_stays_type() {
+    let at = Affine::translate((3.0, 4.0));
+    let dots = || patterned("Dots", at);
+    for item in [AppearanceItem::Fill(FillLayer::new(dots())), AppearanceItem::Stroke(StrokeLayer::new(dots(), 2.0))] {
+        let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+        let mut n = label(&mut doc, 20.0, 60.0, "Dotted");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+        assert_type_appearance(got, &n, "version 14");
+    }
+}
+
+/// Type with a Calligraphic brush on a stroke of its own stays type in this form too, and its brush
+/// comes back at its settings.
+#[test]
+fn type_with_a_calligraphic_brush_stays_type() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &nibs());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Nib", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n.clone());
+    let (program, back, warnings) = written(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+    assert_type_appearance(got, &n, "version 14");
+    assert_eq!(vectorcraft_brush::library(&back), nibs());
+}
+
+/// Type with a Warp on the whole object, or on a fill and a stroke of its own, stays type with its
+/// Warps in this form too.
+#[test]
+fn type_with_a_warp_stays_type() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let rows = sky_over_type().items.into_iter().map(|i| with_effect(i, arc())).collect();
+    for (what, items, effects) in [("on the object", vec![], vec![arc()]), ("on each row", rows, vec![])] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 50.0, 60.0, "Bent");
+        n.appearance = Appearance { items, effects, ..Appearance::default() }.into();
+        put(&mut doc, n.clone());
+        let (program, back, warnings) = written(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}: {program}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {program}") };
+        assert!(matches!(got.kind, NodeKind::Text(_)), "{what}: {got:?}");
+        assert_type_appearance(got, &n, what);
+    }
+}
+
+/// Type with an Art brush, which this form leaves out, is written as its outlines and the brush's art.
+#[test]
+fn type_with_an_art_brush_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+    assert!(any(&back.layers, &|n| !n.appearance.fill_paint().is_none()), "{program}");
+}
+
+/// Version 14 data is older than dashes aligned to corners: type with them is written as its outlines,
+/// with a warning.
+#[test]
+fn type_with_dashes_aligned_to_corners_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(1.5, &[3.0, 2.0]))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj") && !program.contains("/AI11Text :"), "{program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+}
+
+/// A path with dashes aligned to corners is written as its fill and the filled outline of the stroke in
+/// this form, with a warning.
+#[test]
+fn paths_with_dashes_aligned_to_corners_are_written_as_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = square(&mut doc, Rect::new(60.0, 30.0, 120.0, 70.0), SKY);
+    n.appearance.items.push(AppearanceItem::Stroke(corner_dashes(2.0, &[6.0, 4.0])));
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj"), "{program}");
+    assert_eq!(corner_dashed(&back), 0, "{program}");
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]

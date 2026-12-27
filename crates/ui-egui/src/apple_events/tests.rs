@@ -299,6 +299,28 @@ fn files_outside_the_automation_folders_are_not_opened_written_or_named() {
     assert_eq!(w.uids().len(), 1);
 }
 
+/// `file "…"` with a name the system did not turn into a file.
+fn file_named(name: &str) -> Desc {
+    object(codes::FILE, codes::BY_NAME, text(name), Desc::Missing)
+}
+
+/// A file is named by a full path of the system the app runs on. A path that depends on the current
+/// folder or the current drive names none.
+#[test]
+fn only_a_full_path_names_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let full = folder.path().join("a.svg").to_str().unwrap().to_owned();
+    for file in [Desc::File(full.clone().into()), text(&full), file_named(&full)] {
+        assert_eq!(path(&file), Ok(full.clone()), "{file:?}");
+    }
+    let without_drive: &[&str] = if cfg!(windows) { &["/Users/me/a.svg", "\\Users\\me\\a.svg"] } else { &[] };
+    for part in ["", "a.svg", "./a.svg", "../a.svg", "~/a.svg", "C:a.svg", "Macintosh HD:a.svg"].iter().chain(without_drive) {
+        for file in [Desc::File(part.into()), text(part), file_named(part)] {
+            assert_eq!(number(path(&file).map(|_| None)), -1700, "{file:?}");
+        }
+    }
+}
+
 #[test]
 fn a_list_of_files_opens_in_order_and_a_value_that_is_no_file_opens_none() {
     let mut w = Window::new();
@@ -740,6 +762,7 @@ fn closing_a_document_behind_the_front_one_keeps_the_front_one() {
     let front = w.open("in/b.svg");
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(modified)), (codes::SAVING_PARAM, Desc::Code(codes::NO))]), Ok(None));
     assert_eq!((w.uids(), w.front()), (vec![clean, front], Some(front)));
+    assert!(w.app.session.closed_documents().is_empty(), "a document that a script closes is not listed for reopening");
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(clean))]), Ok(None));
     assert_eq!((w.uids(), w.front()), (vec![front], Some(front)));
     assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, every())]), Ok(None));

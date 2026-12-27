@@ -845,6 +845,196 @@ fn blob_brush_size_follows_the_pen_pressure() {
     assert!(inside(&s, drawn, 290.0, 707.0) && !inside(&s, drawn, 110.0, 703.0), "the tool's stroke follows the pen");
 }
 
+/// Gives path `id` 1,100 bars across and 1,100 down, half a point apart from the origin on, and a small
+/// square to the right of them. The 4,840,000 pairs of edges of the bars that can cross are more than a
+/// boolean takes.
+fn make_too_complex(s: &mut Session, id: NodeId) {
+    use craft_geom::{Rect, shapes::rectangle};
+
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let across = rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+        across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+    };
+    let mut bars = PathData::new((0..1100).flat_map(bar).collect());
+    bars.subpaths.extend(rectangle(Rect::new(740.0, 300.0, 750.0, 310.0)).subpaths);
+    s.edit("bars", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = bars;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// `cmd` with `p` fails because the art is too complex to combine, and leaves the document and its
+/// history as they were.
+fn refuses_too_complex(s: &mut Session, cmd: &str, p: serde_json::Value) {
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let error = s.execute(cmd, &p).unwrap_err().to_string();
+    assert_eq!(error, "the shapes cross themselves and each other too often to combine", "{p}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{p}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}");
+}
+
+/// The Eraser over a path too complex to cut is an error that changes nothing: with a plain tip, one
+/// that varies, and the marquee. Between that path's contours it still erases other art.
+#[test]
+fn eraser_reports_a_path_too_complex_to_cut() {
+    let mut s = session();
+    let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    make_too_complex(&mut s, bars);
+    let square = rect(&mut s, 640.0, 100.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [bars.0, square.0]})).unwrap();
+    let stroke = json!([[100, 100], [140, 100]]);
+    for p in [
+        json!({"points": stroke, "size": 10}),
+        json!({"points": stroke, "size": 10, "angleMode": "pressure", "angleVariation": 30}),
+        json!({"rect": [100, 100, 40, 40]}),
+    ] {
+        refuses_too_complex(&mut s, "path.eraseRegion", p);
+    }
+    let whole = path(&s, bars);
+    s.execute("path.eraseRegion", &json!({"rect": [630, 90, 40, 20]})).unwrap();
+    assert_eq!(path(&s, bars), whole);
+    let left: Vec<_> = paths(&s).into_iter().filter(|(id, _)| *id != bars).filter_map(|(_, p)| p.bounds()).collect();
+    let [left] = left[..] else { panic!("one piece of the square is left: {left:?}") };
+    assert!((left.y0 - 110.0).abs() < 1e-6 && (left.y1 - 120.0).abs() < 1e-6, "{left:?}");
+}
+
+/// An L-shaped stroke goes around the bars of a complex path. The Eraser leaves the path intact, and
+/// the Blob Brush creates a separate path.
+#[test]
+fn eraser_and_blob_brush_leave_complex_bars_inside_the_strokes_bounds_alone() {
+    let mut s = session();
+    let blob = |s: &mut Session, p: &serde_json::Value| NodeId(s.execute("path.blob", p).unwrap()["id"].as_u64().unwrap());
+    let bars = blob(&mut s, &json!({"points": [[10, 10], [20, 10]], "size": 10}));
+    make_too_complex(&mut s, bars);
+    s.execute("select.set", &json!({"ids": [bars.0]})).unwrap();
+    let before = paths(&s);
+    let stroke = json!({"points": [[-50, -50], [-50, 600], [600, 600]], "size": 10});
+    assert_eq!(s.execute("path.eraseRegion", &stroke).unwrap(), json!({"ids": []}));
+    assert_eq!(paths(&s), before);
+
+    let new = blob(&mut s, &stroke);
+    assert_ne!(new, bars);
+    assert_eq!(paths(&s).len(), before.len() + 1);
+    assert_eq!(path(&s, bars), before[0].1);
+}
+
+/// The Eraser over a compound path too complex to cut is an error that changes nothing, also where it
+/// meets only a simple member. When that member is isolated it is cut, also by a marquee that covers
+/// the complex member, and the complex member stays as it is.
+#[test]
+fn eraser_cuts_a_simple_member_of_a_too_complex_compound_path_when_isolated() {
+    let cases = [
+        (json!({"points": [[650, 80], [650, 220]], "size": 20}), vec![(600.0, 640.0), (660.0, 700.0)]),
+        (json!({"rect": [640, 90, 20, 120]}), vec![(600.0, 640.0), (660.0, 700.0)]),
+        (json!({"rect": [-1, -1, 651, 551]}), vec![(650.0, 700.0)]),
+    ];
+    for (p, expected) in cases {
+        let mut s = session();
+        let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        let square = rect(&mut s, 600.0, 100.0, 100.0, 100.0);
+        s.execute("select.set", &json!({"ids": [bars.0, square.0]})).unwrap();
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        make_too_complex(&mut s, bars);
+        refuses_too_complex(&mut s, "path.eraseRegion", p.clone());
+        let whole = path(&s, bars);
+        s.execute("object.isolate", &json!({"id": square.0})).unwrap();
+        s.execute("path.eraseRegion", &p).unwrap();
+        assert_eq!(path(&s, bars), whole, "{p}");
+        let mut left: Vec<_> = paths(&s).into_iter().filter(|(id, _)| *id != bars).filter_map(|(_, piece)| piece.bounds()).collect();
+        left.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        assert_eq!(left.len(), expected.len(), "{p}: {left:?}");
+        for (piece, (x0, x1)) in left.iter().zip(expected) {
+            assert!((piece.x0 - x0).abs() < 0.1 && (piece.x1 - x1).abs() < 0.1, "{p}: {left:?}");
+            assert!((piece.y0 - 100.0).abs() < 0.1 && (piece.y1 - 200.0).abs() < 0.1, "{p}: {left:?}");
+        }
+    }
+}
+
+/// The Eraser over an open path with a fill and a painted stroke, too complex to cut, is an error that
+/// changes nothing, also where contours that run both ways cancel the fill under the Eraser and only the
+/// stroke shows. Between that path's contours it erases nothing.
+#[test]
+fn eraser_reports_an_open_stroked_path_too_complex_to_cut() {
+    let refuses = |s: &mut Session| {
+        for p in [json!({"points": [[100, 100], [140, 100]], "size": 10}), json!({"rect": [100, 100, 40, 40]})] {
+            refuses_too_complex(s, "path.eraseRegion", p);
+        }
+    };
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    make_too_complex(&mut s, bars);
+    s.edit("open", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(bars).unwrap().kind else { panic!("expected a path") };
+        path.subpaths.iter_mut().for_each(|sp| sp.closed = false);
+        Ok(())
+    })
+    .unwrap();
+    let appearance = &s.doc().unwrap().doc.node(bars).unwrap().appearance;
+    assert!(!appearance.fill_paint().is_none() && !appearance.stroke_paint().is_none());
+    s.execute("select.set", &json!({"ids": [bars.0]})).unwrap();
+    refuses(&mut s);
+    let whole = path(&s, bars);
+    assert_eq!(s.execute("path.eraseRegion", &json!({"rect": [600, 90, 100, 20]})).unwrap(), json!({"ids": []}));
+    assert_eq!(path(&s, bars), whole);
+    s.edit("cancel", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(bars).unwrap().kind else { panic!("expected a path") };
+        let mut back = path.clone();
+        back.reverse();
+        path.subpaths.extend(back.subpaths);
+        Ok(())
+    })
+    .unwrap();
+    refuses(&mut s);
+}
+
+/// The Blob Brush stroke meets all the bars of a path of its color, and its bounds miss the square.
+/// The merge retries with the bars alone, but those contours are still too complex to combine, so
+/// the command returns an error and changes nothing. The same stroke merges with a path on the layer
+/// above when it also crosses that path, and the path below stays as it is.
+#[test]
+fn blob_brush_across_all_bars_still_too_complex_to_merge() {
+    let mut s = session();
+    let blob = |s: &mut Session, p: serde_json::Value| NodeId(s.execute("path.blob", &p).unwrap()["id"].as_u64().unwrap());
+    let bars = blob(&mut s, json!({"points": [[10, 10], [20, 10]], "size": 10}));
+    make_too_complex(&mut s, bars);
+    let whole = path(&s, bars);
+    let across = json!({"points": [[0, 0], [550, 550]], "size": 10});
+    refuses_too_complex(&mut s, "path.blob", across.clone());
+    s.execute("layer.new", &json!({})).unwrap();
+    let above = blob(&mut s, json!({"points": [[80, 100], [120, 100]], "size": 10, "merge": false}));
+    assert_eq!(blob(&mut s, across), above);
+    assert_eq!(paths(&s).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [bars, above]);
+    assert!(path(&s, above).bounds().unwrap().width() > 540.0);
+    assert_eq!(path(&s, bars), whole);
+}
+
+/// A Blob Brush stroke over a path of its color too complex to combine is an error that changes nothing.
+/// Between that path's contours, or without merging, the stroke is an object of its own. A path on the
+/// layer above that the stroke also crosses takes the stroke, and the one below plays no part.
+#[test]
+fn blob_brush_reports_a_path_too_complex_to_merge_with() {
+    let mut s = session();
+    let blob = |s: &mut Session, p: serde_json::Value| NodeId(s.execute("path.blob", &p).unwrap()["id"].as_u64().unwrap());
+    let bars = blob(&mut s, json!({"points": [[10, 10], [20, 10]], "size": 10}));
+    make_too_complex(&mut s, bars);
+    refuses_too_complex(&mut s, "path.blob", json!({"points": [[100, 100], [140, 100]], "size": 10}));
+    let whole = path(&s, bars);
+    let between = blob(&mut s, json!({"points": [[640, 100], [660, 100]], "size": 10}));
+    let over = blob(&mut s, json!({"points": [[100, 100], [140, 100]], "size": 10, "merge": false}));
+    s.execute("layer.new", &json!({})).unwrap();
+    let above = blob(&mut s, json!({"points": [[300, 100], [340, 100]], "size": 10, "merge": false}));
+    let merged = blob(&mut s, json!({"points": [[320, 80], [320, 120]], "size": 10}));
+    assert_eq!(paths(&s).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [bars, between, over, merged]);
+    let merged = path(&s, merged).bounds().unwrap();
+    assert!(merged.width() > 40.0 && merged.height() > 40.0, "the stroke and the path {above:?} above: {merged:?}");
+    assert_eq!(path(&s, bars), whole);
+}
+
 /// The pressure-sized Blob Brush keeps the swept tip of a tight gesture regardless of stroke trimming.
 #[test]
 fn blob_brush_pressure_fill_ignores_stroke_trimming() {
@@ -2162,14 +2352,241 @@ fn knife_alt_drag_cuts_along_a_straight_line() {
         let ps = paths(&s);
         assert_eq!(ps.len(), 2, "{m:?}");
         let small = ps.iter().map(|(_, p)| area(p)).fold(f64::INFINITY, f64::min);
-        assert!((small - left).abs() < 30.0, "{m:?}: {small}");
-        // The Knife leaves a narrow slit, so each piece's boundary lies just beside the center line.
+        assert!((small - left).abs() < 1e-3, "{m:?}: {small}");
+        // Both pieces end on the line itself, so no gap is left between them.
         for (_, piece) in &ps {
             let anchors = &piece.subpaths[0].anchors;
-            assert!(anchors.iter().any(|a| a.p.distance(top) < 0.1), "{m:?}: missing top cut boundary near {top:?}: {anchors:?}");
-            assert!(anchors.iter().any(|a| a.p.distance(bottom) < 0.1), "{m:?}: missing bottom cut boundary near {bottom:?}: {anchors:?}");
+            assert!(anchors.iter().any(|a| a.p.distance(top) < 1e-3), "{m:?}: missing top cut boundary at {top:?}: {anchors:?}");
+            assert!(anchors.iter().any(|a| a.p.distance(bottom) < 1e-3), "{m:?}: missing bottom cut boundary at {bottom:?}: {anchors:?}");
         }
     }
+}
+
+/// A Knife cut removes nothing: the pieces of a circle cut by a curved drag have the circle's area
+/// together, along the drag's points and along the path fitted to them.
+#[test]
+fn knife_pieces_keep_the_whole_area() {
+    let points: Vec<_> = (0..=60).map(|i| f64::from(i) / 60.0).map(|t| [80.0 + 240.0 * t, 200.0 + 30.0 * (t * 5.0).sin()]).collect();
+    for params in [json!({"points": points}), json!({"points": points, "fidelity": 1.0})] {
+        let mut s = session();
+        let r = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
+        let whole = area(&path(&s, NodeId(r["id"].as_u64().unwrap())));
+        s.execute("path.knife", &params).unwrap();
+        let ps = paths(&s);
+        assert_eq!(ps.len(), 2, "{params}");
+        let total: f64 = ps.iter().map(|(_, p)| area(p)).sum();
+        // A gap 0.05 pt wide along the cut takes more than 10 pt².
+        assert!((total - whole).abs() < 0.5, "{params}: {total}, not {whole}");
+    }
+}
+
+/// The drag comes in from the left, crosses itself around a rectangle 20 by 30 pt and ends inside
+/// the shape. The Knife cuts that rectangle out, and the ends of the drag leave no edge in the rest.
+#[test]
+fn knife_cuts_out_the_loop_of_a_drag() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("path.knife", &json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]})).unwrap();
+    let mut ps: Vec<PathData> = paths(&s).into_iter().map(|(_, p)| p).collect();
+    ps.sort_by(|a, b| area(a).total_cmp(&area(b)));
+    let [cut_out, rest] = &ps[..] else { panic!("two pieces, not {ps:?}") };
+    assert!((area(cut_out) - 600.0).abs() < 1e-3, "{cut_out:?}");
+    assert!((area(rest) - 9400.0).abs() < 1e-3, "{rest:?}");
+    assert_eq!((cut_out.subpaths.len(), rest.subpaths.len()), (1, 2), "the rest is the square with a hole: {rest:?}");
+}
+
+/// A cut through the hole of a path gives two pieces without a hole, and a cut that stops in the
+/// hole changes nothing.
+#[test]
+fn knife_cuts_a_path_through_its_hole() {
+    let mut s = session();
+    let r = s.execute("path.create", &json!({"d": "M100 100H200V200H100Z M130 130V170H170V130Z"})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let (before, undo) = (path(&s, id), s.doc().unwrap().history.undo.len());
+    let stopped = s.execute("path.knife", &json!({"points": [[150, 90], [150, 150]]})).unwrap();
+    assert_eq!(stopped["ids"], json!([]));
+    assert_eq!((path(&s, id), s.doc().unwrap().history.undo.len()), (before, undo));
+    s.execute("path.knife", &json!({"points": [[150, 90], [150, 210]]})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    for (_, piece) in &ps {
+        assert_eq!(piece.subpaths.len(), 1, "{piece:?}");
+        assert!((area(piece) - 4200.0).abs() < 1e-3, "{piece:?}");
+    }
+}
+
+/// A path that crosses itself is cut along the drag alone, not also where it crosses itself.
+#[test]
+fn knife_does_not_cut_a_path_where_it_crosses_itself() {
+    let mut s = session();
+    // Two squares that overlap, 17500 pt² together under the non-zero rule.
+    s.execute("path.create", &json!({"d": "M100 100H200V200H100Z M150 150H250V250H150Z"})).unwrap();
+    s.execute("path.knife", &json!({"points": [[90, 175], [260, 175]]})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2, "{ps:?}");
+    let total: f64 = ps.iter().map(|(_, p)| area(p)).sum();
+    assert!((total - 17500.0).abs() < 1e-3, "{total}");
+}
+
+/// A cut that ends inside one island of a compound path changes nothing: the islands stay one object.
+#[test]
+fn knife_partial_cut_keeps_the_islands_of_a_compound_path_together() {
+    let mut s = session();
+    let ids = [100.0, 300.0].map(|x| rect(&mut s, x, 100.0, 100.0, 100.0).0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let (before, undo) = (paths(&s), s.doc().unwrap().history.undo.len());
+    let r = s.execute("path.knife", &json!({"points": [[150, 50], [150, 150]]})).unwrap();
+    assert_eq!(r["ids"], json!([]));
+    assert_eq!((paths(&s), s.doc().unwrap().history.undo.len()), (before, undo));
+}
+
+/// The pieces of a cut clipping path stay in one path. A second Knife cut or the Eraser keeps the
+/// first cut between them, also when that cut a piece out of the middle.
+#[test]
+fn a_clipping_path_keeps_an_earlier_knife_cut() {
+    let line = |x: i32| ("path.knife", json!({"points": [[x, 90], [x, 210]]}));
+    // Cuts out the rectangle from (140, 150) to (160, 180).
+    let loop_cut = ("path.knife", json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]}));
+    let erase = ("path.eraseRegion", json!({"rect": [180, 180, 30, 30]}));
+    let square = "M100 100H200V200H100Z";
+    // With a larger square beside it that runs the other way.
+    let two = "M100 100H200V200H100Z M300 100V300H500V100Z";
+    for (d, first, second, want) in [
+        (square, line(130), line(170), vec![3000.0, 3000.0, 4000.0]),
+        // The square without the piece (its outline and the hole), split at x 120, and the piece.
+        (square, loop_cut.clone(), line(120), vec![600.0, 600.0, 2000.0, 8000.0]),
+        (two, loop_cut, line(120), vec![600.0, 600.0, 2000.0, 8000.0, 40000.0]),
+        (square, line(130), erase, vec![3000.0, 6600.0]),
+    ] {
+        let mut s = session();
+        let art = rect(&mut s, 0.0, 0.0, 600.0, 400.0);
+        let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        for (command, params) in [&first, &second] {
+            s.execute(command, params).unwrap();
+        }
+        let mut areas: Vec<f64> = path(&s, mask).subpaths.iter().map(|sp| sp.area().abs()).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), want.len(), "{first:?} {second:?}: {areas:?}");
+        for (got, want) in areas.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-3, "{first:?} {second:?}: {areas:?}");
+        }
+    }
+}
+
+/// A freehand Knife cut across the edge that two pieces of a clipping path share passes it at one
+/// point, though the path fitted to the drag saves anchors in the right piece only.
+#[test]
+fn a_fitted_knife_cut_has_no_step_where_two_pieces_meet() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+    let mask = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    s.execute("path.knife", &json!({"points": [[200, 90], [200, 210]]})).unwrap();
+    // One straight step through the left piece and past the shared edge, then an unsteady line.
+    let mut points = vec![[90.0, 150.0], [205.0, 153.0]];
+    points.extend((1..=100).map(f64::from).map(|i| [205.0 + 1.05 * i, 153.0 + 12.0 * (i * 0.06).sin() + 0.3 * (i * 2.1).sin()]));
+    s.execute("path.knife", &json!({"points": points, "fidelity": 2.0})).unwrap();
+    let cut = path(&s, mask);
+    assert_eq!(cut.subpaths.len(), 4, "{cut:?}");
+    let on_edge = |p: &Point| (p.x - 200.0).abs() < 1e-6 && p.y > 100.5 && p.y < 199.5;
+    let crossings: Vec<f64> = cut.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).filter(on_edge).map(|p| p.y).collect();
+    assert_eq!(crossings.len(), 4, "one corner of each piece: {crossings:?}");
+    assert!(crossings.iter().all(|y| (y - crossings[0]).abs() < 1e-6), "{crossings:?}");
+}
+
+/// Two small squares of a clipping path run opposite ways, so the place where they overlap is
+/// empty. It stays empty when the Knife cuts the large square beside them.
+#[test]
+fn a_clipping_path_keeps_a_small_empty_overlap_away_from_a_knife_cut() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 6000.0, 5000.0);
+    let d = "M100 100H4100V4100H100Z M5000 100H5010V110H5000Z M5009.5 109V119H5019.5V109Z";
+    let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let fills = |s: &Session| {
+        let outline = path(s, mask).to_bezpath();
+        [(5005.0, 105.0), (5015.0, 115.0), (5009.75, 109.5)]
+            .map(|(x, y)| craft_geom::hit::fill_contains(&outline, FillRule::NonZero, Point::new(x, y)))
+    };
+    let before = path(&s, mask);
+    assert_eq!(fills(&s), [true, true, false], "before");
+    s.execute("path.knife", &json!({"points": [[2000, 90], [2000, 4110]]})).unwrap();
+    assert_ne!(path(&s, mask), before, "the large square is cut");
+    assert_eq!(fills(&s), [true, true, false], "after");
+}
+
+/// The Eraser takes a corner off one square of a clipping path. A piece cut out of the other square
+/// before that stays separate at the next Knife cut, whichever way the squares run.
+#[test]
+fn a_clipping_path_keeps_a_knife_cut_after_the_eraser() {
+    for d in ["M100 100H200V200H100Z M300 100H500V300H300Z", "M100 100V200H200V100Z M300 100V300H500V100Z"] {
+        let mut s = session();
+        let art = rect(&mut s, 0.0, 0.0, 600.0, 400.0);
+        let mask = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        // Cuts out the rectangle from (140, 150) to (160, 180).
+        s.execute("path.knife", &json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]})).unwrap();
+        s.execute("path.eraseRegion", &json!({"rect": [480, 280, 30, 30]})).unwrap();
+        s.execute("path.knife", &json!({"points": [[120, 90], [120, 210]]})).unwrap();
+        let mut areas: Vec<f64> = path(&s, mask).subpaths.iter().map(|sp| sp.area().abs()).collect();
+        areas.sort_by(f64::total_cmp);
+        // The piece and the hole it leaves, the two parts of its square, and the other square.
+        let want = [600.0, 600.0, 2000.0, 8000.0, 39600.0];
+        assert_eq!(areas.len(), want.len(), "{d}: {areas:?}");
+        assert!(areas.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-3), "{d}: {areas:?}");
+    }
+}
+
+/// Squares of a compound path that share an edge are split along the drag only, not also where they meet.
+#[test]
+fn knife_does_not_split_a_compound_path_where_its_squares_meet() {
+    let mut s = session();
+    let ids = [100.0, 200.0].map(|x| rect(&mut s, x, 100.0, 100.0, 100.0).0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let r = s.execute("path.knife", &json!({"points": [[150, 90], [150, 210]]})).unwrap();
+    assert_eq!(r["ids"].as_array().unwrap().len(), 2, "{r}");
+}
+
+/// Art with too many segments to cut stays as it is with a warning, and the drag still cuts the rest.
+#[test]
+fn knife_cuts_the_rest_when_some_art_cannot_be_cut() {
+    let mut s = session();
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+    // A comb: a rectangle with a zigzag left edge.
+    let teeth = (0..=n).map(|i| json!({"x": if i % 2 == 0 { 100.0 } else { 101.0 }, "y": 100.0 + 0.01 * i as f64}));
+    let ends = [json!({"x": 200.0, "y": 100.0 + 0.01 * n as f64}), json!({"x": 200.0, "y": 100.0})];
+    let r = s.execute("path.create", &json!({"anchors": teeth.chain(ends).collect::<Vec<_>>(), "closed": true})).unwrap();
+    let comb = NodeId(r["id"].as_u64().unwrap());
+    let before = path(&s, comb);
+    rect(&mut s, 120.0, 120.0, 40.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let out = s.execute("path.knife", &json!({"points": [[140, 90], [140, 210]]})).unwrap();
+    assert_eq!(out["ids"].as_array().unwrap().len(), 2, "the rectangle is in two pieces");
+    assert!(out["warning"].as_str().is_some_and(|w| w.starts_with("Some art was left uncut")), "{}", out["warning"]);
+    assert!(path(&s, comb) == before, "the comb changed");
+}
+
+/// A drag with more segments than the cut can be worked out for is refused and changes nothing.
+#[test]
+fn knife_refuses_a_drag_with_too_many_segments() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let (before, undo) = (path(&s, id), s.doc().unwrap().history.undo.len());
+    let points: Vec<_> = (0..=craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS).map(|i| [90.0 + 0.001 * i as f64, 150.0]).collect();
+    let err = s.execute("path.knife", &json!({"points": points})).unwrap_err().to_string();
+    assert!(err.contains("the cut cannot be made on this art"), "{err}");
+    assert_eq!((path(&s, id), s.doc().unwrap().history.undo.len()), (before, undo));
 }
 
 #[test]
@@ -5504,6 +5921,7 @@ fn path_commands_refuse_a_boolean_given_as_text() {
         ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "perpendicular": "true"}), "perpendicular"),
         ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "keepAngles": "true"}), "keepAngles"),
         ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "keepAngles": null}), "keepAngles"),
+        ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "nearPointer": "true"}), "nearPointer"),
         ("path.blob", json!({"points": stroke, "keepSelected": "true"}), "keepSelected"),
         ("path.blob", json!({"points": stroke, "mergeOnlySelection": 1}), "mergeOnlySelection"),
         ("path.blob", json!({"points": stroke, "merge": "false"}), "merge"),

@@ -38,6 +38,27 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// A style's gradient that names no swatch is the one of an object whose fitted gradient names one;
+/// not when the object's is placed, the style's names another or their angles differ.
+#[test]
+fn a_style_is_the_one_of_an_object_that_names_a_swatch() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let filled = |swatch: Option<&str>, edit: &dyn Fn(&mut GradientPaint)| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.swatch = swatch.map(Into::into);
+        edit(&mut g);
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)
+    };
+    let (plain, named) = (filled(None, &|_| {}), filled(Some("Sky"), &|_| {}));
+    assert!(plain.is_style_of(&plain) && plain.is_style_of(&named));
+    assert!(!named.is_style_of(&plain) && !filled(Some("Sun"), &|_| {}).is_style_of(&named));
+    assert!(!plain.is_style_of(&filled(Some("Sky"), &|g| g.angle = 30.0)));
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let placed = filled(Some("Sky"), &|g| g.geom = Some(geom));
+    assert!(!plain.is_style_of(&placed) && !filled(None, &|g| g.geom = Some(geom)).is_style_of(&placed));
+}
+
 /// The gradients kept for a print plate follow a move between boxes and a warp of the linear
 /// gradients, when the fill and stroke themselves have no gradient.
 #[test]
@@ -121,6 +142,106 @@ fn drawn_fills_and_strokes_count_every_row() {
     assert!(!c.has_drawn_fill() && !c.has_drawn_stroke());
     let d = Appearance::basic(Paint::None, black(), 0.0);
     assert!(!d.has_drawn_fill() && !d.has_drawn_stroke());
+}
+
+/// A stroke of no weight paints the members of a container when its Rasterize paints on white, and
+/// not with a clear background or when it is hidden.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
+    for (background, visible, paints) in [("white", true, true), ("transparent", true, false), ("white", false, false)] {
+        let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let stroke = a.stroke_mut().unwrap();
+        stroke.visible = visible;
+        stroke.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": background}), visible: true });
+        assert_eq!(a.paints_members(), paints, "{background}, visible {visible}");
+    }
+}
+
+#[test]
+fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    let filter = r#"<filter id="f"><feFlood/></filter>"#;
+    let padding = crate::SvgFilter::MAX_XML - filter.len();
+    for (params, paints) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"xml": "<filtering/>"}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feBlend in2="SourceGraphic"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<s:filter id="f"><s:feFlood/></s:filter>"#}), true),
+        (serde_json::json!({"xml": filter}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding + 1))}), false),
+    ] {
+        appearance.stroke_mut().unwrap().effects = vec![Effect { id: Appearance::SVG_FILTER.into(), params, visible: true }];
+        assert_eq!(appearance.items.iter().any(AppearanceItem::paints_without_input), paints);
+        assert_eq!(appearance.paints_members(), paints);
+    }
+}
+
+/// With an outline that has an area, Create Clipping Mask keeps the white image inside it, and
+/// without one nothing is left. An effect that is not read paints nothing.
+#[test]
+fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
+    assert!(effects_paint_without_input(&masked, true, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&masked, false, |_| true, |_| false));
+    let black = Paint::solid(Color::BLACK);
+    let fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(black.clone()) });
+    let stroke = |width| AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(black.clone(), width) });
+    for (mut item, paints) in [(fill, true), (stroke(1.0), true), (stroke(0.0), false)] {
+        item.effects_mut().extend_from_slice(&masked);
+        let appearance = Appearance { items: vec![item], ..Appearance::default() };
+        assert_eq!(appearance.paints_members(), paints);
+    }
+    let filter = [effect("svg.filter", serde_json::json!({}))];
+    assert!(effects_paint_without_input(&filter, false, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&filter, false, |_| false, |_| false));
+}
+
+/// Rasterize effects count apart across a Transform effect that places their image. With Transform
+/// Objects off they share one limit. They also share one limit when a Rasterize clips art without
+/// an area, so a clip past the limit leaves the filter's pixels.
+#[test]
+fn rasterize_effects_after_a_transform_count_apart() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let clear = vec![effect("rasterize", serde_json::json!({})); MAX_RASTERIZE];
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 10}));
+    let white = [vec![effect("rasterize", serde_json::json!({"background": "white"})), moved.clone()], clear.clone()].concat();
+    let clip = effect("rasterize", serde_json::json!({"clippingMask": true}));
+    let clipped = [vec![effect("svg.filter", serde_json::json!({})), clip, moved], clear].concat();
+    for area in [true, false] {
+        assert!(effects_paint_without_input(&white, area, |_| true, |_| true), "a white image, area {area}");
+        assert!(effects_paint_without_input(&clipped, area, |_| true, |_| true), "a clip past the limit, area {area}");
+    }
+    let mut fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, effects: white, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    assert!(fill.paints_without_input());
+    fill.effects_mut()[1].params = serde_json::json!({"objects": false, "moveH": 10});
+    assert!(!fill.paints_without_input());
+}
+
+/// Feather and Inner Glow on a stroke cut to what it paints, so a Transform effect there places no
+/// image and all the Rasterize effects share one limit. On a fill, or hidden, they do not.
+#[test]
+fn rasterize_effects_of_a_stroke_cut_to_its_paint_share_one_limit() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for id in ["stylize.feather", "stylize.innerGlow"] {
+        let mut effects = vec![
+            effect("rasterize", serde_json::json!({"background": "white"})),
+            effect("distort.transform", serde_json::json!({"moveH": 10})),
+            effect(id, serde_json::json!({})),
+        ];
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), MAX_RASTERIZE));
+        let black = || Paint::solid(Color::BLACK);
+        let fill = AppearanceItem::Fill(FillLayer { effects: effects.clone(), ..FillLayer::new(black()) });
+        assert!(fill.paints_without_input(), "{id} on a fill");
+        for width in [0.0, 2.0] {
+            let mut stroke = AppearanceItem::Stroke(StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(black(), width) });
+            assert!(!stroke.paints_without_input(), "{id} on a {width} pt stroke");
+            stroke.effects_mut()[2].visible = false;
+            assert!(stroke.paints_without_input(), "{id}, hidden, on a {width} pt stroke");
+        }
+    }
 }
 
 #[test]

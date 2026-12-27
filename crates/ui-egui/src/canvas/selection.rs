@@ -2,8 +2,8 @@
 //! centre point, point type's origin, the key anchor). Each rule is a function of the app that returns what to draw;
 //! `show` hands the results to the framework's controls, which keep what they stroke between passes.
 
-use std::collections::HashMap;
 use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -30,7 +30,8 @@ use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
-    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+    ViewHides, c32, linked_crosses, node_outline, node_outline_with_baselines, selection_hit_at, too_many_anchors, too_many_marks,
+    too_many_to_mark_anchors, walk_drawn,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -41,8 +42,6 @@ use super::{BodyKind, VectorcraftApp, Win};
 const ANCHOR_AT_DEFAULT_SIZE: f32 = 5.0;
 /// How many points smaller the anchor squares are under a tool that does not edit anchors, such as the Selection tool.
 const SELECTING_ANCHOR_SHRINK: f32 = 1.0;
-/// The default of Selection & Anchor Display › Size.
-const DEFAULT_SIZE: u32 = 3;
 /// How many points bigger than the other selected anchors the key anchor's square is drawn.
 const KEY_ANCHOR_GROW: f32 = 2.0;
 /// The gap between the key anchor's square and the frame drawn around it.
@@ -62,15 +61,22 @@ pub(super) struct Outlined {
     pub revision: u64,
 }
 
+/// The selected segments of each path, by the path's key.
+type SelectedSegments = BTreeMap<u64, Vec<KnotRef>>;
+
 /// What the anchors layer draws: the paths with their anchors, which are selected, and how they look.
 pub(super) struct Anchors {
     /// The paths whose anchors show, keyed by node id.
     pub paths: Vec<EditPath>,
-    /// The selected anchors and the selected segment.
+    /// The selected anchors of the paths without a selected segment, and the first selected segment, as a
+    /// [`PathSelection`] holds one. `segments` has them all, and `plain` the filled anchors of their paths.
     pub selection: PathSelection,
+    /// Every selected segment, by the key of its path in `paths`.
+    pub segments: SelectedSegments,
     /// The paths whose anchors show selected without direction handles: paths selected whole, or inside a container
     /// selected whole, under a tool that does not drag handles, and the paths inside a container selected whole under
-    /// one that does ([`vectorcraft_tools::catalog::edits_anchors`]).
+    /// one that does ([`vectorcraft_tools::catalog::edits_anchors`]). For a path with selected segments, the ends of the
+    /// segments and the anchors selected beside them, each a subpath of one point.
     pub plain: Vec<EditPath>,
     /// Every anchor of `plain`, selected.
     pub plain_selection: PathSelection,
@@ -132,9 +138,10 @@ pub(super) fn outline_revision(paths: &[BezPath], key: Option<&BezPath>, extra: 
     hasher.finish()
 }
 
-/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7, one point per
-/// step) and Handles. Anchors are [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One
-/// builder, so every overlay reads the preference the same way.
+/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7: 1.5 pt per step
+/// below the default Size 3 so Size 1 reaches 2.0 pt, and 1.0 pt per step above up to 9.0 pt) and Handles. Anchors are
+/// [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One builder, so every overlay reads
+/// the preference the same way.
 #[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
 pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     let mut options = PathOptionsSettings::default();
@@ -149,15 +156,16 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
 }
 
 /// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
-/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
-/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
+/// Size, stepped by [`vectorcraft_tools::anchor_size_delta`] for Selection & Anchor Display › Size, as the anchors grow.
+/// The tools take a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
 pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
     vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
 }
 
-/// Points bigger (or smaller) than the default size, per step of Size.
+/// Points bigger (or smaller) than the default size (Size 3 = 5.0 pt): steps down by 1.5 pt for Sizes 1–2
+/// (`2.0 pt` and `3.5 pt`) and up by 1.0 pt for Sizes 4–7 (`6.0–9.0 pt`).
 fn grow(prefs: &Prefs) -> f32 {
-    prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+    vectorcraft_tools::anchor_size_delta(prefs.anchor_size) as f32
 }
 
 /// An ordinary symbol instance in a visible layer or group whose artwork is outlined.
@@ -383,24 +391,28 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
+    // Shared points that a press of the Shared Points tool picks together count as one anchor.
+    let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
         selection: PathSelection::default(),
+        segments: SelectedSegments::new(),
         plain: vec![],
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
-        handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
     // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
-    // segment's.
+    // segments'.
     out.options.thickness = Some(0.0);
     if hidden(app, st) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
-    // The selected anchors by path, and the selected segment with its path.
+    // The selected anchors by path, and the first selected segment with its path.
     let mut chosen: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut plain: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut segment: Option<(u64, KnotRef)> = None;
@@ -435,26 +447,26 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             let edit = edit_path(c.id.0, path, color);
             if let Some(&(si, seg)) = segments.and_then(|s| s.iter().next()) {
                 segment.get_or_insert((c.id.0, KnotRef::new(si, seg)));
-                let mut endpoints = Vec::new();
-                let mut endpoint_refs = Vec::new();
+                out.segments.insert(c.id.0, segments.into_iter().flatten().map(|&(si, seg)| KnotRef::new(si, seg)).collect());
+                // The ends of the segments, and the anchors a marquee selected beside them, each once.
+                let mut filled: BTreeSet<(usize, usize)> = sel.anchors.get(&c.id).into_iter().flatten().copied().collect();
                 for &(si, seg) in segments.into_iter().flatten() {
-                    if let Some(subpath) = edit.subpaths.get(si)
-                        && let Some((from, to)) = subpath.segment_ends(seg)
-                        && let (Some(from), Some(to)) = (subpath.knots.get(from), subpath.knots.get(to))
-                    {
-                        for point in [from.anchor, to.anchor] {
-                            endpoints.push(EditSubpath::new(vec![Knot::corner(point)], false));
-                            endpoint_refs.push(KnotRef::new(endpoint_refs.len(), 0));
-                        }
+                    if let Some((from, to)) = edit.subpaths.get(si).and_then(|subpath| subpath.segment_ends(seg)) {
+                        filled.extend([(si, from), (si, to)]);
                     }
                 }
-                if !endpoints.is_empty() {
-                    out.plain.push(EditPath::new(c.id.0, endpoints).colored(Some(Srgba::from(color))));
-                    plain.push((c.id.0, endpoint_refs));
+                let points: Vec<EditSubpath> = filled
+                    .into_iter()
+                    .filter_map(|(si, ai)| edit.knot(KnotRef::new(si, ai)))
+                    .map(|knot| EditSubpath::new(vec![Knot::corner(knot.anchor)], false))
+                    .collect();
+                if !points.is_empty() {
+                    plain.push((c.id.0, (0..points.len()).map(|at| KnotRef::new(at, 0)).collect()));
+                    out.plain.push(EditPath::new(c.id.0, points).colored(Some(Srgba::from(color))));
                 }
             }
             out.paths.push(edit);
-            // A selected segment shows the others' anchors hollow.
+            // Beside a selected segment, the path's own anchors draw hollow under the filled ones above.
             if segments.is_some() {
                 return;
             }
@@ -471,7 +483,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     for (key, spine) in blend_spines(st) {
         out.paths.push(edit_path(key.0, &spine, c32(st.doc.layer_color(key))));
     }
-    // The path the overlay edits is the segment's, else the first with selected anchors; the rest draw selected.
+    // The path the overlay edits is the first segment's, else the first with selected anchors; the rest draw selected.
     let primary = segment.map(|(key, _)| key).or_else(|| chosen.first().map(|(key, _)| *key));
     let mut selection = PathSelection::new(
         primary,
@@ -523,7 +535,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -538,25 +550,26 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app), false)
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
-/// points.
-fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
-    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
+/// points. `baselines`: that of type has the baseline of every line ([`node_outline_with_baselines`]).
+fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides, baselines: bool) -> Option<Hovered> {
+    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides, baselines };
     cache.resolve(key, || {
         st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
         let node = drawn_object(&st.doc, id)?;
-        Some(Hovered { path: node_outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+        let outline = if baselines { node_outline_with_baselines } else { node_outline };
+        Some(Hovered { path: outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
     })
 }
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
-/// ([`eyedropper_hover`]); with a Type tool, the path its click there sets type in or along ([`type_hover`]); else the
-/// selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that type along it takes.
-/// `tool`, `zoom` and `still` are as [`hover`] takes them.
+/// ([`eyedropper_hover`]); with a Type tool, the type its click there edits or the path it sets type in or along
+/// ([`type_hover`]); else the selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that
+/// type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
 pub(super) fn hover_target(
     app: &mut VectorcraftApp,
     tool: &str,
@@ -578,17 +591,18 @@ pub(super) fn hover_target(
     hover(app, st, tool, at, zoom, still).map(|h| (h, None))
 }
 
-/// The outline of the path a Type tool's click at `at` with `mods` would set type in or along, and the arrow to the
-/// side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows which path the click takes,
-/// so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, and for a
-/// path with too many points to outline.
+/// The baselines of the type a Type tool's click at `at` with `mods` would start to edit, with the frame, path or box
+/// that the selection tools outline of it, or else the outline of the path the click would set type in or along, and the
+/// arrow to the side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows what the click
+/// takes, so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, over
+/// the type being edited, and for an object with too many points to outline.
 fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovered, Option<BezPath>)> {
     if app.session.tool_busy() {
         return None;
     }
     let info = app.view_info();
     let target = hover_object_at(app, at, mods, info)?;
-    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app), true)?;
     Some((outline, target.arrow))
 }
 
@@ -611,7 +625,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
-    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app), false)
 }
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
@@ -984,19 +998,20 @@ impl KeptMesh {
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
             return false;
         }
-        // At or below this width or height the tessellator draws a square's edge, `look.thin` wide and inside the
+        // At or below this width or height the tessellator draws a square's edge, `edge` wide and inside the
         // square, as a fill of the whole square.
-        let covers = |r: &Rect| r.size().min_elem() <= 2.0 * key.look.thin + 0.5 * feathering;
+        let covers = |r: &Rect, edge: f32| r.size().min_elem() <= 2.0 * edge + 0.5 * feathering;
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
                 return false;
             }
             for side in sides {
+                let edge = mark_edge_width(side, &key.look);
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
                 // The tessellator tests the built square's `f32` width and height, which can come out below `side` and
                 // differ before and after the move by their rounding.
-                if covers(&a) != covers(&b)
+                if covers(&a, edge) != covers(&b, edge)
                     || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
                     || !(lands(a.min.x, b.min.x, pixels[0])
                         && lands(a.max.x, b.max.x, pixels[0])
@@ -1030,6 +1045,8 @@ fn knot_points(anchors: &Anchors) -> impl Iterator<Item = Point> + '_ {
 struct MarkSet<'a> {
     paths: &'a [EditPath],
     selection: &'a PathSelection,
+    /// The selected segments of `paths`, or `None` in a set that marks no segment.
+    segments: Option<&'a SelectedSegments>,
     handles: HandlesShown,
     shown: AnchorsShown,
     segment_mark: SegmentMark,
@@ -1043,6 +1060,7 @@ fn mark_sets(anchors: &Anchors) -> [MarkSet<'_>; 2] {
         MarkSet {
             paths: &anchors.paths,
             selection: &anchors.selection,
+            segments: Some(&anchors.segments),
             handles: anchors.handles,
             shown: anchors.shown,
             segment_mark: anchors.segment_mark,
@@ -1051,6 +1069,7 @@ fn mark_sets(anchors: &Anchors) -> [MarkSet<'_>; 2] {
         MarkSet {
             paths: &anchors.plain,
             selection: &anchors.plain_selection,
+            segments: None,
             handles: HandlesShown::OneAnchor,
             shown: anchors.shown,
             segment_mark: SegmentMark::default(),
@@ -1206,6 +1225,13 @@ enum MarkFill {
     Path,
 }
 
+/// Edge stroke width for a mark of `side` pt: keeps `look.thin` at Size 2+ (`>= 3.0 pt`), and
+/// narrows proportionally on compact Size 1 marks (`< 3.0 pt`) so an inside stroke never covers
+/// the entire interior fill, keeping selected and unselected anchors distinguishable.
+fn mark_edge_width(side: f32, look: &MarkLook) -> f32 {
+    if side < 3.0 { look.thin.min((side * 0.25).max(0.25)) } else { look.thin }
+}
+
 /// The side of an anchor's mark, then of a direction handle's end, under `options`.
 fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     let anchor = options.anchor_size.unwrap_or(look.anchor);
@@ -1214,7 +1240,7 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
 
 /// The halo extends from the mark's outer edge: square strokes are inside, circle strokes outside.
 fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
-    side + if circle { 2.0 * look.thin } else { 0.0 } + 2.0 * look.halo_width
+    side + if circle { 2.0 * mark_edge_width(side, look) } else { 0.0 } + 2.0 * look.halo_width
 }
 
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
@@ -1233,17 +1259,18 @@ fn handle_end_fill(style: HandleStyle) -> MarkFill {
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
 /// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
-/// ([`handle_end_fill`]): visible outlines, the selected segment, then of the anchors and handles near `rect` and the
-/// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
-/// then every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its
-/// fill and edge are one shape under `joins`.
+/// ([`handle_end_fill`]), every selected segment is marked, its ends count as selected points ([`selected_points`]),
+/// and every handle whose line reaches near `rect` is drawn: visible outlines, the selected segments near `rect`, then
+/// of the anchors near `rect` and the handles that reach near it: every handle's line, then every handle's end, then
+/// every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its fill
+/// and edge are one shape under `joins`.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
     let path_color = |path: &EditPath| path.color.map(Color32::from);
     let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
-    // SelectionOutline normally paints the paths separately. The marks pass still paints a selected segment.
+    // SelectionOutline normally paints the paths separately. The marks pass still paints the selected segments.
     let draw_outlines = !options.thickness.is_some_and(|thickness| thickness <= 0.0);
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
@@ -1251,7 +1278,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         match options.thickness {
             Some(thickness) => {
                 if segment {
-                    stroke_line(out, points.clone(), closed, Stroke::new(thickness, ink));
+                    // Without a line of its own the path gets the segment's alone.
+                    if thickness > 0.0 {
+                        stroke_line(out, points.clone(), closed, Stroke::new(thickness, ink));
+                    }
                     stroke_line(out, points, closed, Stroke::new(named, ink));
                 } else {
                     stroke_line(out, points, closed, Stroke::new(thickness, ink));
@@ -1260,6 +1290,8 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             None => stroke_line(out, points, closed, Stroke::new(named, ink)),
         }
     };
+    // A segment whose points' hull lies outside this draws nothing on `rect`, however wide its line.
+    let line_reaches = rect.expand(look.reach.max(look.thick).max(options.thickness.unwrap_or(0.0)));
     for path in set.paths {
         let color = path.color.map(Color32::from).or(option_color);
         if draw_outlines {
@@ -1269,10 +1301,15 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
                 }
             }
         }
-        if set.segment_mark == SegmentMark::Line
-            && let Some(s) = set.selection.segment.filter(|_| set.selection.path == Some(path.key))
-            && let Some(curve) = path.subpaths.get(s.subpath).and_then(|sub| sub.segment(s.knot))
-        {
+        if set.segment_mark != SegmentMark::Line {
+            continue;
+        }
+        for s in picked_segments(set.segments, path.key) {
+            let Some(curve) = path.subpaths.get(s.subpath).and_then(|sub| sub.segment(s.knot)) else { continue };
+            let hull = [curve.p0, curve.p1, curve.p2, curve.p3].map(|p| view.to_screen(p));
+            if !Rect::from_points(&hull).intersects(line_reaches) {
+                continue;
+            }
             let mut segment = BezPath::new();
             segment.move_to(curve.p0);
             segment.curve_to(curve.p1, curve.p2, curve.p3);
@@ -1290,7 +1327,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Look => look.fill,
             MarkFill::Path => color.unwrap_or(look.line),
         };
-        let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
+        let edge = Stroke::new(mark_edge_width(side, look), color.unwrap_or(look.edge));
         let shape = |side: f32, fill: Color32, stroke: Stroke| {
             if circle {
                 Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })
@@ -1323,7 +1360,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     // A handle end is near `rect` within the reach, or within its half side, edge, halo and one point for its feathered
     // edge when that is further.
     let ends_near = rect.expand(look.reach.max(handle_side / 2.0 + look.thin + look.halo_width + 1.0));
-    let shown = if circles { Vec::new() } else { shown_handles(set.paths, set.selection, &selected, set.handles, view) };
+    // A handle is drawn when its end is near `rect`, or when its line from the anchor may cross it.
+    let reaches = |path: &EditPath, knot: KnotRef, end: egui::Pos2| {
+        ends_near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(ends_near))
+    };
+    let shown = if circles { Vec::new() } else { shown_handles(set, &selected, view) };
     let mut handles = shown.iter().peekable();
     for (at, path) in set.paths.iter().enumerate() {
         for knot_ref in path.knot_refs() {
@@ -1334,7 +1375,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
                 mark(&mut anchors, anchor, anchor_side, circles, fill, path_color(path));
             }
             while let Some(&(_, _, end)) = handles.next_if(|(p, k, _)| *p == at && *k == knot_ref) {
-                if ends_near.contains(end) {
+                if reaches(path, knot_ref, end) {
                     handle(&mut lines, &mut ends, path, knot_ref, end);
                 }
             }
@@ -1344,19 +1385,16 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         out.extend(lines.into_iter().chain(ends).chain(anchors));
         return;
     }
-    // The handles of anchors selected in paths other than the edited one whose end is near `rect`, or whose line from
-    // the anchor may cross it.
-    let near = ends_near;
-    let edited = set.selection.path.map_or(0, |_| set.selection.anchors.len());
+    // The handles of anchors selected in paths other than the edited one.
+    let count = selected_points(set);
     for path in set.paths {
         if set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
             continue;
         }
         let own = PathSelection::new(Some(path.key), Vec::new(), None);
         let listed = |key: u64, knot: KnotRef| selected.others.contains(&(key, knot));
-        for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, listed, selected.others_len + edited, set.handles, view) {
-            let reaches = near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(near));
-            if reaches {
+        for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, None, listed, count, set.handles, view) {
+            if reaches(path, knot, end) {
                 handle(&mut lines, &mut ends, path, knot, end);
             }
         }
@@ -1383,10 +1421,9 @@ fn stroke_line(out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, stro
 /// The anchors a [`PathSelection`] selects, gathered into sets once.
 struct Selected {
     path: Option<u64>,
-    anchors: std::collections::HashSet<KnotRef>,
-    others: std::collections::HashSet<(u64, KnotRef)>,
-    listed: std::collections::HashSet<u64>,
-    others_len: usize,
+    anchors: HashSet<KnotRef>,
+    others: HashSet<(u64, KnotRef)>,
+    listed: HashSet<u64>,
 }
 
 impl Selected {
@@ -1396,7 +1433,6 @@ impl Selected {
             anchors: sel.anchors.iter().copied().collect(),
             others: sel.others.iter().flat_map(|(key, knots)| knots.iter().map(|knot| (*key, *knot))).collect(),
             listed: sel.others.iter().map(|(key, _)| *key).collect(),
-            others_len: sel.others.iter().map(|(_, knots)| knots.len()).sum(),
         }
     }
 
@@ -1411,23 +1447,32 @@ impl Selected {
     }
 }
 
-/// The handles that show for `sel`, in path order, in then out: each path's index, the knot and the end on screen.
-fn shown_handles(
-    paths: &[EditPath],
-    sel: &PathSelection,
-    selected: &Selected,
-    shown: HandlesShown,
-    view: &CanvasView,
-) -> Vec<(usize, KnotRef, egui::Pos2)> {
-    handles_of(paths, sel, |path, knot| selected.has_anchor(path, knot), sel.selected_len(), shown, view)
+/// The selected segments of the path keyed `path`.
+fn picked_segments(segments: Option<&SelectedSegments>, path: u64) -> &[KnotRef] {
+    segments.and_then(|all| all.get(&path)).map_or(&[], Vec::as_slice)
 }
 
-/// The handles that show, with `has_anchor` answering whether a knot is a selected anchor and `count` the number of
-/// selected anchors `HandlesShown::OneAnchor` counts. A retracted handle and the handles of a subpath the selection
-/// does not show are left out.
+/// The number of selected points `HandlesShown::OneAnchor` counts: the anchors `set.selection` selects and both ends of
+/// every selected segment, so a selected segment is always more than one.
+fn selected_points(set: &MarkSet<'_>) -> usize {
+    let segments: usize = set.segments.map_or(0, |all| all.values().map(Vec::len).sum());
+    set.selection.selected_len() + 2 * segments
+}
+
+/// The handles that show for `set`, in path order, in then out: each path's index, the knot and the end on screen.
+fn shown_handles(set: &MarkSet<'_>, selected: &Selected, view: &CanvasView) -> Vec<(usize, KnotRef, egui::Pos2)> {
+    let has_anchor = |path, knot| selected.has_anchor(path, knot);
+    handles_of(set.paths, set.selection, set.segments, has_anchor, selected_points(set), set.handles, view)
+}
+
+/// The handles that show, with `segments` the selected segments, `has_anchor` answering whether a knot is a selected
+/// anchor and `count` the number of selected points ([`selected_points`]). A selected segment has two handles, the out
+/// handle of its first anchor and the in handle of its second; `HandlesShown::OneAnchor` shows neither. A retracted handle and the handles of a subpath
+/// the selection does not show are left out.
 fn handles_of(
     paths: &[EditPath],
     sel: &PathSelection,
+    segments: Option<&SelectedSegments>,
     has_anchor: impl Fn(u64, KnotRef) -> bool,
     count: usize,
     shown: HandlesShown,
@@ -1435,17 +1480,22 @@ fn handles_of(
 ) -> Vec<(usize, KnotRef, egui::Pos2)> {
     let mut out = Vec::new();
     for (index, path) in paths.iter().enumerate() {
-        let segment_ends = sel.segment.filter(|_| sel.path == Some(path.key)).and_then(|s| {
-            let (a, b) = path.subpaths.get(s.subpath)?.segment_ends(s.knot)?;
-            Some((KnotRef::new(s.subpath, a), KnotRef::new(s.subpath, b)))
-        });
+        // The first and the second anchors of the path's selected segments.
+        let (starts, ends): (HashSet<KnotRef>, HashSet<KnotRef>) = picked_segments(segments, path.key)
+            .iter()
+            .filter_map(|s| {
+                let (a, b) = path.subpaths.get(s.subpath)?.segment_ends(s.knot)?;
+                Some((KnotRef::new(s.subpath, a), KnotRef::new(s.subpath, b)))
+            })
+            .unzip();
         for knot_ref in path.knot_refs().filter(|k| sel.shows(path.key, k.subpath)) {
             let Some(knot) = path.knot(knot_ref) else { continue };
             for side in [HandleSide::In, HandleSide::Out] {
                 let of_selection = || {
                     has_anchor(path.key, knot_ref)
                         || next_to_selected(path, &has_anchor, knot_ref, side)
-                        || segment_ends.is_some_and(|(a, b)| (side == HandleSide::Out && a == knot_ref) || (side == HandleSide::In && b == knot_ref))
+                        || (side == HandleSide::Out && starts.contains(&knot_ref))
+                        || (side == HandleSide::In && ends.contains(&knot_ref))
                 };
                 let wanted = match shown {
                     HandlesShown::All => true,

@@ -106,24 +106,10 @@ pub(crate) struct Readout {
     pub anchor: Option<AnchorReadout>,
 }
 
-/// The parameters of the add-on's Path Effects that pick one of some values, as (label, value).
-pub(crate) fn effect_choices(effect: &str, key: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    use vectorcraft_effects::addons::path as fx;
-    match (effect, key) {
-        (fx::ADD_ANCHORS, "target") => Some(&[("All", "all"), ("Curved", "curved"), ("Straight", "straight")]),
-        (fx::ADD_ANCHORS, "spacing") => Some(&[("By Count", "count"), ("By Distance", "distance")]),
-        (fx::EXTEND, "startShape" | "endShape") => Some(&[("Straight", "straight"), ("Arc", "arc")]),
-        (fx::CLOSE, "mode") => Some(&[("Straight", "straight"), ("Smooth", "smooth")]),
-        (fx::RETRACT, "handles") => Some(&[("All", "all"), ("Shorter Than Length", "shorter")]),
-        (fx::SPLIT, "anchors") => Some(&[("Corner", "corner"), ("Smooth", "smooth"), ("Both", "both")]),
-        _ => None,
-    }
-}
-
 /// Object › Plug-ins › Path Precision Tools.
-pub fn menu(show_centerline: bool) -> Vec<Node> {
+pub fn menu() -> Vec<Node> {
     let tool = |label, id: &str| cp(label, "tool.select", json!({ "tool": id }));
-    let mut items = vec![
+    vec![
         tool("Anchor Eraser Brush", anchor_eraser::ID),
         tool("Extend Path Tool", extend_path::ID),
         tool("Measure & Inspect Tool", measure_inspect::ID),
@@ -148,15 +134,8 @@ pub fn menu(show_centerline: bool) -> Vec<Node> {
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
         cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
         cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
-    ];
-    if show_centerline {
-        items.push(cp(
-            "Centerline…",
-            CENTERLINE,
-            json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false }),
-        ));
-    }
-    items
+        cp("Centerline…", CENTERLINE, json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false })),
+    ]
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.

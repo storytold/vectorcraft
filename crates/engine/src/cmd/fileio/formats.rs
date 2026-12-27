@@ -4,57 +4,7 @@ use super::{
     unsupported,
 };
 
-/// One option a format's encoder reads from the export params.
-#[derive(Clone, Copy, Debug)]
-pub struct FormatOption {
-    pub name: &'static str,
-    /// JSON type: `number`, `integer`, `boolean`, `string`, `array` or `object`.
-    pub ty: &'static str,
-    /// The default as a JSON literal (`"1"`, `"false"`, `"null"`).
-    pub default: &'static str,
-    pub description: &'static str,
-}
-
-/// One file format: how `document.open` recognises it and what `document.export` writes.
-#[derive(Clone, Copy, Debug)]
-pub struct Format {
-    /// The `format` param value (`svg`, `png`, …).
-    pub id: &'static str,
-    /// Open/save dialog filter name.
-    pub label: &'static str,
-    /// Lower-case extensions without the dot; the first is the one exports use.
-    pub extensions: &'static [&'static str],
-    pub mime: &'static str,
-    pub read: bool,
-    pub write: bool,
-    /// Pixels (export `scale` applies) rather than vectors.
-    pub raster: bool,
-    /// Options the encoder reads (writable formats).
-    pub options: &'static [FormatOption],
-}
-
-impl Format {
-    pub fn to_json(&self) -> Value {
-        let options: serde_json::Map<String, Value> = self
-            .options
-            .iter()
-            .map(|o| {
-                let default: Value = serde_json::from_str(o.default).unwrap_or(Value::Null);
-                (o.name.to_string(), json!({"type": o.ty, "default": default, "description": o.description}))
-            })
-            .collect();
-        json!({
-            "id": self.id,
-            "label": self.label,
-            "extensions": self.extensions,
-            "mime": self.mime,
-            "read": self.read,
-            "write": self.write,
-            "raster": self.raster,
-            "options": options,
-        })
-    }
-}
+pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, Format, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
 
 pub(super) const ARTBOARD: FormatOption = FormatOption {
     name: "artboard",
@@ -88,7 +38,7 @@ const WIDTH: FormatOption = FormatOption {
     name: "width",
     ty: "number",
     default: "null",
-    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP and Targa); wins over height, ppi and scale",
+    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP, JPEG XL and Targa); wins over height, ppi and scale",
 };
 
 const HEIGHT: FormatOption = FormatOption {
@@ -119,7 +69,7 @@ const PPI: FormatOption = FormatOption {
     name: "ppi",
     ty: "number",
     default: "null",
-    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP and Targa; wins over scale; without either, uses the document's raster effects resolution",
+    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP, JPEG XL and Targa; wins over scale; without either, uses the document's raster effects resolution",
 };
 
 const BACKGROUND: FormatOption = FormatOption {
@@ -567,8 +517,17 @@ pub const FORMATS: &[Format] = &[
     reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true),
     // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
     reader("avif", "AVIF", &["avif"], "image/avif", true),
-    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG. Exports don't write it.
-    reader("jxl", "JPEG XL", &["jxl"], "image/jxl", true),
+    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG; exports write lossless files.
+    Format {
+        id: "jxl",
+        label: "JPEG XL",
+        extensions: &["jxl"],
+        mime: "image/jxl",
+        read: true,
+        write: true,
+        raster: true,
+        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS],
+    },
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write
     // them.
@@ -735,18 +694,6 @@ pub fn export_extensions() -> Vec<&'static str> {
     }
     v
 }
-
-/// Text files: File → Place sets them as area type (Text Import Options).
-pub const TEXT_EXTS: &[&str] = &["txt"];
-
-/// RTF files: File → Place sets them as area type with their formatting.
-pub const RTF_EXTS: &[&str] = &["rtf"];
-
-/// Word documents: File → Place sets them as area type with their formatting.
-pub const DOCX_EXTS: &[&str] = &["docx"];
-
-/// Word 97-2003 documents: File → Place sets them as area type with their formatting.
-pub const DOC_EXTS: &[&str] = &["doc"];
 
 /// The Open and Place dialogs' Word filter: Word documents and Word 97-2003 documents.
 const WORD_EXTS: &[&str] = &["docx", "doc"];
@@ -1238,11 +1185,6 @@ pub fn plugin_formats() -> Vec<&'static Format> {
 /// The formats the installed importer plug-ins add ([`plugin_formats`] that read), by plug-in id.
 pub fn importer_formats() -> Vec<&'static Format> {
     plugin_formats().into_iter().filter(|f| f.read).collect()
-}
-
-/// The lower-case extension of a file name or path (empty when it has none).
-pub fn extension(name: &str) -> String {
-    std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
 /// A file name or path without its folder and extension (`/a/Poster.svg` → `Poster`).

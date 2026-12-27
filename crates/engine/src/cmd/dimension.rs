@@ -524,17 +524,47 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
 /// that can't be redrawn keeps the art it has. The labels are measured in the document's own
 /// composite fonts, also when another document's definitions of the same names are registered,
 /// and the colors convert through the document's own profiles, which the redraw saves in
-/// [`Dimension::inks`].
+/// [`Dimension::inks`]. The redraw waits for the installed fonts, so reading a file does it before the
+/// file opens, on the thread that reads it; a document made in another way is redrawn as it is added.
 pub(crate) fn conform(doc: &mut Document) {
+    let stale = off_mode(doc);
+    if !stale.is_empty() {
+        let cms = super::colormgmt::doc_cms(doc);
+        conform_through(doc, stale, cms);
+    }
+}
+
+/// Redraw the identified dimensions through the supplied color settings and report whether any were redrawn.
+pub(crate) fn conform_through(doc: &mut Document, stale: Vec<(NodeId, Dimension)>, cms: std::sync::Arc<vectorcraft_color::cms::Cms>) -> bool {
+    if stale.is_empty() {
+        return false;
+    }
+    // The document may not be open yet: the limit set is another document's then.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+    // A label is centered by its measured width here only, so it is measured in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    vectorcraft_color::cms::with_active(cms, || {
+        let mut redrawn = false;
+        for (id, d) in stale {
+            // An error leaves this dimension as it was.
+            redrawn |= doc.node(id).is_some() && replace(doc, id, d).is_ok();
+        }
+        redrawn
+    })
+}
+
+/// The dimensions of `doc` whose art isn't in its color mode, which [`conform`] redraws.
+pub(crate) fn off_mode(doc: &Document) -> Vec<(NodeId, Dimension)> {
+    let mut stale = Vec::new();
     if !doc.dimensions {
-        return;
+        return stale;
     }
     let mode = doc.color_mode;
     let off_mode = |c: &Color| match mode {
         ColorMode::Rgb => matches!(c, Color::Cmyk { .. }),
         ColorMode::Cmyk => matches!(c, Color::Rgb { .. }),
     };
-    let mut stale = Vec::new();
     doc.walk(|n| {
         if let Some(d) = &n.extras().dimension {
             let mut off = false;
@@ -550,17 +580,7 @@ pub(crate) fn conform(doc: &mut Document) {
             }
         }
     });
-    if stale.is_empty() {
-        return;
-    }
-    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let cms = super::colormgmt::doc_cms(doc);
-    vectorcraft_color::cms::with_active(cms, || {
-        for (id, d) in stale {
-            // An error leaves this dimension as it was; the others are still redrawn.
-            let _ = replace(doc, id, d);
-        }
-    });
+    stale
 }
 
 /// Option colour `c` as a paint in the document's colour model: in a CMYK document black is K

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use vectorcraft_doc::{Node, NodeKind, TraceView};
+
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
 
@@ -185,6 +187,9 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// Screen view: with `smooth_images` off, only images drawn at their size or larger keep hard
+    /// pixels. Images drawn smaller and the tiles of patterns are sampled smoothly.
+    pub smooth_shrunk_images: bool,
     /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
     /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
     /// images are, and so is an image marked [`vectorcraft_doc::NodeExtras::pixelated`]. Images
@@ -253,7 +258,7 @@ pub struct RenderOptions {
     pub solid_dashes: bool,
     /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
     /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
-    /// stroke that paints), and the art does not. Off, everything draws.
+    /// stroke that draws), and the art does not. Off, everything draws.
     pub shadows_only: bool,
     /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
     /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
@@ -285,6 +290,45 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    /// The options that decide how images are sampled, for the keys of pixels kept between frames.
+    pub(crate) fn image_smoothing(&self) -> (bool, bool) {
+        (self.smooth_images, self.smooth_shrunk_images)
+    }
+
+    /// Whether an image drawn with `m` (image pixels → device pixels) is sampled smoothly.
+    pub(crate) fn smooths_image(&self, m: craft_geom::Affine) -> bool {
+        self.smooth_images || (self.smooth_shrunk_images && !crate::images::magnified(m))
+    }
+
+    /// The Image Trace view this render uses for a group.
+    pub(crate) fn trace_view(&self, n: &Node) -> TraceView {
+        if !self.trace_views || self.outline || !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+            return TraceView::Result;
+        }
+        match &self.trace_source {
+            Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
+            _ => n.trace_view(),
+        }
+    }
+
+    /// The source image the trace view draws, including a hidden source.
+    pub fn trace_view_source<'a>(&self, n: &'a Node) -> Option<&'a Arc<Node>> {
+        let view = self.trace_view(n);
+        if !view.shows_source() {
+            return None;
+        }
+        let source = n.children()?.first()?;
+        let NodeKind::Image(im) = &source.kind else { return None };
+        if view == TraceView::Split {
+            let at = f64::from(im.width) * n.trace_split();
+            let det = im.xf.determinant();
+            if at <= 0.0 || im.height == 0 || !det.is_finite() || det.abs() < 1e-12 {
+                return None;
+            }
+        }
+        Some(source)
+    }
+
     /// Whether Rasterize bands are planned as for a coverage draw.
     pub(crate) fn plans_coverage(&self) -> bool {
         self.coverage_opacity || self.coverage_bands
@@ -366,6 +410,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            smooth_shrunk_images: false,
             hard_image_masks: true,
             isolated: None,
             precise: false,

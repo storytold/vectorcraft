@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::font_sheet::{DEFAULT_TEXT, MAX_CHARS};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 
-use super::{COMMAND, DEFAULT_TEXT, MAX_CHARS};
+use super::COMMAND;
 use crate::Session;
 
 include!("../../../../tests/support/cmd/addons/typetools/font_sheet/tests.rs");

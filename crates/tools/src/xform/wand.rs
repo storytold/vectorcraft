@@ -3,8 +3,9 @@
 //! Magic Wand: click an object to select every object with similar attributes. The matching and
 //! its settings (Magic Wand panel) live in the engine's `select.magicWand` command; Shift adds,
 //! Alt subtracts. Lasso: freehand loop selecting anchor points inside it (direct-selection
-//! style), and picking the gradient mesh points inside it with their meshes selected (the
-//! tool's `meshPoints` option, which a solid fill colour recolours); Shift adds, Alt subtracts.
+//! style), picking the gradient mesh points inside it with their meshes selected (the tool's
+//! `meshPoints` option, which a solid fill colour recolours), and selecting touched type objects
+//! whole; Shift adds, Alt subtracts.
 
 use std::collections::BTreeSet;
 
@@ -101,29 +102,46 @@ pub(crate) fn is_linked_page(cx: &ToolContext, id: NodeId) -> bool {
     cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.link.page.is_some() && pdf(p))) && cx.doc.editable()(id)
 }
 
-/// Whether the filled loop reaches an editable linked page within its visible clipping region.
-fn reaches_linked_page(cx: &ToolContext, poly: &[Point]) -> bool {
+/// The objects in `cx` touched by the closed loop `poly` (within clipping masks and isolation).
+fn loop_touched(cx: &ToolContext, poly: &[Point]) -> Vec<NodeId> {
     vectorcraft_doc::hit::touched_by_loop(
         cx.doc,
         poly,
-        vectorcraft_doc::hit::PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ..Default::default() },
+        vectorcraft_doc::hit::PathTouchOptions {
+            scope: cx.isolation,
+            outline: cx.outline,
+            skip_guides: !cx.guides,
+            type_path_only: cx.type_path_only,
+            ..Default::default()
+        },
     )
-    .into_iter()
-    .any(|id| is_linked_page(cx, id))
+}
+
+/// Whether the filled loop reaches an editable linked page within its visible clipping region.
+fn reaches_linked_page(cx: &ToolContext, poly: &[Point]) -> bool {
+    loop_touched(cx, poly).into_iter().any(|id| is_linked_page(cx, id))
 }
 
 /// The selection a closed loop `poly` (even-odd) makes, for the Lasso and the Polygonal Lasso:
-/// the anchor points inside it on every editable path a click can pick, and the gradient mesh
-/// and envelope points inside it, which `mesh` keeps picked, with their meshes. `add` (Shift) adds to the
-/// selection and `sub` (Alt) subtracts from it. A loop that picks nothing and reaches a linked
-/// page also shows [`LINKED_PAGE`] in the status bar.
+/// the anchor points inside it on every editable path a click can pick, the gradient mesh
+/// and envelope points inside it, which `mesh` keeps picked, with their meshes, and the editable
+/// type objects the loop touches (selected whole). `add` (Shift) adds to the selection and `sub`
+/// (Alt) subtracts from it. A loop that picks nothing and reaches a linked page also shows
+/// [`LINKED_PAGE`] in the status bar.
 pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point], add: bool, sub: bool) -> Vec<Action> {
     // Anchors inside the loop for every editable path the Lasso may pick.
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
-    let reads = |n: &Node| EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+    let mut has_text = false;
+    let reads = |n: &Node| {
+        EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide) || matches!(n.kind, NodeKind::Text(_))
+    };
     let editable = cx.doc.editable();
     walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            has_text |= editable(n.id) && cx.doc.is_visible(n.id);
+            return;
+        }
         // Evaluate eligibility only for art touched by the loop, once per object even when many
         // of its mesh points or both its path and mesh points are picked.
         let mut allowed = None;
@@ -141,6 +159,20 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
             }
         }
     });
+    // Editable type objects touched by the loop are selected whole (point type, area type, and
+    // type on a path), respecting clipping masks, visibility, locks, and isolation (#15512).
+    let touched = has_text.then(|| loop_touched(cx, poly));
+    if let Some(ids) = &touched {
+        for &id in ids {
+            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
+                && editable(id)
+                && cx.doc.is_visible(id)
+                && !hits.iter().any(|(h, _)| *h == id)
+            {
+                hits.push((id, BTreeSet::new()));
+            }
+        }
+    }
     // The mesh points inside the loop are picked, and their meshes selected whole;
     // Alt deselects a mesh only when it loses its last picked point.
     // A mesh selected only through a group around it stays selected when none of its points was
@@ -159,7 +191,8 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     } else {
         "set"
     };
-    let notice = (items.is_empty() && inside.is_empty() && reaches_linked_page(cx, poly)).then(|| Action::Status(LINKED_PAGE.into()));
+    let linked = || touched.as_deref().map_or_else(|| reaches_linked_page(cx, poly), |ids| ids.iter().any(|&id| is_linked_page(cx, id)));
+    let notice = (items.is_empty() && inside.is_empty() && linked()).then(|| Action::Status(LINKED_PAGE.into()));
     std::iter::once(Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": mode }))).chain(notice).collect()
 }
 
@@ -556,5 +589,161 @@ mod tests {
         renamed.images.insert("linked-page".into(), vectorcraft_doc::ImageBlob::new("application/pdf", b"%PDF-1.7\n".to_vec()));
         let a = in_doc(&renamed, &mut LassoTool::default(), [(320.0, 120.0), (380.0, 120.0), (320.0, 180.0)]);
         assert_eq!(a.iter().filter(|a| matches!(a, Action::Status(_))).count(), 1, "{a:?}");
+    }
+
+    /// The Lasso selects point type, area type, and type on a path whole when the loop touches
+    /// them (alongside path anchors and Shift/Alt modifiers), while skipping locked or hidden
+    /// type objects (#15512).
+    #[test]
+    fn lasso_selects_point_area_and_path_type() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        let (mut d, area_id) = doc_with_area_type();
+        let layer = d.layers[0].id;
+        let rect_id = d.layers[0].children().unwrap()[0].id;
+
+        let point_id = d.alloc_id();
+        let point_text = TextObject::point(Point::new(100.0, 50.0), "Hello", CharStyle { size: 24.0, ..Default::default() });
+        d.insert(Some(layer), usize::MAX, Node::new(point_id, NodeKind::Text(Box::new(point_text)))).unwrap();
+
+        let path_type_id = d.alloc_id();
+        let mut on_path = TextObject::point(Point::ZERO, "Along path", Default::default());
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 450.0)),
+            craft_geom::PathEl::LineTo(Point::new(300.0, 450.0)),
+        ]));
+        on_path.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        d.insert(Some(layer), usize::MAX, Node::new(path_type_id, NodeKind::Text(Box::new(on_path)))).unwrap();
+
+        for (locked, visible) in [(true, true), (false, false)] {
+            let skipped = d.alloc_id();
+            let mut n = Node::new(skipped, NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 50.0), "Skip", Default::default()))));
+            n.locked = locked;
+            n.visible = visible;
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let box_loop = |x0: f64, y0: f64, x1: f64, y1: f64| [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+        let run = |poly: &[Point], add: bool, sub: bool| -> (Vec<(u64, usize)>, String) {
+            let actions = lasso_select(&cx, &mut MeshEdit::default(), poly, add, sub);
+            let [Action::Exec(cmd, v)] = actions.as_slice() else { panic!("expected one exec: {actions:?}") };
+            assert_eq!(cmd, "select.anchorsMany");
+            let items =
+                v["items"].as_array().unwrap().iter().map(|it| (it["id"].as_u64().unwrap(), it["anchors"].as_array().unwrap().len())).collect();
+            (items, v["mode"].as_str().unwrap().to_owned())
+        };
+
+        // Point type (locked and hidden siblings at the same spot are skipped).
+        assert_eq!(run(&box_loop(90.0, 20.0, 180.0, 70.0), false, false), (vec![(point_id.0, 0)], "set".to_owned()));
+        // Area type (120 x 40 at (300, 300)).
+        assert_eq!(run(&box_loop(310.0, 310.0, 350.0, 330.0), false, false), (vec![(area_id.0, 0)], "set".to_owned()));
+        // Type on a path (horizontal line at y = 450).
+        assert_eq!(run(&box_loop(120.0, 430.0, 200.0, 470.0), false, false), (vec![(path_type_id.0, 0)], "set".to_owned()));
+        // Misses all text and paths.
+        assert_eq!(run(&box_loop(500.0, 500.0, 540.0, 540.0), false, false), (vec![], "set".to_owned()));
+        // Combined loop over the rectangle's top-left corner (100, 100) and the point type above it.
+        assert_eq!(run(&box_loop(80.0, 20.0, 140.0, 120.0), false, false), (vec![(rect_id.0, 1), (point_id.0, 0)], "set".to_owned()));
+        // Shift-add and Alt-subtract preserve mode for type objects.
+        assert_eq!(run(&box_loop(310.0, 310.0, 350.0, 330.0), true, false), (vec![(area_id.0, 0)], "add".to_owned()));
+        assert_eq!(run(&box_loop(310.0, 310.0, 350.0, 330.0), false, true), (vec![(area_id.0, 0)], "subtract".to_owned()));
+    }
+
+    /// Lasso type selection respects clipping masks and isolation mode (#15512).
+    #[test]
+    fn lasso_type_selection_respects_clipping_and_isolation() {
+        use std::sync::Arc;
+        use vectorcraft_doc::TextObject;
+
+        // Area type at (300..420, 300..340) clipped by layer mask (250..360, 250..400).
+        let (d, area_id, _) = doc_with_type_on_a_layer_masks_edge();
+        let (s, p) = (Selection::default(), paint());
+        let cx_clipped = cx(&d, &s, &p);
+        let box_loop = |x0: f64, y0: f64, x1: f64, y1: f64| [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+        let ids_of = |c: &ToolContext, poly: &[Point]| -> Vec<u64> {
+            let [Action::Exec(_, v)] = &lasso_select(c, &mut MeshEdit::default(), poly, false, false)[..] else { panic!() };
+            v["items"].as_array().unwrap().iter().map(|it| it["id"].as_u64().unwrap()).collect()
+        };
+        // Clipped-away right half picks nothing; visible left half picks the area type.
+        assert_eq!(ids_of(&cx_clipped, &box_loop(370.0, 310.0, 410.0, 330.0)), Vec::<u64>::new());
+        assert_eq!(ids_of(&cx_clipped, &box_loop(310.0, 310.0, 350.0, 330.0)), vec![area_id.0]);
+
+        // Isolation mode: only type inside the isolated group is picked.
+        let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        let inside_id = d.alloc_id();
+        let inside_node = Node::new(inside_id, NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "In", Default::default()))));
+        let group_id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, Node::new(group_id, NodeKind::Group { children: vec![Arc::new(inside_node)], clip: false })).unwrap();
+        let outside_id = d.alloc_id();
+        d.insert(
+            Some(layer),
+            usize::MAX,
+            Node::new(outside_id, NodeKind::Text(Box::new(TextObject::point(Point::new(200.0, 50.0), "Out", Default::default())))),
+        )
+        .unwrap();
+        let cx_iso = ToolContext { isolation: Some(group_id), ..cx(&d, &s, &p) };
+        assert_eq!(ids_of(&cx_iso, &box_loop(20.0, 20.0, 300.0, 90.0)), vec![inside_id.0]);
+    }
+
+    /// With `type_path_only` enabled, Lasso tests the loop against the text baseline, area frame,
+    /// or type path instead of the text bounds, while still selecting loops that intersect or
+    /// enclose that geometry (#15512).
+    #[test]
+    fn lasso_type_selection_honors_type_path_only() {
+        use vectorcraft_doc::{CharStyle, Document, TextKind, TextObject};
+
+        let mut d = Document::new(600.0, 600.0);
+        let layer = d.layers[0].id;
+
+        // Point type at baseline y = 100 with bounds (10, 84)..(70, 104).
+        let point_id = d.alloc_id();
+        let mut pt = TextObject::point(Point::new(10.0, 100.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+        pt.cached_bounds = Some(Rect::new(0.0, -16.0, 60.0, 4.0));
+        d.insert(Some(layer), usize::MAX, Node::new(point_id, NodeKind::Text(Box::new(pt)))).unwrap();
+
+        // Area type with frame (200, 200)..(360, 280) and no baselines inside the empty center.
+        let area_id = d.alloc_id();
+        let mut area = TextObject::point(Point::new(200.0, 200.0), "Area", Default::default());
+        area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        d.insert(Some(layer), usize::MAX, Node::new(area_id, NodeKind::Text(Box::new(area)))).unwrap();
+
+        // Type on a path along y = 400 from x = 100 to x = 260, with glyphs extending above.
+        let path_id = d.alloc_id();
+        let mut on_path = TextObject::point(Point::ZERO, "OnPath", Default::default());
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 400.0)),
+            craft_geom::PathEl::LineTo(Point::new(260.0, 400.0)),
+        ]));
+        on_path.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        on_path.cached_bounds = Some(Rect::new(100.0, 380.0, 260.0, 404.0));
+        d.insert(Some(layer), usize::MAX, Node::new(path_id, NodeKind::Text(Box::new(on_path)))).unwrap();
+
+        let (s, p) = (Selection::default(), paint());
+        let box_loop = |x0: f64, y0: f64, x1: f64, y1: f64| [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+        let ids_of = |type_path_only: bool, poly: &[Point]| -> Vec<u64> {
+            let c = ToolContext { type_path_only, ..cx(&d, &s, &p) };
+            let [Action::Exec(_, v)] = &lasso_select(&c, &mut MeshEdit::default(), poly, false, false)[..] else { panic!() };
+            v["items"].as_array().unwrap().iter().map(|it| it["id"].as_u64().unwrap()).collect()
+        };
+
+        // Point type: loop inside bounds (20..30, 88..92) above baseline y = 100.
+        assert_eq!(ids_of(false, &box_loop(20.0, 88.0, 30.0, 92.0)), vec![point_id.0]);
+        assert_eq!(ids_of(true, &box_loop(20.0, 88.0, 30.0, 92.0)), Vec::<u64>::new());
+        // Crossing or enclosing the baseline selects point type even with type_path_only.
+        assert_eq!(ids_of(true, &box_loop(20.0, 96.0, 30.0, 104.0)), vec![point_id.0]);
+        assert_eq!(ids_of(true, &box_loop(0.0, 90.0, 80.0, 110.0)), vec![point_id.0]);
+
+        // Area type: loop strictly inside frame interior misses with type_path_only; crossing or enclosing frame hits.
+        assert_eq!(ids_of(false, &box_loop(240.0, 220.0, 320.0, 260.0)), vec![area_id.0]);
+        assert_eq!(ids_of(true, &box_loop(240.0, 220.0, 320.0, 260.0)), Vec::<u64>::new());
+        assert_eq!(ids_of(true, &box_loop(195.0, 220.0, 210.0, 260.0)), vec![area_id.0]);
+        assert_eq!(ids_of(true, &box_loop(190.0, 190.0, 370.0, 290.0)), vec![area_id.0]);
+
+        // Type on a path: loop strictly above the path misses with type_path_only; crossing or enclosing path hits.
+        assert_eq!(ids_of(true, &box_loop(120.0, 382.0, 200.0, 394.0)), Vec::<u64>::new());
+        assert_eq!(ids_of(true, &box_loop(120.0, 395.0, 200.0, 405.0)), vec![path_id.0]);
+        assert_eq!(ids_of(true, &box_loop(90.0, 390.0, 270.0, 410.0)), vec![path_id.0]);
     }
 }

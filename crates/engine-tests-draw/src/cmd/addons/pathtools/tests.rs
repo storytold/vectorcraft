@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{AnchorKind, PathData, Point};
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::brush::{anchors_beside_the_packed_steps, packed_stroke_with_a_long_sweep};
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeId};
 use vectorcraft_tools::{Action, Overlay, PointerEvent, PointerKind};
 
@@ -371,6 +372,69 @@ fn set_changes_the_numbers_in_one_step_and_nothing_without_a_change() {
     assert_eq!(path(&s, id).anchor_count(), 16);
 }
 
+/// With `basis: "page"` the reference point is on the box square to the page while the bounding box of
+/// a turned shape stands at its angle. Another basis is an error.
+#[test]
+fn set_with_the_page_basis_keeps_a_point_of_the_box_square_to_the_page() {
+    let mut s = session();
+    let r = s.execute("addon.pathtools.shape.create", &json!({"kind": "rectangle", "center": [200, 150], "width": 80, "height": 40})).unwrap();
+    let id = id_of(&r);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let page =
+        |s: &Session, i: usize| vectorcraft_doc::OrientedBox::aligned(s.doc().unwrap().doc.bounds_of(&[id], false).unwrap()).reference_point(i);
+    for refi in 0..9 {
+        let was = page(&s, refi);
+        s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 140, "reference": refi, "basis": "page"})).unwrap();
+        assert!(page(&s, refi).distance(was) < 1e-6, "reference {refi}: {was:?} moved to {:?}", page(&s, refi));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    refuses(&mut s, "addon.pathtools.shape.set", &[json!({"id": id.0, "width": 50, "reference": 0, "basis": "turned"})]);
+}
+
+/// A shape resized and put back keeps the port frame it had, so a connector's end stays on the art when Rotate Bounding
+/// Box then turns the box alone.
+#[test]
+fn a_shape_put_back_holds_its_connector_ports_when_its_box_turns() {
+    let shapes = [
+        ("addon.pathtools.shape.create", json!({"kind": "star", "center": [200, 150], "width": 100, "height": 100})),
+        ("shape.line", json!({"x1": 100, "y1": 100, "x2": 200, "y2": 100})),
+    ];
+    let edits = [("addon.pathtools.shape.set", "width"), ("object.setLiveShape", "lineLength")];
+    for ((create, params), (edit, key)) in shapes.into_iter().zip(edits) {
+        let mut s = session();
+        let id = id_of(&s.execute(create, &params).unwrap());
+        // A connector on a shape without a frame goes back too, whatever rounding the sizes add to the frame.
+        s.execute("connector.create", &json!({"start": [350, 20], "end": {"object": id.0, "port": "right"}})).unwrap();
+        let (doc, undo) = (s.doc().unwrap().doc.clone(), steps(&s));
+        for size in [67, 98, 117, 160, 167, 189] {
+            let scope = s.begin_undo_scope().unwrap();
+            for size in [size, 100] {
+                s.execute(edit, &json!({"id": id.0, key: size})).unwrap();
+            }
+            assert!(s.end_undo_scope_dropping_unchanged(scope), "{create}: {size} and back leaves no step");
+            assert_eq!((steps(&s), &s.doc().unwrap().doc), (undo, &doc), "{create}: {size}");
+        }
+        select(&mut s, &[id]);
+        for percent in [200, 50] {
+            s.execute("object.scale", &json!({"sx": percent, "sy": percent, "origin": [200, 150]})).unwrap();
+        }
+        let frame = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().extras().port_frame;
+        let explicit = frame(&s);
+        assert!(explicit.is_some(), "{create}: the scale gives the shape a frame");
+        let wire = id_of(&s.execute("connector.create", &json!({"start": [350, 20], "end": {"object": id.0, "port": "right"}})).unwrap());
+        let ends = |s: &mut Session| s.execute("connector.get", &json!({"id": wire.0})).unwrap()["points"].clone();
+        let attached = ends(&mut s);
+        for size in [160, 100] {
+            s.execute(edit, &json!({"id": id.0, key: size})).unwrap();
+            assert_eq!(ends(&mut s) == attached, size == 100, "{create}: the end follows the shape at {size}");
+        }
+        assert_eq!(frame(&s), explicit, "{create}: the shape keeps its frame");
+        select(&mut s, &[id]);
+        s.execute("object.rotateBoundingBox", &json!({"angle": 30})).unwrap();
+        assert_eq!(ends(&mut s), attached, "{create}: the end stays while the box turns alone");
+    }
+}
+
 #[test]
 fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
     let mut s = session();
@@ -726,7 +790,7 @@ fn an_anchor_edit_makes_it_a_plain_path_and_transforms_keep_it_editable() {
     assert_eq!((path(&s, id).anchor_count(), steps(&s)), (12, n + 1));
     assert!((shape_of(&s, id).unwrap().rotation + 30.0).abs() < 1e-6, "the turn stays");
     // Stretched along its turned bounding box: still the shape, wider along its own axis.
-    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 100, "origin": [220, 140], "basis": "box"})).unwrap();
     let r = shape_of(&s, id).unwrap();
     assert!((r.width - 300.0).abs() < 1e-6 && (r.height - 200.0).abs() < 1e-6 && (r.rotation + 30.0).abs() < 1e-6, "{r:?}");
     s.execute("edit.undo", &json!({})).unwrap();

@@ -32,7 +32,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_text::thread::{distribute_fragment, joins_later};
+use vectorcraft_text::thread::{StoryPlace, distribute_fragment, joins_later};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
@@ -174,7 +174,7 @@ fn flows_back(h: &Host, doc: Doc, [id, next]: [NodeId; 2], f: &TypeFragment) -> 
         all.append(edit::copy_range(&after, 0, end));
         let fonts = FontDb::global();
         let _fonts = fonts.lend_document_composite_fonts(&st.doc.composite_fonts);
-        let parts = distribute_fragment(fonts, &[t, next], &all, t.first_para_continues, t.list_counts());
+        let parts = distribute_fragment(fonts, &[t, next], &all, StoryPlace::of(&[t, next]), t.list_counts());
         Ok(parts.first().is_some_and(|part| edit::runs_len(&part.runs) > len))
     })
 }
@@ -201,8 +201,12 @@ pub(super) fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::re
 
 /// Records for the ranges of `w`, its text as it was before the edit, that `removed` bytes at byte
 /// `at` of the story's text became `inserted`. A frame that did not hold those bytes records
-/// nothing: its ranges are stale when the edit changed its text all the same.
+/// nothing: its ranges are stale when the edit changed its text all the same. The ranges of the
+/// story `w` is a frame of record the edit too.
 pub(super) fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
+    if !w.story {
+        threads::record_from_frame(h, w, at, removed, inserted, how)?;
+    }
     let text = &w.index.text;
     let Some(at) = at.checked_sub(w.before) else { return Ok(()) };
     let (Some(kept), Some(gone)) = (text.get(..at), text.get(at..at + removed)) else { return Ok(()) };

@@ -1766,6 +1766,228 @@ fn gap_search_past_its_work_limit_is_an_error() {
     assert_eq!(history_state(&s).0, applied, "Gap Detection on changes nothing");
 }
 
+/// The Shape Builder and Fill Area tools agree with their commands past the gap search's work
+/// limit: over an area the command refuses, nothing is highlighted and a tooltip gives the
+/// command's reason, and a click gives it as the status and changes nothing. With Gap Detection off
+/// the same area highlights, and a click there runs the command.
+#[test]
+fn builder_tools_refuse_while_hovering_what_a_limited_gap_search_refuses() {
+    use vectorcraft_tools::builder::GAPS_LIMITED;
+    use vectorcraft_tools::{Cursor, Overlay};
+    let v = ViewInfo::default();
+    // Inside a square around the circles, and outside every circle.
+    let at = Point::new(70.0, 70.0);
+    for (tool, cmd) in [("shapeBuilder", "shapeBuilder.merge"), ("fillArea", "shapeBuilder.copyRegion")] {
+        let mut s = session();
+        let mut ids = crowded_circles(&mut s);
+        ids.push(rect(&mut s, 60.0, 60.0, 80.0, 80.0));
+        let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        s.execute("select.set", &json!({"ids": all})).unwrap();
+        let params = match tool {
+            "fillArea" => json!({"point": [at.x, at.y], "gap": 0.05}),
+            _ => json!({"ids": all, "points": [[at.x, at.y]], "gap": 0.05}),
+        };
+        let refused = s.execute(cmd, &params).expect_err("the gap search passes its work limit").to_string();
+        assert!(refused.contains(GAPS_LIMITED), "{cmd}: {refused}");
+        s.select_tool(tool, v).unwrap();
+        let hover = |s: &mut Session| {
+            s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+            s.tool_poll(v, true).unwrap();
+            let overlays = s.overlays(v);
+            let tips: Vec<&str> = overlays.iter().filter_map(|o| if let Overlay::HoverText { text, .. } = o { Some(*text) } else { None }).collect();
+            (tips, overlays.iter().any(|o| matches!(o, Overlay::Path { .. })))
+        };
+        let click = |s: &mut Session| {
+            let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+            asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap());
+            asks.extend(s.tool_poll(v, true).unwrap());
+            asks
+        };
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+        let before = snapshot(&s);
+        assert_eq!(hover(&mut s), (vec![GAPS_LIMITED], false), "{tool}");
+        assert_eq!(s.cursor(at, Mods::default(), v), Cursor::NotAllowed, "{tool}");
+        assert_eq!(click(&mut s), vec![UiRequest::Status(GAPS_LIMITED.into())], "{tool}");
+        assert!(*s.doc().unwrap().doc == before.0, "{tool}: a refused click changes nothing");
+        assert_eq!(history_state(&s), before.1, "{tool}");
+
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": false}})).unwrap();
+        assert_eq!(hover(&mut s), (vec![], true), "{tool}: Gap Detection off");
+        let clear = if tool == "fillArea" { UiRequest::ClearStatus(GAPS_LIMITED.into()) } else { UiRequest::Status(String::new()) };
+        assert_eq!(click(&mut s), vec![clear], "{tool}: the click clears the reason");
+        assert_eq!(s.journal.last().unwrap().0, cmd);
+    }
+}
+
+/// Hovering an empty place maps every path, and past the gap search's work limit that map does not
+/// make Fill Area refuse an area far from the crowded paths, which the command fills. The next
+/// search that needs every path takes that map again.
+#[test]
+fn fill_area_fills_away_from_a_limited_gap_search_after_hovering_an_empty_place() {
+    use vectorcraft_tools::builder::{AreaFinder, GAPS_LIMITED, maps_built};
+    let v = ViewInfo::default();
+    let mut s = session();
+    let mut ids = crowded_circles(&mut s);
+    ids.push(rect(&mut s, 400.0, 400.0, 40.0, 40.0));
+    let (empty, inside) = (Point::new(250.0, 250.0), Point::new(420.0, 420.0));
+
+    let mut finder = AreaFinder::new(&s.doc().unwrap().doc, &ids, None, 0.05, true);
+    assert!(finder.find(empty).is_none() && finder.gaps_limited(), "the map of every path passes the limit");
+    assert!(finder.find(inside).is_some_and(|a| !a.gaps_limited) && !finder.gaps_limited());
+    let maps = maps_built();
+    assert!(finder.find(empty).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built(), maps, "the map of every path is not made again");
+    let outside = Point::new(5000.0, 5000.0);
+    assert!(finder.find(outside).is_none() && !finder.gaps_limited(), "no path is near, whatever the last search met");
+
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    s.select_tool("fillArea", v).unwrap();
+    for at in [empty, inside] {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        s.tool_poll(v, true).unwrap();
+    }
+    assert_ne!(s.cursor(inside, Mods::default(), v), vectorcraft_tools::Cursor::NotAllowed);
+    let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, inside.x, inside.y), v).unwrap();
+    asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, inside.x, inside.y), v).unwrap());
+    assert!(!asks.contains(&UiRequest::Status(GAPS_LIMITED.into())), "{asks:?}");
+    assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
+
+    // A click where the limited search finds no area gives the command's reason, and one away from
+    // every path clears it.
+    let before = snapshot(&s);
+    for (at, limited, ask) in [(empty, true, UiRequest::Status(GAPS_LIMITED.into())), (outside, false, UiRequest::ClearStatus(GAPS_LIMITED.into()))] {
+        let refused = s.execute("shapeBuilder.copyRegion", &json!({"point": [at.x, at.y], "gap": 0.05})).unwrap_err().to_string();
+        assert_eq!(refused.contains(GAPS_LIMITED), limited, "{refused}");
+        let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap());
+        assert_eq!(asks, vec![ask], "{at:?}");
+        assert!(*s.doc().unwrap().doc == before.0, "{at:?}: a refused click changes nothing");
+    }
+}
+
+/// Searches from an empty place whose larger and larger windows each reach one more square map each
+/// window once: a search from next to it takes the maps of the first one, with the crowded paths
+/// far off in the map of every path.
+#[test]
+fn fill_area_keeps_the_maps_of_the_windows_around_a_point() {
+    use vectorcraft_tools::builder::{AreaFinder, maps_built};
+    let mut s = session();
+    let mut ids = crowded_circles(&mut s);
+    let empty = Point::new(6100.0, 100.0);
+    for away in [40.0, 200.0, 800.0, 3000.0] {
+        ids.push(rect(&mut s, empty.x + away, empty.y, 5.0, 5.0));
+    }
+    let mut finder = AreaFinder::new(&s.doc().unwrap().doc, &ids, None, 0.05, true);
+    let maps = maps_built();
+    assert!(finder.find(empty).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built() - maps, 5, "one map for each window that reaches another square, and one of every path");
+    let maps = maps_built();
+    assert!(finder.find(Point::new(empty.x + 1.0, empty.y)).is_none() && finder.gaps_limited());
+    assert_eq!(maps_built(), maps, "no map is made again");
+}
+
+/// A press in an empty place is hovered at its release: back in the square the pointer came from,
+/// the square shows again without a move.
+#[test]
+fn fill_area_release_after_an_empty_press_hovers_where_it_is() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.select_tool("fillArea", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, 10.0, 10.0), v).unwrap();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 10.0), (PointerKind::Up, 10.0)] {
+        s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+    }
+    assert_eq!(s.cursor(Point::new(10.0, 10.0), Mods::default(), v), vectorcraft_tools::Cursor::LivePaintBucketFace);
+}
+
+/// A press in an empty place leaves the origin unhighlighted when the press is dropped or Escape ends it.
+#[test]
+fn fill_area_dropped_press_does_not_hover_the_origin() {
+    use vectorcraft_tools::{Cursor, Overlay};
+
+    let v = ViewInfo::default();
+    for escape in [false, true] {
+        let mut s = session();
+        rect(&mut s, -10.0, -10.0, 20.0, 20.0);
+        s.select_tool("fillArea", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Move, 0.0, 0.0), v).unwrap();
+        assert_eq!(s.cursor(Point::ZERO, Mods::default(), v), Cursor::LivePaintBucketFace);
+        s.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 100.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+        if escape {
+            s.forget_tool_press();
+            s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Up, 0.0, 0.0), v).unwrap();
+        } else {
+            s.drop_tool_press(v).unwrap();
+        }
+        assert!(!s.overlays(v).iter().any(|o| matches!(o, Overlay::Path { .. })));
+        assert_eq!(s.cursor(Point::ZERO, Mods::default(), v), Cursor::LivePaintBucket);
+    }
+}
+
+/// The command maps the paths near the point it gets, so one end of a square may be refused, near
+/// a line that reaches the crowded paths, and the other end not. Fill Area answers for the point
+/// under the pointer in either, whichever it hovers first and whether or not it hovers the point
+/// before the click.
+#[test]
+fn fill_area_refuses_a_point_and_fills_another_of_the_same_area() {
+    use vectorcraft_tools::{Cursor, Overlay, builder::GAPS_LIMITED};
+    let v = ViewInfo::default();
+    let (refused, filled) = (Point::new(240.0, 215.0), Point::new(280.0, 280.0));
+    for hovered in [true, false] {
+        let mut s = session();
+        crowded_circles(&mut s);
+        rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+        line(&mut s, (100.0, 100.0), (250.0, 250.0));
+        let err = s.execute("shapeBuilder.copyRegion", &json!({"point": [refused.x, refused.y], "gap": 0.05})).unwrap_err().to_string();
+        assert!(err.contains(GAPS_LIMITED), "{err}");
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+        s.select_tool("fillArea", v).unwrap();
+        let hover = |s: &mut Session, at: Point| {
+            s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+            s.tool_poll(v, true).unwrap();
+            s.cursor(at, Mods::default(), v)
+        };
+        assert_eq!(hover(&mut s, refused), Cursor::NotAllowed);
+        if hovered {
+            assert_eq!(hover(&mut s, filled), Cursor::LivePaintBucketFace);
+            assert_eq!(hover(&mut s, refused), Cursor::NotAllowed, "after the point that fills");
+            assert_eq!(hover(&mut s, filled), Cursor::LivePaintBucketFace);
+        }
+        let mut asks = s.pointer(&PointerEvent::new(PointerKind::Down, filled.x, filled.y), v).unwrap();
+        asks.extend(s.pointer(&PointerEvent::new(PointerKind::Up, filled.x, filled.y), v).unwrap());
+        assert!(asks.is_empty(), "hovered first: {hovered}: {asks:?}");
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion", "hovered first: {hovered}");
+    }
+    // A press before the search for the point that fills is done: the pointer shows the refusal.
+    let mut s = session();
+    crowded_circles(&mut s);
+    rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+    line(&mut s, (100.0, 100.0), (250.0, 250.0));
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    s.select_tool("fillArea", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, filled.x, filled.y), v).unwrap();
+    let asks = s.pointer(&PointerEvent::new(PointerKind::Down, refused.x, refused.y), v).unwrap();
+    assert_eq!(asks, vec![UiRequest::Status(GAPS_LIMITED.into())]);
+    assert_eq!(s.cursor(refused, Mods::default(), v), Cursor::NotAllowed);
+    // It goes when the press is dragged off the point, and the release hovers where it is.
+    let shown = |s: &mut Session, at: Point| {
+        let outlines = s.overlays(v).iter().filter(|o| matches!(o, Overlay::Path { .. })).count();
+        let tips = s.overlays(v).iter().filter(|o| matches!(o, Overlay::HoverText { .. })).count();
+        (s.cursor(at, Mods::default(), v), outlines, tips)
+    };
+    s.pointer(&PointerEvent::new(PointerKind::Drag, filled.x, filled.y), v).unwrap();
+    assert_eq!(shown(&mut s, filled), (Cursor::LivePaintBucket, 0, 0), "dragged");
+    for (at, want) in [(refused, (Cursor::NotAllowed, 0, 1)), (filled, (Cursor::LivePaintBucketFace, 1, 0))] {
+        assert!(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap().is_empty());
+        s.tool_poll(v, true).unwrap();
+        assert_eq!(shown(&mut s, at), want, "released at {at:?}");
+        s.pointer(&PointerEvent::new(PointerKind::Down, refused.x, refused.y), v).unwrap();
+    }
+}
+
 /// Shape Builder and its regions query run the checked gap search once, before building a map,
 /// and past the work limit build no map. A map keeps the answer, so asking it again does not
 /// search again.
@@ -1914,7 +2136,7 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
         let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&[&n], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(&s.doc().unwrap().doc, &[&n], on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));
@@ -7402,15 +7624,40 @@ fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
 }
 
-/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
-/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
-/// offer it there.
+/// Merge Selected makes a Live Paint group's faces again when one of its paths goes into a layer, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn merging_a_live_paint_path_into_a_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[held.id, layer]).merge);
+    assert!(s.execute("layer.merge", &json!({"ids": [held.id.0, layer.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+    s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]), Some(layer));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+}
+
+/// Collect in New Layer and Merge Selected refuse a Live Paint path when the path left has no size or
+/// only lone anchors, as the group has nothing to make its faces and edges from. The Layers panel does
+/// not offer them there.
 #[test]
 fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
     use craft_geom::{Anchor, SubPath};
     use vectorcraft_tools::builder::sources;
     let mut s = session();
     let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
     let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
     let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
@@ -7421,6 +7668,8 @@ fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
         let before = s.doc().unwrap().doc.clone();
         assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
         assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+        assert!(s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
     }
 }
@@ -7596,15 +7845,13 @@ fn layers_drag_of_an_empty_live_paint_group_into_another_joins_it() {
     assert!(s.doc().unwrap().doc.node(h).is_some());
 }
 
-/// Give Live Paint group `g` a lock, hidden state, appearance, knockout, opacity mask and
+/// Give Live Paint group `g` an isolated blending state, appearance, knockout, opacity mask and
 /// graphic style link, and return it as it then is.
 fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
     use vectorcraft_doc::{Knockout, OpacityMask};
     let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("t", |d, _| {
         let n = d.node_mut(g).unwrap();
-        n.locked = true;
-        n.visible = false;
         n.isolate = true;
         n.knockout = Knockout::On;
         n.appearance.set_stroke(Paint::solid(Color::rgb(0.0, 0.5, 0.0)));
@@ -7619,7 +7866,7 @@ fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
 
 /// Asserts that `after` is `before` with other children and Gap Options.
 fn same_group_but_children(before: &Node, after: &Node) {
-    assert_eq!((after.locked, after.visible, after.isolate), (true, false, true));
+    assert_eq!((after.locked, after.visible, after.isolate), (false, true, true));
     assert_eq!(after.appearance, before.appearance, "the group's own appearance");
     assert_eq!(after.extras().mask, before.extras().mask, "the opacity mask");
     assert_eq!(after.extras().graphic_style, Some(7), "the graphic style link");
@@ -7629,12 +7876,26 @@ fn same_group_but_children(before: &Node, after: &Node) {
     assert_eq!(after, &want);
 }
 
+/// Merge keeps the group's own properties. A locked or hidden group named in `ids` is refused, and
+/// nothing changes.
 #[test]
-fn live_paint_merge_keeps_the_groups_lock_visibility_mask_and_graphic_style() {
+fn live_paint_merge_keeps_the_groups_mask_and_graphic_style_and_refuses_a_locked_group() {
     let mut s = session();
     let g = live(&mut s);
     let before = dress_live_group(&mut s, g);
     let c = rect(&mut s, 120.0, 20.0, 100.0, 20.0);
+    let state = |s: &mut Session, locked: bool, visible: bool| {
+        let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+        (n.locked, n.visible) = (locked, visible);
+    };
+    for (locked, visible) in [(true, true), (false, false)] {
+        state(&mut s, locked, visible);
+        let kept = s.doc().unwrap().doc.clone();
+        let e = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", g.0)), "{e}");
+        assert_eq!(s.doc().unwrap().doc, kept);
+    }
+    state(&mut s, false, true);
     let r = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap();
     assert_eq!(NodeId(r["id"].as_u64().unwrap()), g);
     let after = node(&s, g);
@@ -10314,6 +10575,23 @@ fn image_trace_saved_presets_count_their_changes() {
     let first = s.trace_preset_changes_since(seen).next().map(|c| (c.name.clone(), c.renamed_from.clone()));
     assert_eq!(first, Some(("D".to_string(), Some("C".to_string()))));
     assert_eq!(s.trace_preset_changes_since(seen).count(), 41);
+}
+
+/// A failed batch puts back the saved presets its steps changed: they have a new revision, so a panel reads them again,
+/// and the rename that was taken back is not recorded, so a panel does not follow it.
+#[test]
+fn image_trace_a_failed_batch_records_no_preset_change() {
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "A"})).unwrap();
+    let (presets, seen) = (s.prefs.trace_presets.clone(), s.trace_presets_revision());
+    let steps = json!([
+        {"command": "imageTrace.presets.save", "params": {"name": "A", "newName": "B"}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(s.prefs.trace_presets, presets);
+    assert!(s.trace_presets_revision() > seen);
+    assert_eq!(s.trace_preset_changes_since(seen).count(), 0);
 }
 
 /// Built-in presets stay as they are, and a saved preset's settings are checked as imageTrace.make

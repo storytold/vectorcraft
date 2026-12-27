@@ -182,6 +182,9 @@ pub enum CmsError {
     UnknownProfile(String),
     #[error("invalid ICC profile: {0}")]
     BadProfile(String),
+    /// A sound profile whose lookup tables hold more values than a transform is built from.
+    #[error("invalid ICC profile: its lookup tables are too large")]
+    LargeTables,
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cannot read profile: {0}")]
@@ -1353,6 +1356,23 @@ impl Cms {
         }
     }
 
+    /// Whether the context's CMYK space has these ICC profile bytes.
+    pub fn has_cmyk_icc(&self, bytes: &[u8]) -> bool {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.has_bytes(bytes),
+            _ => icc_bytes(&self.settings.cmyk).is_ok_and(|own| &*own == bytes),
+        }
+    }
+
+    /// Express a colour from this context in another CMYK space.
+    pub fn inks_in(&self, dest: &Cms, color: &Color, intent: Intent) -> [f32; 4] {
+        match color {
+            Color::Cmyk { .. } => dest.to_cmyk(&self.convert_into(dest, color, intent), intent),
+            Color::Rgb { .. } => dest.srgb_to_cmyk(self.display_rgb(color), intent),
+            _ => dest.to_cmyk(color, intent),
+        }
+    }
+
     /// Build a CMYK-to-CMYK table for two loaded ICC profiles using the requested intent and
     /// this context's black-point compensation. Returns `None` if the ICC conversion fails.
     pub fn cmyk_icc_lut(&self, dest: &Cms, intent: Intent) -> Option<CmykLut> {
@@ -1792,6 +1812,10 @@ pub struct ProofSetup {
     /// spot swatch names). `None` = normal composite proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separations: Option<Vec<String>>,
+    /// Separations Preview shows every plate of the document drawn, whatever names `separations`
+    /// lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_plate: bool,
 }
 
 /// Process plate names in order.
@@ -1940,6 +1964,12 @@ pub fn active() -> Arc<Cms> {
     }
     installed::refresh_document_if_due();
     installed()
+}
+
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
 }
 
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
