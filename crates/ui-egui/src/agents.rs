@@ -23,6 +23,10 @@ use vectorcraft_engine::file_access::{self, Access, AutomationRoots};
 
 use crate::VectorcraftApp;
 
+mod setup;
+
+pub use setup::{AgentSetup, SetupProblem};
+
 /// The id the ArtCraft Launcher's app list names VectorCraft by (its catalog id).
 pub const LAUNCHER_APP_ID: &str = "vectorcraft";
 /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorCraft`).
@@ -60,6 +64,8 @@ pub struct Agents {
     /// Follows what another window saves ([`Self::with_reload`]).
     reload: Option<ReloadFn>,
     default_folder: Option<PathBuf>,
+    /// How a client starts this install's `vectorcraft-cli mcp`, looked up when Preferences first shows it.
+    setup: Option<Result<AgentSetup, SetupProblem>>,
 }
 
 impl Agents {
@@ -76,7 +82,31 @@ impl Agents {
             save,
             reload: None,
             default_folder: craft::control::agents::default_folder(APP_NAME),
+            setup: None,
         }
+    }
+
+    /// How an MCP client starts this install's `vectorcraft-cli mcp`, or why there is no command for it. None is given
+    /// while the saved settings keep agents out: plain `mcp` then runs without a window, not confined to the agent
+    /// folders. The install is looked up once, since it stays where it is while the app runs.
+    pub fn setup(&mut self) -> Result<AgentSetup, SetupProblem> {
+        if self.status().launch_flags {
+            return Err(SetupProblem::StartedWithControl);
+        }
+        match (self.mcp_flag(), self.allowed(), self.settings.allow_agent_control) {
+            (_, true, true) => {}
+            (true, false, _) => return Err(SetupProblem::LauncherOff),
+            (true, true, false) => return Err(SetupProblem::ControlOff),
+            (false, ..) => return Err(SetupProblem::AgentsOff),
+        }
+        self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()
+    }
+
+    /// `setup` replaces the one of the running program (tests).
+    #[cfg(test)]
+    pub(crate) fn with_setup(mut self, setup: Result<AgentSetup, SetupProblem>) -> Self {
+        self.setup = Some(setup);
+        self
     }
 
     /// `on` is the saved “Let AI agents use this window” ([`CONNECT_AGENTS`]).

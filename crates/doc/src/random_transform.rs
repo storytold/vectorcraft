@@ -226,9 +226,9 @@ pub(crate) fn settle_deep(n: &mut Node, room: BlendRoom) {
         *n = group;
     }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
-    let clips = n.clips();
+    let clip = n.clipping_path_index();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        let shapes = c.visible || compound || (clips && i == 0);
+        let shapes = c.visible || compound || Some(i) == clip;
         settle_deep(Arc::make_mut(c), if shapes { room } else { NO_ROOM });
     }
 }

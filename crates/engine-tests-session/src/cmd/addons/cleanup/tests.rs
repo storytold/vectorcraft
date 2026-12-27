@@ -435,6 +435,134 @@ fn art_shown_by_a_clipping_path_an_effect_moves_is_kept() {
     assert_eq!(found(&mut s, "offArtboard", "document"), 1, "hidden");
 }
 
+/// An envelope or a repeat clips by the paths in it with their effects: a Transform effect on such a
+/// path that moves the region onto the artboard, or into the clipping path around it, keeps the art
+/// the region shows. One that moves the region elsewhere does not.
+#[test]
+fn art_shown_by_a_live_clipping_path_an_effect_moves_is_kept() {
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+
+    /// Makes a live object of its contents.
+    type Live = fn(Vec<std::sync::Arc<Node>>) -> NodeKind;
+
+    fn envelope(content: Vec<std::sync::Arc<Node>>) -> NodeKind {
+        let flat = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let options = EnvelopeOptions::default();
+        NodeKind::Envelope { content, kind: Box::new(flat), fidelity: 50.0, options, frame: Box::default(), editing: false }
+    }
+    fn repeat(source: Vec<std::sync::Arc<Node>>) -> NodeKind {
+        NodeKind::Repeat(RepeatSpec::grid(source, 2.0, 2.0))
+    }
+    /// An unpainted 20 pt square at (`x`, 0) moved right by `by` with a Transform effect, in a live
+    /// object that clips a 10 pt square at (10, 5) → the clip group.
+    fn clipped(s: &mut Session, live: Live, x: f64, by: f64) -> NodeId {
+        let mask = rect(s, x, 0.0, 20.0, 20.0);
+        change(s, mask, |n| *n.appearance = Appearance::default());
+        if by != 0.0 {
+            move_by_effect(s, mask, by);
+        }
+        let mask = wrap(s, mask, live);
+        let art = rect(s, 10.0, 5.0, 10.0, 10.0);
+        wrap_all(s, &[mask, art], |children| NodeKind::Group { children, clip: true })
+    }
+
+    let kinds: [(&str, Live); 2] = [("envelope", envelope), ("repeat", repeat)];
+    for (name, live) in kinds {
+        for (by, off) in [(0.0, 1), (-590.0, 0), (400.0, 1)] {
+            let mut s = session();
+            let clip = clipped(&mut s, live, 600.0, by);
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "{name}, moved by {by}");
+            s.execute("addon.cleanup.fix", &json!({"kinds": ["offArtboard"], "scope": "document"})).unwrap();
+            assert_eq!(node(&s, clip).is_some(), off == 0, "{name}, moved by {by}");
+        }
+        for (by, needless) in [(0.0, 1), (-190.0, 0)] {
+            let mut s = session();
+            let inner = clipped(&mut s, live, 200.0, by);
+            let outer = clip_at_origin(&mut s, inner);
+            assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "{name}, moved by {by}");
+            s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+            assert_eq!(node(&s, outer).is_some(), needless == 0, "{name}, moved by {by}");
+        }
+    }
+
+    // The live object is a member of the group that clips.
+    fn grouped_envelope(content: Vec<std::sync::Arc<Node>>) -> NodeKind {
+        plain_group(vec![std::sync::Arc::new(Node::new(NodeId(900_000), envelope(content)))])
+    }
+    for (by, off) in [(0.0, 1), (-590.0, 0)] {
+        let mut s = session();
+        clipped(&mut s, grouped_envelope, 600.0, by);
+        assert_eq!(found(&mut s, "offArtboard", "document"), off, "in a group, moved by {by}");
+    }
+
+    // Too large to evaluate: the region is not known, so the art stays.
+    let mut s = session();
+    let clip = clipped(&mut s, repeat, 200.0, -190.0);
+    vectorcraft_doc::live::with_generation_budget(1, || {
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), 0, "refused");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+    });
+    assert!(node(&s, clip).is_some(), "refused");
+
+    // So does art off the artboard, and art in a clip group that lies away from it.
+    let mut s = session();
+    clipped(&mut s, repeat, 600.0, 400.0);
+    assert_eq!(found(&mut s, "offArtboard", "document"), 1);
+    assert_eq!(vectorcraft_doc::live::with_generation_budget(1, || found(&mut s, "offArtboard", "document")), 0, "refused");
+    let mut s = session();
+    let inner = clipped(&mut s, repeat, 200.0, 10.0);
+    change(&mut s, inner, |n| n.opacity = 0.5);
+    clip_at_origin(&mut s, inner);
+    assert_eq!(found(&mut s, "needlessClipGroups", "document"), 1);
+    assert_eq!(vectorcraft_doc::live::with_generation_budget(1, || found(&mut s, "needlessClipGroups", "document")), 0, "refused");
+}
+
+/// The area of a compound shape takes the art that a clip group in it hides: art that a compound
+/// shape clips there is kept, and art that a plain group clips by the same clip group is not.
+#[test]
+fn art_shown_by_the_hidden_art_of_a_clipping_compound_shape_is_kept() {
+    for (compound, off) in [(false, 1), (true, 0)] {
+        let mut s = session();
+        let (_, inner) = clipped_square(&mut s, 600.0);
+        let mask = wrap(&mut s, inner, plain_group);
+        change(&mut s, mask, |n| n.extras_mut().compound_shape = compound);
+        let art = rect(&mut s, 5.0, 0.0, 20.0, 20.0);
+        wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+        assert_eq!(found(&mut s, "offArtboard", "document"), off, "a compound shape: {compound}");
+    }
+}
+
+/// A placed document in a live object clips by its frame, also when its file has not been read: a
+/// clip group is kept when the frame shows its art, and is needless when the art lies beside the
+/// frame.
+#[test]
+fn a_live_clip_with_an_unread_placed_document_is_measured_by_its_frame() {
+    for (x, needless) in [(5.0, 0), (100.0, 1)] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+        change(&mut s, mask, |n| {
+            *n.appearance = Appearance::default();
+            n.kind = NodeKind::PlacedDocument(Box::new(vectorcraft_doc::PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new("/art/unread.vectorcraft"),
+                key: "cleanup-unread".into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 40.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            }));
+        });
+        let live = wrap(&mut s, mask, |children| NodeKind::Intertwine { children });
+        let art = rect(&mut s, x, 5.0, 20.0, 20.0);
+        let clip = wrap_all(&mut s, &[live, art], |children| NodeKind::Group { children, clip: true });
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "art at {x}");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+        assert_eq!(node(&s, clip).is_some(), needless == 0, "art at {x}");
+    }
+}
+
 /// Art is kept when the region a clip group in a live object or a symbol shows is not known: type
 /// with a Transform effect clips there.
 #[test]
@@ -467,6 +595,61 @@ fn art_with_a_clip_that_cannot_be_measured_is_kept() {
             assert_eq!(found(&mut s, "offArtboard", "document"), off, "in a symbol: {in_symbol}, type: {typed}");
             clip_at_origin(&mut s, live);
             assert_eq!(found(&mut s, "needlessClipGroups", "document"), off, "in a symbol: {in_symbol}, type: {typed}");
+        }
+    }
+}
+
+/// Art in a symbol or an Intertwine is kept when the clipping path there is a Repeater whose boundary's
+/// Transform effect moves the region onto the artboard. Without that effect, or with the Repeater hidden
+/// beside the path that clips, the art does not show.
+#[test]
+fn art_clipped_by_a_distorted_repeater_is_kept() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+    for in_symbol in [false, true] {
+        for (distorted, hidden) in [(false, false), (true, false), (true, true)] {
+            let mut s = session();
+            let mask = rect(&mut s, 600.0, 0.0, 20.0, 20.0);
+            let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            let group = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+            s.edit("t", |d, _| {
+                let shape = d.node(mask).unwrap().clone();
+                let mut boundary = Node { id: d.alloc_id(), ..shape.clone() };
+                let shape = Node { id: d.alloc_id(), ..shape };
+                let beside = Arc::new(Node { id: d.alloc_id(), ..shape.clone() });
+                // The effect is on the boundary, from which an edit makes the distortion again.
+                let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true };
+                let effects = if distorted { vec![moved] } else { vec![] };
+                boundary.appearance.effects.clone_from(&effects);
+                let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                (grid.clipped, grid.distorted) = (true, distorted);
+                grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+                let clip = if hidden {
+                    let repeater = Node { visible: false, ..Node::new(d.alloc_id(), NodeKind::Repeat(spec)) };
+                    Node::group(mask, vec![beside, Arc::new(repeater)])
+                } else {
+                    Node::new(mask, NodeKind::Repeat(spec))
+                };
+                *d.node_mut(mask).unwrap() = clip;
+                Ok(())
+            })
+            .unwrap();
+            let live = wrap(&mut s, group, |children| NodeKind::Intertwine { children });
+            if in_symbol {
+                s.edit("t", |d, _| {
+                    let art = Arc::new(d.node(group).unwrap().clone());
+                    let art = Arc::new(Node::group(d.alloc_id(), vec![art]));
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+                    d.node_mut(live).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let off = usize::from(!distorted || hidden);
+            let what = format!("in a symbol: {in_symbol}, distorted: {distorted}, hidden: {hidden}");
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "{what}");
         }
     }
 }
@@ -591,6 +774,24 @@ fn doubled_type_within_a_point_is_a_duplicate() {
     for id in [base, other, far] {
         assert!(node(&s, id).is_some(), "{id:?} stays");
     }
+}
+
+/// Type set twice is a duplicate also when a person set the language of one copy or of a part of it,
+/// to the default language that the other was made in. A copy in another language stays.
+#[test]
+fn doubled_type_is_a_duplicate_whoever_set_its_language() {
+    let mut s = session();
+    s.prefs.hyphenation_language = "German".into();
+    let text = json!({"x": 20, "y": 100, "text": "Total"});
+    let base = id_of(&s.execute("text.create", &text).unwrap());
+    let doubled = id_of(&s.execute("text.create", &text).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": doubled.0, "start": 0, "end": 2, "language": "de"})).unwrap();
+    assert_eq!(found(&mut s, "duplicateObjects", "document"), 1, "a part of it");
+    for (language, duplicates) in [("de", 1), ("fr", 0)] {
+        s.execute("text.setFormat", &json!({"ids": [doubled.0], "language": language})).unwrap();
+        assert_eq!(found(&mut s, "duplicateObjects", "document"), duplicates, "{language}");
+    }
+    assert!(node(&s, base).is_some());
 }
 
 #[test]
@@ -921,6 +1122,90 @@ fn deep_ungroup_named_locked_and_hidden_groups() {
     assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(0), json!([off_board.0]), steps));
     assert!(node(&s, on_board).is_some());
     assert_eq!(s.doc().unwrap().selection.objects, [off_board]);
+}
+
+fn clipping_group(c: Vec<std::sync::Arc<Node>>) -> NodeKind {
+    NodeKind::Group { children: c, clip: true }
+}
+
+fn child_ids(s: &Session, id: NodeId) -> Vec<NodeId> {
+    node(s, id).unwrap().children().unwrap().iter().map(|c| c.id).collect()
+}
+
+/// A group that is the clipping path of a clipping group, and a group inside that path, stay whole
+/// with no undo step, `includeClipGroups` or not: without the group, its first object alone would
+/// clip. With the clipping group itself taken apart, the groups in its clipping path go too.
+#[test]
+fn deep_ungroup_keeps_a_group_that_clips() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let b = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
+    let inner = wrap_all(&mut s, &[b], plain_group);
+    let mask = wrap_all(&mut s, &[a, inner], plain_group);
+    let clip = wrap_all(&mut s, &[mask, art], clipping_group);
+    assert!(node(&s, mask).unwrap().is_clipping_path());
+    for (group, clips) in [(mask, false), (mask, true), (inner, false), (inner, true)] {
+        select(&mut s, &[group]);
+        let steps = undo_steps(&s);
+        let r = s.execute("addon.cleanup.deepUngroup", &json!({"includeClipGroups": clips})).unwrap();
+        assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(0), json!([group.0]), steps));
+        assert_eq!((child_ids(&s, clip), child_ids(&s, mask), child_ids(&s, inner)), (vec![mask, art], vec![a, inner], vec![b]));
+    }
+    select(&mut s, &[clip]);
+    let r = s.execute("addon.cleanup.deepUngroup", &json!({"includeClipGroups": true})).unwrap();
+    assert_eq!((r["ungrouped"].clone(), r["ids"].clone()), (json!(3), json!([a.0, b.0, art.0])));
+}
+
+/// In a named clipping layer, the group that clips the layer stays and the other groups go, as one
+/// undo step.
+#[test]
+fn deep_ungroup_of_a_clipping_layer_keeps_its_clipping_path() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let b = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+    let art = rect(&mut s, 5.0, 5.0, 100.0, 50.0);
+    let mask = wrap_all(&mut s, &[a, b], plain_group);
+    let above = wrap_all(&mut s, &[art], plain_group);
+    change(&mut s, layer, |n| n.set_clips(true));
+    let steps = undo_steps(&s);
+    let r = s.execute("addon.cleanup.deepUngroup", &json!({"ids": [layer.0]})).unwrap();
+    assert_eq!((r["ungrouped"].clone(), r["ids"].clone(), undo_steps(&s)), (json!(1), json!([art.0]), steps + 1));
+    assert_eq!((child_ids(&s, layer), child_ids(&s, mask)), (vec![mask, art], vec![a, b]));
+    assert!(node(&s, mask).unwrap().is_clipping_path());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(child_ids(&s, layer), [mask, above]);
+}
+
+/// Separated clipping paint in the groups taken apart stays out of the bounds that the effects of a
+/// layer above them measure: the layer lists the objects left in place of each group, also of a
+/// group inside another one.
+#[test]
+fn deep_ungroup_keeps_separated_clipping_paint_out_of_effect_bounds() {
+    for (nested, whole) in [(false, true), (true, true), (true, false)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let mask = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+        let art = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let clip = wrap_all(&mut s, &[mask, art], clipping_group);
+        let (a, b) = (rect(&mut s, 0.0, 0.0, 20.0, 20.0), rect(&mut s, 30.0, 30.0, 20.0, 20.0));
+        let inner = wrap_all(&mut s, &[a, b], plain_group);
+        let other = rect(&mut s, 60.0, 60.0, 20.0, 20.0);
+        let outer = wrap_all(&mut s, &[inner, other], plain_group);
+        let listed = if nested { inner } else { outer };
+        change(&mut s, layer, |n| {
+            n.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint: vec![listed] }));
+        });
+        let paint = |s: &Session| node(s, layer).unwrap().clip_paint_bounds().unwrap().paint.clone();
+        select(&mut s, &[if whole { outer } else { inner }]);
+        s.execute("addon.cleanup.deepUngroup", &json!({})).unwrap();
+        assert!(node(&s, inner).is_none());
+        let left = if nested { vec![a, b] } else { vec![a, b, other] };
+        assert_eq!(paint(&s), left, "nested {nested}, whole {whole}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paint(&s), [listed]);
+    }
 }
 
 #[test]

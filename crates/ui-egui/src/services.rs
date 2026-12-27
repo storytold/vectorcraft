@@ -173,6 +173,9 @@ pub struct Services {
     /// (desktop). Without it the window has no such page.
     #[cfg(not(target_arch = "wasm32"))]
     pub artcraft: Option<crate::artcraft_account::ArtCraftHost>,
+    /// Image Trace's AI Enlarge: what enlarges a small picture on this computer (desktop). Without it, or without
+    /// `artcraft`, Image Trace has no such setting.
+    pub enlarger: Option<std::sync::Arc<dyn crate::ai_enlarge::PictureEnlarger>>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

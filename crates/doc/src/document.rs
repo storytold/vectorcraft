@@ -39,8 +39,9 @@ pub fn owns_members_appearance(n: &Node) -> bool {
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
     /// an edit of its art? The id counter and the caches are left out, and art outside the layers
-    /// (symbols, patterns, graph designs) compares by identity, which an edit keeps for what it
-    /// doesn't change: quick for every frame of an animation.
+    /// (symbols, patterns, graph designs, the art given to placed files by [`Self::set_placed_art`])
+    /// compares by identity, which an edit keeps for what it doesn't change: quick for every frame of
+    /// an animation.
     pub fn same_outside_layers(&self, other: &Self) -> bool {
         let same_art = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_pattern = |a: &PatternDef, b: &PatternDef| {
@@ -123,6 +124,7 @@ impl Document {
             open_fill_cache: _,
             open_fills_hidden: _,
             inline_cycles: _,
+            kept_inline_sizes: _,
             mounted_art: _,
             link_given: _,
             prepared_placed: _,
@@ -213,6 +215,7 @@ impl Document {
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
             && *connectors == other.connectors
+            && self.same_replaced_placed_art(other)
     }
 
     /// The retained ID for this node while its name or custom ID still yields `base`.
@@ -272,8 +275,7 @@ impl Document {
         }
         let Some(ab) = self.artboards.get(index).or_else(|| self.artboards.first()) else { return self.ruler_origin_or_zero() };
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
-        let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
-        let origin = corner + offset;
+        let origin = self.stored_ruler_origin_for(index);
         if self.within_limit(origin) {
             origin
         } else if self.within_limit(corner) {
@@ -281,6 +283,14 @@ impl Document {
         } else {
             Point::ZERO
         }
+    }
+
+    /// The zero point the document stores for artboard `index`, also one out of the supported range, where
+    /// [`Self::ruler_origin_for`] gives another point.
+    pub fn stored_ruler_origin_for(&self, index: usize) -> Point {
+        let artboard = if self.rulers == RulerMode::Global { None } else { self.artboards.get(index).or_else(|| self.artboards.first()) };
+        let Some(ab) = artboard else { return self.ruler_origin };
+        Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
@@ -380,6 +390,7 @@ impl Document {
             open_fill_cache: Default::default(),
             open_fills_hidden: false,
             inline_cycles: Default::default(),
+            kept_inline_sizes: Default::default(),
             mounted_art: vec![],
             link_given: Default::default(),
             prepared_placed: Default::default(),

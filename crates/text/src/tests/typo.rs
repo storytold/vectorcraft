@@ -1,6 +1,7 @@
 //! Typography tests: rich-text editing, caret navigation, selection, area flow, composer,
 //! hyphenation, OpenType features, area type options.
 
+use super::{LOREM, point};
 use crate::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
@@ -1085,6 +1086,12 @@ fn indic_language_runs_hyphenate_with_both_composers() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let Some(face) = syllable.chars().next().and_then(|ch| db.face_covering(ch)).filter(|f| syllable.chars().all(|ch| f.covers(ch))) else {
             eprintln!("SKIPPED: indic hyphenation layout {tag}; no installed font covers {syllable}");
@@ -1304,6 +1311,12 @@ fn bundled_language_runs_hyphenate_with_both_composers() {
         ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
         ("da", "En speciallægepraksisplanlægning begynder."),
         ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
     ] {
         breaks_at_the_languages_points(language, text);
     }
@@ -1333,6 +1346,86 @@ fn breaks_at_the_languages_points(language: &str, text: &str) {
         t.para.hyphenate = false;
         assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
+}
+
+/// Justified, hyphenated Greek `text` in a frame as wide as `λέγον-`.
+fn narrow_greek(text: &str, composer: Composer) -> TextObject {
+    let st = CharStyle { language: Some("el".into()), ..style(14.0) };
+    let mut t = area(text, st, Rect::new(0.0, 0.0, natural_width("λέγον-", 14.0) + 1.0, 600.0), Justify::JustifyLeft);
+    t.para.composer = composer;
+    t.para.hyphenate = true;
+    t
+}
+
+/// How many characters of `t` come before its first hyphen.
+fn first_hyphen(t: &TextObject) -> Option<usize> {
+    let at = layout(db(), t).glyphs.iter().find(|g| g.len == 0)?.byte;
+    t.plain_text().get(..at).map(|before| before.chars().count())
+}
+
+/// `λέγοντες`, whose only mark is an acute, breaks as `λέγον-τες` in a paragraph with a polytonic
+/// letter anywhere in its Greek text and as `λέγο-ντες` in any other.
+#[test]
+fn a_greek_paragraph_breaks_its_words_by_one_spelling() {
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let polytonic = narrow_greek("λέγοντες ἔχοντες", composer);
+        assert_eq!(first_hyphen(&polytonic), Some(5), "{composer:?}: a breathing in the next word");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες έχοντες", composer)), Some(4), "{composer:?}: monotonic");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες\nἔχοντες", composer)), Some(4), "{composer:?}: a breathing in the next paragraph");
+
+        let word = "λέγοντες ".len();
+        let all = polytonic.plain_text().len();
+        // Another size starts another run, which does not change the paragraph's spelling.
+        let mut two_runs = polytonic.clone();
+        edit::style_range(&mut two_runs.runs, word, all, |s| s.size = 13.0);
+        assert_eq!((two_runs.runs.len(), first_hyphen(&two_runs)), (2, Some(5)), "{composer:?}: two runs");
+        // A quotation in another language is no Greek text.
+        let mut quoted = polytonic.clone();
+        edit::style_range(&mut quoted.runs, word, all, |s| s.language = Some("fr".into()));
+        assert_eq!(first_hyphen(&quoted), Some(4), "{composer:?}: tagged French");
+        // A letter and its breathing in two runs.
+        let mut marked = narrow_greek("λέγοντες ε\u{313}χοντες", composer);
+        let mark = word + "ε".len();
+        edit::style_range(&mut marked.runs, mark, mark + "\u{313}".len(), |s| s.tracking = 1.0);
+        assert_eq!((marked.runs.len(), first_hyphen(&marked)), (3, Some(5)), "{composer:?}: the breathing in a run of its own");
+        // Latin between two Greek stretches.
+        let mut mixed = narrow_greek("λέγοντες (vide) ἔχοντες", composer);
+        edit::style_range(&mut mixed.runs, word, word + "(vide) ".len(), |s| s.language = Some("la".into()));
+        assert_eq!((mixed.runs.len(), first_hyphen(&mixed)), (3, Some(5)), "{composer:?}: Greek after another language");
+    }
+}
+
+/// An edit of one word that adds or takes out a paragraph's only polytonic letter changes the breaks
+/// of its other words.
+#[test]
+fn an_edit_changes_the_spelling_of_a_greek_paragraph() {
+    let mut t = narrow_greek("λέγοντες έχοντες", Composer::EveryLine);
+    assert_eq!(first_hyphen(&t), Some(4));
+    let at = "λέγοντες ".len();
+    edit::replace_range(&mut t.runs, at, at + "έ".len(), "ἔ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες ἔχοντες", Some(5)));
+    edit::replace_range(&mut t.runs, at, at + "ἔ".len(), "έ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες έχοντες", Some(4)));
+}
+
+/// A frame of threaded text breaks its first and last paragraphs by the spelling of their parts in
+/// other frames, and the paragraphs between by their own.
+#[test]
+fn a_threaded_frame_takes_the_spelling_of_its_end_paragraphs() {
+    let ends = |text: &str, first: bool, last: bool| {
+        let mut t = narrow_greek(text, Composer::EveryLine);
+        t.polytonic_ends = vectorcraft_doc::PolytonicEnds { first, last };
+        first_hyphen(&t)
+    };
+    assert_eq!(ends("λέγοντες", false, false), Some(4));
+    assert_eq!(ends("λέγοντες", true, false), Some(5));
+    assert_eq!(ends("λέγοντες", false, true), Some(5));
+    // Only the first or the last of two paragraphs has a word that breaks.
+    assert_eq!(ends("λέγοντες\nκαι", false, true), Some(4));
+    assert_eq!(ends("λέγοντες\nκαι", true, false), Some(5));
+    assert_eq!(ends("και\nλέγοντες", true, false), Some(4 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες", false, true), Some(5 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες\nκαι", true, true), Some(4 + "και\n".chars().count()));
 }
 
 #[test]
@@ -2471,4 +2564,64 @@ fn fragment_scaling_keeps_default_tab_positions() {
         t.xf = Affine::scale(0.0);
         assert_eq!(t.fragment_to_document(f.clone()), f);
     }
+}
+
+/// #14504: Scale Text Attributes keeps the shape and the place of characters that a Horizontal Scale
+/// would draw another way than the object's stretch does: the stretch stays on the object. Other
+/// characters take it.
+#[test]
+fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
+    let turned = |rotation: f64| CharStyle { rotation, ..style(40.0) };
+    let mut one = point("Rotate AV", style(40.0));
+    edit::style_range(&mut one.runs, 2, 3, |s| s.rotation = 25.0);
+    let optical = CharStyle { optical_kerning: true, ..style(40.0) };
+    let cases = [
+        ("a quarter turn", point("Rotate AV", turned(90.0)), true),
+        ("a slight turn", point("Rotate AV", turned(-30.0)), true),
+        ("one turned letter", one, true),
+        ("in a frame", area(LOREM, CharStyle { size: 14.0, ..turned(30.0) }, Rect::new(0.0, 0.0, 200.0, 300.0), Justify::Left), true),
+        ("optical kerning", point("Office AVATAR To", optical), true),
+        ("upside down", point("Rotate AV", turned(180.0)), false),
+        ("not turned", point("Rotate AV", style(40.0)), false),
+    ];
+    // Two points of each glyph on the page.
+    let on_page = |t: &TextObject| -> Vec<Point> {
+        layout(db(), t).glyphs.iter().flat_map(|g| [Point::ZERO, Point::new(400.0, 700.0)].map(|p| t.xf * (g.xf * p))).collect()
+    };
+    let mut moved = vec![];
+    for (name, t, keeps) in cases {
+        for xf in [
+            Affine::scale_non_uniform(4.0, 2.0),
+            Affine::rotate(0.4) * Affine::skew(0.3, 0.0) * Affine::scale_non_uniform(-0.9, 1.5),
+            Affine::rotate(0.4) * Affine::scale(1.5),
+        ] {
+            let mut t = TextObject { xf, ..t.clone() };
+            let (before, was) = (on_page(&t), t.style_scale().unwrap());
+            assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}");
+            let after = on_page(&t);
+            assert_eq!(after.len(), before.len(), "{name}");
+            let apart = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            if apart > 1e-6 {
+                moved.push(format!("{name}, stretched {:.2}: {apart:.3} pt", was.horizontal));
+            }
+            let left = t.style_scale().unwrap();
+            let stretch = if keeps { was.horizontal } else { 1.0 };
+            assert!((left.points - 1.0).abs() < 1e-9, "{name}: the even part goes into the size");
+            if (left.horizontal - stretch).abs() > 1e-9 {
+                moved.push(format!("{name}, stretched {:.2}: {:.2} is left on the object", was.horizontal, left.horizontal));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
+
+    // A run without characters draws nothing, so its rotation doesn't count.
+    let mut t = point("Rotate AV", style(40.0));
+    t.runs.push(TextRun::new("", turned(30.0)));
+    t.xf = Affine::scale_non_uniform(2.0, 1.0);
+    let before = on_page(&t);
+    assert_eq!(t.try_scale_text_attributes(), Ok(true));
+    assert_eq!(t.xf, Affine::IDENTITY, "nothing is left on the object");
+    let after = on_page(&t);
+    assert_eq!(after.len(), before.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6), "{before:?} became {after:?}");
 }

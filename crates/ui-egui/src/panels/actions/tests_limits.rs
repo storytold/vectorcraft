@@ -1085,7 +1085,7 @@ fn joint_export_capacity(bytes: bool) {
                 app.session.journal.push(("object.group".into(), json!({})));
             }
         }
-        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, pictures).unwrap();
+        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, ("assets.export", pictures)).unwrap();
         if outcome == "changed" {
             app.session.journal.push(("object.group".into(), json!({})));
         }
@@ -1179,7 +1179,7 @@ fn joint_exports_preserve_recording_warning_after_replacement() {
         let staged = crate::io::export::stage_joint_assets(
             &mut app,
             json!({"assets": [mesh], "folder": folder}),
-            json!({"assets": [picture], "folder": folder, "subfolders": false}),
+            ("assets.export", json!({"assets": [picture], "folder": folder, "subfolders": false})),
         )
         .unwrap();
         let asking = crate::io::save::ReplaceAsk::new(&mut app, "");

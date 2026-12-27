@@ -11,19 +11,27 @@ pub fn reads(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0xff, 0xd8])
         || bytes.starts_with(b"II*\0")
         || bytes.starts_with(b"MM\0*")
+        || is_big_tiff(bytes)
         || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
         || bytes.starts_with(b"BM")
 }
 
 /// The resolution a PNG, JPEG, TIFF, WebP or BMP file declares as (horizontal, vertical) ppi, each
-/// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files.
+/// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files. A
+/// TIFF's is that of the image it is shown as: the first with a size that is not a reduced copy or
+/// a mask, or the first directory's when there is none.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg(bytes)
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        tiff(bytes)
+        match crate::tiff_page::later_shown_page(bytes) {
+            Some(shown) => directory(bytes, shown.ifd, false),
+            None => tiff(bytes),
+        }
+    } else if is_big_tiff(bytes) {
+        crate::tiff_page::shown_page(bytes).and_then(|shown| directory(bytes, shown.ifd, true))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         webp(bytes)
     } else if bytes.starts_with(b"BM") {
@@ -123,22 +131,44 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
 /// TIFF (or EXIF) IFD0 XResolution / YResolution / ResolutionUnit, as (horizontal, vertical) ppi
 /// in the stored pixels' axes, unchecked; `None` without an absolute unit.
 pub fn tiff(b: &[u8]) -> Option<(f64, f64)> {
+    let ifd = if b.starts_with(b"II") { le32(b, 4) } else { be32(b, 4) }?;
+    directory(b, ifd as usize, false)
+}
+
+/// Is `b` a BigTIFF, whose directories count with 8 bytes and have entries of 20 bytes?
+fn is_big_tiff(b: &[u8]) -> bool {
+    b.starts_with(b"II+\0") || b.starts_with(b"MM\0+")
+}
+
+/// Reads the resolution from the directory at `ifd` using the BigTIFF layout when `big` is true
+/// and the classic TIFF layout otherwise.
+fn directory(b: &[u8], ifd: usize, big: bool) -> Option<(f64, f64)> {
     let le = b.starts_with(b"II");
     let u16_at = |at: usize| bytes(b, at).map(if le { u16::from_le_bytes } else { u16::from_be_bytes });
     let u32_at = |at: usize| bytes(b, at).map(if le { u32::from_le_bytes } else { u32::from_be_bytes });
-    let ifd = u32_at(4)? as usize;
+    let u64_at = |at: usize| bytes(b, at).map(if le { u64::from_le_bytes } else { u64::from_be_bytes });
+    let count = if big { usize::try_from(u64_at(ifd)?).ok()? } else { usize::from(u16_at(ifd)?) };
+    let (head, entry_len, value) = if big { (8, 20, 12) } else { (2, 12, 8) };
     let (mut x, mut y, mut unit) = (None, None, 2);
-    for i in 0..u16_at(ifd)? as usize {
-        let e = ifd.checked_add(2 + i * 12)?;
+    for i in 0..count {
+        let e = ifd.checked_add(i.checked_mul(entry_len)?.checked_add(head)?)?;
+        let value_at = |field_type: u16| {
+            if big && (u16_at(e.checked_add(2)?)? != field_type || u64_at(e.checked_add(4)?)? != 1) {
+                return None;
+            }
+            e.checked_add(value)
+        };
         let rational = || -> Option<f64> {
-            let at = u32_at(e + 8)? as usize;
+            // The 8 bytes of a RATIONAL are in a BigTIFF's entry; a TIFF's entry points to them.
+            let at = value_at(5)?;
+            let at = if big { at } else { u32_at(at)? as usize };
             let (n, d) = (u32_at(at)?, u32_at(at.checked_add(4)?)?);
             (d != 0).then_some(n as f64 / d as f64)
         };
         match u16_at(e)? {
             282 => x = rational(),
             283 => y = rational(),
-            296 => unit = u16_at(e + 8)?,
+            296 => unit = u16_at(value_at(3)?)?,
             _ => {}
         }
     }
@@ -242,6 +272,50 @@ mod tests {
         }
         for (dib_size, x, y) in [(12, 11811, 11811), (40, -1, 11811), (40, 11811, 0), (40, 1, 11811), (40, 11811, 3937009)] {
             assert_eq!(resolution(&bmp_resolution_header(dib_size, x, y)), None, "DIB {dib_size}, density {x} by {y}");
+        }
+    }
+
+    /// A BigTIFF's resolution is that of the image it is shown as, in both byte orders and in either
+    /// unit.
+    #[test]
+    fn a_bigtiffs_resolution_is_read_from_the_image_it_shows() {
+        for le in [true, false] {
+            let num = |v: u64, n: usize| if le { v.to_le_bytes()[..n].to_vec() } else { v.to_be_bytes()[8 - n..].to_vec() };
+            // A directory of NewSubfileType `kind`, 2 × 1 pixels, `x` by `y` to the unit `unit`.
+            let directory = |kind: u64, (x, y): (u64, u64), unit: u64, next: u64| {
+                let long = |v: u64| [num(v, 4), vec![0; 4]].concat();
+                let rational = |v: u64| [num(v, 4), num(1, 4)].concat();
+                let entries = [
+                    (254, 4, long(kind)),
+                    (256, 4, long(2)),
+                    (257, 4, long(1)),
+                    (282, 5, rational(x)),
+                    (283, 5, rational(y)),
+                    (296, 3, [num(unit, 2), vec![0; 6]].concat()),
+                ];
+                let mut dir = num(entries.len() as u64, 8);
+                for (tag, ty, value) in entries {
+                    dir.extend([num(tag, 2), num(ty, 2), num(1, 8), value].concat());
+                }
+                dir.extend(num(next, 8));
+                dir
+            };
+            let head = [if le { b"II".to_vec() } else { b"MM".to_vec() }, num(43, 2), num(8, 2), num(0, 2), num(16, 8)].concat();
+            let copy = directory(1, (72, 72), 2, 16 + 136);
+            assert_eq!(copy.len(), 136);
+            let inch = [head.clone(), copy.clone(), directory(0, (300, 150), 2, 0)].concat();
+            assert!(reads(&inch));
+            assert_eq!(resolution(&inch), Some((300.0, 150.0)), "little-endian {le}");
+            let cm = [head.clone(), copy, directory(0, (100, 50), 3, 0)].concat();
+            assert_eq!(resolution(&cm), Some((254.0, 127.0)), "little-endian {le}");
+            let mut first = [head.clone(), directory(0, (300, 150), 2, 0)].concat();
+            assert_eq!(resolution(&first), Some((300.0, 150.0)), "little-endian {le}");
+            // XResolution is the fourth entry, with its count after the tag and type.
+            let x_count = head.len() + 8 + 3 * 20 + 4;
+            first[x_count..x_count + 8].copy_from_slice(&num(2, 8));
+            assert_eq!(resolution(&first), None, "XResolution count 2, little-endian {le}");
+            let unitless = [head, directory(0, (300, 150), 1, 0)].concat();
+            assert_eq!(resolution(&unitless), None, "little-endian {le}");
         }
     }
 

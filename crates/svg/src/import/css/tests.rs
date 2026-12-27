@@ -301,6 +301,44 @@ fn the_font_shorthand_sets_its_longhands() {
     assert!(get("font").is_empty(), "the shorthand itself is not kept");
 }
 
+/// A keyword that every property takes sets each longhand of `font`; one inside another value doesn't.
+#[test]
+fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
+    for keyword in ["inherit", "unset", "revert", " Inherit "] {
+        let set = font_longhands(keyword);
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT, "{keyword}");
+        assert!(set.iter().all(|(_, v)| v == "inherit"), "{keyword}: {set:?}");
+    }
+    let set = font_longhands("INITIAL");
+    assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    for (k, v) in &set {
+        let value = match *k {
+            "font-size" => "12px",
+            "font-family" => "inherit",
+            "font-kerning" | "font-optical-sizing" => "auto",
+            _ => "normal",
+        };
+        assert_eq!(v, value, "{k}");
+    }
+    assert_eq!(font_longhands("12px Inter").iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
+}
+
+/// An escaped quote or comma doesn't end a family of a `font` shorthand, nor start a string
+/// (<https://www.w3.org/TR/css-syntax-3/#escaping>).
+#[test]
+fn escapes_in_the_families_of_a_font_are_part_of_their_names() {
+    for (font, ignored) in [
+        (r#"12px "A\", inherit, B", serif"#, false),
+        (r#"12px 'A\', inherit, B', serif"#, false),
+        (r"12px A\, inherit", false),
+        (r#"12px A\", inherit"#, true),
+        (r"12px A\\, inherit", true),
+    ] {
+        assert_eq!(font_longhands(font).is_empty(), ignored, "{font}");
+    }
+}
+
 #[test]
 fn unsupported_selectors_are_dropped() {
     for s in ["a + b", "a ~ b", "a:hover", "svg|text", "> a", "a >", "", "a:not(b c)", "a:not(.x", "a:not(b > c)", "a:not(:hover)"] {
@@ -368,6 +406,21 @@ fn not_rules_test_only_the_indexed_candidates() {
     });
 }
 
+/// The rules picked that match an element are found while the tests stay in the limit.
+#[test]
+fn matching_rules_are_found_within_a_limit() {
+    let sheet = "#a{x:1}rect{x:2}.b{x:3}rect,.none{x:4}*{x:5}";
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><rect id="a" class="b"/></svg>"#);
+    with_doc(&svg, |doc, st| {
+        let rect = by_id(doc, "a");
+        let mut steps = 0;
+        // The selectors are numbered 0 to 5, and 4 is `.none`.
+        assert_eq!(st.matching(rect, |_| true, &mut steps, u64::MAX), Some(vec![0, 1, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |i| i != 1, &mut 0, steps), Some(vec![0, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |_| true, &mut 0, steps - 1), None);
+    });
+}
+
 /// The block that the selectors of a rule share is read once however many of them match: for all elements
 /// where its bytes are counted, each match counting all of them, and for each element where the element's
 /// properties and those `:not()` rules set are worked out.
@@ -421,6 +474,31 @@ fn a_block_counts_with_its_most_specific_matching_selector() {
             assert_eq!(own("fill").as_deref(), Some("green"));
             assert_eq!(own("stroke").as_deref(), Some("red"));
             assert_eq!(own("opacity").as_deref(), Some("1"));
+        },
+    );
+}
+
+/// usvg keeps the first `!important` declaration it reads, the rules from the least specific on and then
+/// the `style`, and without one the last declaration, as CSS does.
+#[test]
+fn usvg_keeps_the_first_important_declaration() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            #r, rect { display: inline !important; display: none !important; mask: url(#a); mask: url(#b) }
+            .a { display: none !important; fill: red; opacity: 1 !important; mask: none }
+            </style><rect id="r" class="a" style="display:none!important;fill:blue;opacity:0.5!important;stroke:red!important;stroke:blue!important;
+            clip-path:url(#c);CLIP-PATH:url(#d)"/></svg>"#,
+        |doc, st| {
+            let n = by_id(doc, "r");
+            let pairs = |name: &str| (st.declared(n).get(name).cloned().unwrap_or_default(), st.declared_in_usvg(n, name).unwrap_or_default());
+            assert_eq!(pairs("display"), ("none".into(), "inline".into()));
+            assert_eq!(pairs("fill"), ("blue".into(), "blue".into()));
+            assert_eq!(pairs("opacity"), ("0.5".into(), "1".into()));
+            assert_eq!(pairs("stroke"), ("blue".into(), "red".into()));
+            assert_eq!(st.declared_in_usvg(n, "filter"), None);
+            // The last ordinary one, of the `style` or else of the most specific rule.
+            assert_eq!(pairs("mask"), ("url(#b)".into(), "url(#b)".into()));
+            assert_eq!(pairs("clip-path"), ("url(#d)".into(), "url(#c)".into()));
         },
     );
 }

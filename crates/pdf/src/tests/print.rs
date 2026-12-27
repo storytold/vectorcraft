@@ -498,6 +498,51 @@ fn every_copy_on_a_sheet_draws_the_same_symbol_instances() {
     assert_eq!((left, p[0].1.len() - left), (3, 3), "one instance in each copy: {:?}", p[0].1);
 }
 
+/// Each copy on a sheet has an equal share of what the tiles of pattern fills may hold, so that every
+/// copy writes the same fills as tiles.
+#[test]
+fn every_copy_on_a_sheet_writes_the_same_pattern_tiles() {
+    // Two fills with a tile too large for a tiling pattern: the tile, a square and its four points.
+    let large = Paint::Pattern { pattern: "Large".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 40.0, 40.0), large.clone()), (Rect::new(50.0, 0.0, 90.0, 40.0), large)]);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0));
+    let art = Node::path(d.alloc_id(), square, Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0));
+    let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(art)]) });
+    let set = PdfSettings::default();
+    let mut w = crate::export::Writer::new(&d, &set, "Copies", None, false).unwrap();
+    let mut ex = crate::export::Exporter::new(&d, &set);
+    // Room for three of the four fills: one in each copy.
+    ex.tile_work = vectorcraft_effects::TileWork::with_limit(20);
+    let copies = [craft_geom::Vec2::ZERO, craft_geom::Vec2::new(200.0, 0.0)];
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: craft_geom::Affine::IDENTITY,
+        window: None,
+        place: craft_geom::Affine::IDENTITY,
+        copies: &copies,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    assert_eq!(ex.tile_work.left(), 20, "the next page has as much");
+    w.absorb(ex);
+    let (bytes, ..) = w.finish(&mut std::collections::HashSet::new(), false).unwrap();
+    let p = pages(&bytes);
+    // `doc` puts each rectangle below the one before, so the first is drawn last, as one color.
+    let flat = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 40.0, 40.0))).count();
+    let tile = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 90.0, 20.0))).count();
+    assert_eq!([flat(0.0), flat(200.0)], [1, 1], "{:?}", p[0].1);
+    assert_eq!([tile(0.0), tile(200.0)], [1, 1], "{:?}", p[0].1);
+}
+
 #[test]
 fn tiles_cover_the_artboard_with_overlap() {
     // 1000 × 700 on Letter tiles (612 × 792), 36 pt overlap: 2 × 1.
@@ -550,6 +595,127 @@ fn artboard_range_skip_blank_and_ignore() {
     let pv = preview(&d, &settings(json!({"artboards": "ignore"}))).unwrap();
     assert_eq!((pv.pages, pv.sheets[0].artboard), (1, None));
     assert!(preview(&doc(100.0, 100.0, &[]), &settings(json!({"artboards": "ignore"}))).is_err(), "no art");
+}
+
+#[test]
+fn skip_blank_leaves_out_art_that_draws_nothing() {
+    let red = || rgb(1.0, 0.0, 0.0);
+    // The opacity of the square and of the layer it is on, its paint, and whether it prints.
+    for (square, layer, paint, prints) in
+        [(0.0, 1.0, red(), false), (1.0, 0.0, red(), false), (1.0, 1.0, Paint::None, false), (0.01, 1.0, red(), true), (1.0, 1.0, red(), true)]
+    {
+        let mut d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 20.0, 20.0), paint.clone())]);
+        let top = Arc::make_mut(&mut d.layers[0]);
+        top.opacity = layer;
+        Arc::make_mut(&mut top.children_mut().unwrap()[0]).opacity = square;
+        let set = settings(json!({"skipBlank": true}));
+        assert_eq!(preview(&d, &set).is_ok(), prints, "{square} {layer} {paint:?}");
+        // The fill of the layer paints the shape of the square, whatever its paint.
+        Arc::make_mut(&mut d.layers[0]).appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+        assert_eq!(preview(&d, &set).is_ok(), layer > 0.0, "{square} {layer} {paint:?} with a layer fill");
+    }
+}
+
+#[test]
+fn skip_blank_looks_at_the_members_of_groups_and_clipping_layers_on_the_artboard() {
+    let set = settings(json!({"skipBlank": true}));
+    let (on, off) = (Rect::new(10.0, 10.0, 20.0, 20.0), Rect::new(210.0, 10.0, 220.0, 20.0));
+    let square =
+        |id: u32, r: Rect, paint| Node::path(vectorcraft_doc::NodeId(id.into()), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    // A clear square on the artboard and a red one, in a group with an effect that draws nothing
+    // on its own.
+    for (red, prints) in [(off, false), (on, true)] {
+        let mut clear = square(101, on, rgb(0.0, 0.0, 1.0));
+        clear.opacity = 0.0;
+        let mut group = Node::group(vectorcraft_doc::NodeId(100), vec![Arc::new(clear), Arc::new(square(102, red, rgb(1.0, 0.0, 0.0)))]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+        let mut d = doc(100.0, 100.0, &[]);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+        assert_eq!(preview(&d, &set).is_ok(), prints, "a group, red at {red:?}");
+    }
+    // A group's gradient fill paints its unpainted square only if a stop has opacity.
+    for (opacity, prints) in [(0.0, false), (1.0, true)] {
+        let mut d = doc(100.0, 100.0, &[]);
+        let mut group = Node::group(vectorcraft_doc::NodeId(100), vec![Arc::new(square(101, on, Paint::None))]);
+        let stops = vec![
+            GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) },
+            GradientStop { opacity, ..GradientStop::new(1.0, Color::BLACK) },
+        ];
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        group.appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+        assert_eq!(preview(&d, &set).is_ok(), prints, "a group gradient with stop opacity {opacity}");
+    }
+    // A red square over the artboard in a clipping layer whose unpainted clipping path is there or
+    // beside it.
+    for (clip, prints) in [(off, false), (on, true)] {
+        let mut d = doc(100.0, 100.0, &[]);
+        let NodeKind::Layer { children, clip: clips, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+        *clips = true;
+        *children = vec![Arc::new(square(101, clip, Paint::None)), Arc::new(square(102, on.union(off), rgb(1.0, 0.0, 0.0)))];
+        assert_eq!(preview(&d, &set).is_ok(), prints, "clipped to {clip:?}");
+    }
+    // A blur brings a square from beside the artboard onto it, on the square itself and on a group
+    // or clipping group of it.
+    let red = || square(102, Rect::new(101.0, 10.0, 120.0, 20.0), rgb(1.0, 0.0, 0.0));
+    let mut clipped =
+        Node::group(vectorcraft_doc::NodeId(100), vec![Arc::new(square(101, Rect::new(80.0, 10.0, 120.0, 20.0), Paint::None)), Arc::new(red())]);
+    let NodeKind::Group { clip, .. } = &mut clipped.kind else { panic!("a group") };
+    *clip = true;
+    for (case, art) in [("square", red()), ("group", Node::group(vectorcraft_doc::NodeId(100), vec![Arc::new(red())])), ("clipping group", clipped)] {
+        for blurred in [false, true] {
+            let mut art = art.clone();
+            if blurred {
+                art.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 5}), visible: true });
+            }
+            let mut d = doc(100.0, 100.0, &[]);
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(art)];
+            assert_eq!(preview(&d, &set).is_ok(), blurred, "a {case}, blurred: {blurred}");
+        }
+    }
+    // A Transform effect on the fill of a group moves that fill from beside the artboard onto it.
+    for (x, prints) in [(0, false), (-100, true)] {
+        let mut group = Node::group(vectorcraft_doc::NodeId(100), vec![Arc::new(square(101, Rect::new(110.0, 10.0, 120.0, 20.0), Paint::None))]);
+        let mut appearance = Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0);
+        let transform = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": x}), visible: true };
+        appearance.items[0].effects_mut().push(transform);
+        group.appearance = appearance.into();
+        let mut d = doc(100.0, 100.0, &[]);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+        assert_eq!(preview(&d, &set).is_ok(), prints, "a group fill moved by {x} pt");
+    }
+    // The clipping shapes share no region, and the filled shape does not paint as a clip.
+    let mut d = doc(100.0, 100.0, &[]);
+    let shapes = vec![Arc::new(square(101, on, rgb(0.0, 0.0, 1.0))), Arc::new(square(102, off, Paint::None))];
+    let mut clip = Node::group(vectorcraft_doc::NodeId(100), shapes);
+    clip.extras_mut().clip_intersect = true;
+    let NodeKind::Layer { children, clip: clips, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+    *clips = true;
+    *children = vec![Arc::new(clip), Arc::new(square(103, on, rgb(1.0, 0.0, 0.0)))];
+    assert!(preview(&d, &set).is_err(), "the disjoint clipping shapes leave the artboard blank");
+
+    // The stroke of a layer around an unpainted square beside the artboard, onto it or short of it.
+    let beside = Rect::new(110.0, 10.0, 120.0, 20.0);
+    for (weight, prints) in [(10.0, false), (40.0, true)] {
+        let mut d = doc(100.0, 100.0, &[(beside, Paint::None)]);
+        Arc::make_mut(&mut d.layers[0]).appearance = Appearance::basic(Paint::None, rgb(1.0, 0.0, 0.0), weight).into();
+        assert_eq!(preview(&d, &set).is_ok(), prints, "a {weight} pt stroke");
+    }
+    let mut d = doc(100.0, 100.0, &[(beside, Paint::None)]);
+    let mut appearance = Appearance::basic(rgb(1.0, 0.0, 0.0), rgb(1.0, 0.0, 0.0), 40.0);
+    appearance.stroke_mut().unwrap().opacity = 0.0;
+    Arc::make_mut(&mut d.layers[0]).appearance = appearance.into();
+    assert!(preview(&d, &set).is_err(), "the fill beside the artboard and the clear stroke leave it blank");
+
+    // The same 40 pt layer stroke leaves the artboard blank when the square is a symbol instance.
+    let mut d = doc(100.0, 100.0, &[]);
+    let art = square(101, Rect::new(0.0, 0.0, 10.0, 10.0), rgb(1.0, 0.0, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let (layer, id) = (d.default_layer().unwrap(), d.alloc_id());
+    let xf = craft_geom::Affine::translate((beside.x0, beside.y0));
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Square".into(), xf })).unwrap();
+    Arc::make_mut(&mut d.layers[0]).appearance = Appearance::basic(Paint::None, rgb(1.0, 0.0, 0.0), 40.0).into();
+    assert!(preview(&d, &set).is_err(), "the layer stroke does not paint the symbol instance");
 }
 
 #[test]
@@ -651,6 +817,51 @@ fn a_brushed_paths_brush_art_keeps_its_artboard_printed_and_framed() {
     unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
     d.insert(Some(layer), 0, unpainted).unwrap();
     assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err());
+}
+
+/// A star with a 1 pt stroke painted by an Art brush 4 pt tall, whose points turn by 144°: brush art
+/// runs to a point about 6 pt past each. The page is the size of that art, not of the room left for
+/// art along corners, and an artboard that only the room reaches is blank.
+#[test]
+fn a_brushed_star_prints_at_the_size_of_its_art() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+
+    let points: Vec<_> = (0..10)
+        .map(|i| {
+            let (sin, cos) = (f64::from(i) * 36.0 - 90.0).to_radians().sin_cos();
+            let r = if i % 2 == 0 { 100.0 } else { 38.2 };
+            craft_geom::Point::new(230.0 + r * cos, 150.0 + r * sin)
+        })
+        .collect();
+    let mut ap = Appearance::basic(Paint::None, rgb(1.0, 0.0, 0.0), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Bar".into());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+    let star = Node::path(vectorcraft_doc::NodeId(0), path, ap);
+    let plain = star.geometric_bounds().unwrap();
+    let art = Appearance::basic(rgb(0.0, 0.0, 0.0), Paint::None, 0.0);
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 4.0)), art);
+    let brush = Brush { name: "Bar".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+    for what in ["path", "group", "symbol instance"] {
+        let mut d = doc(100.0, 100.0, &[]);
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
+        let mut n = match what {
+            "path" => star.clone(),
+            "group" => Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(star.clone())]),
+            _ => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: Arc::new(star.clone()) });
+                Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })
+            }
+        };
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let t = preview(&d, &settings(json!({"artboards": "ignore"}))).unwrap().sheets[0].trim;
+        let (w, h) = (t[2] - t[0], t[3] - t[1]);
+        assert!(w > plain.width() + 6.0 && h > plain.height() + 4.0, "{what}: the points are on the page: {t:?}");
+        assert!(w < plain.width() + 20.0 && h < plain.height() + 20.0, "{what}: the page is close to the art: {t:?}");
+        // The star starts 35 pt to the right of the artboard.
+        assert!(preview(&d, &settings(json!({"skipBlank": true}))).is_err(), "{what}: the artboard is blank");
+    }
 }
 
 #[test]
@@ -858,6 +1069,94 @@ fn over_cyan(art: Vec<Node>) -> Document {
         d.insert(Some(layer), usize::MAX, n).unwrap();
     }
     d
+}
+
+/// A square of `fill` from `x` to `x + 20`, blending with `mode`.
+fn blending_square(id: u64, x: f64, fill: Paint, mode: BlendMode) -> Node {
+    let square = shapes::rectangle(Rect::new(x, 15.0, x + 20.0, 35.0));
+    let mut n = Node::path(vectorcraft_doc::NodeId(id), square, Appearance::basic(fill, Paint::None, 0.0));
+    n.blend = mode;
+    n
+}
+
+/// Whether the plate of `ink` has ink at `x`, 25 pt down, where it has either all of it or none.
+fn has_ink(d: &Document, ink: &str, x: u32) -> bool {
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let plate = crate::print::plate_document(d, &set, ink);
+    let gray = render_region(&plate, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(x, 25)[0];
+    assert!(!(10..=245).contains(&gray), "{ink} at {x}: {gray}");
+    gray < 10
+}
+
+/// #15089: the art has none of the spot ink, and white over white in these modes is solid ink.
+#[test]
+fn an_unused_spot_plate_is_empty_under_difference_and_exclusion() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let object = blending_square(900, 10.0, yellow.clone(), BlendMode::Difference);
+    let mut fill = blending_square(901, 40.0, yellow.clone(), BlendMode::Normal);
+    fill.appearance.fill_mut().unwrap().blend = BlendMode::Exclusion;
+    let member = blending_square(903, 70.0, yellow.clone(), BlendMode::Normal);
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(member)]);
+    group.blend = BlendMode::Exclusion;
+    let instance = NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = over_cyan(vec![object, fill, group, Node::new(vectorcraft_doc::NodeId(904), instance)]);
+    let art = Arc::new(blending_square(905, 100.0, yellow, BlendMode::Difference));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![art]));
+    for (x, what) in [(20, "an object"), (50, "a fill"), (80, "a group"), (110, "a symbol")] {
+        assert!(!has_ink(&d, "Ink", x), "{what}");
+    }
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let modes = |ink: &str| {
+        let plate = crate::print::plate_document(&d, &set, ink);
+        let symbol = plate.symbols.iter().find(|s| s.name == "Square").unwrap();
+        (symbol.art.blend, plate.patterns.iter().find(|p| p.name == "Tile").unwrap().art[0].blend)
+    };
+    assert_eq!(modes("Ink"), (BlendMode::Normal, BlendMode::Normal));
+    assert_eq!(modes("Cyan"), (BlendMode::Difference, BlendMode::Difference), "a process plate keeps the modes");
+}
+
+/// On a spot plate Difference is Normal: art without the ink knocks out the ink below it, unless it
+/// overprints. Multiply leaves the ink.
+#[test]
+fn art_in_difference_knocks_out_or_overprints_the_spot_ink_below_it() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let bar =
+        Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), Appearance::basic(spot, Paint::None, 0.0));
+    let knocks_out = blending_square(901, 10.0, yellow.clone(), BlendMode::Difference);
+    let mut overprints = blending_square(902, 40.0, yellow.clone(), BlendMode::Normal);
+    let fill = overprints.appearance.fill_mut().unwrap();
+    fill.blend = BlendMode::Difference;
+    fill.overprint = true;
+    let multiplies = blending_square(903, 70.0, yellow, BlendMode::Multiply);
+    let d = over_cyan(vec![bar, knocks_out, overprints, multiplies]);
+    assert_eq!([20, 50, 80].map(|x| has_ink(&d, "Ink", x)), [false, true, true]);
+}
+
+/// The copies of symbols and patterns that isolating objects draw blend as Normal on a spot plate
+/// too, so an overprinting pattern in Difference leaves the spot ink below it in its group.
+#[test]
+fn isolating_objects_draw_symbols_and_patterns_in_difference_as_normal_on_a_spot_plate() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let bar =
+        Node::path(vectorcraft_doc::NodeId(903), shapes::rectangle(Rect::new(0.0, 20.0, 20.0, 80.0)), Appearance::basic(spot, Paint::None, 0.0));
+    let mut tiled = tiled_square(0.0);
+    tiled.appearance.fill_mut().unwrap().blend = BlendMode::Difference;
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(bar), Arc::new(tiled)]);
+    group.isolate = true;
+    let mut instance = Node::new(vectorcraft_doc::NodeId(904), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
+    instance.isolate = true;
+    let mut d = over_cyan(vec![group, instance]);
+    let mut yellow = overprinting_yellow(0.0);
+    yellow.appearance.fill_mut().unwrap().blend = BlendMode::Exclusion;
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(yellow)]));
+    let square = blending_square(905, 100.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Difference);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+    assert!(has_ink(&d, "Ink", 10), "the pattern overprints the ink of its group");
+    let plate = plate_document(&d, &settings(json!({"output": {"mode": "separations"}})), "Ink");
+    let modes: Vec<_> = plate.symbols.iter().map(|s| s.art.blend).collect();
+    assert_eq!(modes, [BlendMode::Normal; 2], "the symbol and its copy");
 }
 
 #[test]
@@ -1427,6 +1726,28 @@ fn an_isolating_overprinting_brushed_stroke_covers_the_inks_below_on_separations
     assert!(inked(true) > plain, "the cyan plate gets a group");
 }
 
+/// A brushed stroke that overprints in a half-opaque group leaves the ink below the group solid on a
+/// plate its color has no ink on. One that knocks out lightens it.
+#[test]
+fn an_overprinting_brushed_stroke_in_a_half_opaque_group_keeps_the_ink_below_on_separations() {
+    let gray = |opacity: f32, overprint: bool| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), 10.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity, stroke.overprint) = (Some("3 pt. Round".into()), opacity, overprint);
+        let line = Node::path(vectorcraft_doc::NodeId(902), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        let mut around = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(line)]);
+        around.opacity = 0.5;
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
+        let d = over_cyan(vec![around]);
+        let p = plan(&d, &opts).unwrap();
+        render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(100, 50)[0]
+    };
+    for opacity in [1.0, 0.5] {
+        let [over, out] = [true, false].map(|overprint| gray(opacity, overprint));
+        assert!(over < 5 && out > 40, "opacity {opacity}: {over} overprinting, {out} knocking out");
+    }
+}
+
 /// The isolated groups in the PDF of `d` printed as the separation of `ink` alone.
 fn plate_groups(d: &Document, ink: &str) -> usize {
     let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(|name| json!({"name": name, "print": name == ink}));
@@ -1654,7 +1975,8 @@ fn an_isolating_key_of_a_blend_covers_the_plate_below_and_a_key_with_its_pattern
 }
 
 /// A colorized image that overprints as a whole and has no ink on the plates that print is left out,
-/// with the setting of its own too, and is drawn inside another object that isolates blending.
+/// with the setting of its own too, and is drawn inside another object that isolates blending. The
+/// plates of PostScript have no transparency groups, so they leave it out there too.
 #[test]
 fn an_inkless_image_is_drawn_inside_an_isolating_object() {
     let image = |isolate: bool| {
@@ -1688,21 +2010,26 @@ fn an_inkless_image_is_drawn_inside_an_isolating_object() {
         let d = over_cyan(vec![n]);
         let inks = ["Magenta", "Yellow", "Black", "Ink"].map(|name| json!({"name": name, "print": false}));
         let set = settings(json!({"output": {"mode": "separations", "inks": inks}}));
-        let images = InklessImages::new(&d, &set);
-        let mut omitted = vec![];
-        d.walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                omitted.push(images.omits(n));
+        for (postscript, left_out) in [(false, left_out), (true, true)] {
+            let images = InklessImages::new(&d, &set, postscript);
+            let mut omitted = vec![];
+            d.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    omitted.push(images.omits(n));
+                }
+            });
+            assert_eq!(omitted, [left_out], "{case}, PostScript: {postscript}");
+            let opts = PrintOptions { settings: set.clone(), postscript, ..Default::default() };
+            let mut hidden = vec![];
+            for plate in &plan(&d, &opts).unwrap().plates {
+                plate.walk(|n| {
+                    if matches!(n.kind, NodeKind::Image(_)) {
+                        hidden.push(!n.visible);
+                    }
+                });
             }
-        });
-        assert_eq!(omitted, [left_out], "{case}");
-        let mut hidden = vec![];
-        plate_document(&d, &set, "Cyan").walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                hidden.push(!n.visible);
-            }
-        });
-        assert_eq!(hidden, [left_out], "{case}: on the cyan plate");
+            assert_eq!(hidden, [left_out], "{case}, PostScript: {postscript}: on the cyan plate");
+        }
     }
 }
 
@@ -1902,6 +2229,62 @@ fn a_missing_pattern_in_an_opacity_mask_stays_gray_on_separations() {
     let masked = square(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
     let r = job(&over_cyan(vec![masked]), json!({"output": {"mode": "separations"}}));
     assert_eq!(missing_pattern_warnings(&r), (false, true), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_spot_psd_masks_by_composite_luminance_on_a_printed_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let s = Separated::new(1, 1, vec![InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![255] }]).unwrap();
+    d.images.insert("spot".into(), vectorcraft_doc::ImageBlob::psd_separated_tiff(&s, None, None, None).unwrap());
+    let image = |id, x| {
+        Node::new(
+            id,
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "spot".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::translate((x, 10.0)) * craft_geom::Affine::scale(20.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )
+    };
+    let l = d.layers[0].id;
+    let art = image(d.alloc_id(), 10.0);
+    d.insert(Some(l), 0, art).unwrap();
+    let mask = vectorcraft_doc::OpacityMask::new(image(d.alloc_id(), 40.0), true);
+    let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)), Appearance::basic(varnish, Paint::None, 0.0))
+        .with_mask(Some(Box::new(mask)));
+    d.insert(Some(l), 1, art).unwrap();
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let set = json!({
+        "placement": {"origin": "topLeft"}, "autoRotate": false,
+        "output": {"mode": "separations", "inks": inks}
+    });
+    let printed = job(&d, set);
+    assert_eq!(printed.pages, 1);
+    let back = import(&printed.bytes).unwrap();
+    let plate = render_region(&back, back.artboards[0].rect, 1.0);
+    assert_eq!(plate.over_white(20, 20), [0; 3], "the PSD's varnish plate prints");
+    assert_eq!(plate.over_white(50, 20), [0; 3], "the same PSD used as a white mask reveals the art");
+    assert_eq!(plate.over_white(75, 20), [255; 3], "the paper is white outside the art");
+}
+
+#[test]
+fn rgb_mask_art_does_not_count_as_rgb_ink_in_print_separations() {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    let r = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let shape = |id, color| Node::path(id, shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let mask = vectorcraft_doc::OpacityMask::new(shape(d.alloc_id(), Color::rgb(0.2, 0.4, 0.8)), true);
+    let art = shape(d.alloc_id(), Color::cmyk(0.0, 0.0, 0.0, 1.0)).with_mask(Some(Box::new(mask)));
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    let printed = job(&d, json!({"output": {"mode": "separations"}}));
+    assert!(printed.warnings.iter().all(|w| !w.contains("rich blacks")), "{:?}", printed.warnings);
 }
 
 #[test]
@@ -2155,6 +2538,23 @@ fn for_a_printer_paper_wide_in_portrait_stays_as_it_is() {
     let p = pages(&print(&d, &opts).unwrap().bytes).remove(0);
     assert_eq!(p.0, (288.0, 144.0));
     assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 144.0, 144.0)), "{:?}", p.1);
+}
+
+#[test]
+fn for_a_printer_a_tall_artboard_turns_onto_wide_paper() {
+    // A 2 × 4 in artboard on a 4 × 2 in label, turned by Auto-Rotate or by Landscape, its top 60 pt red.
+    let d = doc(144.0, 288.0, &[(Rect::new(0.0, 0.0, 144.0, 60.0), rgb(1.0, 0.0, 0.0))]);
+    for turn in [json!({"autoRotate": true}), json!({"autoRotate": false, "orientation": "landscape"})] {
+        let mut v = json!({"media": "custom", "width": 288, "height": 144, "placement": {"origin": "topLeft"}});
+        v.as_object_mut().unwrap().extend(turn.as_object().unwrap().clone());
+        let opts = PrintOptions { settings: settings(v.clone()), uncompressed: true, for_printer: true, ..Default::default() };
+        let p = pages(&print(&d, &opts).unwrap().bytes).remove(0);
+        assert_eq!(p.0, (288.0, 144.0), "{turn}");
+        // The art's top is at the paper's left edge.
+        assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 60.0, 144.0)), "{turn}: {:?}", p.1);
+        // Saved to a file, the page stays tall.
+        assert_eq!(pages(&job(&d, v).bytes)[0].0, (144.0, 288.0), "{turn}");
+    }
 }
 
 #[test]

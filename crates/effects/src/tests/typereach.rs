@@ -6,7 +6,8 @@ use craft_geom::{Affine, Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject,
+    Appearance, CharStyle, Document, InlineArt, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_text::test_fonts::wedge_type;
 
@@ -25,6 +26,13 @@ fn square() -> Arc<Node> {
 
 fn clip_group(children: Vec<Arc<Node>>) -> Node {
     Node::new(NodeId(3), NodeKind::Group { children, clip: true })
+}
+
+/// `clip` marked as the clipping path of a clip group, on top of the art it clips.
+fn clipping_on_top(clip: &Arc<Node>) -> Node {
+    let mut clip = (**clip).clone();
+    clip.set_clipping_path(true);
+    clip_group(vec![square(), Arc::new(clip)])
 }
 
 /// A wide stroke of the type's own holds the spikes at the symbol's size, but not in an instance
@@ -55,6 +63,16 @@ fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
     }
 }
 
+/// Unstroked type that shows the symbol named `symbol` as an inline graphic at its natural size.
+fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
+    let size = d.inline_art_bounds(symbol).unwrap().height();
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle { size, ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))))
+}
+
 /// Each object that shows the type's spike counts it, and a clip group counts only the type it
 /// clips by. Type without strokes stays in its box.
 #[test]
@@ -65,7 +83,23 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
         d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: text.clone() });
         let instance = |xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf });
         let double = instance(Affine::scale(2.0));
+        let graphic = inline_graphic(&d, "Wedge");
+        d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: graphic.clone() });
+        let label = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::scale(2.0) });
+        // The other key shows the graphic at the same size, by a font five times as large. The step
+        // halfway takes the mean font size, three times the first key's, and can take its scale.
+        let mut far = (*graphic).clone();
+        let NodeKind::Text(t) = &mut far.kind else { panic!("expected type") };
+        t.xf = Affine::translate((0.0, 200.0)) * t.xf;
+        t.runs[0].style.size *= 5.0;
+        t.runs[0].inline.as_mut().unwrap().scale = 0.2;
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        let blend = NodeKind::Blend { children: vec![graphic.clone(), Arc::new(far)], spec: Default::default() };
         let objects = [
+            ("inline graphic", (*graphic).clone(), 1.0),
+            ("inline graphic in an inline graphic", (*inline_graphic(&d, "Label")).clone(), 1.0),
+            ("symbol with an inline graphic at twice its size", label, 2.0),
+            ("blend of inline graphics", Node::new(NodeId(8), blend), 3.0),
             ("type", (*text).clone(), 1.0),
             ("group", Node::group(NodeId(5), vec![square(), text.clone()]), 1.0),
             ("symbol", instance(Affine::IDENTITY), 1.0),
@@ -73,6 +107,7 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
             ("symbol in a group", Node::group(NodeId(5), vec![Arc::new(double)]), 2.0),
             ("repeat", Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::radial(vec![text.clone()], 4, Some(40.0)))), 1.0),
             ("clipping type", clip_group(vec![text.clone(), square()]), 1.0),
+            ("clipping type over its art", clipping_on_top(&text), 1.0),
         ];
         let symbols = d.symbol_boxes();
         // The spike's point is 28 pt past the tip, and the box of the type ends 4 pt past it.
@@ -83,6 +118,47 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
         }
         assert_eq!(type_reach_within(&symbols, &clip_group(vec![square(), text.clone()])), 0.0, "clipped type stays in the clip");
     }
+}
+
+/// Type that hangs 20 pt past the left of its area and has a 1 pt stroke of its own reaches as far
+/// past the box of a symbol instance that only moves it, and of a nested one, as past its own: the
+/// instance's box holds the stroke's reach already. An instance that turns the art leaves more room.
+#[test]
+fn an_instance_that_only_moves_type_leaves_the_room_the_type_needs() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0 + 20.0, glyphs.y0, glyphs.x1 + 20.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let instance = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance("Type", Affine::translate((5.0, 0.0)))) });
+    let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &text);
+    assert!((alone - 20.0).abs() < 1e-6, "{alone}");
+    for name in ["Type", "Outer"] {
+        let moved = type_reach_within(&symbols, &instance(name, Affine::translate((30.0, 0.0))));
+        assert!((moved - alone).abs() < 1e-6, "{name}: {moved}");
+        let turned = type_reach_within(&symbols, &instance(name, Affine::rotate(0.5)));
+        assert!(turned > alone, "{name}, turned: {turned}");
+    }
+}
+
+/// An instance that keeps its art's size and scales its strokes to a tenth counts the spike of the
+/// character stroke, which the type's own stroke holds only at its full weight.
+#[test]
+fn an_instance_that_scales_its_arts_strokes_counts_the_spikes_they_held() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), true)).clone();
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0).into();
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    assert_eq!(type_reach_within(&d.symbol_boxes(), &instance), 0.0, "the type's own stroke holds the spike");
+    instance.extras_mut().art_stroke_scale = Some(0.1);
+    // The spike's point is 28 pt past the tip.
+    let reach = type_reach_within(&d.symbol_boxes(), &instance);
+    assert!(reach >= 28.0, "{reach}");
 }
 
 /// A clip group in a symbol, a repeat or a blend counts only the type it clips by, as one on its own
@@ -104,6 +180,49 @@ fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
     }
 }
 
+/// An export counts only the type that a clip group in an inline graphic clips by. The canvas counts
+/// its members too, as Outline view draws them past the clip.
+#[test]
+fn a_clip_group_in_an_inline_graphic_counts_its_members_on_the_canvas_only() {
+    let text = wedge(Point::new(40.0, 100.0), true);
+    let page = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art()));
+    for (by_type, members) in [(true, vec![text.clone(), page.clone()]), (false, vec![page.clone(), text.clone()])] {
+        let mut d = Document::new(200.0, 200.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clip_group(members)) });
+        let graphic = inline_graphic(&d, "Clipped");
+        let symbols = d.symbol_boxes();
+        let reach = placed_type_reach(&symbols, &graphic, |_, _| None);
+        assert!(reach > 0.0, "canvas, clipped by type: {by_type}");
+        let reach = type_reach_within(&symbols, &graphic);
+        assert_eq!(reach > 0.0, by_type, "export: {reach}");
+    }
+}
+
+/// An inline graphic of a symbol drawn at a quarter of its art's size keeps the weight of the art's
+/// stroke, which then passes the room the graphic takes. The room for a letter that hangs past the
+/// type area in the art starts past that stroke.
+#[test]
+fn a_letter_past_its_area_in_an_inline_graphic_counts_past_the_stroke_of_the_art() {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    // The area ends 40 pt short of the glyph's tip.
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0, glyphs.y0, glyphs.x1 - 40.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    // Symbol art is 20 pt wide and high at its own size.
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Wedge": [5.0, 5.0] }));
+    let graphic = inline_graphic(&d, "Wedge");
+    let symbols = d.symbol_boxes();
+    let NodeKind::Text(t) = &graphic.kind else { panic!("expected type") };
+    let stroke = symbols.inline_outset(t);
+    assert!(stroke > 1.0, "the stroke passes the room of the graphic: {stroke}");
+    // The visual bounds of the type hold the stroke, and the letter hangs a quarter of 40 pt past it.
+    let reach = type_reach_within(&symbols, &graphic);
+    assert!((9.5..10.5).contains(&reach), "{reach}");
+}
+
 /// A symbol instance that gives type in the symbol's art a character stroke counts its spikes only
 /// where the type is not inside a clip: the clipping path of a clip group counts, and the art it
 /// clips does not. Every one counts for Outline view, which draws past the clip.
@@ -113,10 +232,12 @@ fn type_that_an_instance_strokes_counts_only_outside_a_clip() {
     let text = wedge(Point::new(40.0, 100.0), false);
     let clipped = Arc::new(clip_group(vec![square(), text.clone()]));
     let clipping = Arc::new(clip_group(vec![text.clone(), square()]));
+    let on_top = Arc::new(clipping_on_top(&text));
     let nested = Node::group(NodeId(5), vec![square(), clipped.clone()]);
     let cases = [
         ("a group", Arc::new(Node::group(NodeId(5), vec![square(), text])), vec![1], true),
         ("the clipping path", clipping, vec![0], true),
+        ("the clipping path over its art", on_top, vec![1], true),
         ("clipped art", clipped, vec![1], false),
         ("clipped art in a group", Arc::new(nested), vec![1, 1], false),
     ];
@@ -264,12 +385,11 @@ fn a_clipping_types_underline_counts_only_where_a_stroke_paints_it() {
     }
 }
 
-/// An envelope bends clipping type as its glyphs and bars together, so the unpainted underline of
-/// the clipping path in it counts, in a symbol instance too, though the same symbol measured outside
-/// an envelope leaves the bar out. An envelope that is the clipping path keeps its bars, as the box
-/// of its contents places its shape.
+/// An envelope bends clipping type as its glyphs without their bars, so the unpainted underline of
+/// the clipping path in it does not count, in a symbol instance either, as outside an envelope. An
+/// envelope that is the clipping path keeps its bars, as the box of its contents places its shape.
 #[test]
-fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
+fn an_unpainted_underline_of_clipping_type_does_not_count_in_an_envelope() {
     let style = CharStyle { underline: true, baseline_shift: -80.0, ..Default::default() };
     let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(barred("nnn", style).0))));
     let envelope = |content: Arc<Node>| {
@@ -290,11 +410,13 @@ fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
     d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group.clone()) });
     let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
     let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &envelope(text.clone()));
+    assert!(alone > 2.0, "type that clips nothing draws its bar in an envelope: {alone}");
     for (what, n) in [("a clip group", group), ("a symbol instance", instance)] {
         let flat = type_reach_within(&symbols, &n);
         assert!(flat < 1.0, "{what}: {flat}");
         let bent = type_reach_within(&symbols, &envelope(Arc::new(n)));
-        assert!(bent > 2.0, "{what} in an envelope: {bent}");
+        assert!(bent < 1.0, "{what} in an envelope: {bent}");
     }
     let bent = envelope(text);
     let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(bent.clone())], 10.0, 10.0)));
@@ -445,9 +567,12 @@ fn a_blend_of_symbol_instances_holds_the_spikes_of_the_steps_that_grow() {
     let mut united = Document::new(400.0, 400.0);
     united.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
     let boxes = united.symbol_boxes();
-    let key = instance("Shape", 1.0);
+    let key = instance("Shape", 2.0);
     assert!(type_reach_within(&boxes, &blend(&key, &key)) > 20.0, "a blend of instances of a compound shape");
     assert!(type_reach_within(&boxes, &key) > 20.0, "an instance of the compound shape after the blend");
+    // One that only moves the shape needs the room of the shape itself.
+    let shape = type_reach_within(&boxes, &united.symbols[0].art);
+    assert_eq!(type_reach_within(&boxes, &instance("Shape", 1.0)), shape, "an instance that only moves the compound shape");
 
     // Keys of one size have steps of that size, which need no more room than the keys.
     let even = type_reach_within(&symbols, &blend(&small, &instance("Square", 1.0)));
@@ -512,4 +637,24 @@ fn a_repeater_counts_the_reach_of_its_scaled_character_strokes() {
         }
         assert_eq!(placed_type_reach(&symbols, &instance, projected), 0.0);
     }
+}
+
+/// Type in the enlarged copies of a symbol instance reaches as many times as far as the 9-slice
+/// guides of the symbol stretch it there, which is more than the copies are enlarged.
+#[test]
+fn a_repeater_counts_the_reach_of_type_that_guides_stretch_in_its_copies() {
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(Point::new(40.0, 100.0), true) });
+    let instance = Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY }));
+    let mut spec = RepeatSpec::repeater(vec![instance], square());
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.clipped, grid.content) = (false, 300.0);
+    let repeat = Node::new(NodeId(6), NodeKind::Repeat(spec));
+    let plain = type_reach_within(&d.symbol_boxes(), &repeat);
+    d.set_symbol_nine_slice("Wedge", Some(Default::default()));
+    let symbols = d.symbol_boxes();
+    let stretch = symbols.placed_stretch("Wedge", Affine::scale(3.0));
+    assert!(plain > 0.0 && stretch > 3.5, "setup: {plain} {stretch}");
+    let guided = type_reach_within(&symbols, &repeat);
+    assert!((guided - plain * stretch / 3.0).abs() < 1e-6 * guided, "{guided} is {stretch} / 3 times {plain}");
 }

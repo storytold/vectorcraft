@@ -138,7 +138,7 @@ pub(super) fn refresh_repeater_dependents(
         cmd::maskedit::discard_invalid_editor(doc);
         wrap.refresh_layers(&laid_out, doc)?;
         if !doc.text_threads.is_empty() {
-            cmd::threads::reflow(&laid_out, doc);
+            cmd::fileio::reflow_edited_threads(&laid_out, doc);
         }
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
@@ -272,7 +272,7 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     let current = Arc::make_mut(doc);
     wrap.refresh_layers(&first_route, current)?;
     if !current.text_threads.is_empty() {
-        cmd::threads::reflow(&first_route, current);
+        cmd::fileio::reflow_edited_threads(&first_route, current);
     }
     Ok(snapped)
 }
@@ -302,7 +302,7 @@ fn refresh_edit_text_layout(
     wrap.refresh_layers(before, Arc::make_mut(doc))?;
     // Threaded text re-flows when any of its frames changed.
     if !doc.text_threads.is_empty() {
-        cmd::threads::reflow(before, Arc::make_mut(doc));
+        cmd::fileio::reflow_edited_threads(before, Arc::make_mut(doc));
     }
     // Type in no thread, frames the re-flow took out of their threads included, numbers its list
     // paragraphs from 1.
@@ -327,7 +327,7 @@ fn refresh_edit_text_layout(
             wrap.refresh_layers(&resynced, Arc::make_mut(doc))?;
         }
         if !doc.text_threads.is_empty() {
-            cmd::threads::reflow(&resynced, Arc::make_mut(doc));
+            cmd::fileio::reflow_edited_threads(&resynced, Arc::make_mut(doc));
         }
     }
     Ok((resolved, snapped))
@@ -423,6 +423,8 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
+    /// Type kept wrap shapes that no longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
+    pub(crate) wrap_warning: Option<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -453,12 +455,16 @@ pub(crate) fn settle(
             restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
         }
     }
+    // After Global Edit, which can take the Pathfinder effect around a copy from the other members too.
+    cmd::intertwine::settle_moved_copies(before, doc);
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
-    let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, wrap_warning) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
+    // A later edit that commits a changed copy of this document is not checked for these Repeaters.
+    Arc::make_mut(doc).clear_checked_templates();
     if doc.too_deep(Some(before)) {
         // Deeper trees overflow the stack of what walks them.
         return Err(EngineError::Other(TOO_DEEP.into()));
@@ -473,7 +479,7 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
-    Ok(Settled { spread, snapped, inline })
+    Ok(Settled { spread, snapped, wrap_warning, inline })
 }
 
 fn out_of_range() -> EngineError {
@@ -487,7 +493,7 @@ fn refresh_after_edit(
     selection: &mut Selection,
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
-) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
     cmd::refresh_positional_masks(before, Arc::make_mut(doc));
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
@@ -552,7 +558,7 @@ fn refresh_after_edit(
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
-    Ok((resolved, snapped))
+    Ok((resolved, snapped, wrap.warning()))
 }
 
 impl Session {
@@ -653,6 +659,18 @@ impl Session {
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
         self.edit_validated(label, f, |_| Ok(()))
+    }
+
+    /// Like [`Self::edit`], for an `f` that takes the objects `ids` apart or puts others in their place:
+    /// refused when that takes the last source a Template Repeater around them can place
+    /// ([`Document::keep_template_sources`]).
+    pub(crate) fn edit_keeping_template_sources<T>(
+        &mut self,
+        label: &str,
+        ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.edit(label, |d, sel| d.keep_template_sources(ids, |d| f(d, sel)))
     }
 
     /// Like [`Self::edit`], except Global Edit keeps each matching peer's own stroke width profile
@@ -915,6 +933,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
+        let mut wrap_warning = None;
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -952,6 +971,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
+                wrap_warning = settled.wrap_warning;
             }
             Ok(v)
         });
@@ -1028,6 +1048,9 @@ impl Session {
                 Err(e)
             }
         };
+        if let Some(warning) = wrap_warning {
+            self.note_settled_warning(warning);
+        }
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }
@@ -1225,6 +1248,7 @@ impl Session {
     fn load_restored_selection_paints(&mut self, loads: bool) {
         // Match standalone playback, which starts without a preceding command's defaults-only marker.
         self.defaults_only_ran = None;
+        self.weight_given_back = None;
         self.inherit_new_art();
         if loads {
             self.load_selection_paints();
@@ -1301,9 +1325,9 @@ impl Session {
         })
     }
 
-    /// Keep `warning`, from a preview that settling an interaction applied, for whatever collects
-    /// such warnings now ([`Session::collect_settled_warnings`]). Nothing keeps it when nothing
-    /// collects, so it is never reported with a later, unrelated command.
+    /// Keep `warning`, from an applied edit or from a preview that settling an interaction applied, for
+    /// whatever collects such warnings now ([`Session::collect_settled_warnings`]). Nothing keeps it
+    /// when nothing collects, so it is never reported with a later, unrelated command.
     pub(crate) fn note_settled_warning(&mut self, warning: &str) {
         if let Some(kept) = &mut self.settled_warnings
             && !kept.iter().any(|w| w == warning)
@@ -1312,9 +1336,9 @@ impl Session {
         }
     }
 
-    /// Run `f`, and → its result with the warnings of the previews that settling an interaction
-    /// applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f` collects are
-    /// kept for it.
+    /// Run `f`, and → its result with the warnings of the edits and of the previews that settling an
+    /// interaction applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f`
+    /// collects are kept for it.
     pub(crate) fn collect_settled_warnings<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<String>) {
         let outer = self.settled_warnings.replace(Vec::new());
         let r = f(self);
@@ -1407,6 +1431,9 @@ impl Session {
             }
             interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
         }
+        // The steps of a preview can change new art's weight and leave the document as it is: a stroke at its lightest.
+        let weight_set_aside =
+            interaction.new_art_weight.is_some_and(|(before, after)| crate::history::turn_new_art_weight(&mut self.paint, after, before));
         let paint = self.paint.clone();
         if previewed
             && let Some(row) = interaction.active_appearance_item.as_ref()
@@ -1441,6 +1468,7 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
@@ -1493,6 +1521,43 @@ impl Session {
         }
     }
 
+    /// Gives `start` the parts of `now` that differ from `was`; the parts that are the same keep
+    /// `start`'s. The pattern lists every field, so a field added to `PaintDefaults` does not
+    /// compile until it is handled here.
+    fn take_paint_changes(
+        start: &mut vectorcraft_tools::PaintDefaults,
+        now: &vectorcraft_tools::PaintDefaults,
+        was: &vectorcraft_tools::PaintDefaults,
+    ) {
+        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
+        start.patterns.take(patterns, &was.patterns, *fill != was.fill, *stroke != was.stroke, *appearance != was.appearance);
+        if *fill != was.fill {
+            start.fill.clone_from(fill);
+        }
+        if *stroke != was.stroke {
+            start.stroke.clone_from(stroke);
+        }
+        if *stroke_width != was.stroke_width {
+            start.stroke_width = *stroke_width;
+        }
+        if *appearance != was.appearance {
+            start.appearance.clone_from(appearance);
+        }
+        if *opacity != was.opacity {
+            start.opacity = *opacity;
+        }
+        if *blend != was.blend {
+            start.blend = *blend;
+        }
+        if *style != was.style || *style_doc != was.style_doc {
+            start.style.clone_from(style);
+            start.style_doc = *style_doc;
+        }
+        if *inherited != was.inherited {
+            start.inherited = *inherited;
+        }
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
     /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
@@ -1526,6 +1591,7 @@ impl Session {
             new_type_shown,
             appearance_item,
             paint,
+            weight_set_aside,
             journaled,
             journal_start,
             undo_grouped,
@@ -1537,39 +1603,10 @@ impl Session {
             self.restore_drag_selection_paints(uid, &it, &paint);
         }
         // A change the command made to the new-art paints stays when the next preview or a cancel
-        // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
-        // parts it left alone keep the interaction's. The pattern lists every field, so a field
-        // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
-        // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
-            &self.paint;
+        // puts back the paints the interaction began with (the Live Paint Bucket's colors). The
+        // paints a preview took its new-art paints over from take the change as well.
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
-            start.patterns.take(patterns, &paint.patterns, *fill != paint.fill, *stroke != paint.stroke, *appearance != paint.appearance);
-            if *fill != paint.fill {
-                start.fill.clone_from(fill);
-            }
-            if *stroke != paint.stroke {
-                start.stroke.clone_from(stroke);
-            }
-            if *stroke_width != paint.stroke_width {
-                start.stroke_width = *stroke_width;
-            }
-            if *appearance != paint.appearance {
-                start.appearance.clone_from(appearance);
-            }
-            if *opacity != paint.opacity {
-                start.opacity = *opacity;
-            }
-            if *blend != paint.blend {
-                start.blend = *blend;
-            }
-            if *style != paint.style || *style_doc != paint.style_doc {
-                start.style.clone_from(style);
-                start.style_doc = *style_doc;
-            }
-            if *inherited != paint.inherited {
-                start.inherited = *inherited;
-            }
+            Self::take_paint_changes(start, &self.paint, &paint);
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
@@ -1603,6 +1640,9 @@ impl Session {
                 st.selection = selection;
                 st.revision += 1;
                 cmd::globaledit::follow_history(st);
+            }
+            if weight_set_aside && let Some((before, after)) = it.new_art_weight {
+                crate::history::turn_new_art_weight(&mut self.paint, before, after);
             }
             let restore_item =
                 previewed && active && it.active_appearance_item.as_ref().is_some_and(|row| row.before != row.after && baseline_item == row.before);
@@ -1638,7 +1678,9 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
+        let ends = renumbered(&it.selection, &self.tool.dragged_paths(), &it.doc, &st.doc)
+            || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc)
+            || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         let text_place = text_place.filter(|&(frame, anchor, caret)| {
             let end = anchor.max(caret);
@@ -1656,6 +1698,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.new_art_weight = None;
         it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
@@ -1772,7 +1815,9 @@ impl Session {
         let at = journal_start.min(last).max(self.journal.first_kept());
         for n in (at..last).rev() {
             if let Some(moved) = self.journal.get(n).cloned() {
+                let moved_live = self.journal.take_live(n);
                 self.journal.replace(n + 1, moved);
+                self.journal.set_live(n + 1, moved_live);
             }
         }
         self.journal.replace(at, entry);
@@ -1965,6 +2010,7 @@ impl Session {
             last_preview_paint: None,
             preview_paint: None,
             color_mode_paints: None,
+            new_art_weight: None,
             tool_paints: false,
             deferred_color_mode: None,
             active_layer: st.active_layer,
@@ -2045,6 +2091,7 @@ impl Session {
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
+        self.take_back_new_art_weight();
         let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
@@ -2213,6 +2260,7 @@ impl Session {
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
+                it.new_art_weight = None;
             }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -2313,6 +2361,15 @@ impl Session {
         Ok(())
     }
 
+    /// Gives new art the stroke weight it had before the weight steps of the interaction in progress, which are
+    /// discarded, while it has the weight they gave it.
+    fn take_back_new_art_weight(&mut self) {
+        let step = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.new_art_weight.take());
+        if let Some((before, after)) = step {
+            crate::history::turn_new_art_weight(&mut self.paint, after, before);
+        }
+    }
+
     fn commit_interaction_unwatched(&mut self) -> Result<()> {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
@@ -2335,6 +2392,12 @@ impl Session {
         self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
+        // The weight steps previewed give new art their weight now, before what it takes from the selection.
+        if let Some((before, after)) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.new_art_weight)
+            && crate::history::turn_new_art_weight(&mut self.paint, before, after)
+        {
+            self.inherit_new_art();
+        }
         let text_place =
             self.active().filter(|_| self.text_place_follows_preview()).and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
         self.restore_baseline_text_place(text_place);
@@ -2424,7 +2487,13 @@ impl Session {
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
         self.note_shape_drawn(&entry.0, &entry.1);
-        self.journal.push(entry);
+        self.journal.push(entry.clone());
+        // The Action Studio list records the committed edit too: the journal block in
+        // `execute` was skipped while the preview's interaction was open.
+        let live = self.record_action_studio(&entry.0, &entry.1);
+        if let Some(slot) = self.journal.len().checked_sub(1) {
+            self.journal.set_live(slot, live);
+        }
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
@@ -2592,6 +2661,8 @@ impl Session {
             self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
             self.paint = paint;
+        } else {
+            self.take_back_new_art_weight();
         }
         let menu = self.menu.clone();
         let uid = self.doc()?.uid;
@@ -3138,15 +3209,16 @@ fn field_target_changed(params: &Value, began: &Document, doc: &Document) -> boo
     })
 }
 
-/// Whether a path with anchors or segments in `selection` is other in `doc` than in `began`, the
+/// Whether a path with anchors or segments in `selection`, or one of the paths `with` that the drag
+/// takes along ([`vectorcraft_tools::Tool::dragged_paths`]), is other in `doc` than in `began`, the
 /// document a drag began from, in more than a move: its anchors added, removed, put in another
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
-fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
+fn renumbered(selection: &Selection, with: &[NodeId], began: &Document, doc: &Document) -> bool {
+    fn path(d: &Document, id: NodeId) -> Option<&[craft_geom::SubPath]> {
         d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
     }
-    selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
+    selection.anchors.keys().chain(selection.segments.keys()).chain(with).any(|&id| match (path(began, id), path(doc, id)) {
         (Some(was), Some(now)) => !moved_whole(was, now),
         (was, now) => was.is_some() != now.is_some(),
     })

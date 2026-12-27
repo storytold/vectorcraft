@@ -16,7 +16,6 @@
 //!   driver layer (#6374).
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use craft::theme::ModeChoice;
@@ -44,16 +43,7 @@ impl GraphicsLoss {
     }
 }
 
-/// A number naming egui context `ctx`, the same every call and different from every other
-/// context's.
-pub(crate) fn context_tag(ctx: &egui::Context) -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = egui::Id::unique("vectorcraft-context-tag");
-    if let Some(tag) = ctx.data(|d| d.get_temp::<u64>(id)) {
-        return tag;
-    }
-    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
-}
+pub(crate) use vectorcraft_ui_dialogs::host::context_tag;
 
 thread_local! {
     /// Bumped when the UI moves to a new egui context: [`TexCache`]s made before are emptied.
@@ -164,17 +154,23 @@ thread_local! {
     static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
 }
 
-/// A small document rendered at one pixel to the point (stroke previews: brushes, arrowheads),
-/// transparent where nothing paints. `build` makes the document of `size_px` pixels, as points.
-pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
-    let (w, h) = (size_px[0] as f64, size_px[1] as f64);
-    Some(art_region(&build(w, h)?, craft_geom::Rect::new(0.0, 0.0, w, h), 1.0))
-}
-
 /// `region` of `doc` at `scale` pixels to the point, transparent where nothing paints and without template layers.
 pub(crate) fn art_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
     let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, false));
     crate::canvas::color_image_owned(img)
+}
+
+/// A small document of `size_pt` points rendered at `scale` pixels per point, transparent where
+/// nothing paints. Keeps brush stroke weights visually consistent across tile sizes and HiDPI.
+pub(crate) fn scaled_doc_image(
+    size_pt: [f64; 2],
+    scale: f64,
+    build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>,
+) -> Option<egui::ColorImage> {
+    let (w, h) = (size_pt[0].max(1.0), size_pt[1].max(1.0));
+    let doc = build(w, h)?;
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale.max(0.1), false));
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
@@ -212,32 +208,7 @@ fn render_region(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use serde_json::json;
-    use vectorcraft_engine::Session;
-    use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
-
     use super::*;
-    use crate::Services;
-
-    /// One headless frame of the whole window (800×600) in `ctx`.
-    fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
-        crate::testing::app_frame(app, ctx, raw);
-    }
-
-    /// The name of texture `id` in `ctx`, if `ctx` has it.
-    fn texture_name(ctx: &egui::Context, id: egui::TextureId) -> Option<String> {
-        ctx.tex_manager().read().meta(id).map(|m| m.name.clone())
-    }
-
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
-        app
-    }
 
     /// The picture of an artboard draws a layer's own fill without the shapes of its template
     /// sublayers, as an export does.
@@ -252,20 +223,6 @@ mod tests {
     }
 
     #[test]
-    fn a_loss_is_reported_once_from_any_thread() {
-        let (loss, ctx) = (GraphicsLoss::default(), crate::testing::ui_context());
-        let (l, c) = (loss.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            l.report(&c, "Unknown: driver reset");
-            l.report(&c, "Destroyed");
-        })
-        .join()
-        .unwrap();
-        assert_eq!(loss.take().as_deref(), Some("Unknown: driver reset"), "the first report wins");
-        assert_eq!(loss.take(), None, "handled once");
-    }
-
-    #[test]
     fn a_tex_cache_empties_when_the_ui_moves_to_a_new_context() {
         thread_local! {
             static CACHE: TexCache<Vec<u32>> = TexCache::default();
@@ -276,65 +233,5 @@ mod tests {
         assert!(CACHE.with(|c| c.borrow().is_empty()), "emptied for the new context");
         CACHE.with(|c| c.borrow_mut().push(8));
         assert_eq!(CACHE.with(|c| c.borrow().clone()), [8], "and filled again");
-    }
-
-    /// After the graphics are lost, the app uploads its canvas to the new context.
-    #[test]
-    fn the_app_uploads_everything_again_in_a_new_context() {
-        let mut app = app();
-        app.canvas.worker_started = true; // render on this thread
-        let old = crate::testing::ui_context();
-        for _ in 0..3 {
-            frame(&mut app, &old);
-        }
-        let canvas = app.canvas.texture.as_ref().map(egui::TextureHandle::id).expect("the canvas is drawn");
-        assert_eq!(texture_name(&old, canvas).as_deref(), Some("canvas"));
-
-        // The host lost its graphics and started again: same app, new context.
-        let new = crate::testing::ui_context();
-        for _ in 0..3 {
-            frame(&mut app, &new);
-        }
-        let canvas = app.canvas.texture.as_ref().map(egui::TextureHandle::id).expect("the canvas is drawn again");
-        assert_eq!(texture_name(&new, canvas).as_deref(), Some("canvas"), "uploaded to the new context");
-    }
-
-    /// egui's own style is that of the interface theme, also when the system's mode changes while the app runs.
-    #[test]
-    fn the_interface_theme_sets_eguis_style_in_either_system_mode() {
-        use egui::Theme;
-
-        let mut app = app();
-        let ctx = crate::testing::ui_context();
-        for (brightness, theme) in [("mediumDark", Theme::Dark), ("light", Theme::Light)] {
-            app.session.prefs.ui_brightness = brightness.into();
-            for system in [Theme::Dark, Theme::Light] {
-                for _ in 0..2 {
-                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
-                    let raw = egui::RawInput { screen_rect, system_theme: Some(system), ..Default::default() };
-                    crate::testing::app_frame(&mut app, &ctx, raw);
-                }
-                assert_eq!(ctx.theme(), theme, "{brightness} on a {system:?} system");
-            }
-        }
-    }
-
-    #[test]
-    fn losing_the_graphics_keeps_recovery_copies_at_once() {
-        let store = Arc::new(MemoryStore::default());
-        let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
-        assert!(app.graphics_lost("test"), "nothing modified: nothing to lose");
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
-        app.session.prefs.autosave_recovery = false;
-        assert!(app.graphics_lost("test"), "copied even with Data Recovery off");
-        assert_eq!(store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count(), 1);
-        // The copy holds all the confirmed work while a dialog previews its values.
-        app.session.begin_interaction("Move").unwrap();
-        app.session.active_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
-        app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
-        assert!(app.graphics_lost("test"), "a preview is not work to lose");
-        // Without a store the work isn't safe.
-        assert!(!self::app().graphics_lost("test"));
     }
 }

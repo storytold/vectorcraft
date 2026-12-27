@@ -4,80 +4,7 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::menus::enabled;
 
-/// An app with `n` new 400 × 300 pt documents, the last one current.
-fn app_with(n: usize) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    for _ in 0..n {
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    }
-    app
-}
-
-/// One headless frame of the canvas panel's body (the tabs and the canvas or panes) on a
-/// 1200 × 800 window, then the floating document windows, which egui draws inside the window, run
-/// as the hosts run a frame → the shapes it drew, `Shape::Vec`s and retained paint chunks flattened.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Shape> {
-    let out = run_frame(app, ctx, events);
-    crate::tests_labels::flat_painted_shapes(&out.shapes)
-}
-
-/// One headless frame of the canvas panel's body and the floating document windows on a 1200 ×
-/// 800 window. The windows' access nodes, by name, are kept for [`window_of`].
-fn run_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
-    // The main window and the OS windows [`native_host`] ran last frame, as egui-winit lists them:
-    // a window missing from the list is a closed one.
-    let mut viewports = ctx.data_mut(|d| d.remove_temp::<egui::ViewportIdMap<egui::ViewportInfo>>(egui::Id::unique(OS_WINDOWS))).unwrap_or_default();
-    viewports.insert(egui::ViewportId::ROOT, main_window(screen));
-    let raw = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(8192), events, viewports, ..Default::default() };
-    ctx.enable_accesskit();
-    let out = crate::testing::part_frame(app, ctx, raw, |app, ui| {
-        app.canvas_area(ui);
-        show(app, ui);
-    });
-    let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
-    let named: Vec<Named> = nodes
-        .iter()
-        .filter(|(_, n)| matches!(n.role(), egui::accesskit::Role::Group | egui::accesskit::Role::TabList))
-        .filter_map(|(_, n)| {
-            let b = n.bounds()?;
-            Some((n.role(), n.label()?.to_owned(), egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
-        })
-        .collect();
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(NAMED), std::sync::Arc::new(named)));
-    out
-}
-
-/// A group or tab list of the last frame's accessibility tree: its role, name and bounds.
-type Named = (egui::accesskit::Role, String, egui::Rect);
-
-/// Where [`run_frame`] keeps the last frame's [`Named`] nodes.
-const NAMED: &str = "doc-window-tests-named";
-
-/// Where [`native_host`] keeps the OS windows it ran, for [`run_frame`]'s next frame.
-const OS_WINDOWS: &str = "doc-window-tests-os-windows";
-
-/// The main window, with the keyboard, its top-left corner at (0, 0) on the screen.
-fn main_window(screen: egui::Rect) -> egui::ViewportInfo {
-    egui::ViewportInfo {
-        inner_rect: Some(screen),
-        outer_rect: Some(screen),
-        focused: Some(true),
-        native_pixels_per_point: Some(1.0),
-        ..Default::default()
-    }
-}
-
-/// The last frame's [`Named`] nodes of `role` whose name `matches`.
-fn named(ctx: &egui::Context, role: egui::accesskit::Role, matches: impl Fn(&str) -> bool) -> Option<egui::Rect> {
-    let nodes: std::sync::Arc<Vec<Named>> = ctx.data(|d| d.get_temp(egui::Id::unique(NAMED))).unwrap_or_default();
-    nodes.iter().find(|(r, name, _)| *r == role && matches(name)).map(|(_, _, rect)| *rect)
-}
-
-/// The main window's document tab strip, as the last frame drew it.
-fn strip(ctx: &egui::Context) -> egui::Rect {
-    named(ctx, egui::accesskit::Role::TabList, |name| name == "Documents").expect("the tab strip was drawn")
-}
+include!("../tests/support/doc_windows/tests.rs");
 
 /// The tab strip at the top of the floating window drawn at `window` (it starts at the window's left edge, below its
 /// title bar), as the last frame drew it.
@@ -92,17 +19,6 @@ fn window_strip(ctx: &egui::Context, window: egui::Rect) -> egui::Rect {
         .expect("the window's tab strip was drawn")
 }
 
-fn button(pos: Pos2, pressed: bool) -> egui::Event {
-    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-/// A press and release at `pos`, then a frame to settle.
-fn click(app: &mut VectorcraftApp, ctx: &egui::Context, pos: Pos2) {
-    frame(app, ctx, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
-    frame(app, ctx, vec![button(pos, false)]);
-    frame(app, ctx, vec![]);
-}
-
 /// Where the last frame drew document `i`'s window body: the area of its view.
 fn body_of(app: &VectorcraftApp, i: usize) -> egui::Rect {
     let uid = app.session.documents()[i].uid;
@@ -113,41 +29,6 @@ fn body_of(app: &VectorcraftApp, i: usize) -> egui::Rect {
 /// Where the current window's view drew its art in the last frame.
 fn canvas_rect(app: &VectorcraftApp) -> egui::Rect {
     app.view().unwrap().rect
-}
-
-/// The whole of document `i`'s window, title bar included, as the last frame drew it: the bounds
-/// of its access node, named by its title.
-fn window_of(app: &VectorcraftApp, ctx: &egui::Context, i: usize) -> egui::Rect {
-    let title = app.session.documents()[i].title();
-    // The name is the title, a `*` while it has unsaved changes, then the zoom and color mode.
-    let window = |name: &str| {
-        name.strip_prefix(title.as_str()).map(|rest| rest.trim_start_matches('*')).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-    };
-    named(ctx, egui::accesskit::Role::Group, window).unwrap_or_else(|| panic!("document {i}'s window, {title}, was drawn"))
-}
-
-/// Where the last frame drew the tab of the window `window` at the top of its body (the title text
-/// drawn last inside it, below the main strip).
-fn window_tab_at(shapes: &[Shape], title: &str, window: egui::Rect) -> Pos2 {
-    shapes
-        .iter()
-        .filter_map(|s| match s {
-            Shape::Text(t) if t.pos.y >= 35.0 && window.contains(t.pos) && t.galley.text().contains(title) => Some(t.pos + vec2(4.0, 4.0)),
-            _ => None,
-        })
-        .next_back()
-        .unwrap()
-}
-
-/// A drag with the primary button from `from` to `to`, then a frame to settle.
-fn drag(app: &mut VectorcraftApp, ctx: &egui::Context, from: Pos2, to: Pos2) {
-    frame(app, ctx, vec![egui::Event::PointerMoved(from)]);
-    frame(app, ctx, vec![button(from, true)]);
-    for k in 1..=4 {
-        frame(app, ctx, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
-    }
-    frame(app, ctx, vec![button(to, false)]);
-    frame(app, ctx, vec![]);
 }
 
 /// Whether the last frame drew text holding `title` in the tab strip (the top 35 points).
@@ -179,31 +60,6 @@ fn tab_menu_consolidates_every_floating_view() {
 
     assert!(floating_windows(&app).is_empty());
     assert_eq!(docked(&app), [0, 1, 2]);
-}
-
-/// The release and a pointer move can come in one pass. The menu follows the release.
-#[test]
-fn tab_menu_opens_by_where_the_secondary_button_was_released() {
-    let mut app = app_with(2);
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    let shapes = frame(&mut app, &ctx, vec![]);
-    let tab = tab_at(&shapes, &app.session.documents()[0].title());
-    let room = pos2(strip(&ctx).right() - 20.0, tab.y);
-    let below = pos2(room.x, strip(&ctx).bottom() + 200.0);
-    let mut release_then_move = |at: Pos2, to: Pos2| {
-        let secondary =
-            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), secondary(true)]);
-        frame(&mut app, &ctx, vec![secondary(false), egui::Event::PointerMoved(to)]);
-        frame(&mut app, &ctx, vec![]);
-        let shapes = frame(&mut app, &ctx, vec![]);
-        shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "New Document"))
-    };
-
-    assert!(!release_then_move(tab, room), "a release on a tab leaves the menu closed");
-    assert!(!release_then_move(below, room), "a release below the strip leaves the menu closed");
-    assert!(release_then_move(room, tab), "a release beside the tabs opens the menu");
 }
 
 #[test]
@@ -420,73 +276,6 @@ fn a_press_in_another_documents_window_or_the_main_window_makes_its_document_cur
 }
 
 #[test]
-fn a_resized_window_fits_its_document_again_unless_it_was_zoomed() {
-    let mut app = app_with(2);
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    let (before, other) = (app.views[1].zoom, app.views[0].zoom);
-    // Document 1's window, in front and holding the canvas, grows from its lower-right corner.
-    let window = window_of(&app, &ctx, 1);
-    drag(&mut app, &ctx, window.right_bottom() - vec2(2.0, 2.0), window.right_bottom() + vec2(150.0, 100.0));
-    assert!(window_of(&app, &ctx, 1).width() > window.width() + 100.0, "the window grew");
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(1));
-    assert!(app.views[1].zoom > before, "the document fits its larger window: {before} → {}", app.views[1].zoom);
-    assert_eq!(app.views[0].zoom, other, "the other window keeps its size and its document's zoom");
-    // A zoomed view keeps its zoom when its window changes size again.
-    app.run("view.zoomIn", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let zoomed = app.views[1].zoom;
-    let window = window_of(&app, &ctx, 1);
-    drag(&mut app, &ctx, window.right_bottom() - vec2(2.0, 2.0), window.right_bottom() - vec2(100.0, 60.0));
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.views[1].zoom, zoomed, "a zoomed document keeps its zoom");
-}
-
-/// The windows keep their size on the screen at every UI Scaling and have another number of interface points: a
-/// document that is not current fits the points its window has now, not those of the scaling before, and one that was
-/// zoomed keeps its zoom.
-#[test]
-fn a_document_that_is_not_current_fits_its_window_at_each_ui_scaling() {
-    let _host = native_host();
-    let ctx = crate::testing::ui_context();
-    ctx.set_embed_viewports(false);
-    let mut app = app_with(3);
-    if !WindowHost::of(&ctx).viewports_available() {
-        // Wayland: the windows are inside the main window and keep their size in points.
-        return;
-    }
-    frame(&mut app, &ctx, vec![]);
-    for i in [0, 1] {
-        app.run("window.arrange.floatInWindow", json!({"index": i})).unwrap();
-    }
-    app.run("document.activate", json!({"index": 2})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    app.views[1].zoom *= 2.0;
-    let zoomed = app.views[1].zoom;
-    for scaling in [1.5, 0.75, 1.0] {
-        app.run("prefs.set", json!({"key": "uiScaling", "value": scaling})).unwrap();
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.session.active_index(), Some(2), "the floating documents are not current");
-        let v = app.views[0];
-        // Fit Artboard leaves 30 points around the 400 × 300 artboard on the side it fills.
-        let room = v.rect.size() - vec2(60.0, 60.0);
-        let shown = v.canvas(app.ui_scaling(), v.rect).extent(craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0));
-        let filled = (shown.x / room.x).max(shown.y / room.y);
-        assert!((filled - 1.0).abs() < 1e-3, "UI Scaling {scaling}: the artboard takes {filled} of the room in {:?}", v.rect);
-        assert!((app.views[1].zoom - zoomed).abs() < 1e-6, "UI Scaling {scaling}: the zoomed document keeps its zoom");
-    }
-}
-
-#[test]
 fn cascade_floats_every_document_and_stacks_the_windows() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();
@@ -564,23 +353,6 @@ fn float_all_in_windows_floats_the_tabbed_documents_and_consolidate_brings_them_
     }
     assert_eq!(canvas_rect(&app), tabbed, "the canvas is under the tabs again");
     assert!(app.views[2].fitted);
-}
-
-#[test]
-fn tile_brings_floating_documents_back_into_the_grid() {
-    let mut app = app_with(3);
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.tile", json!({})).unwrap();
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let docs: Vec<usize> = app.canvas.panes.last.iter().map(|(w, _)| w.0).collect();
-    assert_eq!(docs, [0, 1], "a floating document leaves the grid; the tabbed ones share it");
-    assert_eq!(app.run("window.arrange.tile", json!({})).unwrap(), json!({"tiled": true, "panes": 3, "layout": "grid"}));
-    frame(&mut app, &ctx, vec![]);
-    let docs: Vec<usize> = app.canvas.panes.last.iter().map(|(w, _)| w.0).collect();
-    assert_eq!(docs, [0, 1, 2]);
-    assert!(app.ui.floating.is_empty());
 }
 
 #[test]
@@ -669,113 +441,6 @@ fn presentation_mode_shows_the_floating_current_document_in_the_main_window() {
     for (i, before) in [windowed.0, windowed.1].into_iter().enumerate() {
         assert!((app.views[i].zoom - before).abs() < 1e-6, "document {i} fits its window again: {before} → {}", app.views[i].zoom);
     }
-}
-
-#[test]
-fn a_document_made_current_in_presentation_mode_comes_to_the_front_after_it() {
-    for change_during_presentation in [false, true] {
-        let mut app = app_with(2);
-        let ctx = crate::testing::ui_context();
-        frame(&mut app, &ctx, vec![]);
-        app.run("window.arrange.floatAllInWindows", json!({})).unwrap();
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        // Where the two windows overlap: document 1's title bar, over document 0's body.
-        let overlap = app.ui.floating[1].place.min + vec2(60.0, 10.0);
-        // Cover both an unchanged current document and one chosen while the windows are hidden.
-        if !change_during_presentation {
-            app.run("document.activate", json!({"index": 0})).unwrap();
-            frame(&mut app, &ctx, vec![]);
-        }
-        app.run("view.presentation", json!({})).unwrap();
-        frame(&mut app, &ctx, vec![]);
-        if change_during_presentation {
-            app.run("document.activate", json!({"index": 0})).unwrap();
-            frame(&mut app, &ctx, vec![]);
-        }
-        app.run("view.presentation", json!({})).unwrap();
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        click(&mut app, &ctx, overlap);
-        assert_eq!(
-            app.session.active_index(),
-            Some(0),
-            "document 0's window is in front (changed during presentation: {change_during_presentation})"
-        );
-    }
-}
-
-/// A stand-in for the window system of the documents' OS windows: it runs each one's frame and asks
-/// each to close while `close` is set. Each
-/// window is 500 × 400 points of the screen (fewer or more interface points at another UI Scaling)
-/// with its top-left corner at `origin` on the screen, and its next
-/// frame takes `events`. `commands` gathers the commands the windows' frames sent, `strip` and `tab` are where the
-/// last window drew its tab strip and its first tab, in its own points, and `last` is that window's viewport.
-#[derive(Default)]
-struct Host {
-    close: bool,
-    origin: Pos2,
-    events: Vec<egui::Event>,
-    hovered_files: Vec<egui::HoveredFile>,
-    dropped_files: Vec<egui::DroppedFileHandle>,
-    commands: Vec<egui::ViewportCommand>,
-    focused: Vec<egui::ViewportId>,
-    strip: Option<egui::Rect>,
-    tab: Option<egui::Rect>,
-    last: Option<egui::ViewportId>,
-}
-
-fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
-    let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
-    let shared = host.clone();
-    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
-        let id = viewport.ids.this;
-        let close = if shared.borrow().close { vec![egui::ViewportEvent::Close] } else { vec![] };
-        let size = vec2(500.0, 400.0) / ctx.zoom_factor();
-        let rect = egui::Rect::from_min_size(Pos2::ZERO, size);
-        let on_screen = egui::Rect::from_min_size(shared.borrow().origin, size);
-        let info = egui::ViewportInfo {
-            events: close,
-            inner_rect: Some(on_screen),
-            outer_rect: Some(on_screen),
-            focused: Some(false),
-            ..Default::default()
-        };
-        let (events, hovered_files, dropped_files) = {
-            let mut s = shared.borrow_mut();
-            (std::mem::take(&mut s.events), s.hovered_files.clone(), std::mem::take(&mut s.dropped_files))
-        };
-        let os_windows = egui::Id::unique(OS_WINDOWS);
-        let mut viewports = ctx.data_mut(|d| {
-            let windows = d.get_temp_mut_or_default::<egui::ViewportIdMap<egui::ViewportInfo>>(os_windows);
-            windows.insert(id, egui::ViewportInfo { events: vec![], ..info.clone() });
-            windows.clone()
-        });
-        viewports.insert(egui::ViewportId::ROOT, main_window(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))));
-        viewports.insert(id, info);
-        let input =
-            egui::RawInput { viewport_id: id, viewports, screen_rect: Some(rect), events, hovered_files, dropped_files, ..Default::default() };
-        let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
-        full.textures_delta.clear();
-        let mut shared = shared.borrow_mut();
-        shared.last = Some(id);
-        for (&vp, out) in &full.viewport_output {
-            if out.commands.contains(&egui::ViewportCommand::Focus) {
-                shared.focused.push(vp);
-            }
-        }
-        shared.commands.extend(full.viewport_output.values().flat_map(|out| out.commands.iter().cloned()));
-        let nodes = full.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
-        let strip =
-            nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::TabList && n.label() == Some("Window")).and_then(|(_, n)| n.bounds());
-        if let Some(b) = strip {
-            shared.strip = Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
-        }
-        if let Some(b) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Tab).and_then(|(_, n)| n.bounds()) {
-            shared.tab = Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
-        }
-    });
-    host
 }
 
 #[test]
@@ -924,26 +589,6 @@ fn a_floating_os_window_moves_by_the_room_past_its_tab() {
     }
 }
 
-/// A floating document's tab keeps its close button: a middle click on it, as on a tab under the main strip, closes
-/// the window and its document.
-#[test]
-fn a_floating_documents_tab_closes_its_window() {
-    let mut app = app_with(2);
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.floatInWindow", json!({"index": 0})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let shapes = frame(&mut app, &ctx, vec![]);
-    let title = app.session.documents()[0].title();
-    let tab = window_tab_at(&shapes, &title, window_of(&app, &ctx, 0));
-    let middle = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
-    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab), middle(true)]);
-    frame(&mut app, &ctx, vec![middle(false)]);
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.documents().len(), 1, "its document closed");
-    assert!(app.ui.floating.is_empty(), "its window closed");
-}
-
 /// Closing a floating window whose document's file is being written keeps the window until the file is written.
 #[test]
 fn a_floating_window_closes_once_its_save_is_written() {
@@ -1046,51 +691,6 @@ fn the_update_prompt_takes_the_keyboard_from_a_document_window() {
     app.ui.floating[0].focused = false;
     crate::updates_ui::open_prompt_for_test(&mut app);
     assert_eq!(focus_commands(&mut app), 0, "no document window has the keyboard");
-}
-
-/// Turning the Application Frame off and on moves the main window over the screen and back. A document's window stays
-/// where it is on the desktop.
-#[test]
-fn a_document_window_stays_put_while_the_application_frame_goes_and_comes_back() {
-    let _host = native_host();
-    let ctx = crate::testing::ui_context();
-    ctx.set_embed_viewports(false);
-    let mut app = app_with(1);
-    if !WindowHost::of(&ctx).viewports_available() {
-        // Wayland: the windows are inside the main window.
-        return;
-    }
-    app.support_frame_off();
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    let (framed, covering) = (pos2(300.0, 200.0), pos2(0.0, 25.0));
-    // The host's report of a pass: where the main window is, in the OS's points, and whether that is over the screen.
-    // Returns where the document's window is, in the OS's points.
-    let pass = |app: &mut VectorcraftApp, at: Pos2, over: bool| {
-        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
-        // Measured before the pass, whose UI Scaling can be a new one.
-        let main = screen.translate(at.to_vec2()) / ctx.zoom_factor();
-        let viewports = std::iter::once((egui::ViewportId::ROOT, main_window(main))).collect();
-        let mut raw = egui::RawInput { screen_rect: Some(screen), viewports, ..Default::default() };
-        app.raw_input(&ctx, &mut raw);
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.follow_frame(ui.ctx(), false, over);
-        });
-        out.textures_delta.clear();
-        app.ui.floating.first().map(|w| (w.place * ctx.zoom_factor()).translate(at.to_vec2()))
-    };
-    let place = pass(&mut app, framed, false);
-    assert!(place.is_some());
-    app.ui.application_frame = false;
-    assert_eq!(pass(&mut app, framed, false), place);
-    assert_eq!(pass(&mut app, covering, true), place, "the frame is off");
-    // UI Scaling changes the points the places are given in, and moves nothing.
-    for scaling in [2.0, 1.0] {
-        ctx.set_zoom_factor(scaling);
-        assert_eq!(pass(&mut app, covering, true), place, "in the frame that UI Scaling becomes {scaling}");
-        assert_eq!(pass(&mut app, covering, true), place, "after it");
-    }
-    app.ui.application_frame = true;
-    assert_eq!(pass(&mut app, framed, false), place, "the frame is back");
 }
 
 /// A stand-in for a window system that shows the main window and one document's window, both in the OS's points. It
@@ -1229,17 +829,6 @@ fn a_main_window_without_a_place_leaves_the_document_windows_where_they_are() {
     assert_eq!(origin(None).0, at, "minimized");
 }
 
-/// Where the last frame drew the title of `title`'s tab in the tab strip.
-fn tab_at(shapes: &[Shape], title: &str) -> Pos2 {
-    shapes
-        .iter()
-        .find_map(|s| match s {
-            Shape::Text(t) if t.pos.y < 35.0 && t.galley.text().contains(title) => Some(t.pos + vec2(4.0, 4.0)),
-            _ => None,
-        })
-        .unwrap()
-}
-
 #[test]
 fn dragging_a_tab_off_the_strip_floats_its_document_at_the_pointer() {
     let mut app = app_with(3);
@@ -1323,25 +912,6 @@ fn after_touch_input_a_window_tab_dragged_onto_the_strip_still_docks() {
     let from = window_tab_at(&shapes, &app.session.documents()[1].title(), window_of(&app, &ctx, 1));
     drag(&mut app, &ctx, from, pos2(600.0, 15.0));
     assert_eq!(docked(&app), [1], "document 1 is back under the tabs");
-}
-
-#[test]
-fn a_document_floated_again_after_cascade_opens_where_it_is_asked_to() {
-    let mut app = app_with(2);
-    let ctx = crate::testing::ui_context();
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.floatAllInWindows", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.cascade", json!({})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.consolidateAllWindows", json!({"index": 1})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let at = pos2(200.0, 300.0);
-    app.run("window.arrange.floatInWindow", json!({"index": 1, "at": [at.x, at.y]})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    let window = window_of(&app, &ctx, 1);
-    assert!((window.min - at).length() < 1.0, "its new window opens at {at:?}: {window:?}");
 }
 
 #[test]
@@ -1464,31 +1034,6 @@ fn an_os_windows_tab_docks_on_the_strip() {
     assert_eq!(app.session.active_index(), Some(1));
 }
 
-#[test]
-fn the_arrange_items_are_enabled_as_the_documents_allow() {
-    let ids = [
-        "window.arrange.cascade",
-        "window.arrange.tile",
-        "window.arrange.floatInWindow",
-        "window.arrange.floatAllInWindows",
-        "window.arrange.consolidateAllWindows",
-    ];
-    let states = |app: &VectorcraftApp| ids.map(|id| enabled(app, id));
-    let mut app = app_with(0);
-    assert_eq!(states(&app), [false; 5], "no document");
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    assert_eq!(states(&app), [false, false, true, true, false], "one tabbed document");
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    assert_eq!(states(&app), [true, true, true, true, false], "two tabbed documents");
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    assert_eq!(states(&app), [true, true, false, true, true], "the current document floats, one is tabbed");
-    app.run("window.arrange.floatAllInWindows", json!({})).unwrap();
-    assert_eq!(states(&app), [true, true, false, false, true], "every document floats");
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
-    assert_eq!(states(&app), [true, true, true, true, false], "consolidated");
-}
-
 /// The title of window `w`'s tab.
 fn title_of(app: &VectorcraftApp, w: Win) -> String {
     crate::chrome::document_window_title(app, w).unwrap()
@@ -1582,19 +1127,6 @@ fn arrange_treats_each_view_as_a_window() {
 }
 
 #[test]
-fn next_and_previous_document_step_through_the_views() {
-    let mut app = app_with(2);
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("window.newWindow", json!({})).unwrap();
-    assert_eq!(app.run("window.nextDocument", json!({})).unwrap(), json!({"index": 1}));
-    assert_eq!(app.run("window.nextDocument", json!({})).unwrap(), json!({"index": 0, "view": 1}));
-    assert_eq!(app.run("window.nextDocument", json!({})).unwrap(), json!({"index": 0, "view": 2}));
-    assert_eq!(current(&app), Some((0, 2)));
-    assert_eq!(app.run("window.previousDocument", json!({})).unwrap(), json!({"index": 0, "view": 1}));
-    assert_eq!(app.run("window.previousDocument", json!({})).unwrap(), json!({"index": 1}));
-}
-
-#[test]
 fn switching_views_resets_the_tool() {
     let mut app = app_with(2);
     app.run("window.newWindow", json!({})).unwrap();
@@ -1620,31 +1152,6 @@ fn switching_views_targets_the_artboard_the_view_shows() {
     assert_eq!(app.session.tool_options()["active"], json!(1));
 }
 
-/// One headless frame as the app runs it: a Selection move released off the canvas ends first
-/// ([`crate::canvas::release_over_panel`]), then the tabs and the canvas or panes, then the floating
-/// document windows. → the cursor.
-fn app_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::CursorIcon {
-    run_frame(app, ctx, events).platform_output.cursor_icon
-}
-
-/// Two 400 × 300 pt documents on `ctx`: the first, current under its tab, holds a 50 pt square at
-/// 300, 230, and the second, in a floating window, a 50 pt square at 50, 50. The Selection tool is
-/// chosen.
-fn floating_pair(ctx: &egui::Context) -> VectorcraftApp {
-    let mut app = app_with(0);
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 300, "y": 230, "width": 50, "height": 50})).unwrap();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 50, "height": 50})).unwrap();
-    app.run("window.arrange.floatInWindow", json!({})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.select_tool("selection");
-    app.ui.task_bar = false;
-    app_frame(&mut app, ctx, vec![]);
-    app_frame(&mut app, ctx, vec![]);
-    app
-}
-
 /// Press on document point `at` on the canvas, clear of document 1's window when it floats, and
 /// move the pointer 10 × 5 points: the Selection tool moves the art under it.
 fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: craft_geom::Point) {
@@ -1655,18 +1162,6 @@ fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: craft_geom::Point) {
     app_frame(app, ctx, vec![egui::Event::PointerMoved(p), button(p, true)]);
     app_frame(app, ctx, vec![egui::Event::PointerMoved(p + vec2(10.0, 5.0))]);
     assert!(app.session.in_interaction(), "the Selection tool moves the art");
-}
-
-/// The screen point that shows document point `at` in window `w`'s pane, through the view the pane
-/// last drew with.
-fn in_noted(app: &VectorcraftApp, w: Win, at: craft_geom::Point) -> Pos2 {
-    let v = view(app, w).unwrap();
-    v.canvas(1.0, v.rect).to_screen(at)
-}
-
-/// How many objects document `i`'s first layer holds.
-fn objects(app: &VectorcraftApp, i: usize) -> usize {
-    app.session.documents()[i].doc.layers[0].children().map_or(0, Vec::len)
 }
 
 /// The center of the one object selected in the current document.
@@ -2133,162 +1628,4 @@ fn a_fitted_floating_window_moved_to_another_density_keeps_fitting() {
     let v = app.views[1];
     assert_ne!(v.zoom, zoom, "the move to a denser display keeps the zoom percentage");
     assert_eq!(crate::canvas::panes::fit_of(&app, win), Some((body, v.zoom, v.center)), "and the fit kept is the settled zoom");
-}
-
-#[test]
-fn a_file_dropped_on_an_inactive_floating_document_window_places_in_that_document() {
-    #[derive(Debug)]
-    struct DroppedPng(std::path::PathBuf, Vec<u8>);
-    impl egui::DroppedFile for DroppedPng {
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-        fn bytes(&self) -> Result<Vec<u8>, String> {
-            Ok(self.1.clone())
-        }
-    }
-
-    let img = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255u8; 16])
-        .unwrap();
-    let png_bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    let ctx = crate::testing::ui_context();
-    let mut app = floating_pair(&ctx);
-    assert_eq!(app.session.active_index(), Some(0));
-    let drop_pos = in_noted(&app, (1, 1), craft_geom::Point::new(150.0, 100.0));
-
-    // OS drag-and-drop onto the inactive floating document window places the PNG in doc 1.
-    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedPng(std::path::PathBuf::from("photo.png"), png_bytes));
-    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("photo.png")), mime: "image/png".into() }];
-    let raw = |events, hovered_files, dropped_files| egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
-        events,
-        hovered_files,
-        dropped_files,
-        ..Default::default()
-    };
-    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::PointerMoved(drop_pos)], hovered, vec![]));
-    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::PointerMoved(drop_pos)], vec![], vec![dropped]));
-    crate::testing::app_frame(&mut app, &ctx, raw(vec![], vec![], vec![]));
-
-    assert_eq!(app.session.documents().len(), 2, "file placed in floating doc, not opened as a new tab");
-    assert_eq!(app.session.active_index(), Some(1), "floating document became active");
-    assert_eq!(objects(&app, 0), 1, "main document untouched");
-    assert_eq!(objects(&app, 1), 2, "image placed in floating document");
-}
-
-#[test]
-fn a_file_dropped_on_a_native_floating_document_window_places_and_focuses_it() {
-    #[derive(Debug)]
-    struct DroppedBytes(std::path::PathBuf, Vec<u8>);
-    impl egui::DroppedFile for DroppedBytes {
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-        fn bytes(&self) -> Result<Vec<u8>, String> {
-            Ok(self.1.clone())
-        }
-    }
-
-    let host = native_host();
-    let ctx = crate::testing::ui_context();
-    ctx.set_embed_viewports(false);
-    let mut app = app_with(2);
-    if !WindowHost::of(&ctx).viewports_available() {
-        // Wayland: the windows are inside the main window.
-        return;
-    }
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.session.active_index(), Some(0));
-
-    let child_vp = host.borrow().last.expect("native floating viewport opened");
-    let drop_pos = view(&app, (1, 1)).expect("floating window's view was noted").rect.center();
-
-    let img = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255u8; 16])
-        .unwrap();
-    let png_bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedBytes(std::path::PathBuf::from("photo.png"), png_bytes));
-    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("photo.png")), mime: "image/png".into() }];
-
-    host.borrow_mut().focused.clear();
-    let mut focused = Vec::new();
-    let mut step = |app: &mut VectorcraftApp| {
-        let out = run_frame(app, &ctx, vec![]);
-        for (&vp, vp_out) in &out.viewport_output {
-            if vp_out.commands.contains(&egui::ViewportCommand::Focus) {
-                focused.push(vp);
-            }
-        }
-    };
-
-    host.borrow_mut().events.push(egui::Event::PointerMoved(drop_pos));
-    host.borrow_mut().hovered_files = hovered;
-    step(&mut app);
-
-    host.borrow_mut().events.push(egui::Event::PointerMoved(drop_pos));
-    host.borrow_mut().hovered_files.clear();
-    host.borrow_mut().dropped_files.push(dropped);
-    step(&mut app);
-
-    step(&mut app);
-    focused.extend(host.borrow().focused.iter().copied());
-
-    assert_eq!(app.session.documents().len(), 2, "canvas drop opens no new document");
-    assert_eq!(app.session.active_index(), Some(1), "floating document became active");
-    assert_eq!(objects(&app, 0), 0, "main document untouched");
-    assert_eq!(objects(&app, 1), 1, "PNG placed in floating document 1");
-    assert!(focused.contains(&child_vp), "Focus command sent to child viewport {child_vp:?}: {focused:?}");
-}
-
-#[test]
-fn an_svg_dropped_off_the_canvas_of_a_native_floating_document_window_opens() {
-    #[derive(Debug)]
-    struct DroppedBytes(std::path::PathBuf, Vec<u8>);
-    impl egui::DroppedFile for DroppedBytes {
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-        fn bytes(&self) -> Result<Vec<u8>, String> {
-            Ok(self.1.clone())
-        }
-    }
-
-    let host = native_host();
-    let ctx = crate::testing::ui_context();
-    ctx.set_embed_viewports(false);
-    let mut app = app_with(2);
-    if !WindowHost::of(&ctx).viewports_available() {
-        // Wayland: the windows are inside the main window.
-        return;
-    }
-    frame(&mut app, &ctx, vec![]);
-    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
-
-    let tab = host.borrow().tab.expect("floating window drew its tab off the canvas");
-    let canvas_rect = view(&app, (1, 1)).expect("floating window's view was noted").rect;
-    assert!(!canvas_rect.contains(tab.center()), "drop point is off the floating canvas");
-
-    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#;
-    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedBytes(std::path::PathBuf::from("art.svg"), svg.to_vec()));
-    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("art.svg")), mime: "image/svg+xml".into() }];
-
-    host.borrow_mut().events.push(egui::Event::PointerMoved(tab.center()));
-    host.borrow_mut().hovered_files = hovered;
-    frame(&mut app, &ctx, vec![]);
-
-    host.borrow_mut().events.push(egui::Event::PointerMoved(tab.center()));
-    host.borrow_mut().hovered_files.clear();
-    host.borrow_mut().dropped_files.push(dropped);
-    frame(&mut app, &ctx, vec![]);
-
-    frame(&mut app, &ctx, vec![]);
-
-    assert_eq!(app.session.documents().len(), 3, "SVG dropped off the canvas opens as a new document via window_files");
-    assert_eq!(app.session.active_index(), Some(2), "the opened SVG document is active");
 }

@@ -5,12 +5,12 @@
 //! parameters named `id`, `params` and `run`, as `spec(…)` of `cmd/textstyles.rs`. Such a call can also
 //! stand in a `macro_rules!` of the file: each use of the macro declares its commands with the values it
 //! gives. An id and a text are string literals, constants of the file, or a `concat!` of these. A
-//! declaration with another id or text is left out.
+//! declaration with another id or text is left out. [`ids`] needs only the id.
 
 use std::collections::{HashMap, HashSet};
 
 use super::flow::{Span, arguments, callables, unborrowed};
-use super::{Lines, calls_at, contains, is_ident, item_at, mask, matching, skip_ws, split_args, statement_end, unescape, words};
+use super::{Lines, calls_at, contains, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end, unescape, words};
 
 /// How many constants and `concat!`s a text is followed through.
 const STEPS: usize = 8;
@@ -50,16 +50,36 @@ struct Macro {
     body: Span,
 }
 
+/// A command as its declaration writes it.
+struct Declared {
+    id: String,
+    /// `None` when the text cannot be read.
+    text: Option<String>,
+    run: Span,
+}
+
 /// Whether the file can declare commands of the engine.
 pub(super) fn declares(path: &str) -> bool {
-    path == "crates/engine/src/cmd.rs" || path.starts_with("crates/engine/src/cmd/")
+    path.starts_with("crates/engine/src/") && !super::is_test_file(path)
 }
 
 /// The commands that `files` declare, and the code that declares them.
 pub(super) fn specs(files: &[(String, String)]) -> (Vec<Code>, Vec<Spec>) {
+    let (codes, found) = declared_in(files);
+    let spec = |(code, declared): (usize, Declared)| Some(Spec { id: declared.id, text: declared.text?, code, run: declared.run });
+    (codes, found.into_iter().filter_map(spec).collect())
+}
+
+/// The ids of the commands that `files` declare, with the ones whose text cannot be read.
+pub(super) fn ids(files: &[(String, String)]) -> HashSet<String> {
+    declared_in(files).1.into_iter().map(|(_, declared)| declared.id).collect()
+}
+
+/// The code that declares commands, and each command with the index of its code.
+fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize, Declared)>) {
     let (mut codes, mut found) = (vec![], vec![]);
     for (path, src) in files {
-        if !declares(path) || super::is_test_file(path) || !(src.contains("cmd!(") || src.contains("-> CommandSpec")) {
+        if !declares(path) || !(src.contains("cmd!") || src.contains("-> CommandSpec")) {
             continue;
         }
         let m = mask(src);
@@ -78,23 +98,20 @@ pub(super) fn specs(files: &[(String, String)]) -> (Vec<Code>, Vec<Spec>) {
         }
         for (used_at, m, src) in std::iter::once((None, m, src.clone())).chain(uses) {
             let code = Code { path: path.clone(), used_at, src, m };
-            for (id, text, run) in in_code(&code, &makers, &consts) {
-                found.push(Spec { id, text, code: codes.len(), run });
-            }
+            found.extend(in_code(&code, &makers, &consts).into_iter().map(|declared| (codes.len(), declared)));
             codes.push(code);
         }
     }
     (codes, found)
 }
 
-/// The id, the text and what runs each command that `code` declares.
-fn in_code(code: &Code, makers: &[Maker], consts: &HashMap<String, String>) -> Vec<(String, String, Span)> {
+/// The commands that `code` declares, less the ones whose id cannot be read.
+fn in_code(code: &Code, makers: &[Maker], consts: &HashMap<String, String>) -> Vec<Declared> {
     let (src, m) = (code.src.as_str(), &code.m);
     let mut found = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
         let (id, text, run) = if name == "cmd!" {
-            let Some(open) = m[at..].iter().position(|&c| c == b'(').map(|i| at + i) else { continue };
-            let Some(close) = matching(m, open) else { continue };
+            let Some((open, close)) = macro_args(m, at) else { continue };
             let args = split_args(m, open + 1, close);
             let [first, _, _, _, text, _, run, ..] = args[..] else { continue };
             let from = skip_ws(m, first.0);
@@ -106,8 +123,8 @@ fn in_code(code: &Code, makers: &[Maker], consts: &HashMap<String, String>) -> V
             let (Some(&id), Some(&text), Some(&run)) = (args.get(maker.id), args.get(maker.params), args.get(maker.run)) else { continue };
             (id, text, run)
         };
-        if let (Some(id), Some(text)) = (text_of(src, m, id, consts, 0), text_of(src, m, text, consts, 0)) {
-            found.push((id, text, run));
+        if let Some(id) = text_of(src, m, id, consts, 0) {
+            found.push(Declared { id, text: text_of(src, m, text, consts, 0), run });
         }
     }
     found
@@ -239,7 +256,7 @@ pub(super) fn templates(m: &[u8]) -> Vec<Span> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::specs;
+    use super::{ids, specs};
 
     /// A file that declares its commands with a function and a macro, as `cmd/textstyles.rs` does.
     pub(crate) const MADE: &str = r#"
@@ -283,6 +300,14 @@ pub fn specs() -> Vec<CommandSpec> {
             ("paraStyle.delete", "{name}", "Some(16) |s, p| delete(s, p, Kind::Para)"),
         ];
         assert_eq!(shown, expected.map(|(id, text, run)| (id, text, run.to_owned())), "an id that the source does not write is left out");
+        let unread = MADE.replace(
+            "load));\n    v.push(spec(made_up()",
+            "load));\n    v.push(spec(\"textStyle.open\", \"Open\", text(), load));\n    v.push(spec(made_up()",
+        );
+        assert_ne!(unread, MADE);
+        let files = [("crates/engine/src/textstyles.rs".to_owned(), unread)];
+        assert_eq!(specs(&files).1.len(), 5, "a command whose text cannot be read is left out");
+        assert!(ids(&files).contains("textStyle.open") && ids(&files).len() == 6, "but its id is known: {:?}", ids(&files));
         let elsewhere = [("crates/ui-egui/src/textstyles.rs".to_owned(), MADE.to_owned())];
         assert!(specs(&elsewhere).1.is_empty(), "only the engine's files declare its commands");
         let two_rules = MADE.replace("    };\n}\npub fn", "    };\n    () => { vec![] };\n}\npub fn");
@@ -290,5 +315,15 @@ pub fn specs() -> Vec<CommandSpec> {
         let files = [("crates/engine/src/cmd/textstyles.rs".to_owned(), two_rules)];
         let ids: Vec<String> = specs(&files).1.into_iter().map(|spec| spec.id).collect();
         assert_eq!(ids, ["textStyle.load"], "a macro with several rules is not written out");
+    }
+
+    #[test]
+    fn a_command_is_read_with_a_comment_before_its_brackets_and_with_any_brackets() {
+        for (call, close) in [("cmd!(", ")"), ("cmd! /* closes */ (", ")"), ("cmd![", "]")] {
+            let args = "\"file.close\", \"Close\", [\"File\"], None, \"{}\", ok, run";
+            let src = format!("pub fn specs() -> Vec<Spec> {{\n    vec![{call}{args}{close}, other(1)]\n}}\n");
+            let found = ids(&[("crates/engine/src/cmd/file.rs".to_owned(), src)]);
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), ["file.close"], "{call}");
+        }
     }
 }

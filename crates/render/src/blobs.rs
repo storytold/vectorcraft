@@ -62,10 +62,17 @@ pub(crate) fn blob_pixmap_with(
             }
             // Decoded outside the lock: other renderers carry on meanwhile. The inks and the pixels
             // shown from them are admitted together, as other images are, before either is made:
-            // without room the image is read as other images are (which reduces it).
-            let room = || blob.header_size().is_some_and(|(w, h)| paint::within_allowance(w, h.saturating_mul(2)));
+            // without room, or with a side too long for a pixmap, the image is read as other images
+            // are (which reduces it).
+            let long = u32::from(u16::MAX);
+            let room = || blob.header_size().is_some_and(|(w, h)| w <= long && h <= long && paint::within_allowance(w, h.saturating_mul(2)));
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
-            let pm = match lut.filter(|_| room()).and_then(|lut| ink::cmyk_pixmap(blob, &lut, threads)) {
+            // Without the memory for the inks it isn't drawn: its RGB would show other colors.
+            let shown = match lut.filter(|_| room()) {
+                Some(lut) => ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?,
+                None => None,
+            };
+            let pm = match shown {
                 Some(pm) => pm,
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,
@@ -118,12 +125,13 @@ pub(crate) fn image_mip(key: images::ImageKey, pm: Arc<Pixmap>, m: Affine) -> (i
 
 /// Can image node `n` (`im`) clipped by `region` be painted straight into the region: visible,
 /// with no transparency, effects or paint of its own, and the region inside the image's frame
-/// (within a pixel), so no paint past the image's edge shows?
-pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// (within a pixel), so no paint past the image's edge shows? Without a `region`, whether the image
+/// can be painted into one that something else keeps from showing past the frame.
+pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     if !(n.visible && n.has_default_transparency() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
         return false;
     }
-    inside_frame(im, region, 1.0)
+    region.is_none_or(|r| inside_frame(im, r, 1.0))
 }
 
 /// Is `region` inside image `im`'s frame (within `slack` pixels)?
@@ -139,8 +147,9 @@ fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: f64)
 /// Can image node `n` (`im`), whose opacity mask is one plain white path with Clip on (see
 /// [`white_shape_mask`]) shaped like `region`, be painted straight into the region: the mask shows
 /// the image fully inside the shape and hides it outside, as a clipping path does. The region must
-/// lie inside the image's frame, since outside the frame the mask shows nothing.
-pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// lie inside the image's frame, since outside the frame the mask shows nothing. Without a `region`
+/// the same as [`plain_image`].
+pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     n.visible
         && n.opacity >= 1.0
         && n.blend == vectorcraft_color::BlendMode::Normal
@@ -149,7 +158,7 @@ pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, re
         && !n.knockout_shape
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
-        && inside_frame(im, region, 1e-6)
+        && region.is_none_or(|r| inside_frame(im, r, 1e-6))
 }
 
 /// Is opacity mask `m` one path filled with opaque white and nothing else, with Clip on and

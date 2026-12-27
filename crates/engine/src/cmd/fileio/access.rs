@@ -236,7 +236,7 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     // The SVG draws the objects with effects it has no filters for as images of them, as the
     // encoder and the clipboard prepare them.
     let drawing_names = || {
-        let flat = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        let (flat, ..) = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
         let d = flat.as_ref().unwrap_or(d);
         names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
     };
@@ -626,38 +626,79 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
-    // Work that stops early for a cancel can leave a truncated result: none of it is written.
-    vectorcraft_doc::cancel::check()?;
-    may_write(path)?;
-    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+    write_file_leaving(path, bytes).map_err(|failed| failed.error)
 }
 
-/// [`write_file`] for a file whose contents the session keeps too, and takes back when the write
-/// fails: a file that is in place counts as written, also when only flushing its folder failed
-/// afterwards ([`vectorcraft_format::put_in_place`]), which is logged.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
-    vectorcraft_doc::cancel::check()?;
-    may_write(path)?;
-    match write_checked(path, |f| std::io::Write::write_all(f, bytes)) {
-        Err(e) if vectorcraft_format::put_in_place(&e) => {
-            log::warn!("{e}");
-            Ok(())
-        }
-        written => written.map_err(|e| write_error(path, e)),
+/// What a write that failed left at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum Left {
+    /// The file as it was, or none where there was none.
+    Unchanged,
+    /// The new content, whole: only the folder could not be flushed afterwards.
+    Written,
+    /// A part of the new content. The error names where the whole content is kept, and the file as
+    /// it was.
+    Damaged,
+}
+
+/// A failed [`write_file_leaving`].
+pub(crate) struct WriteFailed {
+    pub(crate) left: Left,
+    pub(crate) error: EngineError,
+}
+
+impl From<EngineError> for WriteFailed {
+    fn from(error: EngineError) -> Self {
+        WriteFailed { left: Left::Unchanged, error }
     }
+}
+
+/// [`write_file`], with what a failed write left at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
+    // Work that stops early for a cancel can leave a truncated result: none of it is written.
+    vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
+    may_write(path)?;
+    #[cfg(test)]
+    if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
+        let there = match left {
+            Left::Unchanged => None,
+            Left::Written => Some(bytes),
+            Left::Damaged => bytes.get(..bytes.len() / 2),
+        };
+        if let Some(there) = there {
+            std::fs::write(path, there).map_err(|e| write_error(path, e))?;
+        }
+        return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
+    }
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| {
+        let left = match &e {
+            e if vectorcraft_format::put_in_place(e) => Left::Written,
+            e if vectorcraft_format::overwrite_cut_short(e) => Left::Damaged,
+            _ => Left::Unchanged,
+        };
+        WriteFailed { left, error: write_error(path, e) }
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// What the next writes of [`write_file_leaving`] on this thread fail with, one entry a write.
+    /// `None` writes as usual.
+    pub(crate) static WRITES_LEAVE: std::cell::RefCell<std::collections::VecDeque<Option<Left>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
-/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// come to lead to a file of `lossy` (a [`super::lossy_source`] and the command) since the command
 /// checked its files.
 pub(crate) fn write_export_file(
     path: &str,
     bytes: &[u8],
     check: Option<&super::ReplaceCheck>,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<bool> {
     let write_file = |path: &str, bytes: &[u8]| {
         if let Some((source, cmd)) = lossy {
@@ -699,9 +740,20 @@ pub(crate) fn write_export_file(
 /// checked again as it is opened, and the file goes into that open folder
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
-/// ([`crate::file_access::with_write_record`]).
+/// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
+/// created: a file there by now is kept, and the write after that refusal replaces it, unless the
+/// caller asks about the file first ([`super::asking_if_taken`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    if super::expects_new(path) {
+        return create_checked(path, fill).map_err(|e| {
+            if !vectorcraft_format::name_taken(&e) {
+                return e;
+            }
+            super::new_names::refuse_taken(path);
+            std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
+        });
+    }
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -844,6 +896,14 @@ pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    create_checked(path, fill)
+}
+
+/// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
+/// name ([`super::settle_new`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let name = path;
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
@@ -859,6 +919,9 @@ pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> 
         })
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        super::settle_new(name);
+    }
     written
 }
 
@@ -956,6 +1019,23 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
     let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
     let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     Some((m.len(), modified))
+}
+
+/// [`file_stamp`] with the modification time as the file system gives it, for a file a document was
+/// converted from ([`crate::SourceFile::stamp_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
+    let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
+    let modified = m.modified().ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => (false, after),
+        Err(e) => (true, e.duration()),
+    });
+    Some(crate::SourceStamp { size: m.len(), modified })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
+    None
 }
 
 /// When the file at `path` was created (ms since the Unix epoch), when the file system keeps it
@@ -1155,8 +1235,8 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_placed_file(path: &str, _: &[u8]) -> Result<()> {
-    Err(no_fs(path))
+pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+    Err(no_fs(path).into())
 }
 
 #[cfg(target_arch = "wasm32")]

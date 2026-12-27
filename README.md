@@ -220,10 +220,11 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
+that page copies this command with your install's path in it:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
 To run without a window and keep the agent to one project's files, give both folders, as existing absolute
@@ -274,7 +275,7 @@ written, also while its pull request is open, so a build can lack it;
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.
 
 **What's missing:**
-- reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes live objects as their art);
+- reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes other live objects as their art);
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
 - the rest of 3D and Materials (Adobe Substance materials, ray-traced rendering, exact visibility in the shaded view, and gradients, patterns and mapped graphics in the Rendered mode; material libraries and the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
 - parts of advanced type: a dialog for custom Mojikumi settings, Retype's scan mode, and automatic hyphenation for some languages;

@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
 use craft_geom::SubPath;
+use vectorcraft_doc::Knockout;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
-use vectorcraft_render::effects::{settle_object_pieces, take_group_effects};
+use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::flatten::in_clipping_path;
+use super::super::intertwine::marks_around;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -23,15 +25,17 @@ fn first_blend(d: &Document, roots: &[NodeId]) -> Option<Node> {
 
 /// Key objects of a blend made of `nodes` (paint order), their start points and the matches of
 /// their closed contours: a blend among them gives its keys (with theirs, and the matches of its
-/// pairs of keys), the other objects are keys themselves.
-fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
+/// pairs of keys), the other objects are keys themselves. The keys of a blend other than `base`, the
+/// one that takes the others, take its text wrap options ([`Node::text_wrap_to_give`]).
+fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)], base: Option<NodeId>) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
     let (mut keys, mut st, mut matches) = (vec![], vec![], vec![]);
     for n in nodes {
         match &n.kind {
             NodeKind::Blend { children, spec } => {
                 st.extend((0..children.len()).map(|i| spec.starts.get(i).copied().flatten()));
                 matches.extend(vectorcraft_doc::blend::blend_matches(children, spec));
-                keys.extend(children.iter().cloned());
+                let wrap = if Some(n.id) == base { None } else { n.text_wrap_to_give(children.iter().map(Arc::as_ref)) };
+                keys.extend(children.iter().map(|c| Node::with_text_wrap(c, wrap)));
             }
             _ => {
                 st.push(starts.iter().find(|(id, _)| *id == n.id).map(|(_, a)| *a));
@@ -124,9 +128,13 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke_edges = switch_or(p, "strokeEdges", edges0, C)?;
     let id = s.edit("Make Blend", |d, sel| {
         wrap(d, sel, &roots, C, |id, nodes| {
-            let (children, starts, matches) = merge_keys(nodes, &starts);
-            // A blend taking more keys keeps its name, transparency and spine; a new one is a
-            // knockout group, so translucent steps don't show through each other.
+            // The blend among `nodes` has the text wrap options it takes along from a live object it left.
+            let base = base.map(|b| nodes.iter().find(|n| n.id == b.id).map_or(b, |n| (**n).clone()));
+            let (children, starts, matches) = merge_keys(nodes, &starts, base.as_ref().map(|b| b.id));
+            // A blend taking more keys keeps its name, transparency, text wrap and spine; a new one is
+            // a knockout group, so translucent steps don't show through each other, with the text wrap
+            // options its keys share.
+            let new = base.is_none();
             let mut n = base.unwrap_or_else(|| {
                 let mut n = Node::new(id, NodeKind::Group { children: vec![], clip: false });
                 n.knockout = vectorcraft_doc::Knockout::On;
@@ -141,6 +149,9 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
             spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
             n.id = id;
             n.kind = NodeKind::Blend { children, spec: Box::new(spec) };
+            if new {
+                n.gather_text_wrap();
+            }
             n
         })
     })?;
@@ -163,9 +174,12 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 nodes.push(Node::path(id, path, Appearance::basic(Paint::None, Paint::None, 0.0)));
             }
             keys.extend(children.iter().map(|c| c.id));
-            nodes.extend(children.iter().map(|c| (**c).clone()));
+            // The keys take the blend's text wrap options, and the spine does not.
+            let wrap = n.text_wrap_to_give(children.iter().map(Arc::as_ref));
+            nodes.extend(children.iter().map(|c| Arc::unwrap_or_clone(Node::with_text_wrap(c, wrap))));
             // What the blend itself carries stays on a group around what it gave back, but for the
-            // visible Pathfinder effects, which would combine the keys. They stay where a 3D effect
+            // text wrap options, which the keys take unless they are too large together, and the
+            // visible Pathfinder effects, which would combine the keys. These stay where a 3D effect
             // builds faces from the keys (`take_group_effects`).
             if n.name.is_some()
                 || n.opacity < 1.0
@@ -176,7 +190,11 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
+                if builds_solid(&n) {
+                    g.knockout = Knockout::Off;
+                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
+                g.extras_mut().wrap = None;
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
                 groups.push(g.id);
                 nodes = vec![g];
@@ -810,11 +828,13 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
-/// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
-/// opacity mask and appearance, without the visible Pathfinder effects, which would combine its
-/// steps, unless its 3D effect builds faces from them ([`settle_object_pieces`]).
+/// blend itself: id, name, visibility, lock, transparency (isolation included), opacity mask and
+/// appearance, without the visible Pathfinder effects, which would combine its steps, unless its 3D
+/// effect builds faces from them ([`settle_object_pieces`]). The knockout is kept too, unless a
+/// visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
+    let _marks = marks_around(d, id);
     let mut g = blend_group(n);
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
@@ -823,12 +843,16 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
 }
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
-/// ([`Node::take_effects_as_group`]).
+/// ([`Node::take_effects_as_group`]). With a visible 3D effect the group's Knockout Group is Off, so
+/// its solids draw as the blend's do ([`builds_solid`]).
 fn blend_group(n: &Node) -> Node {
     let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
     let mut g = n.clone();
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
+    if builds_solid(n) {
+        g.knockout = Knockout::Off;
+    }
     g
 }
 
@@ -858,6 +882,7 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     live::with_generation_budget(*left, || {
         for &id in &blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            let _marks = marks_around(d, id);
             expand_blend_tree(&mut n, left)?;
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
@@ -876,6 +901,7 @@ fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
         }
         *left = left.saturating_sub(made);
     }
+    let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     for child in n.children_mut().into_iter().flatten() {
         expand_blend_tree(Arc::make_mut(child), left)?;
     }

@@ -1,6 +1,6 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (FreeHand's own
+//! PDF, legacy paths and EMF on Windows, PNG), and a Paste first turns what another app copied (FreeHand's own
 //! data, SVG, PDF, EPS, an EMF, legacy `.ai` paths, text, a bitmap, or a copied file that is one of them or a DXF, DWG or HP-GL
 //! file) into the internal clipboard
 //! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
@@ -28,6 +28,7 @@ use vectorcraft_engine::cmd::clipboard::{
     AICB, ArtRead, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, art_command, read_art, types_after,
 };
 use vectorcraft_engine::cmd::clipboard::{Clipboard as InternalClipboard, ImportStamp};
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
@@ -98,7 +99,7 @@ pub(crate) struct CopyNotes {
 
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
 /// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
-/// ([`InternalClipboard::flavour_types`]: SVG, PDF, EMF and PNG, as Include SVG Code (`svg`), On
+/// ([`InternalClipboard::flavour_types`]: SVG, PDF, legacy paths, EMF and PNG, as Include SVG Code (`svg`), On
 /// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them, and text last: type's text, or
 /// the SVG markup). An app that pastes the first format it knows gets vector art before a picture,
 /// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
@@ -111,6 +112,9 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
+    // The worker must render with the same stroke geometry used to decide
+    // which formats this Copy can offer, even after a preference change.
+    let trim = trims_inner_lobes();
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
     for mime in clip.flavour_types(svg, pdf, emf) {
@@ -122,7 +126,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         }
         let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
         parts.push(CopyPart::later(mime, move || {
-            let made = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
+            let made = with_trim_inner_lobes(trim, || clip.flavour_data(mime, || markup.get_or_init(|| clip.copy_svg()).clone()));
             let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             said.metafile_changes_look |= made.changes_look;
             for note in made.notes {
@@ -749,6 +753,7 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
             Some(Requirement::DiamondGradient) => tl_later!("Diamond gradients"),
             Some(Requirement::GradientSpread) => tl_later!("Gradient spread"),
             Some(Requirement::GradientMethod) => tl_later!("Gradient interpolation"),
+            Some(Requirement::GradientMidpoints) => tl_later!("Smooth gradient midpoints"),
             Some(Requirement::StrokeGradient) => tl_later!("Gradients on strokes"),
             Some(Requirement::Brush) => tl_later!("Brushes"),
             Some(Requirement::WidthProfile) => tl_later!("Width profiles"),
@@ -1503,8 +1508,8 @@ impl VectorcraftApp {
     /// while a text field or type has the keyboard the app waits for them
     /// ([`Self::write_formats_before_text_input`]). Once they are written, while the status bar
     /// still shows the message the Copy or Cut (`cut`) left ([`Publishing::ran_with_status`]), it
-    /// shows the first of the PNG's and PDF's notes and how many there are; hovering the message
-    /// lists them ([`crate::io::show_with_notes`]).
+    /// shows the first of the formats' notes and how many there are; hovering the message lists them
+    /// ([`crate::io::show_with_notes`]).
     pub(crate) fn publish_clipboard(&mut self, cut: bool) {
         // An SVG that would name a linked image's file outside the read roots of the automation
         // that asked for the Copy is left out (decided now: the formats are made later).
@@ -1532,13 +1537,7 @@ impl VectorcraftApp {
         }
         let snapshot = Arc::new(self.session.clipboard.clone());
         if !self.clipboard.readable_any_time() {
-            if self.session.prefs.copy_as_svg
-                && !svg_refused
-                && let Some(svg) = snapshot.svg()
-            {
-                // A failed or fenced write leaves the clipboard as it was, and there is no worker to tell.
-                let _ = self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot));
-            }
+            self.publish_svg_text(cut, svg_refused, snapshot);
             return;
         }
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
@@ -1577,7 +1576,7 @@ impl VectorcraftApp {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok(Written::Fenced) => {}
-                // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
+                // The SVG's, PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
                 // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
                 Ok(Written::Written) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
@@ -1593,6 +1592,24 @@ impl VectorcraftApp {
         // the status.
         if let Err(e) = background::run(self, free, String::new(), None, work, then) {
             self.ui.status = e;
+        }
+    }
+
+    /// [`Self::publish_clipboard_with`] where the host reads its clipboard only inside a paste event:
+    /// writes the SVG of `snapshot` as text, at once, and shows its notes. A failed or fenced write
+    /// leaves the clipboard and the status bar as they were.
+    fn publish_svg_text(&mut self, cut: bool, svg_refused: bool, snapshot: Arc<InternalClipboard>) {
+        let made = if self.session.prefs.copy_as_svg && !svg_refused { snapshot.quick_svg() } else { None };
+        let mut notes = vec![];
+        if let Some((svg, said)) = made {
+            if !matches!(self.clipboard.copy(ClipCopy::new([Flavor::text(&svg).into()]).local(snapshot)), Ok(Written::Written)) {
+                return;
+            }
+            notes = said;
+        }
+        self.clipboard_publishing.ran_with_status(&self.ui);
+        if self.clipboard_publishing.shows_status(&self.ui) {
+            show_copy_notes(self, cut, notes);
         }
     }
 
@@ -1706,12 +1723,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed.
-    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<(), String> {
-        if self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written {
+    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed. `false` when
+    /// injected input asked for the copy, which leaves the clipboard as it was.
+    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<bool, String> {
+        let written = self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written;
+        if written {
+            // The formats of an earlier Copy not written yet would replace the text. A failed write keeps them.
+            self.drop_unwritten_formats();
+            // The text is not the art in the internal clipboard: a paste takes it as another app's copy.
+            self.clipboard.forget_ours();
             self.clipboard_publishing.replace_import();
         }
-        Ok(())
+        Ok(written)
     }
 
     /// End of a frame: when something copied text or a picture through egui this frame (a text
@@ -2462,7 +2485,7 @@ impl VectorcraftApp {
 
     /// The text on the system clipboard once the formats a Copy or Cut is making are written. When they could not be
     /// written, their text, or `None` when they have none ([`Self::unwritten_copy`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn written_clipboard_text(&mut self) -> Option<String> {
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
         self.unwritten_copy().ok().flatten().unwrap_or_else(|| self.system_clipboard_text())

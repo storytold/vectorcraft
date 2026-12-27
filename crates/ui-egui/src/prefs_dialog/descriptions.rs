@@ -82,10 +82,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "transformAgainFollowsHistory",
         "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
-    (
-        "wireframesTraceStrokesAsLines",
-        "Expand as Wireframes gives a stroked shape turned by Rotate as its own path, and one with Extrude & Bevel or Inflate as the solid inside its path. When off, and where that solid can't stand for the path (as with an open one), it gives both sides of the stroke. Revolve is the same either way.",
-    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
     (
@@ -97,23 +93,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "wholeInkPercents",
         "CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.",
     ),
+    (
+        "showSelectionCountInControlBar",
+        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
+    ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
-    (
-        "easeArcEnds",
-        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
-    ),
-    (
-        "keepEllipseAnchorsLive",
-        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path.",
-    ),
-    (
-        "paintbrushClickDrawsDot",
-        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
-    ),
     (
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
@@ -122,7 +110,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "repeaterLastSettings",
         "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
     ),
-    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
@@ -140,12 +127,12 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "selectWidthEditedPaths",
         "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
     ),
-    (
-        "widthToolStartArrow",
-        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.",
-    ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
+    (
+        "boundingBoxStaysSquare",
+        "The bounding box and its handles stay square to the page after you rotate an object, and the Scale and Reflect tools act along the page. Turn this off to see the rotated boxes again.",
+    ),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
     (
@@ -175,6 +162,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardsPanelSelectsTool",
         "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
     ),
+    ("actionStudioAutoRecord", "Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused."),
     // Type
     (
         "typeSizeIncrement",
@@ -411,7 +399,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.",
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
-    ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("allowSnapping", "Turn this off to suspend Smart Guides and every snapping mode without changing which ones are on."),
     ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
@@ -457,7 +445,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pluginZipArchives",
         "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
     ),
-    ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     ("scratchSecondary", "The second scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     // User Interface
@@ -483,15 +470,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "hideStatusBarSnapping",
-        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu; the View menu and the shortcuts still change snapping.",
+        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
     ),
     (
         "hidePropertiesSnapOptions",
         "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
-    ),
-    (
-        "swatchGroupFolders",
-        "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
@@ -513,6 +496,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
@@ -571,8 +555,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
-        "exportForScreensExtended",
-        "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+        "warnTypeOverArtboardEdge",
+        "An export that crops to its artboards or pages warns about type whose letters run over an edge, naming the objects, as the part past the edge isn't drawn; off, type isn't checked against the edges.",
     ),
     (
         "autosaveRecovery",
@@ -651,7 +635,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
     ("copyAsPdf", "On the desktop, Copy and Cut also give other apps a PDF of the art."),
-    ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
+    ("copyAicb", "VectorCraft stores this choice. Windows Copy and Cut offer simple paths independently of it."),
     (
         "aicbMode",
         "Preserve Paths or Preserve Appearance and Overprints for the legacy vector clipboard; VectorCraft stores the choice but does not use it yet.",

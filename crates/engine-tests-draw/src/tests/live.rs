@@ -4609,6 +4609,35 @@ fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     let result = s.execute("object.mesh.create", &params).unwrap();
     assert!(result.get("warning").is_none(), "{result:?}");
     assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0));
+
+    // A CMYK document shows the image's inks through its own profile, as it shows the mesh's.
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&ink, Some(&profile)).unwrap();
+    let id = embed_image(&mut s, blob, 1, 1);
+    s.edit("Use Embedded Profile", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result.get("warning").is_none(), "{result:?}");
+}
+
+/// A mesh of a CMYK image is refused without the memory for the image's inks: its points would be
+/// stored in RGB.
+#[test]
+fn mesh_create_on_a_cmyk_image_without_the_memory_for_its_inks_is_refused() {
+    let mut s = session();
+    let ink = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 0, 0, 51]).unwrap();
+    let id = embed_image(&mut s, vectorcraft_doc::ImageBlob::cmyk_tiff(&ink).unwrap(), 1, 1);
+    let params = json!({"rows": 1, "cols": 1});
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let refused = vectorcraft_doc::cmyk::with_image_room(1, || s.execute("object.mesh.create", &params)).unwrap_err().to_string();
+    assert!(refused.contains("there isn't enough memory for the image's inks"), "{refused}");
+    assert!(*s.doc().unwrap().doc == *before, "the image is kept");
+    assert_eq!(undo_len(&s), steps, "nothing to undo");
+    s.execute("object.mesh.create", &params).unwrap();
+    assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.2));
 }
 
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{
     Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
 };
+pub use vectorcraft_engine_base::MAX_ARTBOARDS;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -83,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Profile Defaults",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions. Linked objects whose look differs from the old definition keep their look, and lose the link only when the profile changes the Default Graphic Style. Text in the other character styles takes profile attributes that its character style and its paragraph's style leave unset, where the text's own value matches the value given by its old styles. Text in [Normal Character Style] likewise keeps, as its overrides, the values that differ from what its old styles gave. Text whose font changes does not keep its own font version, PostScript name or fontAxes. If the old styles set no language, text in the document's language and text in English: USA both take a language that the profile starts to set. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
             has_doc,
             apply_defaults
         ),
@@ -275,8 +276,6 @@ impl Default for DocSettings {
     }
 }
 
-/// Most artboards a new document can have (as the reference app).
-pub const MAX_ARTBOARDS: u32 = 1000;
 /// Raster effects resolutions New Document offers: (ppi, label).
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 
@@ -535,10 +534,13 @@ impl DocSettings {
     /// origin and mode, transparency grid, document setup (bleed, background and Align New Objects
     /// to Pixel Grid stay these settings'), assigned color profiles, raster effects settings (the
     /// resolution stays these settings') and print settings, in these settings' color mode (the
-    /// profile's colors converted as Document Color Mode converts them). The profile's art,
-    /// layers and artboards are left out: the document has one empty layer.
+    /// profile's colors converted as Document Color Mode converts them, through the color settings
+    /// of the new document whatever document is in front: the profile's assigned color profiles, or
+    /// the working spaces where it has none). The profile's art, layers and artboards are left out:
+    /// the document has one empty layer.
     pub fn document_from_profile(&self, mut profile: Document) -> Document {
-        convert_profile_to_mode(&mut profile, self.color_mode);
+        let own = super::colormgmt::doc_cms(&profile);
+        vectorcraft_color::cms::with_active(own, || convert_profile_to_mode(&mut profile, self.color_mode));
         let profile_next_id = profile.peek_next_id();
         let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();
@@ -1282,15 +1284,16 @@ impl Session {
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
-        crate::file_access::app_folder_read(|| {
+        let links = crate::file_access::app_folder_read(|| {
             let base = super::links::LinkBase::file(Some(&file));
             if into_front {
-                super::links::resolve(&mut doc, base, false, false);
+                super::links::resolve(&mut doc, base, false, false)
             } else {
-                super::links::resolve_in_own_colors(&mut doc, base, false, false);
+                super::links::resolve_in_own_colors(&mut doc, base, false, false)
             }
         });
         vectorcraft_doc::cancel::check()?;
+        warnings.extend(links.warnings);
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }
@@ -1397,7 +1400,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newProfiles.applyDefaults";
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let mode = s.doc()?.doc.color_mode;
-    let (mut src, warnings) = match s.read_profile(name, true) {
+    let (mut src, mut warnings) = match s.read_profile(name, true) {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
@@ -1425,12 +1428,12 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
         None => vec![],
     };
-    let apply = |d: &mut Document| -> Result<()> {
+    let apply = |d: &mut Document| -> Result<Vec<String>> {
         if let Some(after) = &fonts {
             super::compositefonts::set_fonts(d, after, &fonts_changed)?;
         }
         let before = d.clone();
-        let (appearance, attrs) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
+        let (appearance, attrs, warnings) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
         let attrs = if attrs.is_empty() {
             attrs
         } else {
@@ -1448,24 +1451,31 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
             }
         }
-        super::textstyles::redefine_normal_char(d, &attrs)
+        super::textstyles::redefine_normal_char(d, &attrs)?;
+        Ok(warnings)
     };
     // An undo step only when the document changes; Undo puts the new-art paints back too.
     let paint_before = super::colormgmt::new_art_colors_before(s)?;
-    let mut run = || -> Result<bool> {
+    let mut run = || -> Result<(bool, Vec<String>)> {
         let mut trial = (*s.doc()?.doc).clone();
-        apply(&mut trial)?;
+        let mut warnings = apply(&mut trial)?;
         let changed = trial != *s.doc()?.doc;
         if changed {
-            s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            warnings = s.edit("Use Profile Defaults", |d, _| apply(d))?;
         }
-        Ok(changed)
+        Ok((changed, warnings))
     };
-    let changed = run();
+    let applied = run();
     if fonts.is_some() {
         super::compositefonts::sync(s);
     }
-    let changed = changed?;
+    let (changed, imported_warnings) = applied?;
+    // Reading the profile and adding its art both bind the fonts the file carries, and warn alike.
+    for warning in imported_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     super::newart::reset(s);
     // The selection's appearance does not replace the defaults just set.
     s.note_defaults_only();

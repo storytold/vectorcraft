@@ -26,17 +26,26 @@ pub(crate) enum ToolHover {
         hide_templates: bool,
         anchor_labels: bool,
         corner_widgets: bool,
+        outline: bool,
+        /// The object isolation mode shows.
+        isolation: Option<NodeId>,
+        /// The stroke settings ([`vectorcraft_effects::stroke::trim_key`]).
+        trim: u64,
         mods: vectorcraft_tools::Mods,
     },
 }
 
 impl ToolHover {
-    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool, mods: vectorcraft_tools::Mods) -> Self {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, session: &vectorcraft_engine::Session, mods: vectorcraft_tools::Mods) -> Self {
+        let anchor_path_labels = session.prefs.anchor_path_labels;
         Self::Picked {
             screen: view.screen,
             hide_templates: view.hide_templates,
             anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
             corner_widgets: view.corner_widgets,
+            outline: view.outline,
+            isolation: session.active().and_then(|st| st.isolation),
+            trim: vectorcraft_effects::stroke::trim_key(),
             mods: vectorcraft_tools::Mods { ctrl: false, ..mods },
         }
     }
@@ -55,6 +64,8 @@ pub(crate) struct HoverOutlineKey {
     pub object: NodeId,
     pub templates_hidden: bool,
     pub guides_hidden: bool,
+    /// The outline of type has the baselines of all its lines, as the Type tools show it.
+    pub baselines: bool,
 }
 
 /// The current hover target's geometry, including when it is too large to outline.
@@ -110,6 +121,10 @@ pub struct CanvasCache {
     /// layers ([`canvas::render_job`]), and when it was shown (seconds, egui's input time): it
     /// renders whole once it has been shown for [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
+    /// The frame shown leaves out a CMYK image there wasn't enough memory for the inks of, and when
+    /// it was shown (seconds, egui's input time): it renders whole again after
+    /// [`canvas::INKS_RETRY_SECS`], and for an edit.
+    pub(crate) no_inks: Option<f64>,
     /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
     pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
     /// Set in the web build, which has no render worker: while the view changes on a document whose
@@ -127,9 +142,10 @@ pub struct CanvasCache {
     pub fill_worker: Option<render_worker::Worker>,
     pub worker: Option<render_worker::Worker>,
     pub worker_started: bool,
-    /// The slices as laid out for (document uid, revision): the canvas draws them every frame.
+    /// The slices as laid out for the document revision and what the art draws with from outside
+    /// the document: the canvas draws them every frame.
     pub slices: Option<SliceCache>,
-    /// The brush art and effects the auto slices of [`Self::slices`] hold.
+    /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
     /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
@@ -138,6 +154,8 @@ pub struct CanvasCache {
     pub(crate) print_ppd_watch: crate::print::PpdWatch,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
+    /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
+    pub metric_guides: Option<MetricGuidesCache>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -170,9 +188,13 @@ pub struct CanvasCache {
     /// The selected Rotate View tool keeps its press angle and view between canvas passes.
     pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
-    /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds.
-    pub selection_box: Option<(SelectionBoxKey, Option<vectorcraft_doc::OrientedBox>)>,
-    /// The page-aligned panel readout, keyed as `selection_box` is.
+    /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
+    /// Keep Bounding Box Square to the Page.
+    pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
+    /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
+    /// Square to the Page is on.
+    pub(crate) selection_angle: Option<((u64, u64), f64)>,
+    /// The page-aligned panel readout, keyed as `selection_box` is without the last preference.
     pub selection_page_bounds: Option<(SelectionBoxKey, Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
@@ -210,6 +232,9 @@ pub struct CanvasCache {
     /// [`CacheKey::fonts`] by document uid, with the layout inputs
     /// ([`vectorcraft_text::shared_layout_inputs`]) it was last checked at.
     pub font_keys: std::collections::HashMap<u64, (u64, u64)>,
+    /// [`CacheKey::stand_ins`] by document uid, with the revision
+    /// ([`vectorcraft_doc::placed_document::stand_ins_revision`]) it was last checked at.
+    pub stand_in_keys: std::collections::HashMap<u64, (u64, u64)>,
     /// [`CacheKey::placed`] by document uid ([`canvas::raster::placed_key`]).
     pub placed_keys: std::collections::HashMap<u64, PlacedKey>,
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
@@ -277,8 +302,9 @@ pub struct CanvasCache {
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
     /// Text was typed in the first pass of an edit a script's run left ([`crate::type_editing::show`]): until the next
-    /// frame's input, a key that can type (no Cmd or Ctrl held, or Alt held too) runs no command.
-    pub(crate) typed_first_text: bool,
+    /// frame's input, a key that can type (no Cmd or Ctrl held, or AltGr held) runs no command. It holds the right Alt
+    /// key's state during that pass: a chord can run after the pass ran again, which has none of its events.
+    pub(crate) typed_first_text: Option<crate::shortcuts::RightAlt>,
     /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
     pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
@@ -390,6 +416,9 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+    /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
+    /// so each opening reads the options again.
+    pub(crate) palette_options: Option<craft::tracked::Revision>,
 }
 
 #[derive(Default)]
@@ -412,8 +441,8 @@ pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Opt
 /// still being read) and the `document.info` result fetched for them.
 pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
-/// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
-pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
+/// [`CanvasCache::map_surfaces`]: the surface list or sweep error, with its cache key.
+pub type MapSurfacesCache = (MapSurfacesKey, Result<Arc<Vec<vectorcraft_effects::MapSurface>>, String>);
 
 /// What the Map Art surfaces depend on: the document's version, the 3D object and the appearance
 /// item, the effect and its parameters, and stroke trimming. Compared with `==`, never hashed.
@@ -475,7 +504,8 @@ pub struct SliceKey {
 
 /// [`CanvasCache::slice_reach`]: [`vectorcraft_render::encode::slice_reach`] of a document, which
 /// measures all of its art. A selection change keeps it, and an interaction, whose every step is a
-/// new document, measures it again only when it ends.
+/// new document, measures it again when it ends; its steps measure only when nothing was measured
+/// before it, when the inputs changed or when the reach did not hold the art.
 pub struct SliceReach {
     pub uid: u64,
     pub doc: std::sync::Weak<vectorcraft_doc::Document>,
@@ -483,7 +513,7 @@ pub struct SliceReach {
     /// ([`vectorcraft_render::effects::stroke::trim_key`]), the plug-ins, the fonts and the placed
     /// files read.
     pub inputs: [u64; 4],
-    /// The art by its stroke widths ([`vectorcraft_doc::Document::art_bounds`]) at the time.
+    /// The art shown at the time by its stroke widths, without effects and brush art.
     pub art: Option<craft_geom::Rect>,
     pub reach: Option<craft_geom::Rect>,
 }
@@ -494,6 +524,18 @@ pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).
 pub type LivePaintGapsCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_tools::Overlay>>);
+
+/// [`CanvasCache::metric_guides`]: the font metric guides of a document.
+pub struct MetricGuidesCache {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// The settings that Create Font showed for the document; `None` when its saved settings placed the guides.
+    pub settings: Option<vectorcraft_engine::font_metric_guides::GuideSettings<'static>>,
+    /// The guides are empty when there is an error.
+    pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
+    /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
+    pub error: Option<String>,
+}
 
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).
@@ -617,6 +659,10 @@ pub struct CacheKey {
     /// other documents hold leave it as it is, unless more bitmaps were made since the last check
     /// than are recorded and the document shows a placed document.
     pub placed: u64,
+    /// Counts one redraw per background reading that brings at least one placed file between collections
+    /// ([`crate::panels::separations::reads`]). A file can add a plate or define an ink that other files use.
+    /// Zero unless Separations Preview is on and the document has images.
+    pub placed_inks: u64,
     /// The plug-in revision ([`vectorcraft_render::effects::plugin_revision`]) of the last plug-in
     /// install or removal, or of the last time deferred plug-in effect stages gave results, after
     /// which the document drew a plug-in effect ([`vectorcraft_render::draws_plugin_effects`]): a
@@ -628,6 +674,11 @@ pub struct CacheKey {
     /// draws in the fonts there were then ([`canvas::raster::font_key`]). 0 until then. The
     /// document's own type is redrawn through the edits Type › Refresh Font List makes to it.
     pub fonts: u64,
+    /// The revision ([`vectorcraft_doc::placed_document::stand_ins_revision`]) of the last change
+    /// after which the document showed a placed document
+    /// ([`vectorcraft_render::draws_placed_documents`]): a frame drawn before it can show art kept
+    /// while a file that the placed one links to was missing. 0 until then.
+    pub stand_ins: u64,
     /// View › Pixel Preview: the document pixels rendered (x0, y0, x1, y1), one per point, shown
     /// with hard edges. None: the art is rendered for the screen.
     pub pixel: Option<[i64; 4]>,

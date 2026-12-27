@@ -104,11 +104,39 @@ impl Exporter<'_> {
         if self.groups_overprints() && !whole() { Sought::Mixing } else { Sought::Blending }
     }
 
+    /// Whether `n`, or art it draws, that of its brushes included, blends with or overprints what is
+    /// below it. It also does when the search runs out of the objects it may visit.
+    #[inline(never)]
+    pub(super) fn mixes_below(&self, n: &Node) -> bool {
+        let mut search = Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes));
+        search.pattern_depth = self.pattern_depth;
+        search.node(n, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
     /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
     /// art counts as visible.
     pub(super) fn mask_art_blends(&self, art: &Node) -> bool {
         let room = self.symbol_limit.saturating_sub(self.symbol_nodes);
         Search::new(self, Sought::Blending, room).root(art, None, At::default())
+    }
+
+    /// Whether blending in the tiles of `def`, written as tile instances, reaches what is below them.
+    /// `moved` is whether their placement may have all of them drawn already placed
+    /// ([`may_move_tiles`]). Symbols count whatever number of symbol objects the page may still draw.
+    pub(super) fn instances_blend(&self, def: &PatternDef, moved: bool) -> bool {
+        let mut search = Search::new(self, Sought::Blending, u64::MAX);
+        (search.pattern_depth, search.dense_stand_ins) = (self.pattern_depth, true);
+        let form = if moved { Tiles::Moved } else { Tiles::Instances };
+        search.tiles(def, form, At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
+    /// Whether blending in `pieces`, the brush art of a stroke, reaches what is below them when no group
+    /// isolates them. Symbols count whatever number of symbol objects the page may still draw.
+    pub(super) fn pieces_blend(&self, pieces: &[Node]) -> bool {
+        let mut search = Search::new(self, Sought::Blending, u64::MAX);
+        (search.pattern_depth, search.dense_stand_ins) = (self.pattern_depth, true);
+        let at = At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() };
+        pieces.iter().any(|piece| !search.charge(piece) || search.node(piece, Some(TILE_PAGE), at))
     }
 }
 
@@ -338,6 +366,8 @@ struct Search<'s, 'a> {
     symbol_counts: HashMap<usize, u64>,
     /// The one paint of each pattern nested too deep for its tiles, by its address.
     stand_ins: HashMap<usize, Option<StandIn>>,
+    /// Whether the one paint of a pattern counts too where its tiles may be too many to write.
+    dense_stand_ins: bool,
     /// The images found whose pixels were not looked at yet, by the address of their bytes and
     /// whether they are written at 16 bits.
     images: Images,
@@ -364,6 +394,7 @@ impl<'s, 'a> Search<'s, 'a> {
             room,
             symbol_counts: HashMap::new(),
             stand_ins: HashMap::new(),
+            dense_stand_ins: sought == Sought::Mixing,
             images: HashMap::new(),
             discard_white: None,
         }
@@ -434,7 +465,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return false };
+                let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
                 if paint.background.is_some_and(|part| self.node(&part, page, inside)) {
                     return true;
@@ -451,7 +482,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 let page = page.map(|page| page.intersect(region));
                 let inside = At { area: inside.area.map(|area| area.intersect(region)), ..inside };
                 let has_area = |r: Rect| r.x0 < r.x1 && r.y0 < r.y1;
-                has_area(region) && page.is_none_or(has_area) && rest.iter().any(|c| self.node(c, page, inside))
+                has_area(region) && page.is_none_or(has_area) && rest.any(|c| self.node(c, page, inside))
             }
             // These draw their members in other places than the members' own.
             NodeKind::Repeat(_)
@@ -582,7 +613,7 @@ impl<'s, 'a> Search<'s, 'a> {
     fn outgrows_box(&mut self, n: &Node) -> bool {
         #[cfg(test)]
         BOX_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        if vectorcraft_brush::reach(n) > 0.0 {
+        if vectorcraft_brush::reach(&self.ex.symbols, n) > 0.0 {
             return true;
         }
         match &n.kind {
@@ -619,7 +650,8 @@ impl<'s, 'a> Search<'s, 'a> {
         // How far brush art reaches past the type is an estimate, so a cropped page counts it by the
         // page's area.
         let estimated = self.cropped
-            && (vectorcraft_brush::reach(n) > 0.0 || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol)));
+            && (vectorcraft_brush::reach(&self.ex.symbols, n) > 0.0
+                || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol)));
         let page = if estimated { at.area.unwrap_or(TILE_PAGE) } else { page };
         let meets = |bounds: Rect| {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
@@ -643,7 +675,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let bar = xf.transform_rect_bbox(bar.bounding_box());
             Some(bounds.map_or(bar, |b| b.union(bar)))
         });
-        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(n);
+        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(&self.ex.symbols, n);
         if bounds.is_none_or(|b| meets(b.inflate(reach, reach))) {
             return true;
         }
@@ -1013,7 +1045,7 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the tiles of a stroke's paint, or the brush art drawn in its place, show what is
     /// sought. Brush pieces count where the stroke places them on the page. Art drawn elsewhere
     /// can scale independently of stroke weights. The brush art of a translucent stroke is drawn
-    /// in an isolated group.
+    /// in an isolated group, unless it overprints and does not blend ([`Exporter::pieces_blend`]).
     fn stroke(&mut self, n: &Node, st: &StrokeLayer, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
         let brush = if at.in_brush { None } else { self.ex.brushes.stroke(self.ex.doc, st) };
         let Some(brush) = brush else {
@@ -1083,7 +1115,8 @@ impl<'s, 'a> Search<'s, 'a> {
 
     /// Whether the tiles of a pattern paint show what is sought. A tiling pattern draws its cell as
     /// a non-isolated group (ISO 32000-1, 11.6.7), so blending in the tiles reaches the art below.
-    /// A pattern written as its tile instances isolates their blending when its opacity is below 1.
+    /// A pattern written as its tile instances isolates their blending when its opacity is below 1, or
+    /// overprints without a group when they don't blend ([`Exporter::instances_blend`]).
     fn paint(&mut self, p: &Paint, opacity: f32, at: At) -> bool {
         let Paint::Pattern { pattern, xf } = p else { return false };
         let Some(def) = self.ex.doc.pattern(pattern) else { return false };
@@ -1117,7 +1150,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return false;
         }
         // A fill of too many tiles is written as one paint, which no group of the tiles isolates.
-        if self.sought == Sought::Mixing && self.stand_in(def, opacity) {
+        if self.dense_stand_ins && self.stand_in(def, opacity) {
             return true;
         }
         if blending && opacity < 1.0 {
@@ -1161,13 +1194,14 @@ impl<'s, 'a> Search<'s, 'a> {
             // Hidden objects of a tile are not written.
             let found = def.art.iter().filter(|art| art.visible).any(|art| {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
-                // the tile is rebased to: its pattern paints are rebased to that origin.
+                // the tile is rebased to.
                 let origin = tile_origin(def.tile, art, &search.ex.symbols);
                 let may_move = form == Tiles::Moved || may_move_object(def, art, origin, !expanded, &search.ex.symbols);
-                let paints = if origin == Vec2::ZERO { PaintTransforms::Stored } else { PaintTransforms::Rebased };
+                // Expanded tiles are placed with the paint's transform, and their pattern paints move to
+                // the object's origin when they are written. The art of a cell is searched as it is
+                // drawn there, already moved.
+                let paints = if expanded && origin != Vec2::ZERO { PaintTransforms::Rebased } else { PaintTransforms::Stored };
                 let at = At { paints, area: Some(TILE_PAGE), moved: may_move, ..at };
-                // Expanded tiles are placed with the paint's transform. The art of a cell is
-                // searched as it is drawn there.
                 let moved = (!expanded && origin != Vec2::ZERO).then(|| drawn_about(Node::clone(art), origin));
                 let page = (!expanded).then_some(TILE_PAGE);
                 search.with_origin(origin, |search| !search.charge(art) || search.node(moved.as_ref().unwrap_or(art), page, at))

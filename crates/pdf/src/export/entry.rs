@@ -94,6 +94,8 @@ fn export_with_report_inner(
         hidden: set.writes_layers() && !doc.page_knockout,
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
+        masks: true,
+        tiles: true,
     };
     // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
     // on the baked pieces so only pieces that survive export report lost ink.
@@ -136,7 +138,8 @@ fn export_with_report_inner(
             crate::pages::decoded_size(large.len())
         ));
     } else if let Some(native) = native {
-        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
+        let active = opts.private_data.as_ref().map(|p| p.active_artboard);
+        w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, active, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
     }
@@ -219,6 +222,7 @@ fn export_with_report_inner(
     }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     let tags = std::mem::take(&mut ex.tags);
+    let link_tags = w.tag_links();
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
@@ -226,7 +230,7 @@ fn export_with_report_inner(
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
     // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -263,6 +267,13 @@ fn pages(doc: &Document, opts: &PdfOptions) -> Result<Vec<(usize, PageBoxes)>, P
 /// artboard with the bleed and the printer's marks), in page order.
 pub fn page_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
     Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.media).collect())
+}
+
+/// What each page of `doc` exported with `opts` draws of the art, in document space (its bleed
+/// box: the artboard with the bleed; the art is clipped there, and the printer's marks lie
+/// outside it), in page order.
+pub fn page_art_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
+    Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.bleed).collect())
 }
 
 /// The largest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)

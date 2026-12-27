@@ -422,8 +422,9 @@ impl Session {
         journal.sort_unstable();
         journal.dedup_by_key(|&mut (n, _)| n);
         // A batch with steps outside the canceled groups keeps those steps.
+        let mut live_undo: Vec<(usize, crate::journal::LiveTakeBack)> = Vec::new();
         let mut rewritten: Vec<(usize, Vec<Option<usize>>)> = vec![];
-        journal.retain(|&(n, _)| match self.keep_batch_steps(n, steps) {
+        journal.retain(|&(n, _)| match self.keep_batch_steps(n, steps, &mut live_undo) {
             Some(kept) => {
                 rewritten.push((n, kept));
                 false
@@ -434,10 +435,25 @@ impl Session {
         // in the same document when the journal is replayed.
         for &(n, index) in &journal {
             if let Some(index) = index {
+                if let Some(tb) = self.journal.take_live(n) {
+                    live_undo.push((n, tb));
+                }
                 self.journal.replace(n, ("document.activate".to_string(), serde_json::json!({ "index": index })));
             }
         }
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
+        for &n in &gone {
+            if let Some(tb) = self.journal.take_live(n) {
+                live_undo.push((n, tb));
+            }
+        }
+        // Undo canceled, replaced and rewritten Action Studio entries newest first, matching `take_back_journaled`.
+        live_undo.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, tb) in live_undo {
+            if let Some(st) = self.docs.iter_mut().find(|st| st.uid == tb.doc_uid && st.reverts == tb.reverts) {
+                Arc::make_mut(&mut st.action_studio).undo_tracked(&tb.recorded);
+            }
+        }
         let below = |n: usize| gone.partition_point(|&m| m < n);
         // The preview of an interaction set aside for the command that cancels the groups acted on what its document's
         // removed, replaced or rewritten entries made, so its entry is left out of the journal. Entries of other
@@ -486,7 +502,12 @@ impl Session {
     /// steps were removed and at least one step survives. A noted step that changed the
     /// active document becomes that switch. Return each step's number in the rewritten commands,
     /// or `None` for a removed step. An empty batch is dropped as a whole.
-    fn keep_batch_steps(&mut self, n: usize, steps: &[BatchSteps]) -> Option<Vec<Option<usize>>> {
+    fn keep_batch_steps(
+        &mut self,
+        n: usize,
+        steps: &[BatchSteps],
+        live_undo: &mut Vec<(usize, crate::journal::LiveTakeBack)>,
+    ) -> Option<Vec<Option<usize>>> {
         let noted: Vec<_> = steps.iter().filter(|(e, _)| *e == n).flat_map(|(_, s)| s.iter().copied()).collect();
         let (id, entry) = self.journal.get(n).filter(|(id, _)| id == "command.batch" && steps.iter().any(|(e, _)| *e == n))?;
         let commands = entry.get("commands").and_then(Value::as_array)?;
@@ -515,6 +536,9 @@ impl Session {
         if let Some(o) = entry.as_object_mut() {
             o.insert("commands".into(), Value::Array(rewritten));
         }
+        if let Some(tb) = self.journal.take_live(n) {
+            live_undo.push((n, tb));
+        }
         self.journal.replace(n, (id, entry));
         Some(numbers)
     }
@@ -523,6 +547,12 @@ impl Session {
     /// [`Session::end_undo_scope`]: open an undo group there or, when one is open already, join it,
     /// so that the edits are part of its step. `None` without a document.
     pub fn begin_undo_scope(&mut self) -> Option<UndoScope> {
+        self.begin_named_undo_scope(None)
+    }
+
+    /// [`Session::begin_undo_scope`] with the undo step named `label` when this scope opens the
+    /// group (else after its first edit). Joining an already-open group keeps that group's label.
+    pub fn begin_named_undo_scope(&mut self, label: Option<String>) -> Option<UndoScope> {
         // An edit the tool computes on another thread is a step before the scope, so the scope's
         // snapshot holds it. A failure to apply it was the edit's own, and the scope begins all the
         // same.
@@ -573,7 +603,7 @@ impl Session {
             (outer, g.moved_states.len())
         });
         if joined.is_none() {
-            self.begin_undo_group();
+            self.begin_named_undo_group(label);
             if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
                 id = g.id.clone();
             }
@@ -724,7 +754,10 @@ impl Session {
         let repeater_last = self.repeater_last.clone();
         let menu = self.menu.clone();
         let start = scope.journal;
+        // The replayed steps start from the weight new art had, which their undo puts back.
+        let weight = scope.paint.stroke_width;
         self.end_undo_scope(scope, true);
+        self.paint.stroke_width = weight;
         // Entries left after rollback belong to other documents, or rollback could not take
         // the scope back. Matching command text cannot establish which edits were removed.
         let success = self.journal.since(start).is_empty()

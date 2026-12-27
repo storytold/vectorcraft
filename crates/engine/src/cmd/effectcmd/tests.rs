@@ -6,6 +6,72 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/effectcmd/tests.rs");
 
+/// Art of a placed file needs the file's images, patterns and material textures, on type paths as
+/// well, until the document holds them.
+#[test]
+fn detects_missing_placed_resources() {
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, PatternDef, TextKind, TextObject};
+
+    let mut d = Document::new(100.0, 100.0);
+    let image_key = format!("{RESOURCE_PREFIX}file/image");
+    let image = Node::new(
+        NodeId(1),
+        NodeKind::Image(Box::new(ImageObject {
+            key: image_key.clone(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    assert!(super::needs_placed_resources(&d, &image));
+    d.images.insert(image_key, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &image));
+
+    let shape = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let pattern = format!("{RESOURCE_PREFIX}file/pattern");
+    let fill = Paint::Pattern { pattern: pattern.clone(), xf: Affine::IDENTITY };
+    let patterned = Node::path(NodeId(2), shape.clone(), Appearance::basic(fill, Paint::None, 0.0));
+    assert!(super::needs_placed_resources(&d, &patterned));
+    d.patterns.push(PatternDef::new(&pattern, vec![]));
+    assert!(!super::needs_placed_resources(&d, &patterned));
+
+    let texture = format!("{RESOURCE_PREFIX}file/texture");
+    let mut appearance = Appearance::default_art();
+    appearance.effects.push(Effect {
+        id: "threeD.extrude".into(),
+        params: json!({"material": {"maps": {"baseColor": {"key": texture.as_str()}}}}),
+        visible: true,
+    });
+    let textured = Node::path(NodeId(3), shape.clone(), appearance.clone());
+    let mut text = TextObject::point(Point::ZERO, "Hi", Default::default());
+    text.kind = TextKind::Area { frame: shape };
+    text.type_path_paint = Some(Box::new(appearance));
+    let text = Node::new(NodeId(4), NodeKind::Text(Box::new(text)));
+    assert!(super::needs_placed_resources(&d, &textured));
+    assert!(super::needs_placed_resources(&d, &text));
+    d.images.insert(texture, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &textured));
+    assert!(!super::needs_placed_resources(&d, &text));
+
+    // A brush of a file that is not read, on a stroke that paints and on a hidden one.
+    for visible in [true, false] {
+        let mut look = Appearance::default_art();
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.brush_placement, stroke.visible) = (Some("Nib".into()), Some("unread file".into()), visible);
+        let brushed = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        assert_eq!(super::needs_placed_resources(&d, &brushed), visible);
+        let plain = super::without_placed_brushes(&d, &brushed).expect("the stroke names a brush");
+        assert_eq!(plain.appearance.stroke().unwrap().brush, None, "visible {visible}");
+        assert!(super::without_placed_brushes(&d, &plain).is_none(), "visible {visible}");
+    }
+}
+
 /// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of
 /// the symbol, off the artboard, and it does not clip. With that art in its mask, the instance keeps its
 /// own effects live in the art of the group around it.
@@ -190,17 +256,50 @@ fn an_image_past_the_pixels_left_stays_unmade() {
 
     let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, ..super::RasterBudget::new() };
     let rows = n.appearance.items.len();
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
     let mut budget = super::RasterBudget { images: 10, pixels, ..super::RasterBudget::new() };
-    let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
+    let (image, _) = super::raster_image(&mut d, &n, rows, false, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
     let mut budget = super::RasterBudget { images: 0, pixels, ..super::RasterBudget::new() };
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
+}
+
+/// The Rasterize image of art longer than an image can be is drawn in bands at its own resolution, for
+/// an image of fewer pixels. The bands' pixels past that image's size are charged to the images that may
+/// be rendered, and the object stays as it is when they don't fit.
+#[test]
+fn the_bands_of_a_long_rasterize_image_count_their_pixels() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 50_000})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "rasterize", "params": params})).unwrap();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(id).cloned().unwrap();
+    let rows = n.appearance.items.len();
+    let drawn = 100 * 50_000;
+    let counted = super::rasterfx::raster_pixels(&d, &n, false, true);
+    assert!(counted < drawn, "the image is smaller than its bands: {counted}");
+    let budget = |pixels| super::RasterBudget { renders: Some(super::Renders { images: 10, pixels, refused: false }), ..super::RasterBudget::new() };
+
+    let mut enough = budget(4 * drawn);
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut enough).unwrap().is_some());
+    let left = enough.renders.unwrap();
+    assert_eq!((left.images, left.refused, enough.left), (9, false, 0));
+    // The bands' pixels, with the few rows they share, and not the image's on top of them.
+    let used = 4 * drawn - left.pixels;
+    assert!((drawn..drawn + counted).contains(&used), "{used} pixels used");
+
+    let mut short = budget(drawn - 1);
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut short).is_err());
+    assert!(short.render_refused());
+    assert_eq!((short.images, short.pixels, short.left), (super::MAX_RASTER_IMAGES, super::MAX_RASTER_PIXELS, 1));
 }
 
 /// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
@@ -271,14 +370,43 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
         let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
 
         let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: three images may be needed");
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: and their pixels");
 
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, ..super::RasterBudget::new() };
         let before = d.images.len();
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).unwrap().is_some());
         assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
+    }
+}
+
+/// In a CMYK document, an effect image and its opacity mask each take an image and its pixels from the
+/// raster budget, and an object with room for only one of them stays as it is. An image that a
+/// white background covers has no mask and takes one.
+#[test]
+fn the_opacity_mask_of_a_cmyk_image_counts_toward_the_raster_budget() {
+    let (mut s, id) = session_with_rect();
+    s.edit("Color Mode", |d, _| {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    for (background, needed) in [("transparent", 2u32), ("white", 1)] {
+        s.execute("document.rasterEffectsSettings", &json!({"background": background})).unwrap();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let n = d.node(id).cloned().unwrap();
+        let rows = n.appearance.items.len();
+        let pixels = super::rasterfx::raster_pixels(&d, &n, false, true) * u64::from(needed);
+        for (images, pixels) in [(needed - 1, pixels), (needed, pixels - 1)] {
+            let mut budget = super::RasterBudget { images, pixels, ..super::RasterBudget::new() };
+            assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "{background}: {images} images, {pixels} pixels");
+            assert_eq!((budget.images, budget.pixels, budget.left), (images, pixels, 1), "{background}: nothing is taken");
+        }
+        let mut budget = super::RasterBudget { images: needed, pixels, ..super::RasterBudget::new() };
+        assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).unwrap().is_some());
+        assert_eq!((budget.images, budget.pixels, budget.left), (0, 0, 0), "{background}");
     }
 }
 
@@ -396,7 +524,7 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     };
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let before = d.node(id).cloned().unwrap();
-    assert!(effects::crop_marks_art(&before).is_some(), "the object has crop marks");
+    assert!(effects::crop_marks_art(Some(&d), &before).is_some(), "the object has crop marks");
     let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
     let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
@@ -408,6 +536,56 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert!(draw(&d) == drawn, "the object draws as before");
     assert_eq!(d.images.keys().cloned().collect::<Vec<_>>(), keys, "no image is added");
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
+}
+
+/// A group with Crop Marks stays as it is when the stroke of one member can't be outlined. The pattern
+/// and the brush that the solids of a placed document in it use don't stay behind in the document.
+#[test]
+fn crop_marks_left_as_they_are_bring_in_nothing_of_a_placed_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let dir = crate::tests_links::Folder::new("expand-crop-marks-placed-3d");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let round = Calligraphic { size: 5.0, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Ribbon".into(), kind: BrushKind::Calligraphic(round) }]);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = Some("Ribbon".into());
+    let line = Node::path(NodeId(900), craft_geom::shapes::line((0.0, 5.0).into(), (10.0, 5.0).into()), stroked);
+    let back = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let back = Node::path(NodeId(901), back, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(back), Arc::new(line)]));
+    let card = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, card, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0))).unwrap();
+    crate::tests_links::write(&src, &vectorcraft_format::save_file(&d));
+
+    let (mut s, path) = path_with_a_missing_brush();
+    let card = NodeId(s.execute("file.place", &json!({"path": src})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [card.0], "effect": effects::EXTRUDE, "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [path.0, card.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [group.0], "effect": "cropMarks", "params": {}})).unwrap();
+
+    let before = s.doc().unwrap().doc.as_ref().clone();
+    let expand = |id: NodeId| {
+        let mut d = before.clone();
+        let brushes = vectorcraft_brush::library(&d);
+        let (mut out, mut raster) = (vec![], super::RasterBudget::new());
+        super::expand_node(&mut d, id, &brushes, &mut out, &mut raster);
+        (d, out, raster.strokes_left)
+    };
+    let (d, _, left) = expand(card);
+    assert_eq!(left, 0);
+    assert!(d.pattern("Tile").is_some() && vectorcraft_brush::find(&d, "Ribbon").is_some(), "both join when it expands");
+    let (d, out, left) = expand(group);
+    assert!(left > 0 && out.is_empty(), "the stroke is left: {out:?}");
+    assert_eq!(d.node(group), before.node(group), "the group stays as it is");
+    assert_eq!(d.patterns, before.patterns);
+    assert_eq!(d.unknown, before.unknown, "the brush library");
 }
 
 /// Both expansion and rasterizing a container must detect plug-in effects on drawable frames.
@@ -528,6 +706,236 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     assert!(!effects::clip_paints(&pieces));
     assert!(super::clip_expandable(&pieces, &|_| false));
     assert!(!target_holds(pieces));
+}
+
+/// An enclosing geometry effect, Pathfinder effect or compound shape bakes the contributing sources
+/// of a live clipping object. The last two also take the art that a nested clip group clips.
+#[test]
+fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut source = Node::path(NodeId(101), shape(), Appearance::default_art());
+    source.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+    let mut blend = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(source.clone()), other], spec: Box::default() });
+    let geometry = Effect { id: "path.offsetPath".into(), params: json!({}), visible: true };
+    let d = Document::new(100.0, 100.0);
+    let holds = |n: &Node| super::clip_holds_plugin_effect(&d, n, &mut Default::default(), &Default::default());
+    let overlap = |blend: &Node| {
+        let nested = Node::group(NodeId(104), vec![Arc::new(blend.clone())]);
+        let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+        let mut mask = Node::group(NodeId(105), vec![Arc::new(nested), member]);
+        mask.extras_mut().clip_intersect = true;
+        mask
+    };
+
+    let mut mask = overlap(&blend);
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(geometry.clone());
+    assert!(holds(&mask));
+    mask.appearance.effects[1].visible = false;
+    assert!(!holds(&mask));
+
+    // The effect can also be on a clip group whose clipping path is the overlap.
+    let art = Arc::new(Node::path(NodeId(108), shape(), Appearance::default_art()));
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
+
+    // A Pathfinder effect and a compound shape bake what their visible operands draw.
+    let clipped = |art: &Node| {
+        let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
+        Node::new(NodeId(110), NodeKind::Group { children: vec![clip, Arc::new(art.clone())], clip: true })
+    };
+    let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
+    for compound in [false, true] {
+        let operation = |operand: &Node| {
+            let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+            let mut n = Node::group(NodeId(105), vec![Arc::new(operand.clone()), member]);
+            if compound {
+                n.extras_mut().compound_shape = true;
+            } else {
+                n.appearance.effects.push(subtract.clone());
+            }
+            n
+        };
+        assert!(holds(&operation(&blend)), "compound shape {compound}: a blend");
+        assert!(holds(&operation(&clipped(&source))), "compound shape {compound}: clipped art");
+        assert!(holds(&operation(&clipped(&blend))), "compound shape {compound}: a clipped blend");
+        let mut hidden = blend.clone();
+        hidden.visible = false;
+        assert!(!holds(&operation(&hidden)), "compound shape {compound}: a hidden blend");
+        assert!(!holds(&operation(&clipped(&hidden))), "compound shape {compound}: a hidden clipped blend");
+        // An operation in the source of a live object that a geometry effect bakes.
+        let children = vec![Arc::new(operation(&clipped(&source))), Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()))];
+        let mut outer_blend = Node::new(NodeId(111), NodeKind::Blend { children, spec: Box::default() });
+        assert!(!holds(&outer_blend), "compound shape {compound}: an operation in a blend");
+        outer_blend.appearance.effects.push(geometry.clone());
+        assert!(holds(&outer_blend), "compound shape {compound}: an operation in a blend with Offset Path");
+    }
+    let mut off = Node::group(NodeId(105), vec![Arc::new(blend.clone())]);
+    off.appearance.effects.push(Effect { visible: false, ..subtract.clone() });
+    assert!(!holds(&off));
+    // The fill of a compound shape that a Pathfinder effect takes keeps its effects on the result.
+    let mut filled = Node::group(NodeId(112), vec![Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()))]);
+    filled.extras_mut().compound_shape = true;
+    filled.appearance = Appearance::default_art().into();
+    filled.appearance.items[0].effects_mut().extend(source.appearance.effects.clone());
+    let mut taken = Node::group(NodeId(105), vec![Arc::new(filled)]);
+    assert!(!holds(&taken));
+    taken.appearance.effects.push(subtract);
+    assert!(holds(&taken));
+
+    // A live object's own geometry effect also bakes its source region.
+    blend.appearance.effects.push(geometry.clone());
+    assert!(holds(&blend));
+
+    // The steps from a guide are paths with its effects. A guide in a repeat stays a guide.
+    let mut guide = source.clone();
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("expected a path") };
+    *is_guide = true;
+    let steps = |key: Node| {
+        let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+        let mut n = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(key), other], spec: Box::default() });
+        n.appearance.effects.push(geometry.clone());
+        n
+    };
+    assert!(holds(&steps(guide.clone())), "a guide that is a key of a blend");
+    assert!(holds(&steps(Node::group(NodeId(113), vec![Arc::new(guide.clone())]))), "a guide in a key of a blend");
+    let unpaired = Node::new(NodeId(115), NodeKind::Group { children: vec![Arc::new(guide.clone())], clip: true });
+    assert!(holds(&steps(unpaired)), "a guide in a key that does not pair with the other");
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(guide)], 60.0, 60.0));
+    let mut repeat = Node::new(NodeId(114), repeat);
+    assert!(!holds(&steps(repeat.clone())), "a guide in a repeat in a blend");
+    repeat.appearance.effects.push(geometry.clone());
+    assert!(!holds(&repeat), "a guide in a repeat");
+
+    // The shapes that a Shaper group keeps are not in the region. The art made from them is.
+    let shaper = |kept: &Node, made: &Node| {
+        let kept = Node::group(NodeId(116), vec![Arc::new(kept.clone())]);
+        let mut n = Node::group(NodeId(117), vec![Arc::new(kept), Arc::new(made.clone())]);
+        n.extras_mut().shaper = Some(Box::default());
+        n
+    };
+    let plain = Node::path(NodeId(107), shape(), Appearance::default_art());
+    let nested = |n: Node| Node::group(NodeId(118), vec![Arc::new(n)]);
+    assert!(!holds(&steps(shaper(&source, &plain))), "shapes that a Shaper group in a blend keeps");
+    assert!(!holds(&steps(nested(shaper(&source, &plain)))), "shapes that a Shaper group in a key keeps");
+    assert!(holds(&steps(shaper(&plain, &source))), "the art of a Shaper group in a blend");
+    // The fill of a group that a geometry effect reshapes covers the kept shapes as well.
+    let mut filled = nested(shaper(&source, &plain));
+    filled.appearance = Appearance::default_art().into();
+    assert!(!holds(&steps(filled.clone())), "kept shapes in a group with a fill");
+    filled.appearance.effects.push(geometry.clone());
+    assert!(holds(&steps(filled)), "kept shapes under the fill of a group with Offset Path");
+    // The hidden source image of an Image Trace object is not in the region either.
+    let image = vectorcraft_doc::ImageObject {
+        key: "source".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(119), NodeKind::Image(Box::new(image)));
+    image.visible = false;
+    image.appearance.effects.clone_from(&source.appearance.effects);
+    let traced = |image: Node, made: &Node| {
+        let mut n = Node::group(NodeId(120), vec![Arc::new(image), Arc::new(made.clone())]);
+        n.extras_mut().trace = Some(Box::new(json!({})));
+        n
+    };
+    assert!(!holds(&steps(traced(image.clone(), &plain))), "the source image of an Image Trace object in a blend");
+    assert!(holds(&steps(traced(image, &source))), "the art of an Image Trace object in a blend");
+}
+
+/// A hidden plug-in effect in a live clipping path stops Expand Appearance only when the region it
+/// bakes takes it: the copies of a repeat keep the visibility of its source, the steps of a blend can
+/// show a hidden key, and a hidden clipping path, contour or Repeater boundary shapes the region.
+#[test]
+fn safe_mode_preflight_checks_hidden_sources_that_shape_a_live_mask() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+    let path = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+    let geometry = Effect { id: "path.offsetPath".into(), params: json!({}), visible: true };
+    let shown = path(101);
+    let mut source = path(102);
+    source.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let hidden = Node { visible: false, ..source.clone() };
+    let d = Document::new(100.0, 100.0);
+    let holds = |kind: NodeKind| {
+        let mut n = Node::new(NodeId(103), kind);
+        n.appearance.effects.push(geometry.clone());
+        super::clip_holds_plugin_effect(&d, &n, &mut Default::default(), &Default::default())
+    };
+    let repeat = |source: &Node| NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source.clone())], 60.0, 60.0));
+    assert!(holds(repeat(&source)), "the source of a repeat");
+    assert!(!holds(repeat(&hidden)), "a hidden source of a repeat");
+    assert!(!holds(repeat(&Node::new(NodeId(104), repeat(&hidden)))), "a hidden source of a repeat in a repeat");
+    let keys = vec![Arc::new(hidden.clone()), Arc::new(shown.clone())];
+    assert!(holds(NodeKind::Blend { children: keys.clone(), spec: Box::default() }), "a hidden key of a blend");
+    let only = vec![Arc::new(hidden.clone())];
+    assert!(!holds(NodeKind::Blend { children: only, spec: Box::default() }), "the hidden key of a blend without steps");
+
+    // The effects of a repeat in an envelope apply to a group of its copies, whose box takes in hidden ones.
+    let envelope = |content: Node| NodeKind::Envelope {
+        content: vec![Arc::new(content)],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::NEW,
+        fidelity: 50.0,
+        editing: false,
+    };
+    let mut repeated = Node::new(NodeId(104), repeat(&hidden));
+    assert!(!holds(envelope(repeated.clone())), "a hidden source of a repeat in an envelope");
+    repeated.appearance.effects.push(geometry.clone());
+    assert!(holds(envelope(repeated.clone())), "a hidden source of a repeat with Offset Path in an envelope");
+    assert!(!holds(repeat(&repeated)), "a hidden source of a repeat with Offset Path in a repeat");
+
+    let clipped = |clip: &Node| {
+        let children = vec![Arc::new(clip.clone()), Arc::new(shown.clone())];
+        Node::new(NodeId(105), NodeKind::Group { children, clip: true })
+    };
+    assert!(holds(repeat(&clipped(&hidden))), "a hidden clipping path in a repeat");
+    let compound = Node::new(NodeId(106), NodeKind::Compound { children: keys.clone(), rule: Default::default() });
+    assert!(holds(repeat(&compound)), "a hidden contour in a repeat");
+    // A Pathfinder operation leaves out the hidden members of what it takes.
+    for (operand, taken, case) in [
+        (clipped(&hidden), false, "a hidden clipping path"),
+        (compound, false, "a hidden contour"),
+        (clipped(&source), true, "a visible clipping path"),
+    ] {
+        let mut operation = Node::group(NodeId(108), vec![Arc::new(operand), Arc::new(shown.clone())]);
+        operation.appearance.effects.push(Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true });
+        assert_eq!(holds(repeat(&operation)), taken, "{case} in an operand of Subtract in a repeat");
+    }
+    let group = Node { visible: false, ..Node::group(NodeId(107), keys) };
+    assert!(!holds(repeat(&clipped(&group))), "a hidden member of a hidden clipping path in a repeat");
+
+    let repeater = |distorted: bool, art: &Node, boundary: &Node| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(art.clone())], Arc::new(boundary.clone()));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = distorted.then(|| Box::new(BoundaryDistortion { outline: None, effects: vec![geometry.clone()] }));
+        NodeKind::Repeat(spec)
+    };
+    assert!(holds(repeater(false, &shown, &hidden)), "the hidden boundary of a Repeater");
+    assert!(!holds(repeater(false, &hidden, &shown)), "a hidden source of a Repeater");
+    assert!(holds(repeater(true, &hidden, &shown)), "a hidden source of a distorted Repeater");
+
+    // The copies of a distorted Repeater take the effects that are stored with it alone.
+    for distorted in [false, true] {
+        let mut kind = repeater(true, &shown, &shown);
+        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: source.appearance.effects.clone() }));
+        assert_eq!(holds(kind), distorted, "a stored plug-in effect of a Repeater, distorted {distorted}");
+    }
 }
 
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.

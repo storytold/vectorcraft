@@ -838,6 +838,35 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_shapes_in_text_render_and_export(
+        edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16),
+        on_path in any::<bool>(),
+    ) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::shapes_in_text(8, on_path, vectorcraft_freehand::synth::ShapeDamage::None);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated shapes in text", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_mutated_perspective_renders_and_exports(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::perspective_envelope(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated perspective", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 8u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
@@ -880,6 +909,46 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
         prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
     }
+
+    // Whatever name and path a linked file has, the drawing around it opens.
+    #[test]
+    fn freehand_linked_files_render_and_export(name in any::<String>(), path in prop::collection::vec(any::<u8>(), 0..64), version in 8u8..=11) {
+        let bytes = vectorcraft_freehand::synth::linked_image(&name, &path, version);
+        prop_assert_eq!(freehand_artboards("FreeHand linked file", &bytes)?, Some(1));
+    }
+
+    // Tiles of any size and place, from ones too small to draw to ones larger than the page.
+    #[test]
+    fn freehand_tile_fills_render_and_export(
+        matrix in [freehand_number(), freehand_number(), freehand_number(), freehand_number()],
+        scale in [freehand_number(), freehand_number()],
+        offset in [freehand_number(), freehand_number()],
+        turn in freehand_number(),
+        version in 8u8..=11,
+    ) {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, offset, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, version);
+        prop_assert_eq!(freehand_artboards("FreeHand tile fill", &bytes)?, Some(1));
+    }
+}
+
+/// Tiles stretched to the ends of the range one way and squeezed to the smallest steps the other
+/// way, and turned: a pixel of the page crosses thousands of them.
+#[test]
+fn freehand_tile_fills_squeezed_one_way_render_and_export() {
+    const SMALL: f64 = 1.0 / 65_536.0;
+    for (matrix, scale, turn) in
+        [([SMALL, 32_767.0, 0.0, 0.0], [32_767.0, SMALL], 2.32086617752952), ([32_767.0, SMALL, 0.0, 0.0], [32_767.0, SMALL], -2.701959104106116)]
+    {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, 8);
+        assert_eq!(freehand_artboards("FreeHand tile fill", &bytes).unwrap(), Some(1), "{tiling:?}");
+    }
+}
+
+/// A number a FreeHand record can store: ordinary, the smallest steps, or the ends of the range.
+fn freehand_number() -> impl Strategy<Value = f64> {
+    prop_oneof![-3.0..3.0, -400.0..400.0, Just(0.0), Just(1.0 / 65_536.0), Just(-1.0 / 65_536.0), Just(32_767.0), Just(-32_768.0)]
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -1075,6 +1144,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "writing-mode",
         "font-weight",
         "font-variation-settings",
+        "font-feature-settings",
         "text-anchor",
         "side",
         "path",
@@ -1101,7 +1171,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "onclick",
         "onload",
     ]);
-    let axes = prop::sample::select(vec!["wght", "wdth", "opsz", "wd", "slnt!", ""]);
+    let tags = prop::sample::select(vec!["wght", "wdth", "opsz", "liga", "case", "salt", "fwid", "wd", "slnt!", ""]);
     let value = prop_oneof![
         arb_num(),
         prop::collection::vec(arb_num(), 0..7).prop_map(|v| v.join(" ")),
@@ -1110,8 +1180,8 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         prop::collection::vec((prop::sample::select(vec!["M", "L", "C", "Q", "A", "Z", "H", "V", "S", "T", "m", "a"]), arb_num()), 0..12)
             .prop_map(|v| v.iter().map(|(c, n)| format!("{c}{n} {n}")).collect::<Vec<_>>().join(" ")),
         prop::collection::vec(arb_num(), 0..2).prop_map(|v| format!("{}%", v.join(""))),
-        // Variable font axis settings, well formed or not.
-        prop::collection::vec((axes, arb_num()), 0..5).prop_map(|v| v.iter().map(|(t, n)| format!("'{t}' {n}")).collect::<Vec<_>>().join(", ")),
+        // Variable font axis settings and font features, well formed or not.
+        prop::collection::vec((tags, arb_num()), 0..5).prop_map(|v| v.iter().map(|(t, n)| format!("'{t}' {n}")).collect::<Vec<_>>().join(", ")),
         prop::sample::select(vec!["normal", "initial", "unset"]).prop_map(str::to_string),
         // Colours (Lab too), mask options and links.
         prop::collection::vec(arb_num(), 0..4).prop_map(|v| format!("lab({})", v.join(" "))),
@@ -1942,7 +2012,8 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
 /// document, moved into its first group and next to its kind's last item, two color themes added
 /// to the swatches, a colour and the selection added into that group next to the first ones, the
-/// group moved and deleted and the library exported (#926).
+/// group moved and deleted, the library exported (#926), and all its items copied and moved to
+/// other libraries.
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1999,6 +2070,28 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             let _ = no_panic(s.execute("library.deleteGroup", &json!({"library": lib, "group": g["name"]})));
         }
         let _ = no_panic(s.execute("library.export", &json!({"library": lib})));
+        // Every item copied to another library, twice, then moved to a third one and deleted there.
+        let items = [
+            ("graphics", "graphic", "id"),
+            ("colors", "color", "name"),
+            ("colorThemes", "colorTheme", "name"),
+            ("gradients", "gradient", "name"),
+            ("patterns", "pattern", "name"),
+            ("charStyles", "charStyle", "name"),
+            ("paraStyles", "paraStyle", "name"),
+        ];
+        let items: Vec<Value> = items
+            .into_iter()
+            .flat_map(|(list, kind, key)| got[list].as_array().into_iter().flatten().map(move |v| json!({"kind": kind, "item": v[key]})))
+            .collect();
+        let mut made = [Value::Null, Value::Null];
+        for made in &mut made {
+            *made = s.execute("library.create", &json!({"name": "To"})).map(|r| r["id"].clone()).unwrap_or_default();
+        }
+        for (command, to) in [("library.copyItems", 0), ("library.copyItems", 0), ("library.moveItems", 1)] {
+            let _ = no_panic(s.execute(command, &json!({"library": lib, "items": items, "to": made[to]})));
+        }
+        let _ = no_panic(s.execute("library.removeItem", &json!({"library": made[1], "items": items})));
     })
 }
 
@@ -7995,14 +8088,22 @@ proptest! {
     /// A group with an Effect › Pathfinder style whose dictionary is hostile: any `Command`, keys of
     /// any type and value (missing, repeated, unknown, not finite), shown or hidden, the style cut
     /// short anywhere; in editing data, an EPS and a `.ai`. The dictionary may also start with every
-    /// option at the value read and any `Mix`. A `Command` other than 0 to 11 never becomes a live
-    /// effect, and a live Soft Mix's Mixing Rate is a number from 1 to 100.
+    /// Trap setting at the value read, and any `Mix` and Pathfinder Options. A `Command` other than 0
+    /// to 11 never becomes a live effect, a live Soft Mix's Mixing Rate is a number from 1 to 100, and
+    /// a live effect's precision is from 0.001 to 10.
     #[test]
     fn ai_pathfinder_styles_never_panic(
         command in prop_oneof![(-3i64..16).prop_map(|c| c.to_string()), Just("11".to_string()), arb_num()],
         defaults in any::<bool>(),
         bare in any::<bool>(),
         mix in prop_oneof![arb_num(), prop::sample::select(vec!["0.5", "0.3", "0.01", "0.0099", "1", "1.0001", "NaN", "1e999"]).prop_map(str::to_string)],
+        // Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork.
+        switches in (0u8..3, 0u8..3),
+        precision in prop_oneof![
+            arb_num(),
+            (0.0f64..4_000.0).prop_map(|v| v.to_string()),
+            prop::sample::select(vec!["10", "0.35", "0.3528", "3527.7778", "3528", "-1", "NaN", "1e999"]).prop_map(str::to_string),
+        ],
         keys in prop::collection::vec(
             (
                 prop::sample::select(vec!["Mix", "Precision", "RemovePoints", "ExtractUnpainted", "ConvertCustom", "TrapTint", "TrapThickness", "Command", "Extra"]),
@@ -8015,9 +8116,11 @@ proptest! {
         cut in 0usize..4_000,
     ) {
         use vectorcraft_testkit::ai;
+        let (points, unpainted) = switches;
         let options = if defaults {
             format!(
-                "1 /Bool (ConvertCustom) ,\n1 /Bool (ExtractUnpainted) ,\n{mix} /Real (Mix) ,\n10 /Real (Precision) ,\n0 /Bool (RemovePoints) ,\n\
+                "1 /Bool (ConvertCustom) ,\n{unpainted} /Bool (ExtractUnpainted) ,\n{mix} /Real (Mix) ,\n\
+                 {precision} /Real (Precision) ,\n{points} /Bool (RemovePoints) ,\n\
                  1 /Real (TrapAspect) ,\n0 /Bool (TrapConvertCustom) ,\n1 /Real (TrapMaxTint) ,\n0 /Bool (TrapReverse) ,\n0.25 /Real (TrapThickness) ,\n\
                  0.4 /Real (TrapTint) ,\n0.05 /Real (TrapTintTolerance) ,\n"
             )
@@ -8048,6 +8151,9 @@ proptest! {
                     for e in effects.iter().filter(|e| e.id == "pathfinder.softMix") {
                         let rate = e.params.get("mixingRate").and_then(Value::as_f64);
                         assert!(rate.is_some_and(|r| (1.0..=100.0).contains(&r)), "Mix {mix}: {effects:?}");
+                    }
+                    for p in effects.iter().filter(|e| e.id.starts_with("pathfinder.")).filter_map(|e| e.params.get("precision")) {
+                        assert!(p.as_f64().is_some_and(|p| (0.001..=10.0).contains(&p)), "Precision {precision}: {effects:?}");
                     }
                 });
             }
@@ -9210,6 +9316,45 @@ deep_files! {
     eps_dictionaries_never_ended: "dicts.eps", deep_eps(&format!("{} 0 0 5 5 rectfill", "1 dict begin ".repeat(100_000)));
 }
 
+/// A see-through form in a knockout group holds two objects, one of them in clips deeper than a document
+/// can nest. That one counts as see-through, so the import says that the green below the form may show.
+#[test]
+fn pdf_clips_in_clips_of_a_see_through_form_in_a_knockout_group() {
+    on_a_small_stack(|| {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+        let forms = [
+            packed(
+                &format!("{form} /K true >> /Resources << /XObject << /X1 6 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>"),
+                "0 0.5 0 rg 0 0 100 100 re f /H gs /X1 Do",
+            ),
+            packed(&format!("{form} >>"), &format!("0 g 0 0 5 5 re f {clips} 40 40 5 5 re f")),
+        ];
+        let bytes = handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &forms);
+        let (_, warnings) = open_deep("form.pdf", &bytes).expect("opens");
+        assert!(warnings.iter().any(|w| w.contains("the art below the group, which it should hide")), "{warnings:?}");
+    });
+}
+
+/// Procedures that run one another through operators that take much stack for each: the file gives
+/// an error that says why, opened or placed.
+#[test]
+fn eps_procedures_nested_through_operators_are_refused() {
+    on_a_small_stack(|| {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for body in ["/f { 1 1 8 [1 0 0 1 0 0] { f (a) } image } def f", "/f { 0 0 moveto { pop pop f } { } { } { } pathforall } def f"] {
+            let bytes = deep_eps(body);
+            let opened = vectorcraft_engine::cmd::fileio::load("nested.eps", &bytes).err().expect("refused").to_string();
+            let p = json!({"name": "nested.eps", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let placed = no_panic(s.execute("file.place", &p)).expect_err("refused").to_string();
+            for e in [opened, placed] {
+                assert!(e.contains("nest too deeply"), "{body}: {e}");
+            }
+        }
+    });
+}
+
 #[test]
 fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
     on_a_small_stack(|| {
@@ -10003,13 +10148,15 @@ fn the_fuzzed_graph_with_a_design_is_live() {
     assert_eq!(doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bar"]);
 }
 
-/// [`live_graph_text`] with a second series, a line on the right axis, and painted axis lines.
+/// [`live_graph_text`] with a second series, a line on the right axis, painted axis lines, and a paint for the first
+/// series.
 fn customized_graph_text() -> String {
     live_graph_text("2", "3")
         .replace(
             "(East) Gc (Q1) Gc 5 Gc GC\n",
             "(East) Gc (West) Gc (Q1) Gc 5 3 Gc GC\n%_2 Gt\n%_1 Gl\n%_7 0 0 14 0 1 0 0 6 45 Gy\n%_2 1 Gx\n%_GX\n\
-             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n%_GT\n",
+             %_0 0 0 1 K\n%_1 w\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 Gi\n%_17 0 Gx\n%_GX\n\
+             %_0 Gl\n%_0 1 1 0 k\n%_[4 2] 1 d\n%_1 1 1 1 0 Gf\n%_2 0 Gx\n%_GX\n%_GT\n",
         )
         .replace("%_2 1 0 0 Go\n", "%_2 1 0 0 Go\nu\n0 0 0 1 K\n50 10 m\n70 50 L\nS\nU\n%_2 2 0 4 Go\n")
 }
@@ -10060,6 +10207,10 @@ fn the_fuzzed_graph_with_customizations_is_live() {
     let g = &graphs[0];
     assert_eq!([g.series_kind(0).id(), g.series_kind(1).id()], ["column", "line"]);
     assert_eq!((g.right_series.as_slice(), g.label_styles.axis_rows.is_some()), (&[1][..], true));
+    let slot = &g.series_paints[0];
+    assert_eq!(slot.fill, Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+    let dashes = slot.stroke_style.as_ref().and_then(|s| s.dash.as_ref()).map(|d| d.pattern.clone());
+    assert_eq!((slot.stroke_width, dashes), (Some(1.0), Some(vec![4.0, 2.0])));
 }
 
 /// [`live_graph_text`] with every series on the right axis, `useBothAxis` 1, set values on both value axes, and

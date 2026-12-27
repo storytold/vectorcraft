@@ -447,6 +447,31 @@ fn closing_the_bar_hides_it_for_that_document() {
     assert!(installed().is_empty(), "nothing installed without a click");
 }
 
+/// A regional pack is named by its own entry of the documents' languages, and by its language where it has none.
+#[test]
+fn a_regional_pack_is_named_by_its_own_language() {
+    assert_eq!(language_name("pt-br", Some("Português (Brasil)")), "Portuguese: Brazilian (Português (Brasil))");
+    assert_eq!(language_name("pt-pt", Some("Português")), "Portuguese (Português)");
+    assert_eq!(language_name("nn", None), "Norwegian: Nynorsk");
+}
+
+/// A pack is named by the script its tag names, with or without a region. Kashmiri without a script is
+/// written in Arabic letters.
+#[test]
+fn a_pack_is_named_by_its_script() {
+    for (tag, name) in [
+        ("ks", "Kashmiri: Arabic"),
+        ("ks-in", "Kashmiri: Arabic"),
+        ("ks-deva-in", "Kashmiri: Devanagari"),
+        ("sr-latn-rs", "Serbian: Latin"),
+        ("sr", "Serbian: Cyrillic"),
+        ("de-at", "German"),
+        ("en-au", "English: USA"),
+    ] {
+        assert_eq!(language_name(tag, None), name, "{tag}");
+    }
+}
+
 /// Text from the index isn't ours to trust: control, bidi and tag characters are taken out and it is cut short.
 #[test]
 fn index_text_is_shown_without_hidden_characters() {

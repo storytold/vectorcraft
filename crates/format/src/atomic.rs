@@ -42,6 +42,30 @@ pub fn put_in_place(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<WrittenError>())
 }
 
+/// Reports whether exclusive placement fails because the destination name is taken.
+pub fn name_taken(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<NameTakenError>())
+}
+
+fn mark_name_taken(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::AlreadyExists { io::Error::new(error.kind(), NameTakenError(error)) } else { error }
+}
+
+#[derive(Debug)]
+struct NameTakenError(io::Error);
+
+impl std::fmt::Display for NameTakenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for NameTakenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// Reports whether a write that failed with `error` had already begun to overwrite the file, which
 /// may then hold neither its old content nor the new one. Every other failed write leaves the file
 /// as it was or, by [`put_in_place`], holding the new content.
@@ -220,6 +244,36 @@ fn write_checked_in(
         Ok(file)
     };
     let create_target = || -> io::Result<File> { Ok(File::from(rustix::fs::openat(&dir, &name, new_file, mode)?)) };
+    // The rest of a new file whose content is copied from `from` into `to`, which `create_target` made.
+    // As in the function of this name, a file that another program wrote to or put there instead stays.
+    let copy_to_new = |mut from: File, mut to: File| -> io::Result<()> {
+        let names_file = |to: &File| -> io::Result<bool> {
+            let (named, open) = (rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?, rustix::fs::fstat(to)?);
+            Ok((named.st_dev, named.st_ino) == (open.st_dev, open.st_ino))
+        };
+        if file_len(&to).is_some_and(|len| len > 0) || !names_file(&to)? {
+            return Err(mark_name_taken(io::ErrorKind::AlreadyExists.into()));
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_COPY.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        let copied = io::copy(&mut from, &mut to).and_then(|_| sync_file(&to));
+        let ours = names_file(&to);
+        if let Err(e) = copied {
+            if !matches!(ours, Ok(true)) {
+                return Err(e);
+            }
+            let aside = Path::new(&tmp_name).with_extension("part");
+            let shown = |file: &Path| now(file.as_os_str());
+            return Err(remove_incomplete(e, std::os::fd::AsFd::as_fd(&dir), (Path::new(&name), &aside), &to, &shown));
+        }
+        if ours? { Ok(()) } else { Err(mark_name_taken(io::ErrorKind::AlreadyExists.into())) }
+    };
+    #[cfg(test)]
+    let rename_refused = || RENAME_REFUSED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let rename_refused = || false;
     match rustix::fs::openat(&dir, &tmp_name, new_file, mode).map(File::from) {
         Ok(mut f) => {
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
@@ -242,19 +296,15 @@ fn write_checked_in(
                     if refuse { Err(rustix::io::Errno::OPNOTSUPP) } else { rustix::fs::linkat(&dir, &tmp_name, &dir, &name, AtFlags::empty()) };
                 let placed = match linked {
                     Ok(()) => Ok(()),
-                    Err(e) if e == rustix::io::Errno::EXIST => Err(e.into()),
+                    Err(e) if e == rustix::io::Errno::EXIST => Err(mark_name_taken(e.into())),
                     Err(_) => (|| {
-                        let mut from =
+                        let from =
                             File::from(rustix::fs::openat(&dir, &tmp_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
                         still_allowed()?;
-                        let mut to = create_target()?;
-                        let copied = io::copy(&mut from, &mut to).and_then(|_| sync_file(&to));
-                        drop(to);
-                        if copied.is_err() {
-                            // Best effort: remove only the incomplete new output.
-                            let _ = rustix::fs::unlinkat(&dir, &name, AtFlags::empty());
+                        match rename_no_replace_at(std::os::fd::AsFd::as_fd(&dir), Path::new(&tmp_name), Path::new(&name)) {
+                            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_to_new(from, create_target().map_err(mark_name_taken)?),
+                            renamed => renamed.map_err(mark_name_taken),
                         }
-                        copied
                     })(),
                 };
                 remove_tmp();
@@ -271,11 +321,7 @@ fn write_checked_in(
                 remove_tmp();
                 return Err(e);
             }
-            #[cfg(test)]
-            let refuse = RENAME_REFUSED.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let refuse = false;
-            let renamed = if refuse { Err(rustix::io::Errno::ACCESS) } else { rustix::fs::renameat(&dir, &tmp_name, &dir, &name) };
+            let renamed = if rename_refused() { Err(rustix::io::Errno::ACCESS) } else { rustix::fs::renameat(&dir, &tmp_name, &dir, &name) };
             let Err(refused) = renamed else { return synced() };
             // The file as it was is copied beside the temporary file, through the open folder, or
             // to the system's folder where the open folder takes no new file.
@@ -319,7 +365,6 @@ fn write_checked_in(
         Err(e) if matches!(io::Error::from(e).kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
             Err(e.into())
         }
-        Err(refused) if exclusive => Err(refused.into()),
         Err(refused) => {
             // The folder takes no temporary file: it is written in the system's folder and copied in.
             let elsewhere = std::env::temp_dir().join(&tmp_name);
@@ -333,6 +378,15 @@ fn write_checked_in(
             if let Err(e) = filled.and_then(|()| still_allowed()) {
                 remove();
                 return Err(e);
+            }
+            if exclusive {
+                let placed = File::open(&elsewhere).and_then(|from| match create_target() {
+                    Ok(to) => copy_to_new(from, to),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
+                    Err(_) => Err(refused.into()),
+                });
+                remove();
+                return placed.and_then(|()| synced());
             }
             let old = elsewhere.with_extension("old");
             let over = Over {
@@ -781,9 +835,16 @@ fn create_private(path: &Path) -> io::Result<File> {
 /// Create `path` with the content `fill` writes, never replacing a file or a link of that name. The
 /// content goes to a temporary file beside it, which is then linked in under `path`
 /// (`std::fs::hard_link`, which fails with `AlreadyExists` when the name is taken, also when it was
-/// taken meanwhile). The file appears whole or not at all. Where hard links fail for another
-/// reason, `path` is created with `create_new` and the content copied in; a failed copy removes
-/// it. Cleanup attempts to remove the temporary file and ignores removal errors.
+/// taken meanwhile). Where hard links fail for another reason, the temporary file is renamed to
+/// `path` with a rename that fails when the name is taken ([`rename_no_replace`]). Either way the
+/// file appears whole or not at all. Where that rename fails too, or the folder refuses the
+/// temporary file (it is in the system's folder then), `path` is created with `create_new` and the
+/// content is copied into it. A file already there is still never replaced, but a crash or a power
+/// failure during the copy leaves a partial file. On Unix, what another program writes into the new
+/// file itself during the copy is not kept apart from the content. A failed copy removes the new
+/// file unless another program has put its own file there. On Unix a file put there right before the
+/// removal is kept too, and where it can't be moved back to `path` the error says where it is.
+/// Cleanup attempts to remove the temporary file and ignores removal errors.
 pub fn write_new_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     write_new_linking(path, fill, |tmp, path| std::fs::hard_link(tmp, path))
 }
@@ -794,13 +855,40 @@ fn write_new_linking(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let tmp = temp_path(path)?;
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    write_new_staged(path, fill, create_new, link)
+}
+
+/// [`write_new_linking`], with `create` making the temporary file beside `path`.
+fn write_new_staged(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    create: impl FnOnce(&Path) -> io::Result<File>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let beside = temp_path(path)?;
+    // `refused`: why the folder takes no temporary file (it is in the system's folder then).
+    let (tmp, mut f, refused) = match create(&beside) {
+        Ok(f) => (beside, f, None),
+        // A folder that isn't there, a full volume: nothing can be created there.
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => return Err(e),
+        Err(e) => {
+            let Some(tmp) = beside.file_name().map(|n| std::env::temp_dir().join(n)) else { return Err(e) };
+            let Ok(f) = create_private(&tmp) else { return Err(e) };
+            (tmp, f, Some(e))
+        }
+    };
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let placed = filled.and_then(|()| match link(&tmp, path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_new(&tmp, path),
-        linked => linked,
+    let placed = filled.and_then(|()| match refused {
+        Some(refused) => match create_held(path) {
+            Ok(to) => copy_to_new(&tmp, path, to),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
+            Err(_) => Err(refused),
+        },
+        None => match link(&tmp, path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => rename_new(&tmp, path),
+            linked => linked.map_err(mark_name_taken),
+        },
     });
     // Best effort: the temporary file is all there is to clean up.
     let _ = std::fs::remove_file(&tmp);
@@ -844,17 +932,198 @@ fn not_cancelled() -> io::Result<()> {
     vectorcraft_doc::cancel::check().map_err(io::Error::other)
 }
 
-/// Create `path` (never replacing anything) with the content of the file `from`; a failed copy
-/// removes it again.
-fn copy_new(from: &Path, path: &Path) -> io::Result<()> {
-    let mut to = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let copied = File::open(from).and_then(|mut f| io::copy(&mut f, &mut to)).and_then(|_| sync_file(&to));
-    drop(to);
-    if copied.is_err() {
-        // Best effort: the part copied is all there is to clean up.
-        let _ = std::fs::remove_file(path);
+/// Create `path` (never replacing anything) by renaming the file `from` to it. Where the system or the
+/// volume has no rename that keeps a file already there, the content is copied into a new file.
+fn rename_new(from: &Path, path: &Path) -> io::Result<()> {
+    match rename_no_replace(from, path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_to_new(from, path, create_held(path).map_err(mark_name_taken)?),
+        renamed => renamed.map_err(mark_name_taken),
     }
-    copied
+}
+
+/// Rename `from` to `to` in one step that fails with `AlreadyExists` when anything is at `to`, a
+/// link included: `renameat2` with `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on
+/// Apple platforms, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows. Any other error
+/// moves nothing: the volume has no such rename, for one.
+#[cfg(unix)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    rename_no_replace_at(rustix::fs::CWD, from, to)
+}
+
+#[cfg(not(unix))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    before_rename()?;
+    #[cfg(windows)]
+    {
+        // `MoveFileExW` would take the name to end at a NUL in it.
+        if std::os::windows::ffi::OsStrExt::encode_wide(to.as_os_str()).any(|unit| unit == 0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let from_verbatim = verbatim_if_long(from);
+        let to_verbatim = verbatim_if_long(to);
+        tempfile::TempPath::try_from_path(from_verbatim.as_deref().unwrap_or(from))?.persist_noclobber(to_verbatim.as_deref().unwrap_or(to)).map_err(
+            |mut e| {
+                // `from` stays: its content can still be copied.
+                e.path.disable_cleanup(true);
+                e.error
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (from, to);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Supplies a verbatim path for names that reach the limit of the raw Windows rename.
+#[cfg(windows)]
+fn verbatim_if_long(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MAX_PATH: usize = 260;
+    if matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+        || path.as_os_str().encode_wide().last().and_then(|unit| char::from_u32(u32::from(unit))).is_some_and(std::path::is_separator)
+    {
+        return None;
+    }
+    // Normalize the name before passing it to a verbatim path, which bypasses normalization.
+    let absolute = std::path::absolute(path).ok()?;
+    if absolute.as_os_str().encode_wide().count() < MAX_PATH {
+        return None;
+    }
+    Some(std::fs::canonicalize(absolute.parent()?).ok()?.join(absolute.file_name()?))
+}
+
+/// [`rename_no_replace`] for two names in the open folder `dir`.
+#[cfg(unix)]
+fn rename_no_replace_at(dir: std::os::fd::BorrowedFd<'_>, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    before_rename()?;
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        rustix::fs::renameat_with(dir, from, dir, to, rustix::fs::RenameFlags::NOREPLACE).map_err(io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (dir, from, to);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Tests: runs what [`BEFORE_RENAME`] holds, then refuses the rename under [`RENAME_REFUSED`].
+#[cfg(test)]
+fn before_rename() -> io::Result<()> {
+    if let Some(hook) = BEFORE_RENAME.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    if RENAME_REFUSED.with(std::cell::Cell::get) { Err(io::ErrorKind::Unsupported.into()) } else { Ok(()) }
+}
+
+/// [`create_new`] for a file that [`copy_to_new`] fills. On Windows no other program can write,
+/// rename or delete it while it is open.
+fn create_held(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    options.open(path)
+}
+
+/// Other programs may read a file opened with this, and not write, rename or delete it.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 1;
+
+/// Copy the content of the file `from` into `to`, the new file created at `path`; a failed copy
+/// removes it again. A file that another program wrote to, or put at `path` instead, stays and is
+/// reported as `AlreadyExists`.
+fn copy_to_new(from: &Path, path: &Path, mut to: File) -> io::Result<()> {
+    if file_len(&to).is_some_and(|len| len > 0) || !names_file(path, &to)? {
+        return Err(mark_name_taken(io::ErrorKind::AlreadyExists.into()));
+    }
+    #[cfg(all(test, unix))]
+    if let Some(hook) = BEFORE_COPY.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    let copied = File::open(from).and_then(|mut f| io::copy(&mut f, &mut to)).and_then(|_| sync_file(&to));
+    let ours = names_file(path, &to);
+    if let Err(e) = copied {
+        if !matches!(ours, Ok(true)) {
+            return Err(e);
+        }
+        #[cfg(unix)]
+        {
+            let Ok(aside) = temp_path(path) else { return Err(e) };
+            return Err(remove_incomplete(e, rustix::fs::CWD, (path, &aside), &to, &Path::to_path_buf));
+        }
+        #[cfg(not(unix))]
+        {
+            // The name stays on this file until it is closed, and Windows removes no open one.
+            drop(to);
+            // Best effort: the part copied is all there is to clean up.
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+    }
+    if ours? { Ok(()) } else { Err(mark_name_taken(io::ErrorKind::AlreadyExists.into())) }
+}
+
+/// Remove the incomplete file that `to` is open on from `name` in the folder `dir`, after the copy into
+/// it failed with `error`, and give the error to report. No system call removes a name only while it is
+/// a given file, so the file at `name` is first moved to `aside`, over an empty file made here to hold
+/// that name, and removed there only when it is the one `to` is open on. A file that another program put
+/// at `name` meanwhile is moved back. When it can't be, it stays at `aside`, and the error says so, with
+/// the path that `shown` gives. It also says where an incomplete file that can't be moved or removed is.
+#[cfg(unix)]
+fn remove_incomplete(
+    error: io::Error,
+    dir: std::os::fd::BorrowedFd<'_>,
+    (name, aside): (&Path, &Path),
+    to: &File,
+    shown: &dyn Fn(&Path) -> PathBuf,
+) -> io::Error {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_REMOVE.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    let noted = |note: String| io::Error::new(error.kind(), RecoveryError(format!("{error} ({note})")));
+    let left_at = |file: &Path| noted(format!("an incomplete file may be left at {}", shown(file).display()));
+    let hold = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if rustix::fs::openat(dir, aside, hold, Mode::RUSR | Mode::WUSR).is_err() {
+        return left_at(name);
+    }
+    if let Err(e) = rustix::fs::renameat(dir, name, dir, aside) {
+        // Best effort: the empty file that held the name.
+        let _ = rustix::fs::unlinkat(dir, aside, AtFlags::empty());
+        // Nothing is at `name` when another program moved or removed it.
+        return if e == rustix::io::Errno::NOENT { error } else { left_at(name) };
+    }
+    let moved = rustix::fs::statat(dir, aside, AtFlags::SYMLINK_NOFOLLOW);
+    if matches!((moved, rustix::fs::fstat(to)), (Ok(a), Ok(b)) if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)) {
+        return if rustix::fs::unlinkat(dir, aside, AtFlags::empty()).is_ok() { error } else { left_at(aside) };
+    }
+    match rename_no_replace_at(dir, aside, name) {
+        Ok(()) => error,
+        Err(_) => noted(format!("the file that another program put at {} is now {}", shown(name).display(), shown(aside).display())),
+    }
+}
+
+/// Whether the file at `path` itself (not one a link there leads to) is the open `file`. Always
+/// `true` off Unix, where [`create_held`] keeps the name on its file.
+fn names_file(path: &Path, file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (named, open) = (std::fs::symlink_metadata(path)?, file.metadata()?);
+        Ok((named.dev(), named.ino()) == (open.dev(), open.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        Ok(true)
+    }
 }
 
 /// Flush `file` to stable storage (`sync_all`). On Apple platforms that is a full flush
@@ -931,12 +1200,20 @@ thread_local! {
     /// Tests: force exclusive creation through the copy fallback.
     #[cfg(unix)]
     static LINK_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Tests: [`write_atomic_checked`]'s folder refuses the rename.
-    #[cfg(unix)]
+    /// Tests: the folder refuses [`write_atomic_checked`]'s rename, and the volume has no rename that
+    /// replaces nothing ([`rename_no_replace`]).
     static RENAME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: run once right before a new file is renamed to its name.
+    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: run once right before [`write_atomic_checked`] opens its target for writing.
     #[cfg(unix)]
     static BEFORE_TARGET_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: run once right before the content is copied into a new file.
+    #[cfg(unix)]
+    static BEFORE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: run once right before the incomplete file of a failed copy is moved aside.
+    #[cfg(unix)]
+    static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A symbolic link keeps pointing at its file: write the file it names.
@@ -1010,6 +1287,37 @@ pub fn keep_permissions(_: &Path, _: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Volumes that accept a no-replace rename need only the staging flush. Where the volume or
+    /// platform refuses that rename, the copy needs a second flush. Probe without the writer's wrapper.
+    fn flushes_without_links(folder: &Path) -> u32 {
+        let to = folder.join("rename-probe-target");
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        let renamed = {
+            let from = folder.join("rename-probe-source");
+            File::create(&from).unwrap();
+            let result = rustix::fs::renameat_with(rustix::fs::CWD, &from, rustix::fs::CWD, &to, rustix::fs::RenameFlags::NOREPLACE);
+            std::fs::remove_file(if result.is_ok() { &to } else { &from }).unwrap();
+            result.map_err(io::Error::from)
+        };
+        #[cfg(windows)]
+        let renamed = {
+            let result = tempfile::NamedTempFile::new_in(folder).unwrap().into_temp_path().persist_noclobber(&to);
+            if result.is_ok() {
+                std::fs::remove_file(&to).unwrap();
+            }
+            result.map_err(|e| e.error)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+        let renamed = Err(io::Error::from(io::ErrorKind::Unsupported));
+        match renamed {
+            Ok(()) => 1,
+            Err(error) => {
+                eprintln!("{} uses the copy fallback: {error}", to.display());
+                2
+            }
+        }
+    }
 
     #[test]
     fn staging_supports_maximum_length_destination_names() {
@@ -1184,11 +1492,24 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"arrived meanwhile");
             std::fs::remove_file(&path).unwrap();
             if fallback {
+                // Where the rename is refused too, the content is copied in.
+                RENAME_REFUSED.with(|v| v.set(true));
+                write_new_checked(&path, |f| f.write_all(b"copied"), under(&root)).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"copied");
+                std::fs::remove_file(&path).unwrap();
                 FLUSHES_LEFT.with(|v| v.set(Some(1)));
                 let failed_copy = write_new_checked(&path, |f| f.write_all(b"new"), under(&root));
                 FLUSHES_LEFT.with(|v| v.set(None));
+                RENAME_REFUSED.with(|v| v.set(false));
                 assert!(failed_copy.is_err());
                 assert!(!path.exists(), "a failed exclusive copy is removed");
+                let flushes = flushes_without_links(&root.join("inside"));
+                FLUSHES_LEFT.with(|v| v.set(Some(flushes)));
+                let written = write_new_checked(&path, |f| f.write_all(b"new"), under(&root));
+                FLUSHES_LEFT.with(|v| v.set(None));
+                written.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"new");
+                std::fs::remove_file(&path).unwrap();
             }
             // A link appearing after validation is a collision too, including a dangling link.
             let collision = write_new_checked(
@@ -2057,6 +2378,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("The file was written to"), "{error}");
         assert!(!read_only_location(&error), "the file was already replaced: {error}");
+        assert!(put_in_place(&error) && !overwrite_cut_short(&error), "{error:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(leftovers(&directory, "doc.vectorcraft").is_empty());
         write_atomic(&path, b"retried").unwrap();
@@ -2316,7 +2638,7 @@ mod tests {
         REFUSE_FULL_SYNC.with(|c| c.set(false));
         PLAIN_FSYNC_FAILS.with(|c| c.set(None));
         let e = r.unwrap_err();
-        assert!(!overwrite_cut_short(&e), "{e:?}");
+        assert!(!overwrite_cut_short(&e) && !put_in_place(&e), "{e:?}");
         let message = e.to_string();
         let left = leftovers(&d, "doc.vectorcraft");
         let [tmp] = left.as_slice() else { panic!("one temporary file: {left:?}") };
@@ -2419,8 +2741,9 @@ mod tests {
         write_new_with(&path, |f| f.write_all(b"first")).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert!(leftovers(&d, "a.otf").is_empty(), "the temporary file is removed");
-        let r = write_new_with(&path, |f| f.write_all(b"second"));
-        assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
+        let error = write_new_with(&path, |f| f.write_all(b"second")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(name_taken(&error));
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         assert!(leftovers(&d, "a.otf").is_empty());
         // A failed write leaves nothing.
@@ -2430,24 +2753,254 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Where hard links fail (a file system without them), the content is copied in, and a taken
-    /// name stays as it was. A link that fails because the name is taken copies nothing.
+    /// When hard links fail, the writer renames the temporary file if the volume allows it and
+    /// copies the content otherwise. Only the copy needs a second flush. A taken name stays intact.
     #[test]
-    fn write_new_copies_where_hard_links_fail() {
+    fn write_new_renames_where_hard_links_fail() {
         let d = dir("new-copy");
         let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
         let path = d.join("c.otf");
-        write_new_linking(&path, |f| f.write_all(b"copied"), unsupported).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"copied");
+        let flushes = flushes_without_links(&d);
+        FLUSHES_LEFT.with(|c| c.set(Some(flushes)));
+        let r = write_new_linking(&path, |f| f.write_all(b"renamed"), unsupported);
+        FLUSHES_LEFT.with(|c| c.set(None));
+        r.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"renamed");
         assert!(leftovers(&d, "c.otf").is_empty(), "the temporary file is removed");
         let r = write_new_linking(&path, |f| f.write_all(b"second"), unsupported);
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
-        assert_eq!(std::fs::read(&path).unwrap(), b"copied");
+        assert_eq!(std::fs::read(&path).unwrap(), b"renamed");
         let taken = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::AlreadyExists));
         let other = d.join("d.otf");
         let r = write_new_linking(&other, |f| f.write_all(b"other"), taken);
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
         assert!(!other.exists() && leftovers(&d, "c.otf").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A long Windows path uses the no-replace rename when hard links are unavailable.
+    // test-lint: allow never-run Windows only
+    #[cfg(windows)]
+    #[test]
+    fn write_new_renames_at_a_long_windows_path() {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        let d = dir("new-long-path");
+        let folder = d.join("a".repeat(140)).join("b".repeat(140));
+        assert!(std::path::absolute(&folder).unwrap().as_os_str().encode_wide().count() > 260);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("new.otf");
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let mut trailing_separator = path.clone();
+        trailing_separator.as_mut_os_string().push("\\");
+        assert!(write_new_linking(&trailing_separator, |f| f.write_all(b"renamed"), unsupported).is_err());
+        assert!(!path.exists());
+
+        FLUSHES_LEFT.with(|c| c.set(Some(1)));
+        let r = write_new_linking(&path, |f| f.write_all(b"renamed"), unsupported);
+        FLUSHES_LEFT.with(|c| c.set(None));
+        r.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"renamed");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Without hard links, a file that another program puts at the name right before the temporary
+    /// file is renamed keeps its bytes, and the write reports it as there. The same holds where the
+    /// volume has no rename that replaces nothing, and a name that stays free gets the content there.
+    /// No temporary file is left.
+    #[test]
+    fn write_new_keeps_a_file_created_right_before_its_rename() {
+        for refused in [false, true] {
+            let d = dir("new-late");
+            let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+            let (path, name) = (d.join("e.otf"), d.join("e.otf"));
+            RENAME_REFUSED.with(|c| c.set(refused));
+            BEFORE_RENAME.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&name, b"theirs").unwrap())));
+            let late = write_new_linking(&path, |f| f.write_all(b"ours"), unsupported);
+            let free = write_new_linking(&d.join("f.otf"), |f| f.write_all(b"free"), unsupported);
+            RENAME_REFUSED.with(|c| c.set(false));
+            assert!(BEFORE_RENAME.with(|h| h.borrow_mut().take()).is_none(), "the other program's file came before the rename");
+            let error = late.unwrap_err();
+            assert!(name_taken(&error), "refused: {refused}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "refused: {refused}");
+            free.unwrap();
+            assert_eq!(std::fs::read(d.join("f.otf")).unwrap(), b"free", "refused: {refused}");
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "no temporary file is left");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// A name with a NUL in it creates no file, also where the system would take the name to end there.
+    #[test]
+    fn write_new_refuses_a_nul_in_the_name() {
+        let d = dir("new-nul");
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
+        // A name this long is left out of the temporary file's name.
+        let path = d.join(format!("cut\0{}", "a".repeat(190)));
+        let r = write_new_linking(&path, |f| f.write_all(b"ours"), unsupported);
+        assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::InvalidInput));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// [`write_new_keeps_a_file_created_right_before_its_rename`] through the open folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_new_file_keeps_a_file_created_right_before_its_rename() {
+        for refused in [false, true] {
+            let (d, root, _) = checked_folders("checked-new-late");
+            let (path, name) = (root.join("inside/doc.txt"), root.join("inside/doc.txt"));
+            LINK_REFUSED.with(|c| c.set(true));
+            RENAME_REFUSED.with(|c| c.set(refused));
+            BEFORE_RENAME.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&name, b"theirs").unwrap())));
+            let r = write_new_checked(&path, |f| f.write_all(b"ours"), under(&root));
+            RENAME_REFUSED.with(|c| c.set(false));
+            LINK_REFUSED.with(|c| c.set(false));
+            assert!(BEFORE_RENAME.with(|h| h.borrow_mut().take()).is_none(), "the other program's file came before the rename");
+            let error = r.unwrap_err();
+            assert!(name_taken(&error), "refused: {refused}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "refused: {refused}");
+            assert_eq!(std::fs::read_dir(root.join("inside")).unwrap().count(), 1, "no temporary file is left");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// A folder that refuses the temporary file still gets the new file, and a taken name stays as it
+    /// was. A folder that is not there gets nothing.
+    #[test]
+    fn write_new_goes_through_the_system_folder_when_its_folder_takes_no_temporary_file() {
+        let d = dir("new-no-temp");
+        let denied = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let link = |tmp: &Path, path: &Path| std::fs::hard_link(tmp, path);
+        let path = d.join("new-no-temp.otf");
+        write_new_staged(&path, |f| f.write_all(b"copied"), denied, link).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"copied");
+        let r = write_new_staged(&path, |f| f.write_all(b"second"), denied, link);
+        assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&path).unwrap(), b"copied");
+        let missing = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+        let r = write_new_staged(&d.join("none.otf"), |f| f.write_all(b"none"), missing, link);
+        assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
+        assert!(!d.join("none.otf").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another program's file that takes the name while the content is copied in stays, whether or not
+    /// the copy fails, and so does what it wrote into the empty file.
+    #[test]
+    fn a_copy_into_a_new_file_keeps_what_another_program_put_there() {
+        let d = dir("new-copy-taken");
+        let (from, path) = (d.join("from"), d.join("new.otf"));
+        std::fs::write(&from, b"ours").unwrap();
+        #[cfg(unix)]
+        for fails in [false, true] {
+            let (to, theirs, name) = (create_held(&path).unwrap(), d.join("theirs"), path.clone());
+            std::fs::write(&theirs, b"theirs").unwrap();
+            BEFORE_COPY.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::rename(&theirs, &name).unwrap())));
+            FLUSHES_LEFT.with(|c| c.set(fails.then_some(0)));
+            let r = copy_to_new(&from, &path, to);
+            FLUSHES_LEFT.with(|c| c.set(None));
+            assert!(BEFORE_COPY.with(|h| h.borrow_mut().take()).is_none(), "the other program's file came before the copy");
+            assert_eq!(r.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists), !fails, "a failed copy reports its own error");
+            assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "fails: {fails}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // The new file moved aside before the copy starts gets no content.
+        #[cfg(unix)]
+        {
+            let (to, aside) = (create_held(&path).unwrap(), d.join("aside"));
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::write(&path, b"theirs").unwrap();
+            let r = copy_to_new(&from, &path, to);
+            assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
+            assert_eq!(std::fs::read(&aside).unwrap(), b"");
+        }
+        std::fs::write(&path, b"theirs").unwrap();
+        let r = copy_to_new(&from, &path, OpenOptions::new().write(true).open(&path).unwrap());
+        assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The same through the open folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_copy_into_a_new_file_keeps_a_file_put_there_meanwhile() {
+        for fails in [false, true] {
+            let (d, root, _) = checked_folders("checked-copy-taken");
+            let path = root.join("inside/doc.txt");
+            let (theirs, name) = (d.join("theirs"), path.clone());
+            std::fs::write(&theirs, b"theirs").unwrap();
+            LINK_REFUSED.with(|c| c.set(true));
+            RENAME_REFUSED.with(|c| c.set(true));
+            // The temporary file is flushed first, and the copy after it.
+            FLUSHES_LEFT.with(|c| c.set(fails.then_some(1)));
+            BEFORE_COPY.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::rename(&theirs, &name).unwrap())));
+            let r = write_new_checked(&path, |f| f.write_all(b"ours"), under(&root));
+            FLUSHES_LEFT.with(|c| c.set(None));
+            RENAME_REFUSED.with(|c| c.set(false));
+            LINK_REFUSED.with(|c| c.set(false));
+            assert!(BEFORE_COPY.with(|h| h.borrow_mut().take()).is_none(), "the other program's file came before the copy");
+            assert_eq!(r.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists), !fails, "a failed copy reports its own error");
+            assert_eq!(std::fs::read(&path).unwrap(), b"theirs", "fails: {fails}");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// Another program's file that takes the name right before the incomplete file of a failed copy is
+    /// removed is kept: at its name where the volume can move it back without replacing anything, else
+    /// under the name that the error gives. The same through the open folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_keeps_a_file_put_there_right_before_the_cleanup() {
+        for (checked, refused) in [(false, false), (false, true), (true, true)] {
+            let (d, root, _) = checked_folders("copy-taken-late");
+            let (folder, from, theirs) = (root.join("inside"), d.join("from"), d.join("theirs"));
+            let (path, name) = (folder.join("doc.txt"), folder.join("doc.txt"));
+            let moves_back = !refused && flushes_without_links(&folder) == 1;
+            std::fs::write(&from, b"ours").unwrap();
+            std::fs::write(&theirs, b"theirs").unwrap();
+            BEFORE_REMOVE.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::rename(&theirs, &name).unwrap())));
+            RENAME_REFUSED.with(|c| c.set(refused));
+            LINK_REFUSED.with(|c| c.set(checked));
+            // The checked write flushes its temporary file first, and the copy after it.
+            FLUSHES_LEFT.with(|c| c.set(Some(u32::from(checked))));
+            let r = if checked {
+                write_new_checked(&path, |f| f.write_all(b"ours"), under(&root))
+            } else {
+                copy_to_new(&from, &path, create_held(&path).unwrap())
+            };
+            FLUSHES_LEFT.with(|c| c.set(None));
+            LINK_REFUSED.with(|c| c.set(false));
+            RENAME_REFUSED.with(|c| c.set(false));
+            let what = format!("checked {checked}, refused {refused}");
+            assert!(BEFORE_REMOVE.with(|h| h.borrow_mut().take()).is_none(), "{what}: the other program's file came before the cleanup");
+            let error = r.unwrap_err();
+            let left = leftovers(&folder, "");
+            assert_eq!(left.len(), 1, "{what}: only the other program's file: {left:?}");
+            assert_eq!(std::fs::read(folder.join(&left[0])).unwrap(), b"theirs", "{what}");
+            assert_eq!(left[0] == "doc.txt", moves_back, "{what}: {left:?}");
+            assert_eq!(error.to_string().contains(&left[0]), !moves_back, "{what}: {error}");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// The cleanup never moves the incomplete file over a file that is at the other name already: it
+    /// leaves both and says where the incomplete one is.
+    #[cfg(unix)]
+    #[test]
+    fn the_cleanup_of_a_failed_copy_replaces_no_file() {
+        let d = dir("copy-cleanup-name-taken");
+        let (path, aside) = (d.join("new.otf"), d.join("aside"));
+        let mut to = create_held(&path).unwrap();
+        to.write_all(b"part").unwrap();
+        std::fs::write(&aside, b"theirs").unwrap();
+        let failed = io::Error::from(io::ErrorKind::StorageFull);
+        let error = remove_incomplete(failed, rustix::fs::CWD, (&path, &aside), &to, &Path::to_path_buf);
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains("new.otf"), "{error}");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&path).unwrap(), b"part");
         let _ = std::fs::remove_dir_all(&d);
     }
 

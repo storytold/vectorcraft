@@ -5,15 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
 use craft_geom::{Affine, Anchor, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_color::cms::{IccProfile, ProfileKind};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
-use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -947,14 +948,19 @@ fn image_mesh_samples(
     cols: u32,
 ) -> std::result::Result<ImageMeshSamples, &'static str> {
     const UNREADABLE: &str = "the image's pixels can't be read";
+    const NO_MEMORY: &str = "there isn't enough memory for the image's inks";
     const RECOVERED: &str = "The image's inks couldn't be read. The mesh uses the recovered RGB pixels.";
     let unit = |v| f32::from(v) / 255.0;
     let (ink_grid, recovered) = match blob.grid_cmyk_samples(rows, cols) {
         Ok(grid) => (grid, false),
+        // RGB points in place of the inks would be stored in the document.
+        Err(TooLarge::MESSAGE) => return Err(NO_MEMORY),
         Err(_) => (None, true),
     };
     if let Some(grid) = ink_grid {
-        let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
+        // A CMYK document already shows the image's inks through its own profile.
+        let own = embedded_profile && d.color_mode != ColorMode::Cmyk;
+        let warning = own.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
             let cms = doc_cms(d);
             let same = cms.cmyk_icc_bytes().is_ok_and(|document| vectorcraft_color::cms::same_cmyk_profile(&profile, &document));
             (!same && cms.with_cmyk_icc(&profile).is_ok())
@@ -1647,8 +1653,12 @@ impl MeshExpansion {
 
     /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
     /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
+    /// The files placed in it are read first.
     fn draws_solids(&self, d: &Document, n: &Node) -> bool {
-        let draws = || takes_three_d_art(Some(d), n) && draws_solids(d, n);
+        let draws = || {
+            let within = three_d_document(d, [n]);
+            takes_three_d_art(Some(&within), n) && draws_solids(&within, n)
+        };
         exports_three_d(n) && *self.solids.borrow_mut().entry(n.id).or_insert_with(draws)
     }
 }
@@ -1763,14 +1773,12 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     if !m.is_valid() {
         return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
     }
-    let (mut wraps, mut solid, mut knocked_out) = (false, false, d.page_knockout);
+    let (mut wraps, mut solid) = (false, false);
     for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
         wraps |= p.extras().wrap.is_some();
         solid = solid || expansion.draws_solids(d, p);
-        if p.id != n.id {
-            knocked_out = p.knocks_out(knocked_out);
-        }
     }
+    let enclosing = in_knockout_group(d, n.id);
     let meeting = if wraps {
         Some(m.pieces(8))
     } else if solid {
@@ -1783,12 +1791,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     left.take(&pieces)?;
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    // A mesh is one element. An explicit knockout setting on the leaf cannot become active
-    // between its pieces when it becomes a group.
-    if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
-        g.knockout = vectorcraft_doc::Knockout::Off;
-    }
-    keep_own_look(n, &mut g);
+    keep_own_look(n, &mut g, enclosing);
     fix_ids(d, &mut g);
     Ok(g)
 }

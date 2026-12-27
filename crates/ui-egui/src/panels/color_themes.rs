@@ -51,7 +51,7 @@ const TRACK_STOPS: usize = 7;
 
 /// The tabs, by their index in `ThemesUi::tab`.
 const CREATE: usize = 0;
-const MY_THEMES: usize = 1;
+pub(super) const MY_THEMES: usize = 1;
 
 /// The panel menu's and footers' commands.
 const SAVE: &str = "ui.colorThemes.save";
@@ -415,8 +415,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for id in [SAVE, ADD_TO_SWATCHES, EDIT, DELETE] {
         states.set(CommandRef::new(id), CommandState::new().enabled(enabled(app, id)));
     }
-    super::name_rows(states, [(CommandRef::new(SAVE), "Save Theme"), (CommandRef::new(ADD_TO_SWATCHES), "Add to Swatches")]);
-    states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    // The menu has the row on My Themes only.
+    if app.ui.color_themes_panel.tab == MY_THEMES {
+        states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    }
+    let names =
+        [(SAVE, "Save Theme"), (ADD_TO_SWATCHES, "Add to Swatches"), (EDIT, "Edit Theme"), (DELETE, "Delete Theme"), (SHOW_FIND, "Show Find Field")];
+    super::name_rows(states, names.map(|(id, label)| (CommandRef::new(id), label)));
 }
 
 /// Run panel command `id`; `None` when it is not this panel's. A command that is off does nothing.
@@ -646,15 +651,7 @@ mod tests {
     use craft::ui::testing::Fixture;
     use vectorcraft_engine::Session;
 
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app
-    }
-
-    fn themes(app: &VectorcraftApp) -> &[ColorTheme] {
-        &app.session.prefs.color_themes
-    }
+    include!("../tests/support/panels/color_themes/tests.rs");
 
     /// In a panel too narrow for both tabs, the More tabs menu opens the tab that does not fit.
     #[test]
@@ -722,40 +719,6 @@ mod tests {
         panel.key(Key::Enter, Modifiers::NONE);
         assert_eq!(panel.app().ui.color_themes_panel.mode, Some(ColorPanelMode::LabSliders));
         assert_eq!(draft(&mut panel.app()), starting);
-    }
-
-    #[test]
-    fn a_short_color_themes_panel_keeps_create_actions_in_view() {
-        use craft::ui::testing::pointer;
-
-        let app = Rc::new(RefCell::new(app()));
-        let mut fx = fixture(&app);
-        let room = vec2(340.0, 320.0);
-        fx.room(room).settle();
-        let names = ["New theme from the current color", "Add to Swatches", "Save theme to My Themes"];
-        for name in names {
-            let action = fx.by_label(name).unwrap_or_else(|| panic!("{name} is missing"));
-            assert!(action.rect.bottom() <= room.y, "{name} at {:?} is below the panel", action.rect);
-            assert!(fx.visible(&action).is_some(), "{name} is clipped");
-        }
-        let save_at = fx.by_label("Save theme to My Themes").unwrap().rect;
-        let name_at = fx.by_label("Name:").expect("the draft name").rect;
-        fx.frame(vec![pointer::moved(egui::pos2(20.0, room.y / 2.0)), pointer::wheel(-600.0)]).settle();
-        let name = fx.by_label("Name:").expect("the draft name").rect;
-        assert!(name.top() < name_at.top(), "the body scrolls");
-        assert!(name.top() >= 0.0 && name.bottom() <= save_at.top(), "the name {name:?} scrolls above the footer {save_at:?}");
-        let save = fx.by_label("Save theme to My Themes").unwrap();
-        assert_eq!(save.rect, save_at, "the footer stays put while the controls scroll");
-        fx.click(&save).settle();
-        assert_eq!(themes(&app.borrow()).len(), 1);
-    }
-
-    /// The panel over `app` in a fixture, settled; the app stays reachable through the `Rc`.
-    fn fixture(app: &Rc<RefCell<VectorcraftApp>>) -> Fixture {
-        let shared = Rc::clone(app);
-        let mut fx = Fixture::new(move |ui| show(&mut shared.borrow_mut(), ui));
-        fx.room(vec2(300.0, 700.0)).settle();
-        fx
     }
 
     /// The slider rails, top to bottom (the wheel's Brightness rail first). The wheel's colour markers are
@@ -1261,39 +1224,6 @@ mod tests {
                 assert_eq!(chosen.colors, harmony::theme(harmony, starting.colors[starting.sel]));
             }
         }
-    }
-
-    /// The German catalog names the harmony rules of the Rule menu.
-    #[test]
-    fn german_names_the_harmony_rules() {
-        use crate::i18n::{Lang, LangExt, tr};
-
-        let de = <Lang as LangExt>::from_code("de").expect("supported interface language");
-        let rules = [
-            Harmony::Complementary,
-            Harmony::Complementary2,
-            Harmony::SplitComplementary,
-            Harmony::LeftComplement,
-            Harmony::RightComplement,
-            Harmony::Analogous,
-            Harmony::Analogous2,
-            Harmony::Monochromatic,
-            Harmony::Shades,
-            Harmony::Triad,
-            Harmony::Triad2,
-            Harmony::Triad3,
-            Harmony::Tetrad,
-            Harmony::Tetrad2,
-            Harmony::Tetrad3,
-            Harmony::Compound,
-            Harmony::Compound2,
-            Harmony::HighContrast,
-            Harmony::HighContrast2,
-            Harmony::HighContrast3,
-            Harmony::Pentagram,
-        ];
-        let untranslated: Vec<&str> = rules.into_iter().map(harmony::label).filter(|english| tr(de, english) == *english).collect();
-        assert!(untranslated.is_empty(), "de has no row for {untranslated:?}");
     }
 
     /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.

@@ -89,15 +89,15 @@ impl Look {
     /// Gives fill or stroke `item` this opacity and blending mode where given, and these effects
     /// after its own.
     fn dress(&self, item: &mut AppearanceItem) {
-        let (opacity, blend, effects) = match item {
-            AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend, &mut f.effects),
-            AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend, &mut s.effects),
+        let (opacity, blend, darkened, effects) = match item {
+            AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend, &mut f.darkened, &mut f.effects),
+            AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend, &mut s.darkened, &mut s.effects),
         };
         if let Some(o) = self.opacity {
             *opacity = o;
         }
         if let Some(b) = self.blend {
-            *blend = b;
+            (*blend, *darkened) = (b, false);
         }
         effects.extend(self.effects.iter().cloned());
     }
@@ -457,8 +457,12 @@ fn paint_keys(v: &Value, at: &str) -> Result<()> {
             only_keys(v, at, &["type", "gradient", "geom", "angle", "swatch", "freeform", "contour"])?;
             if let Some(g) = v.get("gradient") {
                 let at = format!("{at}.gradient");
-                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats"])?;
+                only_keys(g, &at, &["kind", "stops", "dither", "method", "spread", "repeats", "midpoints"])?;
                 spread_values(g, &at)?;
+                // A document reads a curve it doesn't have as Straight; a plug-in's is an error.
+                if g.get("midpoints").is_some_and(|m| m.as_str().and_then(vectorcraft_color::MidpointCurve::parse).is_none()) {
+                    return Err(out_err(&at, "`midpoints` must be \"Straight\" or \"Smooth\""));
+                }
                 each(g.get("stops"), &format!("{at}.stops"), |s, at| {
                     only_keys(s, at, &["offset", "color", "opacity", "midpoint", "swatch", "tint", "plates"])?;
                     s.get("color").map_or(Ok(()), |c| color_keys(c, &format!("{at}.color")))

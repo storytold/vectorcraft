@@ -63,14 +63,24 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // counts as off: the item turns it into area type with Block on).
         "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
         "view.pixelPreview" => v.pixel_preview,
+        "view.printSize" => app.session.prefs.display_print_size,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
+        id if let Some(option) = super::grid_options::option(id) => option.is_on(&app.session.prefs),
         "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
+        id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
+        id if let Some(option) = super::point_options::option(id) => option.is_on(&app.session.prefs),
+        crate::panels::transform::SQUARE_BOX => app.session.prefs.bounding_box_stays_square,
+        id if let Some(option) = super::selection_options::option(id) => option.is_on(&app.session.prefs),
+        id if let Some(option) = super::new_type_options::option(id) => option.is_on(&app.session.prefs),
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
+        id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
+        // With no set named, as on a toolbar button, the command asks for one and has no check.
+        super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -163,12 +173,13 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     })
 }
 
-/// Menu slots that are left out while they have nothing to show (unused saved views, recent files,
+/// Menu slots that are left out while they have nothing to show (unused saved views, recent files, closed documents,
 /// User Defined swatch and graphic style libraries).
 pub(super) fn hidden_when_disabled(id: &str) -> bool {
     id.starts_with("view.goto")
         || saved_selection_slot(id).is_some()
         || id.starts_with("file.openRecent")
+        || crate::closed_docs::is_slot(id)
         || id.starts_with(crate::panels::swatches::USER_SLOT)
         || id.starts_with(crate::panels::graphic_styles::USER_SLOT)
         || id.starts_with(crate::panels::symbols::USER_SLOT)
@@ -418,7 +429,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
-    if let Some(why) = crate::application_frame::off_reason(app, id) {
+    if let Some(why) = crate::application_frame::off_reason(app, id).or_else(|| super::smart_guides::off_reason(&app.session.prefs, id)) {
         return Some(Some(why.to_string()));
     }
     // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
@@ -541,14 +552,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         | "view.lastArtboard"
         | "type.findFont"
         | "ui.bulletsAndNumbering" => document_shown() || app.session.active().is_none(),
-        "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
+        "view.rotateToSelection" | crate::addons::arrange::ZOOM | crate::font_studio::add_art::CMD => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
         }
         crate::dialogs::compare_fonts::CMD => {
             document_shown() && !app.ui.presenting() && vectorcraft_engine::cmd::comparefonts::selected_text(&app.session).is_some()
         }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
-        "file.clearRecent" => !app.ui.recent_files.is_empty(),
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).is_some(),
+        "file.clearRecent" => !app.ui.recent_files.is_empty() || !app.session.closed_documents().is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
         id if id.starts_with("type.recentFont") => {
             document_shown() && id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len())

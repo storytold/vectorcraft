@@ -109,7 +109,7 @@ const INSIDE: &[(&str, &str)] = &[
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
          Gradient Gradients GradientStop GradientStops GradientType \
          GraphicStyle GraphicStyles GroupItem GroupItems KnockoutState Layer Layers PageItem PageItems PathItem PathItems PathPoint \
-         PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
+         PathPointSelection PathPoints Pattern Patterns PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
          StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
          Symbols Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
@@ -148,7 +148,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
          fullName getPageItemFromUuid getPerspectiveActivePlane gradients graphicStyles groupItems height hidePerspectiveGrid \
-         layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
+         layers name pageItems paragraphStyles parent path pathItems patterns placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
          setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
          toString typename views width",
@@ -265,6 +265,10 @@ const INSIDE: &[(&str, &str)] = &[
     ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Spot.", "prototype"),
     ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("Patterns.", "prototype"),
+    ("Patterns.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Pattern.", "prototype"),
+    ("Pattern.prototype.", "constructor name name= parent remove typename"),
     ("Gradients.", "prototype"),
     ("Gradients.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Gradient.", "prototype"),
@@ -508,8 +512,8 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "",
         "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
-         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
-         TextFrames TextOrientation TextRange TextType Words",
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
+         TextFrame TextFrames TextOrientation TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -518,9 +522,10 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
+         flowLinksHorizontally flowLinksHorizontally= \
+         insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (
@@ -593,6 +598,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFont.prototype.", "constructor family name parent style typename"),
     ("CaseChangeType.", "LOWERCASE SENTENCECASE TITLECASE UPPERCASE"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextAntialias.", "CRISP NONE SHARP STRONG"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
     ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),

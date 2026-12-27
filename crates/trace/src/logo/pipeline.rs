@@ -3,7 +3,7 @@
 use super::field::{blur_plane, upsample};
 use super::geom::{Cubic, finite};
 use super::march::{area2, contours};
-use super::outline::{Stats, Style, fit_outline};
+use super::outline::{Stats, Style, fit_outline, hard_edges};
 use super::palette::{WHITE_MIN, auto_palette, flat_fraction, fold_tones, parse_hex, unexplained_colours};
 use super::restore::RestoreParams;
 use super::thin::{beside_strokes, thin_colours};
@@ -63,13 +63,17 @@ fn working_copy(img: &Raster, at_least: usize) -> (Vec<Px>, usize, usize, usize)
     (out, ow, oh, factor)
 }
 
-fn style(params: &TraceParams) -> Style {
+/// How outlines are fitted in a working copy whose pixels are `factor` of the image's across. Paths' tolerance counts
+/// pixels of the original in an enlarged image, but is no less than it is at the working size.
+fn style(params: &TraceParams, factor: usize) -> Style {
     // Parameters come from users and agents: a NaN or infinity must not reach the geometry.
     let unit = |v: f64, default: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) } else { default };
     let paths = unit(params.paths, 0.6);
     let corners = unit(params.corners, 0.5);
+    let pixel = (f64::from(params.enlarged_by) / factor as f64).max(1.0);
     Style {
-        tol: 0.04 + 0.2 * (1.0 - paths),
+        tol: pixel * (0.04 + 0.2 * (1.0 - paths)),
+        hard: hard_edges(pixel),
         corner_deg: 90.0 - 55.0 * corners,
         snap: params.snap_curves_to_lines,
         restore: Some(RestoreParams::default()),
@@ -564,10 +568,10 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
             }
         }
     }
-    let mut style = style(params);
+    let mut style = style(params, factor);
     if aliased {
         // No anti-aliasing means the edge position is only known to about half a pixel.
-        style.tol *= 2.5;
+        style.tol *= style.hard;
         style.circle_tol *= 1.8;
         style.line_tol *= 1.8;
         style.sigma = 0.9;
@@ -676,6 +680,31 @@ mod tests {
         assert_eq!(subs.len(), 2, "areas {areas:?}");
         // test-lint: allow all-unguarded areas holds the area of each of the 2 subpaths asserted above
         assert!(areas.iter().all(|a| a.abs() >= 100.0), "areas {areas:?}");
+    }
+
+    #[test]
+    fn an_enlarged_images_tolerance_counts_pixels_of_the_original() {
+        let p = crate::preset("Flat Logo").unwrap();
+        let tol = |p: &TraceParams, factor| style(p, factor).tol;
+        assert_eq!(tol(&p.enlarged(4), 1), 4.0 * tol(&p, 1));
+        // In a working copy half its size a pixel of the original is two pixels.
+        assert_eq!(tol(&p.enlarged(4), 2), 2.0 * tol(&p, 1));
+        // An image at its own size keeps the tolerance of the working size.
+        assert_eq!(tol(&p, 2), tol(&p, 1));
+    }
+
+    #[test]
+    fn paths_counts_on_hard_edges_at_every_size() {
+        let p = crate::preset("Flat Logo").unwrap();
+        let tol = |paths: f64, size: u32, factor| {
+            let style = style(&TraceParams { paths, ..p.clone() }.enlarged(size), factor);
+            style.tol * style.hard
+        };
+        for (size, factor) in [(1, 1), (4, 1), (4, 2)] {
+            let steps = [0.0, 50.0, 65.0, 80.0, 100.0].map(|paths| tol(paths, size, factor));
+            assert!(steps.is_sorted_by(|loose, tight| loose > tight), "enlarged {size} times, averaged by {factor}: {steps:?}");
+            assert!(steps[4] >= tol(100.0, 1, 1), "no closer than at its own size: {steps:?}");
+        }
     }
 
     #[test]

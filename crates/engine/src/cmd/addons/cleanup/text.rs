@@ -316,6 +316,7 @@ impl Source {
         p.optical_margin = self.t.optical_margin;
         p.system_layout = self.t.system_layout;
         p.fractional_widths = self.t.fractional_widths;
+        p.whole_width = self.t.whole_width;
         p.ruby =
             self.t.ruby.iter().filter(|r| a <= r.start && r.end <= b).map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() }).collect();
         // The paragraphs it holds, with their styles; the first keeps its bullet only from its start.
@@ -876,9 +877,8 @@ fn break_cuts(text: &str, a: usize, b: usize, brk: char) -> Vec<(usize, bool)> {
 /// Remove the breaks `brk` at the bytes of `cuts` from `t`, each one that `cuts` marks becoming a
 /// space → how many went. `styles`: the document's type styles.
 fn apply_cuts(t: &mut TextObject, cuts: &[(usize, bool)], brk: char, styles: &TypeStyles) -> usize {
-    for &(at, space) in cuts.iter().rev() {
-        edit::replace_plain(t, at, at + brk.len_utf8(), if space { " " } else { "" }, styles);
-    }
+    let edits: Vec<_> = cuts.iter().map(|&(at, space)| (at, at + brk.len_utf8(), if space { " " } else { "" })).collect();
+    edit::replace_plain_each(t, &edits, styles);
     cuts.len()
 }
 

@@ -2,6 +2,60 @@ use super::*;
 
 include!("../../tests/support/cmd/threads/tests.rs");
 
+/// Duplicate copies a thread as a thread when every frame of it is copied, as Paste does: the
+/// copies are linked in the same order, and typing in the first copy flows on into the second.
+/// A copy of one frame alone is in no thread. Undo takes the copied thread away again.
+#[test]
+fn duplicating_every_frame_of_a_thread_threads_the_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap();
+    assert_eq!(threads(&s), [[a, b]], "a copy of one frame is in no thread");
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let ids = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap()["ids"].clone();
+    let copies: Vec<u64> = ids.as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies.clone()]);
+    assert_eq!(first_line(&s, copies[1]), first_line(&s, b), "the second copy continues the paragraph as the second frame does");
+    let before = text(&s, copies[1]);
+    s.execute("text.editRange", &json!({"id": copies[0], "start": 0, "end": 0, "insert": "NEW WORDS HERE "})).unwrap();
+    assert_ne!(text(&s, copies[1]), before, "typing in the first copy flows on into the second");
+    assert_eq!(text(&s, b), before, "the original thread is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, b]]);
+}
+
+/// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.
+#[test]
+fn duplicating_an_artboard_threads_its_copied_frames() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let r = s.execute("artboard.duplicate", &json!({"index": 0})).unwrap();
+    let copies: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies]);
+}
+
+/// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a frame of one thread
+/// on each: the copied frames are a thread too.
+#[test]
+fn copying_two_artboards_threads_the_frames_that_run_between_them() {
+    for (command, params, key) in [
+        ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+        ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+    ] {
+        let (mut s, a, b) = setup();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 600, "height": 300})).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+        let r = s.execute(command, &params).unwrap();
+        let copies: Vec<u64> = r[key].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!(copies.len(), 2, "{command}");
+        assert_eq!(threads(&s), [vec![a, b], copies], "{command}");
+    }
+}
+
 /// A file that lists a frame more than once, in its own thread or in another, flows the story
 /// through each frame once: repeated places would copy its text again and again.
 #[test]
@@ -653,6 +707,34 @@ fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_in
     s.execute("text.editRange", &json!({"id": a, "start": 0, "end": all, "insert": "Short line.\n".repeat(12)})).unwrap();
     assert!(text(&s, a).ends_with('\n'), "{:?}", text(&s, a));
     assert_eq!(first_line(&s, b), (false, 24.0, 0));
+}
+
+/// A frame pasted without the rest of its thread starts its paragraph with the first-line indent,
+/// and Paste centers it so: an envelope is measured by the letters in it, which the indent moves.
+#[test]
+fn a_continued_frame_in_an_envelope_is_centered_with_the_indent_its_copy_has() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"width": 100, "height": 22});
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Alphabet Alphabet", "size": 12, "area": area})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    assert_eq!(text(&s, b).trim(), "Alphabet", "setup: the second frame holds the second word");
+    assert_eq!(first_line(&s, b), (true, 0.0, 0), "setup: its paragraph continues");
+    let bounds = |s: &Session, id: u64| s.doc().unwrap().doc.bounds_of(&[NodeId(id)], true).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let made = s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [made]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copy = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap()["ids"][0].as_u64().unwrap();
+    let moved = bounds(&s, copy).center() - bounds(&s, made).center();
+    assert!(moved.x > 20.0, "CONTROL: the indent moves the letters of the copy: {moved:?}");
+    let copy = s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap()["ids"][0].as_u64().unwrap();
+    let center = bounds(&s, copy).center();
+    assert!((center - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{center:?}");
 }
 
 /// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
@@ -1924,6 +2006,146 @@ fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
     assert_eq!(tb.first_para_lead, vectorcraft_text::repeat_base(&ta.plain_text()));
 }
 
+/// Two threaded frames of hyphenated Greek that hold `texts`, each as wide as `λέγον-` and two lines
+/// high.
+fn greek_thread(texts: [&str; 2]) -> (Session, [u64; 2]) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let style = vectorcraft_doc::CharStyle { language: Some("el".into()), ..Default::default() };
+    let line = vectorcraft_text::layout(
+        vectorcraft_text::FontDb::global(),
+        &TextObject::point(craft_geom::Point::ZERO, "λέγον-", vectorcraft_doc::CharStyle::default()),
+    );
+    let width = line.lines[0].x1 - line.lines[0].x0 + 1.0;
+    let area = json!({"width": width, "height": 34});
+    let ids = [10, 200].map(|x| new_id(s.execute("text.create", &json!({"x": x, "y": 10, "text": "x", "area": area})).unwrap()));
+    s.edit("Fill", |d, _| {
+        for (id, text) in ids.iter().zip(texts) {
+            if let Some(NodeKind::Text(t)) = d.node_mut(NodeId(*id)).map(|n| &mut n.kind) {
+                t.runs = vec![TextRun::new(text, style.clone())];
+                t.set_all_paras(ParaStyle { hyphenate: true, justify: vectorcraft_doc::Justify::JustifyLeft, ..Default::default() });
+            }
+        }
+        d.text_threads = vec![ids.map(NodeId).to_vec()];
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!([text(&s, ids[0]), text(&s, ids[1])], texts, "each frame keeps its words");
+    (s, ids)
+}
+
+/// Whether the first and the last paragraph of a frame are marked as polytonic Greek, and how
+/// many characters it sets before its first hyphen.
+fn greek_frame_breaks(t: &TextObject) -> ((bool, bool), Option<usize>) {
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let at = laid.glyphs.iter().find(|g| g.len == 0).map(|g| t.plain_text()[..g.byte].chars().count());
+    ((t.polytonic_ends.first, t.polytonic_ends.last), at)
+}
+
+fn greek_breaks(d: &Document, id: u64) -> ((bool, bool), Option<usize>) {
+    greek_frame_breaks(text_of(d, NodeId(id)).unwrap())
+}
+
+/// A word breaks by the spelling of its whole paragraph when the polytonic letter is in another
+/// frame of the thread: an edit there, its undo and a break of the thread lay the word out again.
+#[test]
+fn a_greek_word_follows_the_spelling_of_its_paragraph_in_another_frame() {
+    let (mut s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let breaks = |s: &Session, id: u64| greek_breaks(&s.doc().unwrap().doc, id);
+    assert_eq!(breaks(&s, a), ((true, true), Some(5)));
+    s.execute("text.editRange", &json!({"id": b, "start": 0, "end": "ἔ".len(), "insert": "έ"})).unwrap();
+    assert_eq!([text(&s, a), text(&s, b)], ["λέγοντες ", "έχοντες"]);
+    assert_eq!(breaks(&s, a), ((false, false), Some(4)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(breaks(&s, a), ((true, true), Some(5)));
+    s.execute("text.thread.setNeighbor", &json!({"id": a, "side": "next", "neighbor": null})).unwrap();
+    assert_eq!([text(&s, a), text(&s, b)], ["λέγοντες ", "ἔχοντες"]);
+    assert_eq!(breaks(&s, a), ((false, false), Some(4)), "a story of its own");
+    assert_eq!(breaks(&s, b).0, (false, false), "its own text says what it is in");
+}
+
+/// Opening a file marks threaded frames by the text they hold. Copying a frame with a fresh ID
+/// preserves its marks, and restarting frames outside a thread clears them.
+#[test]
+fn polytonic_marks_are_set_on_open_and_dropped_out_of_a_thread() {
+    let (s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    for id in [a, b] {
+        if let Some(NodeKind::Text(t)) = d.node_mut(NodeId(id)).map(|n| &mut n.kind) {
+            t.polytonic_ends = PolytonicEnds::default();
+        }
+    }
+    assert_eq!(greek_breaks(&d, a).1, Some(4));
+    mark_continued(&mut d);
+    assert_eq!(greek_breaks(&d, a), ((true, true), Some(5)));
+    assert_eq!(greek_breaks(&d, b).0, (true, true));
+    let first = d.node(NodeId(a)).unwrap().clone();
+    let copy = d.reid(&first);
+    assert!(matches!(&copy.kind, NodeKind::Text(t) if t.polytonic_ends.first && t.polytonic_ends.last));
+    d.text_threads.clear();
+    restart_all_unthreaded_counts(&mut d);
+    assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
+/// A symbol made of a thread keeps the line breaks of its frames, and a duplicate of one frame is a
+/// story of its own.
+#[test]
+fn symbol_art_keeps_polytonic_marks_and_an_unthreaded_duplicate_drops_them() {
+    let (mut s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    s.execute("symbol.new", &json!({"name": "Greek", "ids": [a, b], "keepArt": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let duplicate = s.execute("edit.duplicate", &json!({"dx": 10})).unwrap()["ids"][0].as_u64().unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let symbol = d.symbols.iter().find(|symbol| symbol.name == "Greek").unwrap();
+    let [first, second] = symbol.art.children().unwrap().as_slice() else { panic!("expected two frames in the symbol") };
+    let (NodeKind::Text(first), NodeKind::Text(second)) = (&first.kind, &second.kind) else { panic!("expected text frames") };
+    assert_eq!([first.plain_text(), second.plain_text()], ["λέγοντες ", "ἔχοντες"]);
+    assert_eq!(greek_frame_breaks(first), ((true, true), Some(5)));
+    assert_eq!(second.polytonic_ends, PolytonicEnds { first: true, last: true });
+    assert_eq!(greek_breaks(d, duplicate), ((false, false), Some(4)));
+}
+
+/// The last frame of a thread goes into a symbol without the text it has no room for. Its words break
+/// there as on the page, by the spelling of the paragraph the shown text ends in.
+#[test]
+fn symbol_art_of_a_last_frame_breaks_greek_by_the_paragraph_it_shows() {
+    for (story, marks, shown) in
+        [("λέγοντες έχοντες\nἔχοντες", (false, true), (false, false)), ("λέγοντες ἔχοντες\nέχοντες", (true, false), (true, true))]
+    {
+        let (mut s, [_, b]) = greek_thread(["λέγοντες\n", story]);
+        let (page, at) = greek_breaks(&s.doc().unwrap().doc, b);
+        assert_eq!(page, marks, "{story}: on the page");
+        assert_eq!(at, Some(if marks.0 { 5 } else { 4 }), "{story}: on the page");
+        s.execute("symbol.new", &json!({"name": "Greek", "ids": [b], "keepArt": true})).unwrap();
+
+        let d = &s.doc().unwrap().doc;
+        let symbol = d.symbols.iter().find(|symbol| symbol.name == "Greek").unwrap();
+        let mut copy = None;
+        symbol.art.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                copy = Some(t);
+            }
+        });
+        let copy = copy.unwrap();
+        assert_eq!(copy.plain_text(), "λέγοντες ", "{story}: only the text it shows");
+        assert_eq!(greek_frame_breaks(copy), (shown, at), "{story}: in the symbol");
+    }
+}
+
+/// A frame whose type becomes outlines takes its polytonic letter out of the thread, and the frames
+/// that stay break their words by the text they hold.
+#[test]
+fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
+    let (s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let was = frames(&d);
+    d.node_mut(NodeId(b)).unwrap().kind = Node::group(NodeId(b), vec![]).kind;
+    leave_threads(&mut d, &was);
+    assert!(d.text_threads.is_empty());
+    assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one
 /// pass over the frames, each frame's text gone through once, not once for every frame after it.
 #[test]
@@ -1963,4 +2185,64 @@ fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
     assert!(!super::super::maskedit::sync(&mut doc), "a settled thread must leave the stored mask art alone");
     assert!(doc.mask_edit.is_some());
     assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
+}
+
+/// A group listed twice is copied twice, and the thread inside each copy is a thread of its own.
+#[test]
+fn copying_a_threaded_group_listed_twice_threads_both_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute("object.transform", &json!({"ids": [group, group], "matrix": [1, 0, 0, 1, 0, 100], "copy": true})).unwrap();
+    let mut want = vec![vec![a, b]];
+    for id in r["ids"].as_array().unwrap() {
+        let copy = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        want.push(copy.children().unwrap().iter().map(|k| k.id.0).collect());
+    }
+    assert_eq!(want.len(), 3, "two copies");
+    assert_eq!(threads(&s), want);
+}
+
+/// Threading a frame that keeps the lines its file laid it out in composes its text: it shows all
+/// of its share, and one that holds the whole story keeps no lines of its own either.
+#[test]
+fn threading_a_frame_with_its_files_lines_composes_the_story() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let db = vectorcraft_text::FontDb::global();
+    let boxed = |x: f64, text: &str, width: f64, height: f64| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.xf = kurbo::Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + width, height)) };
+        t
+    };
+    let long = TEXT.repeat(4);
+    let ends = |t: &TextObject| -> Vec<usize> { vectorcraft_text::layout(db, t).lines.iter().map(|l| l.end).collect() };
+    let from_file = |text: &str, w: f64, height: f64| {
+        let mut t = boxed(0.0, text, w, height);
+        t.keep_source_lines(ends(&boxed(0.0, text, w * 1.008, 2000.0)), vec![]);
+        t
+    };
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
+    let width = (240..480)
+        .map(|w| f64::from(w) / 2.0)
+        .find(|&w| {
+            ends(&from_file(&long, w, 60.0)).last().is_some_and(|&end| vectorcraft_text::layout(db, &boxed(0.0, &long[..end], w, 60.0)).overflow)
+        })
+        .expect("a width whose file's lines show more");
+    for (text, height) in [(long.as_str(), 60.0), (long.as_str(), 2000.0)] {
+        let mut doc = Document::new(900.0, 2000.0);
+        let ids = [from_file(text, width, height), boxed(400.0, "", 200.0, 2000.0)].map(|t| {
+            let id = doc.alloc_id();
+            let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+            layer.children_mut().unwrap().push(std::sync::Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+            id
+        });
+        doc.text_threads = vec![ids.to_vec()];
+        reflow(&Document::new(1.0, 1.0), &mut doc);
+        let [first, second] = ids.map(|id| text_of(&doc, id).unwrap().clone());
+        assert!(first.source_lines.is_none(), "{height}");
+        assert!(!vectorcraft_text::layout(db, &first).overflow, "{height}: the frame shows all of its share");
+        assert_eq!(first.plain_text() + &second.plain_text(), text, "{height}");
+    }
 }

@@ -213,7 +213,10 @@ pub(crate) fn open_document_then(
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    let mut file = fileio::read_for_open_asking(name, bytes, path.clone(), p, update_links, low_res_proxy_eps, true).map_err(|e| e.to_string())?;
+    if let Some(stamp) = path.as_deref().and_then(|path| app.opening.read_stamps.get(path)) {
+        file = file.read_when(*stamp);
+    }
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
@@ -232,6 +235,15 @@ pub(crate) fn caller_notes_recent(name: &str) -> bool {
 /// before writing over it), else the first note, and keeps the notes in that order for its hover.
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
+    report_opened(app, r);
+    // Last: a closed document read again moves from the tab `r` names to its old place.
+    if let Some(index) = r["index"].as_u64().and_then(|i| usize::try_from(i).ok()) {
+        crate::closed_docs::opened(app, index);
+    }
+}
+
+/// [`opened`] without the closed documents: one made from a template's file is not the template read again.
+pub(crate) fn report_opened(app: &mut VectorcraftApp, r: &Value) {
     follow_opened(app, r);
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -262,7 +274,7 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
 /// for its profile question or its import options, asked or queued, is being read too. One read as a
 /// template is not: it opens as another document.
-fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+pub(crate) fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
@@ -282,7 +294,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     // Checked again after the wait, as in [`open_file_with`].
     vectorcraft_engine::file_access::check_read(path)?;
     let canonical = std::fs::canonicalize(path).ok();
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), &Value::Null)? {
         return Ok(r);
     }
     // A second read would open a second copy.
@@ -295,6 +307,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
         return Err(NO_DOCUMENT.into());
     }
     check_import_size(path, false)?;
+    let stamp = vectorcraft_engine::SourceFile::stamp_of(path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if opens_as_content(path, &bytes).is_some() {
         return Err(NO_DOCUMENT.into());
@@ -304,7 +317,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
-    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file.read_when(stamp)).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
     let notes = open_notes(app, &r);
@@ -516,11 +529,11 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
 /// Installs the plug-in module that `module` names (`plugin.install`'s `path`, or `dataBase64`
 /// with `name`) → `plugin.install`'s result. A plug-in that lists permissions no person has granted
 /// it yet asks first, showing its name, id, version, file hash and what each permission lets it
-/// do, so does a filter that asks for a heavy budget, showing its id and file hash, and so does a
-/// module that would take the place of another one with its id and get its settings and cache
-/// (`replace`). When the name shown is a translation, the id lines also give the manifest's own
-/// name. OK installs it if the module still has the hash the prompt showed, Cancel installs
-/// nothing → `{pending}` while it asks. The `grant` and `allowHeavy` of a request are ignored: only the dialog's OK approves.
+/// do, so does a filter or an exporter that asks for a heavy budget, showing its id and file hash,
+/// and so does a module that would take the place of another one with its id and get its settings
+/// and cache (`replace`). When the name shown is a translation, the id lines also give the
+/// manifest's own name. OK installs it if the module still has the hash the prompt showed, Cancel
+/// installs nothing → `{pending}` while it asks. The `grant` and `allowHeavy` of a request are ignored: only the dialog's OK approves.
 /// Every question opens the approval dialog ([`dialogs::plugin::ask_install`]). When automation
 /// asked ([`VectorcraftApp::automation_asked`]), the question has no OK that installs, its
 /// `replace: true` doesn't skip asking about replacing, and the answer while it asks adds
@@ -617,17 +630,23 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
         install["grant"] = Value::Array(asked.clone());
     }
     if heavy {
-        // A heavy filter that asks nothing else shows its id and file hash first.
+        // A heavy plug-in that asks nothing else shows its id and file hash first.
         if !needs_grant && !asks_replace {
             paragraphs.push(identity.clone());
         }
-        let (minutes, times) = vectorcraft_plugins::heavy_terms();
-        paragraphs.push(crate::i18n::fmt(
+        let exporter = info["kind"] == "exporter";
+        let kind = if exporter { vectorcraft_plugins::Kind::Exporter } else { vectorcraft_plugins::Kind::Filter };
+        let (minutes, times) = vectorcraft_plugins::heavy_terms(kind);
+        let terms = if exporter {
+            tl!(
+                "Each export may take up to {minutes} minutes and do up to {times} times the work other exports may. With Background Export on (on the desktop) you can cancel it while it exports, otherwise the window waits until it finishes."
+            )
+        } else {
             tl!(
                 "Each run may take up to {minutes} minutes and do {times} times the work other plug-ins may. It runs in the background, and you can cancel it."
-            ),
-            &[("minutes", &minutes.to_string()), ("times", &times.to_string())],
-        ));
+            )
+        };
+        paragraphs.push(crate::i18n::fmt(terms, &[("minutes", &minutes.to_string()), ("times", &times.to_string())]));
         install["allowHeavy"] = json!(true);
     }
     if asks_replace {
@@ -960,9 +979,10 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
-fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
-    let Some(index) = document_index_for_path(app, path, canonical) else {
+/// `p` is `document.open`'s params the file is asked for with. → [`vectorcraft_engine::Session::activated_reply`],
+/// or None when no tab is open from the file.
+fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Result<Option<Value>, String> {
+    let Some(index) = document_index_for_path(app, path, canonical, p) else {
         return Ok(None);
     };
     let Some(r) = app.session.activated_reply(index) else {
@@ -977,9 +997,10 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 }
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
-/// by the caller); of several, the active one if it is among them.
-fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
-    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
+/// by the caller), or converted from it, when `p` gives no import options
+/// ([`fileio::gives_import_options`]); of several, the active one if it is among them.
+pub(crate) fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>, p: &Value) -> Option<usize> {
+    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical), !fileio::gives_import_options(p))
 }
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
@@ -1047,6 +1068,11 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, path: &str, background: bool) 
     open_file_with(app, path, background, &Value::Null)
 }
 
+/// Whether the file at `path` is being read to open ([`being_read`]).
+pub(crate) fn being_opened(app: &VectorcraftApp, path: &str) -> bool {
+    being_read(app, path, std::fs::canonicalize(path).ok().as_deref())
+}
+
 /// [`open_file`], a document opening with `document.open`'s params `p`.
 fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Value) -> Result<Value, String> {
     // Automation confined to some folders reaches no file outside them, open in a tab or not.
@@ -1067,7 +1093,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let mut canonical = std::fs::canonicalize(path).ok();
     if !app.opening.replaying_activation
         && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
-        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+        && document_index_for_path(app, path, canonical.as_deref(), p).is_some()
     {
         app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
         if !crate::opening::drain_activations(app) {
@@ -1079,7 +1105,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         vectorcraft_engine::file_access::check_read(path)?;
         canonical = std::fs::canonicalize(path).ok();
     }
-    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
     if being_read(app, path, canonical.as_deref()) {
@@ -1115,6 +1141,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
+    crate::opening::note_read(app, path);
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
     if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
@@ -1309,7 +1336,7 @@ fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Resu
 
 fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {
     let r = fileio::open_template(&mut app.session, name, bytes, path).map_err(|e| e.to_string())?;
-    opened(app, &r);
+    report_opened(app, &r);
     Ok(r)
 }
 

@@ -50,6 +50,7 @@ pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -79,8 +80,8 @@ mod kept_patterns;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
-    nudge_step, ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
@@ -162,7 +163,8 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
+    /// uses.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
@@ -203,6 +205,10 @@ pub trait Tool: Send {
     }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
+    }
+    /// Does the tool draw the measured page bounds during a deferred transform?
+    fn draws_deferred_square_box(&self) -> bool {
+        false
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
@@ -329,6 +335,11 @@ pub trait Tool: Send {
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
     }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
+    }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
     fn value_box_open(&self) -> bool {
@@ -389,7 +400,7 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
     /// acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
@@ -428,6 +439,17 @@ pub trait Tool: Send {
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
     /// The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths whose anchors or segments the drag under way names by index though they aren't
+    /// selected, once it has begun. The session ends the drag when a command from outside the tool
+    /// numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
+    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
@@ -508,6 +530,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
+        shared::ID => Box::new(direct::DirectSelectionTool::shared_points()),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),
@@ -1027,6 +1050,7 @@ pub(crate) mod testutil {
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             new_art_basic: true,
@@ -1068,6 +1092,8 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
+            deferred_box: None,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,

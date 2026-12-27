@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::progress::Progress;
+use vectorcraft_engine::cmd::fileio::{self, progress::Progress};
 use vectorcraft_engine::file_access::ScopeHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::font_install::Cancel;
@@ -115,7 +115,7 @@ impl Lane {
             if !state.running {
                 return None;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
                 waiting();
             }
@@ -612,8 +612,10 @@ fn start(
             &*jobs,
             "vectorcraft-save",
             Box::new(move |lane| {
+                let mut write = |p: &str, b: &[u8]| write(p, b).inspect(|()| fileio::settle_new(p));
+                let work = || fileio::NewNames::default().run(|| work(&mut write));
                 let r = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
+                    .run(|| vectorcraft_engine::guard::catch_panic(work))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
                 // The app may have quit meanwhile: nothing to hand it to.
                 let _ = tx.send((id, r));
@@ -644,7 +646,7 @@ fn start(
         return Ok(json!({ "background": true, "status": status }));
     }
     let services = &mut app.services;
-    let r = work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b));
+    let r = fileio::NewNames::default().run(|| work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b)));
     then(app, r)
 }
 
@@ -730,8 +732,8 @@ fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// [`queue`], unless the person asked for the same request (`key`) of the document in front and it is queued
-/// already. A control client's request is made with its own file access, so it stands for no other one.
+/// [`queue`], unless the same request (`key`) for the document in front is already queued. The queued save
+/// takes any replace allowance from the repeat. Control requests queue separately under their own file access.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn queue_once(
     app: &mut VectorcraftApp,
@@ -743,12 +745,18 @@ pub(crate) fn queue_once(
 ) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document")?.uid;
     may_queue(app)?;
-    let repeats = !app.automation_asked() && app.background.queue.iter().any(|q| q.doc == doc && q.key == key && !q.automated);
-    if !repeats {
-        queue_for(app, doc, waits, kind, label, start);
-        if let Some(added) = app.background.just_queued() {
-            added.key = key;
+    if !app.automation_asked()
+        && let Some(at) = app.background.queue.iter().position(|q| q.doc == doc && q.key == key && !q.automated)
+    {
+        if !app.saves.replace_files_ok.is_empty() {
+            let allowance = crate::io::save::take_allowance(app);
+            app.background.queue[at].allowance.join(allowance);
         }
+        return Ok(queued_reply());
+    }
+    queue_for(app, doc, waits, kind, label, start);
+    if let Some(added) = app.background.just_queued() {
+        added.key = key;
     }
     Ok(queued_reply())
 }
@@ -1041,7 +1049,7 @@ pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Du
         for lookup in awaited.iter() {
             lookup.stop.cancel();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if awaited.iter().any(|lookup| !lookup.stop.is_cancelled())
             && let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take)
         {
@@ -1066,12 +1074,12 @@ fn wait_awaited(app: &mut VectorcraftApp) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks, or before
     /// [`wait_awaited_within`] waits for work that writes already.
     /// The hook can signal a held job to proceed.
-    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds

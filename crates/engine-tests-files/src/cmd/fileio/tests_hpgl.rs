@@ -1133,6 +1133,130 @@ fn a_plot_of_the_arts_bounds_keeps_what_a_group_strokes_in_symbol_art() {
     assert!(b.x1 >= far.x1 && b.y1 >= far.y1, "{b:?}");
 }
 
+/// While Document Setup leaves open paths unfilled, the fill of a group does not paint the open
+/// subpaths in it, so the page of a plot does not reach for them, nor for an image that the plot
+/// leaves out: in the group, in a group in it and in a symbol's art. It does with the setting off,
+/// and when the group's stroke draws them.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_open_paths_a_group_does_not_fill() {
+    use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let black = Paint::solid(Color::BLACK);
+    let fill_only = Appearance::basic(black.clone(), Paint::None, 0.0);
+    let both = Appearance::basic(black.clone(), black, 1.0);
+    for (mixed, nested, symbol) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+        let mut d = Document::new(400.0, 400.0);
+        let near = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        let line = SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(320.0, 300.0), Point::new(320.0, 320.0)], false);
+        let mut path = PathData::new(vec![line]);
+        if mixed {
+            path.subpaths.extend(shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)).subpaths);
+        }
+        let far = Arc::new(Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::None, 0.0)));
+        let image = plot_image(&mut d, 600.0, 10.0);
+        let mut members = vec![near, far, image];
+        if nested {
+            members = vec![Arc::new(Node::group(d.alloc_id(), members))];
+        }
+        if symbol {
+            plot_symbol(&mut d, "Art", members, false);
+            let instance = plot_instance(&mut d, "Art", Affine::IDENTITY);
+            plot_on_layer(&mut d, instance);
+        } else {
+            let group = Node::group(d.alloc_id(), members);
+            plot_on_layer(&mut d, group);
+        }
+        for (appearance, on, reaches) in [(&fill_only, true, false), (&fill_only, false, true), (&both, true, true)] {
+            if symbol {
+                Arc::make_mut(&mut d.symbols[0].art).appearance = appearance.clone().into();
+            } else {
+                let group = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().last_mut().unwrap();
+                Arc::make_mut(group).appearance = appearance.clone().into();
+            }
+            d.setup.dont_fill_open_paths = on;
+            let b = super::export_art_bounds(&d, "hpgl").unwrap();
+            let case = format!("mixed: {mixed}, nested: {nested}, symbol: {symbol}, setting: {on}, {b:?}");
+            assert_eq!(b.x1 >= 320.0 && b.y1 >= 320.0, reaches, "{case}");
+            if !reaches {
+                let right = if mixed { 60.0 } else { 30.0 };
+                assert!((b.x1 - right).abs() < 1e-6 && (b.y1 - 30.0).abs() < 1e-6, "{case}");
+            }
+        }
+    }
+}
+
+/// An instance of a symbol whose only art is a filled group's open path is plotted as nothing, so it
+/// takes no place on the page.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_a_symbol_of_open_paths_a_group_does_not_fill() {
+    use craft_geom::{Affine, PathData, Point, Rect, SubPath};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    for dynamic in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let near = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        plot_on_layer(&mut d, std::sync::Arc::unwrap_or_clone(near));
+        let line = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0)], false);
+        let open = Node::path(d.alloc_id(), PathData::new(vec![line]), Appearance::basic(Paint::None, Paint::None, 0.0));
+        plot_symbol(&mut d, "Open", vec![std::sync::Arc::new(open)], dynamic);
+        std::sync::Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let instance = plot_instance(&mut d, "Open", Affine::translate((300.0, 300.0)));
+        plot_on_layer(&mut d, instance);
+        for on in [false, true] {
+            d.setup.dont_fill_open_paths = on;
+            let b = super::export_art_bounds(&d, "hpgl").unwrap();
+            assert_eq!(b.x1 > 300.0, !on, "dynamic: {dynamic}, {b:?}");
+        }
+    }
+}
+
+/// The page of a plot reaches the open subpaths that Document Setup leaves unfilled in a path with a
+/// closed one too, which the plot draws as lines when the fill showed a color. In the art of a dynamic
+/// symbol the fill that an instance gives the path decides.
+#[test]
+fn a_plot_of_the_arts_bounds_reaches_the_open_subpaths_of_a_filled_path() {
+    use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
+    use vectorcraft_color::{Color, GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, SymbolOverride};
+
+    let mut clear = GradientPaint::new(Default::default());
+    clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    let (black, clear) = (Paint::solid(Color::BLACK), Paint::Gradient(Box::new(clear)));
+    // The path's own fill, the fill an instance gives it, and whether the page reaches the subpath.
+    let cases = [
+        (&black, None, true),
+        (&clear, None, false),
+        (&black, Some(&Paint::None), false),
+        (&black, Some(&clear), false),
+        (&Paint::None, Some(&black), true),
+        (&clear, Some(&black), true),
+    ];
+    for (fill, given, reaches) in cases {
+        let mut d = Document::new(400.0, 400.0);
+        let near = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        plot_on_layer(&mut d, std::sync::Arc::unwrap_or_clone(near));
+        let line = SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(320.0, 300.0), Point::new(320.0, 320.0)], false);
+        let mut path = PathData::new(vec![line]);
+        path.subpaths.extend(shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)).subpaths);
+        let mixed = Node::path(d.alloc_id(), path, Appearance::basic(fill.clone(), Paint::None, 0.0));
+        if let Some(given) = given {
+            plot_symbol(&mut d, "Art", vec![std::sync::Arc::new(mixed)], true);
+            let mut instance = plot_instance(&mut d, "Art", Affine::IDENTITY);
+            instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(given.clone()), ..Default::default() }];
+            plot_on_layer(&mut d, instance);
+        } else {
+            plot_on_layer(&mut d, mixed);
+        }
+        d.setup.dont_fill_open_paths = true;
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        assert_eq!(b.x1 >= 320.0 && b.y1 >= 320.0, reaches, "{fill:?}, {given:?}, {b:?}");
+    }
+}
+
 /// A group's own stroke draws nothing for a symbol instance, so an instance of a symbol that a plot
 /// draws nothing of stays out of the bounds in a stroked group too.
 #[test]
@@ -1838,6 +1962,53 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     }
     let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
     assert!(plot.contains("SP1;") && plot.contains("PD"), "{plot}");
+}
+
+/// A stroke with a clear gradient plots when its brush has art of its own. In a placed file, that
+/// is the brush of the file, whatever the document's brush of the same name is.
+#[test]
+fn a_placed_file_s_stroke_plots_by_the_brush_of_its_file() {
+    use crate::tests_links::{Folder, session, write};
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+    use vectorcraft_color::{GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let dir = Folder::new("hpgl-placed-brush");
+    let dots = || Brush { name: "Trim".into(), kind: BrushKind::Scatter(Scatter::default()) };
+    let nib = || Brush { name: "Trim".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) };
+    let source = |name: &str, brush: Brush| {
+        let src = dir.file(name);
+        let mut d = Document::new(100.0, 60.0);
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut clear = GradientPaint::new(Default::default());
+        clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+        let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Trim".into());
+        let line = Node::path(d.alloc_id(), craft_geom::shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
+        d.insert(Some(d.layers[0].id), 0, line).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        src
+    };
+    let (dotted, inked) = (source("dots.vectorcraft", dots()), source("nib.vectorcraft", nib()));
+    for (case, src, own, plotted) in [
+        ("dots in the file, a nib in the document", &dotted, vec![nib()], true),
+        ("dots in the file, no such brush in the document", &dotted, vec![], true),
+        ("a nib in the file, dots in the document", &inked, vec![dots()], false),
+    ] {
+        for moved in [false, true] {
+            let mut s = session();
+            let id = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].clone();
+            vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &own);
+            if moved {
+                let params = json!({"moveH": 10});
+                s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+            }
+            let pens = hpgl::automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
+            assert_eq!(pens.len(), usize::from(plotted), "{case}, moved: {moved}: {pens:?}");
+            let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
+            assert_eq!(plot.matches("PD").count(), usize::from(plotted), "{case}, moved: {moved}: {plot}");
+        }
+    }
 }
 
 /// `insideFirst` draws the square inside the other one first, though it was made last.

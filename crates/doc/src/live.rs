@@ -48,8 +48,8 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
 pub use copies::{
-    CopiesMade, CopyRoom, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, own_anchors, replaces_instance, with_copy_room,
-    with_copy_room_of, without_copies, without_copy_room,
+    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
+    path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
 };
 pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
@@ -70,20 +70,22 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
-    expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
-    expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
-    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
-    restore_generation, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_placement_work,
-    with_placement_work, without_second_charge, work_left,
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
+    counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
+    expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, forget_generation_refusals, generation_left,
+    generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live, undoing_failed_work,
+    warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work, without_second_charge,
+    work_left,
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    blend_as_group, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
+    TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
     max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
-pub use expand::{fits_generation, fits_placement_work};
+pub(crate) use expand::{blend_step_room, max_outset_reshaped};
+pub use expand::{charge_generated_only, fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -1616,6 +1618,51 @@ mod tests {
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
     }
 
+    /// The pieces of a patch keep its corners and how much of each they show, during a separation and
+    /// for swatches with a plate only. Two inks of one color are told apart, and nothing is saved.
+    #[test]
+    fn mesh_pieces_keep_the_inks_they_mix_during_a_separation() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 1, ink, MeshAppearance::Flat, 0.0).unwrap();
+        for (c, name) in ["Gold", "Rust"].into_iter().enumerate() {
+            for r in 0..=1 {
+                let i = m.idx(r, c);
+                m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 });
+            }
+        }
+        let fill = |n: &Node| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.clone(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let plain = mesh_quad_nodes(&m, 8);
+        assert_eq!(plain.len(), 1, "one color, one piece");
+        assert!(fill(&plain[0]).mesh_inks.is_none());
+        let converted = crate::with_mesh_inks(|_| false, || mesh_quad_nodes(&m, 8));
+        assert!(converted.len() == 1 && fill(&converted[0]).mesh_inks.is_none(), "no swatch has a plate");
+
+        let kept = crate::with_mesh_inks(|name| name == "Gold", || mesh_quad_nodes(&m, 8));
+        assert_eq!(kept.len(), 64, "the tint of Gold changes over the patch");
+        let gold: Vec<f32> = kept
+            .iter()
+            .map(|n| {
+                let f = fill(n);
+                let inks = f.mesh_inks.as_ref().unwrap();
+                let (corners, weights) = inks.of(&f.paint).unwrap();
+                assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{weights:?}");
+                assert!(inks.of(&Paint::solid(Color::BLACK)).is_none(), "a recolored piece has other inks");
+                corners.iter().zip(weights).filter(|((_, name, _), _)| name.as_deref() == Some("Gold")).map(|(_, w)| w).sum()
+            })
+            .collect();
+        for (i, share) in gold.iter().enumerate() {
+            let want = 1.0 - ((i % 8) as f32 + 0.5) / 8.0;
+            assert!((share - want).abs() < 1e-6, "piece {i}: {share}, not {want}");
+        }
+        let saved = serde_json::to_string(&kept[0]).unwrap();
+        assert!(!saved.contains("Gold"), "{saved}");
+        assert_eq!(mesh_quad_nodes(&m, 8), plain, "nothing is kept after the separation");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
@@ -1657,6 +1704,11 @@ mod tests {
                 let outline = c.knockout_outline().unwrap_or_else(|| panic!("masked {masked}: an outline"));
                 let NodeKind::Path { path, .. } = &outline.kind else { panic!("a path") };
                 assert_eq!(path.anchor_count(), 3);
+                assert!(c.knocked_out_outline().is_some_and(|o| Arc::ptr_eq(o, outline)), "masked {masked}");
+                // A piece whose opacity and mask define its knockout shape knocks out by its own alpha.
+                let mut shaped = (**c).clone();
+                shaped.knockout_shape = true;
+                assert!(shaped.knockout_outline().is_some() && shaped.knocked_out_outline().is_none(), "masked {masked}");
             }
         }
         // A clip group or masked image that is not a piece knocks out by what it paints.
@@ -1794,6 +1846,26 @@ mod tests {
                 }
             });
             assert_eq!(pieces, [true; 8], "masked {masked}");
+        }
+    }
+
+    /// A blend above the art it clips still clips it once expanded, and one that isn't a clipping
+    /// path takes no mark.
+    #[test]
+    fn an_expanded_blend_stays_the_clipping_path() {
+        let path = |id: u64, x: f64| {
+            let r = craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        for marked in [true, false] {
+            let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![path(3, 0.0), path(4, 50.0)], spec: Default::default() });
+            blend.set_clipping_path(marked);
+            let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![path(1, 0.0), Arc::new(blend)], clip: true });
+            let out = expand_deep(&clip, None);
+            let members = out.children().unwrap();
+            assert!(matches!(members[1].kind, NodeKind::Group { .. }), "{marked}: the blend is expanded");
+            assert_eq!(members[1].is_clipping_path(), marked);
+            assert_eq!(out.clipping_path().map(|n| n.id), Some(NodeId(if marked { 2 } else { 1 })));
         }
     }
 

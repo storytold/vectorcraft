@@ -47,6 +47,7 @@ mod prefs_file;
 mod prefs_roots;
 mod script_actions;
 mod script_console;
+mod script_dates;
 mod script_dialogs;
 mod script_dollar;
 mod script_dom;
@@ -75,6 +76,7 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_layout;
 mod script_text_lists;
 mod script_text_selection;
 mod script_threads;
@@ -1203,7 +1205,7 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the scale frame, the rotation pivot and the guide box and guide line defaults for
+        // The journal adds the scale frame, the scale and rotation pivots and the guide box and guide line defaults for
         // every transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
         if !matches!(id, "object.move" | "object.nudge") {
@@ -1211,7 +1213,8 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
             recorded["guideLines"] = json!(true);
         }
         if id == "object.scale" {
-            recorded["basis"] = json!("box");
+            recorded["basis"] = json!("page");
+            recorded["pivot"] = json!("page");
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");

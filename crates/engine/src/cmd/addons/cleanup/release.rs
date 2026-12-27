@@ -27,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with live effects on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; a shown object takes the text wrap options of the outermost of them that has some (in a clipping group, the clipping path does and the art it clipped has none); objects with live effects on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
         has_doc,
         release_all
     )]
@@ -205,13 +205,13 @@ impl<'a> Release<'a> {
     }
 
     /// Group or compound path `n` replaced by its members, released in turn. Members take on the
-    /// container's opacity, are hidden when it was hidden and locked when it was locked; a
-    /// compound path's take its paint; a clipping group's clipping path becomes a plain path.
+    /// container's opacity and text wrap ([`Node::members_with_text_wrap`]), are hidden when it was
+    /// hidden and locked when it was locked; a compound path's take its paint; a clipping group's
+    /// clipping path becomes a plain path.
     fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
-        let Some(children) = n.children() else { return Ok(()) };
         let mut parts = vec![];
-        for c in children {
-            let mut c = (**c).clone();
+        for c in n.members_with_text_wrap() {
+            let mut c = Arc::unwrap_or_clone(c);
             if clip {
                 c.set_clipping_path(false);
             }
@@ -293,7 +293,7 @@ impl<'a> Release<'a> {
         }
         if self.total() != before {
             let node = Arc::make_mut(&mut n);
-            self.remap_clip_paint(node);
+            remap_clip_paint(node, &self.left);
             if let Some(ch) = node.children_mut() {
                 *ch = kept;
             }
@@ -329,26 +329,33 @@ impl<'a> Release<'a> {
             None => into.push(id),
         }
     }
+}
 
-    /// Transfer a separated paint group or path's exclusion to the objects it leaves.
-    fn remap_clip_paint(&self, node: &mut Node) {
-        let Some(bounds) = node.clip_paint_bounds() else { return };
-        let children: HashSet<_> = node.children().into_iter().flatten().map(|child| child.id).collect();
-        let replacement = |id| self.left.get(&id).filter(|_| children.contains(&id));
-        if !bounds.paint.iter().copied().any(|id| replacement(id).is_some()) {
-            return;
-        }
-        let mut sources = HashSet::new();
-        let mut replacements = HashSet::new();
-        let mut paint = Vec::new();
-        for id in bounds.paint.iter().copied().filter(|id| sources.insert(*id)) {
-            let parts = replacement(id).map_or(std::slice::from_ref(&id), Vec::as_slice);
-            paint.extend(parts.iter().copied().filter(|id| replacements.insert(*id)));
-        }
-        if let Some(bounds) = node.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
-            bounds.paint = paint;
-        }
+/// Transfer the exclusion of separated clipping paint in `node`, at any depth, to the objects `left` in
+/// its place.
+pub(super) fn remap_clip_paint(node: &mut Node, left: &HashMap<NodeId, Vec<NodeId>>) {
+    let Some(bounds) = node.clip_paint_bounds() else { return };
+    if !bounds.paint.iter().any(|id| left.contains_key(id)) {
+        return;
     }
+    let mut sources = HashSet::new();
+    let mut replacements = HashSet::new();
+    let mut paint = Vec::new();
+    for id in bounds.paint.iter().copied().filter(|id| sources.insert(*id)) {
+        let parts = left.get(&id).map_or(std::slice::from_ref(&id), Vec::as_slice);
+        paint.extend(parts.iter().copied().filter(|id| replacements.insert(*id)));
+    }
+    if let Some(bounds) = node.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+        bounds.paint = paint;
+    }
+}
+
+/// The groups and layers at or above `ids` that keep separated clipping paint out of the bounds their
+/// effects measure ([`Node::clip_paint_bounds`]).
+pub(super) fn clip_paint_holders(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let around = ids.into_iter().filter_map(|id| d.ancestry(id)).flatten().filter(|id| seen.insert(*id));
+    around.filter(|id| d.node(*id).is_some_and(|n| n.clip_paint_bounds().is_some())).collect()
 }
 
 /// Whether shown artwork in `n` overlaps a locked artboard: a plain group that is not live
@@ -364,7 +371,7 @@ fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
 }
 
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
-fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
+pub(super) fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|chain| {
         chain
             .windows(2)
@@ -479,10 +486,9 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
         let ids: Vec<u64> = sel.objects.iter().map(|i| i.0).collect();
         return Ok(json!({ "scope": name, "ids": ids, "groups": 0, "clipGroups": 0, "compoundPaths": 0 }));
     }
-    let parents: HashSet<_> = items.iter().filter(|(id, _)| run.left.contains_key(id)).filter_map(|(id, _)| d.parent_of(*id)).collect();
-    for parent in parents {
-        if let Some(node) = d.node_mut(parent) {
-            run.remap_clip_paint(node);
+    for holder in clip_paint_holders(&d, items.iter().map(|(id, _)| *id)) {
+        if let Some(node) = d.node_mut(holder) {
+            remap_clip_paint(node, &run.left);
         }
     }
     d.insert_beside(items, true)?;

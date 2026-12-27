@@ -296,6 +296,23 @@ fn a_draft_samples_the_3d_effect_at_low_quality() {
     assert_eq!(sampled(), start + 2, "the draft art is kept");
 }
 
+/// Inside a limit on 3D geometry the dots are made whole and counted, since they are kept for later
+/// drawing, and once the limit is passed no more are made.
+#[test]
+fn dots_made_inside_a_geometry_limit_are_whole_and_counted() {
+    use vectorcraft_effects::addons::halftone::{halftone_art, set_art};
+    use vectorcraft_effects::{geometry_work, within_geometry_work};
+    set_art(art);
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6}));
+    let before = geometry_work();
+    let (first, second) = within_geometry_work(1, || (halftone_art(&d, &n), halftone_art(&d, &n)));
+    // The square is five cells wide and high, of 256 steps each.
+    assert!(geometry_work() - before >= 25 * 256);
+    assert!(first.is_some() && second.is_none());
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6, "angle": 45}));
+    assert_eq!(art(&d, &n), first, "the same dots as without a limit");
+}
+
 #[test]
 fn unclipped_dots_reach_past_the_object() {
     let (d, n) = doc(50.0, 40.0, json!({"frequency": 9, "invert": true, "clip": false}));
@@ -651,6 +668,32 @@ fn thin_scattered_art_can_be_sampled_within_render_limits() {
             assert!((f64::from(w) - region.width() * scale).abs() <= 1.0);
             assert!((f64::from(h) - region.height() * scale).abs() <= 1.0);
             assert!(region.x0 < bounds.x0 && region.y0 < bounds.y0 && region.x1 > bounds.x1 && region.y1 > bounds.y1);
+        }
+    }
+}
+
+#[test]
+fn sampling_charges_the_display_and_ink_passes() {
+    use vectorcraft_doc::ColorMode;
+    use vectorcraft_effects::render_allowance::{Allowance, with_allowance};
+
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for mono in [false, true] {
+            for clip in [false, true] {
+                let (mut d, mut n) = doc(10.0, 10.0, json!({}));
+                d.color_mode = mode;
+                n.appearance.effects.clear();
+                let mut ht = Halftone::from_params(&json!({}));
+                ht.mono = mono;
+                ht.clip = clip;
+                let display = if mode == ColorMode::Cmyk { 2 } else { 1 };
+                let passes = if mono { display } else { 2 } + if clip { display } else { 0 };
+                let allowance = Allowance { images: 1, pixels: 10 * 10 * passes, refused: false };
+                let (read, left) = with_allowance(allowance, || super::read(&d, vec![n], &ht, Rect::new(10.0, 10.0, 20.0, 20.0), 1.0, false));
+                assert!(read.is_some());
+                assert!(!left.refused);
+                assert_eq!(left.pixels, 0, "{mode:?}, mono {mono}, clip {clip}");
+            }
         }
     }
 }

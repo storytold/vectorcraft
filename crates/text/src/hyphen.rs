@@ -9,18 +9,22 @@
 //! [`set_hyphenation_exceptions`].
 //!
 //! Each run hyphenates in its own language ([`vectorcraft_doc::CharStyle::language`]). English
-//! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish and Finnish use
-//! bundled hyph-utf8 patterns. Any other language uses the break points of its installed Language
-//! pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use
-//! craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
-//! embed their patterns), and the rest only break at user exceptions. Breaks in every language but
-//! English preserve Unicode grapheme boundaries.
+//! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish, Finnish,
+//! Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian use bundled hyph-utf8 patterns.
+//! Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, break between
+//! orthographic syllables (aksharas) by craft-proof's rules, except in the exception words of their
+//! pack. Any other language uses the break points of its installed Language pack. Without them,
+//! German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use craft-proof's patterns
+//! and rules (German, Polish, Portuguese and Italian only in builds that embed their patterns), and
+//! the rest only break at user exceptions. Breaks at exceptions and in every language but English
+//! preserve Unicode grapheme boundaries.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use craft_proof::ProofLang;
+use unicode_normalization::UnicodeNormalization;
 use vectorcraft_doc::HyphenationOptions;
 
 mod bundled;
@@ -35,6 +39,8 @@ pub(crate) enum Language {
     Indic(u8),
     /// One of [`bundled::TAGS`].
     Bundled(u8),
+    /// Greek in a paragraph in polytonic spelling ([`has_polytonic_letter`]). No tag selects it.
+    PolytonicGreek,
     /// Any other language ([`proof`]).
     Proof(ProofLang),
 }
@@ -63,6 +69,18 @@ impl Language {
             lang => Self::Proof(proof::regional(lang, tag)),
         }
     }
+
+    /// Whether this is Greek as its tag selects it.
+    pub(crate) fn is_greek(self) -> bool {
+        matches!(self, Self::Bundled(index) if bundled::TAGS.get(usize::from(index)) == Some(&"el"))
+    }
+}
+
+/// Whether `text`, a paragraph's Greek or a stretch of it, holds a letter that only polytonic
+/// spelling has. The paragraph is then in polytonic spelling, and all its Greek words break at the
+/// polytonic patterns ([`Language::PolytonicGreek`]), one with only an acute or no mark included.
+pub(crate) fn has_polytonic_letter(text: &str) -> bool {
+    bundled::has_polytonic_letter(text)
 }
 
 /// Keep combining marks and joiners in the same hyphenation word as their letters.
@@ -86,11 +104,16 @@ enum Exception {
 }
 
 impl Exception {
-    /// The break points in `word`, the word as it is written in the text.
+    /// The break points in `word`, the word as it is written in the text. None falls inside a
+    /// grapheme, as between a letter and its combining accent.
     fn points_in(&self, word: &str) -> Vec<usize> {
         match self {
             Self::Never => vec![],
-            Self::Only(points) => lowercase_points_to_word(word, points),
+            Self::Only(points) => {
+                let mut points = normalized_points_to_word(word, points);
+                indic::retain_boundaries(word, &mut points);
+                points
+            }
         }
     }
 }
@@ -124,7 +147,8 @@ fn parse_list(source: &str) -> Exceptions {
 
 /// Preferences › Hyphenation › Exceptions: comma-separated words. A word with no hyphens is never
 /// hyphenated; hyphens mark the only allowed break points (`ty-pog-ra-phy`). Matching is
-/// case-insensitive. Empty clears the list. With the `test-fonts` feature, the change waits while
+/// case-insensitive, and a word matches in each Unicode spelling of its letters (`é` as one character
+/// or as `e` and U+0301). Empty clears the list. With the `test-fonts` feature, the change waits while
 /// another thread holds `test_fonts::steady_fonts`.
 pub fn set_hyphenation_exceptions(source: &str) {
     let list = parse_list(source);
@@ -165,47 +189,50 @@ fn parse_exception(entry: &str) -> (String, Exception) {
     }
     let mut word = String::new();
     let mut points = Vec::new();
+    let mut n = 0;
     for ch in entry.chars() {
         if ch == '-' {
-            let at = word.chars().count();
-            if at > 0 {
-                points.push(at);
-            }
+            points.push(n);
         } else {
-            for c in ch.to_lowercase() {
-                word.push(c);
-            }
+            word.push(ch);
+            n += normalized(ch).count();
         }
     }
-    let n = word.chars().count();
     points.retain(|&p| p > 0 && p < n);
-    points.sort_unstable();
     points.dedup();
-    (word, Exception::Only(points))
+    (normalize_word(&word), Exception::Only(points))
 }
 
-/// Exception points count chars of the lowercased word; lowercasing can add chars ('İ' becomes
-/// 'i' + U+0307), so map each point back to the char index in `word` it falls before. Points
-/// inside one char's lowercase expansion are dropped; a point at the end of the word is kept.
-fn lowercase_points_to_word(word: &str, pts: &[usize]) -> Vec<usize> {
+/// Exception points count chars of the normalized word ([`normalize_word`]), which can have more
+/// chars ('İ' becomes 'i' + U+0307, and 'é' becomes 'e' + U+0301), so map each point back to the
+/// char index in `word` it falls before. Points inside the chars that one char becomes are dropped;
+/// a point at the end of the word is kept.
+fn normalized_points_to_word(word: &str, pts: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(pts.len());
-    let mut lower = 0;
+    let mut at = 0;
     let mut len = 0;
     for (i, ch) in word.chars().enumerate() {
-        if pts.contains(&lower) {
+        if pts.contains(&at) {
             out.push(i);
         }
-        lower += ch.to_lowercase().count();
+        at += normalized(ch).count();
         len = i + 1;
     }
-    if pts.contains(&lower) {
+    if pts.contains(&at) {
         out.push(len);
     }
     out
 }
 
+/// The chars that `c` becomes in a [`normalize_word`]: lowercase and decomposed (NFD).
+fn normalized(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().nfd()
+}
+
+/// `word` as the exceptions are looked up: lowercase and decomposed (NFD), so that every Unicode
+/// spelling of its letters is the same word.
 fn normalize_word(word: &str) -> String {
-    word.chars().flat_map(|c| c.to_lowercase()).collect()
+    word.chars().flat_map(char::to_lowercase).nfd().collect()
 }
 
 /// Look the word up under the preferences lock. Only the matched [`Exception`] is cloned, never
@@ -239,10 +266,18 @@ fn onset_pair(a: char, b: char) -> bool {
 }
 
 /// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
-/// of an installed Language pack. In a language where this is false (English, those with patterns
-/// bundled here, and the others broken between aksharas), a pack adds no break points.
+/// of an installed Language pack. In a language where this is false, a pack changes nothing (English
+/// and those with patterns bundled here) or only the words it lists as exceptions (the others broken
+/// between aksharas: [`language_breaks_change_with_a_pack`]).
 pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
     matches!(Language::from_tag(language), Language::Proof(lang) if proof::reads_pack_patterns(lang))
+}
+
+/// Whether installing or removing a Language pack can change where text in `language` (as in
+/// [`language_has_patterns`]) breaks: by the pack's patterns ([`language_reads_pack_patterns`]) or
+/// by its exception words.
+pub fn language_breaks_change_with_a_pack(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(_))
 }
 
 /// Whether the Language pack for `language` is known to have hyphenation patterns before the pack
@@ -257,13 +292,14 @@ pub fn language_has_patterns(language: Option<&str>) -> bool {
     match Language::from_tag(language) {
         Language::None => false,
         Language::Proof(lang) => proof::available(lang),
-        Language::English | Language::Indic(_) | Language::Bundled(_) => true,
+        Language::English | Language::Indic(_) | Language::Bundled(_) | Language::PolytonicGreek => true,
     }
 }
 
-/// Language-specific break points as character indices. In every language but English, points and
-/// exceptions are filtered to whole graphemes; the paragraph's length options count Unicode
-/// characters.
+/// Language-specific break points as character indices. Exceptions, and the points of every language
+/// but English, are filtered to whole graphemes. The paragraph's length options count a letter and the
+/// combining marks that compose with it as one letter, and every Unicode character in English and
+/// the Indian languages. `word` is read by itself: a Greek word breaks as in a paragraph of its own.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
     points_for(word, opts, Language::from_tag(language))
 }
@@ -292,15 +328,11 @@ pub fn hyphen_points_in(word: &str, opts: &HyphenationOptions, patterns: bool) -
 }
 
 /// Apply exceptions first, then language rules and paragraph limits, protecting the clusters of
-/// every language but English.
+/// exceptions and of every language but English.
 pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
-    let whole_graphemes = matches!(language, Language::Indic(_) | Language::Bundled(_) | Language::Proof(_));
+    let whole_graphemes = !matches!(language, Language::None | Language::English);
     if let Some(ex) = exception_for(word) {
-        let mut points = ex.points_in(word);
-        if whole_graphemes {
-            indic::retain_boundaries(word, &mut points);
-        }
-        return points;
+        return ex.points_in(word);
     }
     // Apostrophes around a word are quotation marks: neither the rules nor the limits count them.
     let inner = word.trim_matches(is_apostrophe);
@@ -332,15 +364,39 @@ pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Langua
     points
 }
 
-/// An apostrophe or a single closing quotation mark.
+/// An apostrophe, a single closing quotation mark or the modifier letter apostrophe (U+02BC).
 fn is_apostrophe(c: char) -> bool {
-    matches!(c, '\'' | '’')
+    matches!(c, '\'' | '’' | 'ʼ')
 }
 
 /// Whether every letter of `word` is a capital. Combining marks and apostrophes have no case, so a
 /// decomposed capital ("O" + U+0308) counts by its letter and "L’HYPHÉNATION" is all capitals.
 fn all_capitals(word: &str) -> bool {
-    word.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c) && !is_apostrophe(c)).all(char::is_uppercase)
+    word.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c) && !is_apostrophe(c)).all(is_capital)
+}
+
+/// Whether `c` is a capital. A Greek capital with an iota below or beside it ("ᾍ" in "ᾍδης") is a
+/// titlecase letter in Unicode, and its decomposed spelling starts with a capital.
+fn is_capital(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    c.is_uppercase() || matches!(get_general_category(c), GeneralCategory::TitlecaseLetter)
+}
+
+/// The index in `word` of the character each letter starts at, as the paragraph limits count letters.
+/// A letter and the combining marks that compose with it are one, so both spellings of a word have
+/// the same limits. The languages with bundled patterns take theirs from [`bundled::letters`], and
+/// English and the Indian languages count every character.
+fn letter_starts(chars: &[char]) -> Vec<usize> {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    let mut start = 0;
+    let mut starts = Vec::with_capacity(chars.len());
+    for group in chars.chunk_by(|_, c| is_combining_mark(*c)) {
+        // No more than the characters written: some composed ones only have a decomposed NFC.
+        let count = group.iter().copied().nfc().count().min(group.len());
+        starts.extend(std::iter::repeat_n(start, count));
+        start += group.len();
+    }
+    starts
 }
 
 /// The language rules' points within the paragraph limits, before any exception.
@@ -359,19 +415,36 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
         return vec![];
     }
     // A capital after an apostrophe starts a name too ("l’Argentine").
-    if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(char::is_uppercase)) {
+    if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(is_capital)) {
+        return vec![];
+    }
+    let (letters, starts) = match language {
+        Language::Bundled(_) | Language::PolytonicGreek => {
+            let (letters, starts) = bundled::letters(&c);
+            (letters, Some(starts))
+        }
+        Language::Proof(_) => (vec![], Some(letter_starts(&c))),
+        Language::None | Language::English | Language::Indic(_) => (vec![], None),
+    };
+    let starts = starts.as_deref();
+    let length = starts.map_or(n, <[usize]>::len);
+    if length <= longer_than {
         return vec![];
     }
     let before = usize::try_from(opts.after_first).unwrap_or(usize::MAX).max(1);
     let after = usize::try_from(opts.before_last).unwrap_or(usize::MAX).max(1);
     let own = match language {
         Language::Indic(index) => Some(indic::points(word, usize::from(index))),
-        Language::Bundled(index) => Some(bundled::points(word, usize::from(index))),
+        Language::Bundled(index) => Some(bundled::points(&letters, starts.unwrap_or_default(), usize::from(index))),
+        Language::PolytonicGreek => Some(bundled::polytonic_greek_points(&letters, starts.unwrap_or_default())),
         Language::Proof(lang) => Some(proof::points(word, lang)),
         Language::None | Language::English => None,
     };
     if let Some(mut points) = own {
-        points.retain(|p| *p >= before && n.saturating_sub(*p) >= after);
+        points.retain(|p| {
+            let first = starts.map_or(*p, |starts| starts.partition_point(|start| start < p));
+            first >= before && length.saturating_sub(first) >= after
+        });
         indic::retain_boundaries(word, &mut points);
         return points;
     }
@@ -544,14 +617,214 @@ mod tests {
         }
         for tag in bundled::TAGS {
             // "İ" lowercases to "i" and a combining dot, so it is not the "i" of the patterns.
-            for word in ["Łódzkaliano", "родина", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
+            for word in ["Łódzkaliano", "съезд", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
                 assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
             }
         }
     }
 
-    /// French patterns read an apostrophe; in the other languages the letters on each side of one
-    /// break as words of their own. A decomposed word breaks as its composed spelling.
+    /// Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian break at their bundled patterns,
+    /// with regional tags too, and leave the letters their pattern file asks for on each side.
+    #[test]
+    fn estonian_to_ukrainian_break_at_their_own_patterns() {
+        for (tags, word, points) in [
+            (["et", "et-EE"], "sõnaraamat", vec![2, 4, 7]),
+            (["et", "ET"], "raamatukogu", vec![3, 5, 7]),
+            // The patterns give ar-vu-ti; three letters stay after a break.
+            (["et", "et-EE"], "arvuti", vec![2]),
+            (["lt", "lt-LT"], "vaikas", vec![3]),
+            (["lt", "LT"], "žodynas", vec![2, 4]),
+            (["sk", "sk-SK"], "Slovensko", vec![3, 6]),
+            (["sk", "sk-SK"], "počítač", vec![2, 4]),
+            // An exception word of the Slovak file, me-tó-da, with three letters after a break.
+            (["sk", "SK"], "metóda", vec![2]),
+            // A letter no Slovak pattern names.
+            (["sk", "sk-SK"], "stĺpček", vec![4]),
+            (["sl", "sl-SI"], "knjižnica", vec![4, 7]),
+            (["sl", "SL"], "Ljubljana", vec![3, 7]),
+            (["el", "el-GR"], "άνθρωπος", vec![2, 5]),
+            (["el", "EL-cy"], "σχολείο", vec![3, 6]),
+            (["uk", "uk-UA"], "українська", vec![4, 6]),
+            (["uk", "UK"], "словник", vec![4]),
+        ] {
+            for tag in tags {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
+        }
+        // A letter the language does not use keeps the word whole.
+        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "σχολείοq"), ("uk", "словникы")]
+        {
+            assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+        }
+        // Capitals, which Greek writes without accents, stay whole; one capital keeps the points.
+        assert!(hyphen_points_for_language("ΑΝΘΡΩΠΟΣ", &open(), Some("el")).is_empty());
+        assert_eq!(hyphen_points_for_language("Άνθρωπος", &open(), Some("el")), vec![2, 5]);
+        // The paragraph's own limits still apply: σχο-λεί-ο keeps the point with three letters on each side.
+        assert_eq!(hyphen_points_for_language("σχολείο", &HyphenationOptions::default(), Some("el")), vec![3]);
+    }
+
+    /// A Greek word with a mark of the polytonic spelling breaks at the polytonic patterns, whether its
+    /// letters are composed or carry combining marks, and never between a letter and its marks.
+    #[test]
+    fn polytonic_greek_breaks_at_its_own_patterns() {
+        for (word, points) in [
+            ("ἄνθρωπος", vec![2, 5]),
+            ("Ἄνθρωπος", vec![2, 5]),
+            ("ἑλληνικὴ", vec![2, 4, 6]),
+            ("σχολεῖο", vec![3, 6]),
+            ("ᾠδή", vec![1]),
+            ("Πύῤῥος", vec![3]),
+            ("ἀϋπνία", vec![1, 2, 5]),
+            // Breathings next to the acute of the monotonic spelling.
+            ("ἐλευθερία", vec![1, 4, 6, 8]),
+            ("ἄνθρωπός", vec![2, 5]),
+            // The apostrophe of an elision stays with the vowel after it.
+            ("ἀπ’ὅλα", vec![4]),
+            // Combining marks, in the canonical order and not.
+            ("α\u{313}\u{301}νθρωπος", vec![4, 7]),
+            ("σχολει\u{342}ο", vec![3, 7]),
+            ("ω\u{313}\u{345}δή", vec![3]),
+            ("ω\u{345}\u{313}δή", vec![3]),
+            ("α\u{301}\u{313}νθρωπος", vec![4, 7]),
+            ("ά\u{313}νθρωπος", vec![3, 6]),
+            ("Α\u{301}\u{313}νθρωπος", vec![4, 7]),
+            ("τω\u{342}\u{314}δε", vec![4]),
+            // Capitals that have no composed character.
+            ("Υ\u{313}\u{301}μμες", vec![4]),
+            ("Ω\u{342}τα", vec![2]),
+            // An iota written beside its vowel, and the same word with it below.
+            ("ἀρετῆισι", vec![1, 3, 6]),
+            ("ἀρετῇσι", vec![1, 3, 5]),
+            ("Ἅιδης", vec![2]),
+            ("ἄισματα", vec![2, 5]),
+            // The two spellings divide ντ in their own ways.
+            ("παντὸς", vec![3]),
+            ("πάντων", vec![2]),
+            // An acute by itself, also from the Greek Extended block, is monotonic.
+            ("άνθρωπος", vec![2, 5]),
+            ("\u{1f71}νθρωπος", vec![2, 5]),
+        ] {
+            for tag in ["el", "el-GR", "EL_cy"] {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
+        }
+        // The paragraph's own limits still apply.
+        assert_eq!(hyphen_points_for_language("ἄνθρωπος", &HyphenationOptions::default(), Some("el")), vec![5]);
+        // An acute written before a diaeresis is monotonic too.
+        assert_eq!(hyphen_points_for_language("προ\u{390}σταμαι", &open(), Some("el")), vec![3, 4, 7]);
+        for word in ["προι\u{301}\u{308}σταμαι", "προι\u{308}\u{301}σταμαι"] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some("el")), vec![3, 6, 9], "{word}");
+        }
+    }
+
+    /// The paragraph's limits count a letter with its combining marks as one, so a decomposed word
+    /// keeps the break points its composed spelling keeps.
+    #[test]
+    fn paragraph_limits_count_a_letter_with_its_marks_once() {
+        let d = HyphenationOptions::default();
+        let limits =
+            |longer: u32, first: u32, last: u32| HyphenationOptions { words_longer_than: longer, after_first: first, before_last: last, ..d.clone() };
+        for (tag, composed, marked, opts) in [
+            // Three letters are not longer than five.
+            ("el", "ᾠδή", "ω\u{313}\u{345}δη\u{301}", d.clone()),
+            // ἄν-θρω-πός leaves two letters before a break or three after it.
+            ("el", "ἄνθρωπός", "ἄνθρωπο\u{301}ς", limits(0, 3, 4)),
+            ("el", "ἄνθρωπός", "α\u{313}\u{301}νθρωπός", limits(0, 3, 4)),
+            // hy-phén has six letters.
+            ("fr", "hyphén", "hyphe\u{301}n", limits(6, 1, 1)),
+            // чай-ник has six letters, three on each side.
+            ("ru", "чайник", "чаи\u{306}ник", limits(6, 1, 1)),
+            ("ru", "чайник", "чаи\u{306}ник", limits(0, 4, 1)),
+        ] {
+            assert!(!hyphen_points_for_language(composed, &open(), Some(tag)).is_empty(), "{tag}: {composed} has break points");
+            for word in [composed, marked] {
+                assert_eq!(hyphen_points_for_language(word, &opts, Some(tag)), Vec::<usize>::new(), "{tag}: {word}");
+            }
+        }
+        // Points within the limits stay, at the character their letter starts at.
+        assert_eq!(hyphen_points_for_language("чаи\u{306}ник", &d, Some("ru")), vec![4]);
+        assert_eq!(hyphen_points_for_language("α\u{313}\u{301}νθρωπος", &d, Some("el")), vec![7]);
+    }
+
+    /// A polytonic word stays whole with a mark or a letter that no pattern names, a breve and a macron
+    /// included, with fewer than two letters, and past the pattern reader's limit.
+    #[test]
+    fn polytonic_greek_words_that_stay_whole() {
+        assert_eq!(hyphen_points_for_language("καλὸς", &open(), Some("el")), vec![2]);
+        for word in ["κ\u{1fb0}λὸς", "κα\u{306}λὸς", "κα\u{304}λὸς", "κα\u{323}λὸς", "καλὸςq", "ἀπ’ὅλαq", "", "ὦ", "ω\u{313}\u{342}"]
+        {
+            assert!(hyphen_points_for_language(word, &open(), Some("el")).is_empty(), "{word}");
+        }
+        assert!(hyphen_points_for_language(&"ὁδός".repeat(2000), &open(), Some("el")).is_empty());
+    }
+
+    /// In a paragraph in polytonic spelling a word with only an acute, or with no mark, breaks at the
+    /// polytonic patterns, composed or not, within the paragraph's limits. By itself it breaks at the
+    /// monotonic ones.
+    #[test]
+    fn a_greek_word_breaks_by_the_spelling_of_its_paragraph() {
+        for (word, alone, in_polytonic) in [
+            ("λέγοντες", vec![2, 4], vec![2, 5]),
+            ("λε\u{301}γοντες", vec![3, 5], vec![3, 6]),
+            ("πάντων", vec![2], vec![3]),
+            ("οντότητα", vec![1, 4, 6], vec![2, 4, 6]),
+            ("άνθρωπος", vec![2, 5], vec![2, 5]),
+        ] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some("el")), alone, "{word} alone");
+            assert_eq!(points_for(word, &open(), Language::PolytonicGreek), in_polytonic, "{word} in polytonic text");
+        }
+        assert_eq!(points_for("λέγοντες", &HyphenationOptions::default(), Language::PolytonicGreek), vec![5]);
+        assert!(points_for("ΛΕΓΟΝΤΕΣ", &open(), Language::PolytonicGreek).is_empty(), "capitals");
+    }
+
+    /// Text is in polytonic spelling by one letter that only that spelling has, composed or with its
+    /// marks in any order. An acute, a diaeresis, another script and a sign that stands by itself do
+    /// not make it so.
+    #[test]
+    fn one_letter_puts_greek_text_in_polytonic_spelling() {
+        for text in ["λέγοντες ἔχοντες", "καλὸς", "λόγῳ", "ε\u{313}\u{301}χω", "ε\u{301}\u{313}χω", "και τοῦ", "ά\u{304}", "\u{1fbc}"]
+        {
+            assert!(has_polytonic_letter(text), "{text}");
+        }
+        for text in ["", "λέγοντες έχοντες", "λ\u{1f73}γοντες", "λε\u{301}γοντες", "προΐσταμαι", "père", "αλλ\u{1fbd} εγώ", "α \u{300}"]
+        {
+            assert!(!has_polytonic_letter(text), "{text}");
+        }
+    }
+
+    /// `ᾍ`, one character in titlecase, is a capital as its decomposed spelling is: a word in capitals
+    /// stays whole, and one that starts with it follows Hyphenate Capitalized Words.
+    #[test]
+    fn a_greek_capital_with_an_iota_is_a_capital() {
+        let lowercase_only = HyphenationOptions { capitalized: false, ..open() };
+        for (mixed, capitals, points) in [
+            ("\u{1f8d}δης", "\u{1f8d}ΔΗΣ", vec![1]),
+            // The same words with combining marks.
+            ("Α\u{314}\u{301}\u{345}δης", "Α\u{314}\u{301}\u{345}ΔΗΣ", vec![4]),
+        ] {
+            assert_eq!(hyphen_points_for_language(mixed, &open(), Some("el")), points, "{mixed}");
+            assert!(hyphen_points_for_language(mixed, &lowercase_only, Some("el")).is_empty(), "{mixed}");
+            assert!(hyphen_points_for_language(capitals, &open(), Some("el")).is_empty(), "{capitals}");
+        }
+    }
+
+    /// Latvian, Hungarian, Romanian and Icelandic have no bundled patterns: without a Language pack a
+    /// word stays whole, and an exception still marks its break points.
+    #[test]
+    fn languages_without_bundled_patterns_take_exceptions() {
+        for tag in ["lv", "hu", "ro", "is"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            assert!(hyphen_points_for_language("tipografija", &open(), Some(tag)).is_empty(), "{tag}");
+        }
+        with_exceptions("tipo-grafija", || {
+            for tag in ["lv", "hu", "ro", "is"] {
+                assert_eq!(hyphen_points_for_language("tipografija", &open(), Some(tag)), vec![4], "{tag}");
+            }
+        });
+    }
+
+    /// French, Greek and Ukrainian patterns read an apostrophe; in the other languages the letters on
+    /// each side of one break as words of their own. A decomposed word breaks as its composed spelling.
     #[test]
     fn bundled_languages_take_apostrophes_and_decomposed_letters() {
         for (tag, word, points) in [
@@ -567,8 +840,18 @@ mod tests {
             ("nl", "programma’s", vec![3, 7]),
             ("nl", "'programma", vec![4, 8]),
             ("es", "tipografi\u{301}a", vec![2, 4, 7]),
+            // Ukrainian keeps the apostrophe with the letter before it, in each of its three characters.
+            ("uk", "бур'ян", vec![4]),
+            ("uk", "бур’ян", vec![4]),
+            ("uk", "бурʼян", vec![4]),
+            ("uk", "здоров’я", vec![3]),
+            ("uk", "Украі\u{308}нська", vec![4, 7]),
+            ("el", "α\u{301}νθρωπος", vec![3, 6]),
         ] {
             assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+        }
+        for word in ["БУР'ЯН", "БУР’ЯН", "БУРʼЯН"] {
+            assert!(hyphen_points_for_language(word, &open(), Some("uk")).is_empty(), "all capitals: {word}");
         }
     }
 
@@ -682,7 +965,10 @@ mod tests {
         for l in [Some("ca"), Some("sv"), Some("hr"), Some("cs"), Some("nb"), Some("fil"), Some("eng"), Some("x-unknown"), Some(""), Some("é")] {
             assert!(!language_has_patterns(l), "{l:?}");
         }
-        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU", "fr", "es", "nl", "da", "fi", "FR-ca", "es-419"] {
+        for l in ["bg", "tr", "ru", "BG-bg", "tr-CY", "ru-RU", "FR-ca", "es-419"] {
+            assert!(language_has_patterns(Some(l)), "{l}");
+        }
+        for l in bundled::TAGS {
             assert!(language_has_patterns(Some(l)), "{l}");
         }
         for (l, embedded) in [("de", Patterns::de()), ("pl", Patterns::pl()), ("pt", Patterns::pt()), ("it", Patterns::it())] {
@@ -773,7 +1059,7 @@ mod tests {
             assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
             assert!(language_pack_has_patterns(Some(tag)), "{tag}");
         }
-        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "uk", "ar", "ks", "sa-Latn"] {
+        for tag in ["bg", "tr-TR", "ru", "sv", "ca-ES", "sr-Latn", "is", "lv", "hu-HU", "ro", "ar", "ks", "sa-Latn"] {
             assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
             assert!(!language_pack_has_patterns(Some(tag)), "{tag}");
         }
@@ -808,18 +1094,116 @@ mod tests {
         assert_eq!(hyphen_points_for_language("Ankara’dan", &open(), Some("tr")), vec![2, 4]);
     }
 
-    /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.
+    /// Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, break
+    /// between aksharas with no pack, in any region.
     #[test]
-    fn sanskrit_without_allowlisted_patterns_uses_only_exceptions() {
-        let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
-        for tag in ["sa", "SA-IN", "sa-Deva", "sa-Latn"] {
-            assert!(!language_has_patterns(Some(tag)), "{tag}");
-            assert!(hyphen_points_for_language("किकिकिकि", &opts, Some(tag)).is_empty());
-            assert!(hyphen_points_for_language("typography", &opts, Some(tag)).is_empty(), "no English fallback");
+    fn devanagari_languages_without_patterns_break_between_aksharas() {
+        for (tags, word, points) in [
+            (["sa", "SA-IN"], "धर्मक्षेत्रे", vec![1, 4, 8]),
+            // The last letter has no vowel, so it stays with the syllable before it.
+            (["sa", "sa-Deva"], "संस्कृतम्", vec![2, 6]),
+            (["ne", "ne_NP"], "नेपाली", vec![2, 4]),
+            // Vowels written as letters of their own.
+            (["ne", "ne-IN"], "आउनु", vec![1, 2]),
+            (["kok", "kok-IN"], "कोंकणी", vec![3, 4]),
+            (["mai", "mai-IN"], "मैथिली", vec![2, 4]),
+            (["bho", "bho-IN"], "भोजपुरी", vec![2, 3, 5]),
+            (["ks-Deva", "ks-Deva-IN"], "कॉशुर", vec![2, 4]),
+        ] {
+            for tag in tags {
+                assert!(language_has_patterns(Some(tag)), "{tag}");
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
         }
-        with_exceptions("कि-किकिकि", || {
-            assert_eq!(hyphen_points_for_language("किकिकिकि", &opts, Some("sa")), vec![2]);
+        // Three-letter codes of languages whose bundled patterns only the two-letter code selects.
+        for tag in ["hin", "hin-IN", "hin-Deva-IN", "hin-IN-u-nu-latn", "guj-IN", "mar-IN"] {
+            assert!(language_has_patterns(Some(tag)), "{tag}");
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        for tag in ["hin-Latn", "guj-Latn-IN"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        assert_eq!(hyphen_points_for_language("किकिकिकि", &open(), Some("hin-IN")), vec![2, 4, 6]);
+    }
+
+    /// No break falls inside an akshara or next to a joiner, and a word with a letter of another
+    /// script stays whole.
+    #[test]
+    fn aksharas_and_words_of_other_scripts_stay_whole() {
+        for (word, points) in [
+            // A conjunct as it is, with a non-joiner and with a joiner.
+            ("क्षकि", vec![3]),
+            ("क्\u{200c}षकि", vec![4]),
+            ("क्\u{200d}षकि", vec![4]),
+            // The same non-joiner after a consonant that closes a syllable: it takes no break before it.
+            ("श्रीमान्\u{200c}को", vec![4]),
+            // At the end of the word it stays with the syllable before it, which keeps its break.
+            ("श्रीमान्\u{200c}", vec![4]),
+            // In a conjunct of three, with a nukta and a joiner.
+            ("किक\u{93c}्\u{200d}त्\u{200c}रकि", vec![10]),
+            // A non-joiner between two aksharas.
+            ("कि\u{200c}किकि", vec![5]),
+            // A stored nukta, and the letters that hold one.
+            ("क\u{93c}िक\u{93c}ि", vec![3]),
+            ("\u{958}ि\u{958}ि", vec![2]),
+            // The letters on each side of an apostrophe break by themselves.
+            ("किकि’किकि", vec![2, 7]),
+            ("वाक्", vec![]),
+            ("", vec![]),
+            ("क", vec![]),
+        ] {
+            for tag in ["sa", "ne", "kok"] {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word:?}");
+            }
+        }
+        // The virama of another script, in a language that only its three-letter code brings here.
+        assert_eq!(hyphen_points_for_language("উদ্\u{200c}যাপন", &open(), Some("ben")), vec![6, 7]);
+        for word in ["typography", "किकिकिabc", "कিকিকি", "ॐकिकिकि", "родина"] {
+            for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+        // Another script in the tag, and Kashmiri with none, which is written in Arabic letters.
+        for tag in ["sa-Latn", "kok-Latn", "ne-Latn", "hin-Latn", "guj-Latn-IN", "ks", "ks-Arab"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            for word in ["किकिकिकि", "typography"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+    }
+
+    /// The paragraph's limits and the Preferences exceptions apply between aksharas.
+    #[test]
+    fn limits_and_exceptions_apply_between_aksharas() {
+        let d = HyphenationOptions::default();
+        let word = "धर्मक्षेत्रे";
+        assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4, 8]);
+        assert!(hyphen_points_for_language(word, &HyphenationOptions { words_longer_than: 12, ..d.clone() }, Some("sa")).is_empty());
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { after_first: 5, ..d.clone() }, Some("sa")), vec![8]);
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { before_last: 5, ..d.clone() }, Some("sa")), vec![4]);
+        assert!(hyphen_points_for_language("नेपाली", &d, Some("ne")).is_empty(), "two letters on a side");
+        with_exceptions("धर्म-क्षेत्रे, नेपाली", || {
+            assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4]);
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
         });
+        // Points marked after a virama and before a vowel sign.
+        with_exceptions("धर्-मक्षेत्रे, न-ेपाली", || {
+            assert!(hyphen_points_for_language(word, &d, Some("sa")).is_empty());
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
+        });
+    }
+
+    /// A pack changes where type breaks in every language but English and those with patterns
+    /// bundled here.
+    #[test]
+    fn a_pack_changes_the_breaks_of_languages_without_bundled_patterns() {
+        for tag in ["de", "tr", "sv", "ks", "sa", "ne-NP", "kok", "ks-Deva"] {
+            assert!(language_breaks_change_with_a_pack(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-GB"), Some("hi"), Some("mr-IN"), Some("fr"), Some("x-none"), Some("")] {
+            assert!(!language_breaks_change_with_a_pack(tag), "{tag:?}");
+        }
     }
 
     /// #394: a language without break points leaves words whole, but the Exceptions list is the
@@ -871,6 +1255,38 @@ mod tests {
             assert_eq!(hyphen_points("İstanbul"), vec![2, 5]);
             assert_eq!(hyphenate_word("İstanbul"), "İs-tan-bul");
             assert_eq!(hyphenate_word("İSTANBUL"), "İS-TAN-BUL");
+        });
+    }
+
+    /// An exception applies to its word in either Unicode spelling, with its marks at the same
+    /// letters: qa as U+0958, which normalization always writes as two characters, or as ka and a
+    /// nukta, and é as one character or as e and U+0301.
+    #[test]
+    fn exceptions_match_every_unicode_spelling_of_a_word() {
+        let (one, two) = ("\u{958}ि\u{958}ि\u{958}ि", "क\u{93c}िक\u{93c}िक\u{93c}ि");
+        for listed in ["\u{958}ि\u{958}ि-\u{958}ि", "क\u{93c}िक\u{93c}ि-क\u{93c}ि"] {
+            with_exceptions(listed, || {
+                for tag in ["sa", "hi"] {
+                    assert_eq!(hyphen_points_for_language(one, &open(), Some(tag)), vec![4], "{tag}: {listed}");
+                    assert_eq!(hyphen_points_for_language(two, &open(), Some(tag)), vec![6], "{tag}: {listed}");
+                }
+            });
+        }
+        for listed in ["ré-sumé", "re\u{301}-sume\u{301}"] {
+            with_exceptions(listed, || {
+                assert_eq!(hyphen_points("Résumé"), vec![2], "{listed}");
+                assert_eq!(hyphen_points("Re\u{301}sume\u{301}"), vec![3], "{listed}");
+            });
+        }
+        // A point marked between a letter and its accent is dropped, also where only one of the accents is composed.
+        with_exceptions("re-\u{301}sumé", || {
+            for word in ["résumé", "re\u{301}sumé", "re\u{301}sume\u{301}"] {
+                assert!(hyphen_points(word).is_empty(), "{word:?}");
+            }
+        });
+        // Without a mark the word never breaks, whatever the order of the marks on a letter.
+        with_exceptions("typogr\u{1ea1}\u{308}phy", || {
+            assert!(hyphen_points("typogra\u{308}\u{323}phy").is_empty());
         });
     }
 

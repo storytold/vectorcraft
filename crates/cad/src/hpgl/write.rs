@@ -7,7 +7,9 @@
 //! of one export ([`export_regions`]) share the numbering. A path's color is its topmost visible
 //! stroke's, else its topmost visible fill's (one at 0% opacity does not count, nor does a gradient
 //! whose every color is at 0% opacity, unless brush art draws along it); a gradient is the
-//! average of its stops and a pattern its first visible solid fill (gray without one). Curves are
+//! average of its stops and a pattern its first visible solid fill (gray without one). An open path
+//! that Document Setup leaves without its fill is a black line when that fill showed a color and no
+//! stroke draws. Curves are
 //! flattened to straight moves within a tolerance. Type is drawn as its glyph outlines, a gradient
 //! mesh as its outline in the average of its shown points' colors, clipping masks cut what they clip,
 //! and the art is cut at the region's edges. Hidden and non-printing layers, hidden objects,
@@ -241,7 +243,22 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = shown.as_ref().unwrap_or(doc);
-    let baked = vectorcraft_effects::bake_document(doc);
+    // The strokes in placed files find their brushes in those files, as a brush with art of its own
+    // draws under a clear gradient ([`top_stroke`]). A plot draws no brush art, so the files placed in
+    // that art are not read.
+    let scoped = doc.has_placed().then(|| {
+        let mut d = doc.clone();
+        d.scope_placed_brushes(|_, _| vec![]);
+        d
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
+    let outlined = with_outlines(doc, &Default::default(), &doc.layers).map(|layers| {
+        let mut d = doc.clone();
+        d.layers = layers;
+        d
+    });
+    let doc = outlined.as_ref().unwrap_or(doc);
+    let baked = vectorcraft_effects::bake_document_without_masks(doc);
     let doc = baked.as_ref().unwrap_or(doc);
     // Each plot's lines in plotter units, with the points a move doesn't change dropped, and its
     // warnings.
@@ -705,11 +722,7 @@ impl<'a> Walk<'a> {
             self.warn(TOO_MANY_POINTS);
             return;
         }
-        if !force && !n.visible {
-            return;
-        }
-        // Art at no opacity shows nothing, and nor does anything inside it.
-        if n.opacity <= 0.0 {
+        if skips_plot_paint(n, force) {
             return;
         }
         // Bounds don't measure the effects in symbol art, which apply only once an instance is
@@ -851,12 +864,12 @@ impl<'a> Walk<'a> {
             }
         };
         let brush = match &n.kind {
-            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(&self.symbols, n),
             // The room the renderer leaves for the brush art in a symbol.
-            NodeKind::SymbolInstance { symbol, .. } => {
-                self.symbols.instance_brush_width(n, symbol).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0).max(vectorcraft_brush::reach(n))
+            NodeKind::SymbolInstance { symbol, xf } => {
+                vectorcraft_brush::instance_reach(&self.symbols, n, symbol, *xf, Default::default()).max(vectorcraft_brush::reach(&self.symbols, n))
             }
-            _ => vectorcraft_brush::reach_within(n),
+            _ => vectorcraft_brush::reach_within(&self.symbols, n),
         };
         let b = b.inflate(brush, brush);
         let past = if own { self.effects_reach(n, b, true) } else { 0.0 };
@@ -887,7 +900,8 @@ impl<'a> Walk<'a> {
         if self.copies_left.get() == 0 {
             return vec![];
         }
-        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+        let baked = self.doc.baked_placed_art(&placed.key);
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or_else(|| read.shown_art()))) {
             return vec![];
         }
         placed.art_in(n, Some(self.doc))
@@ -1091,24 +1105,39 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let art = vectorcraft_effects::expand_live(Some(self.doc), n);
-                let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
-                if self.generated.saturating_add(count) > MAX_GENERATED {
+                let left = MAX_GENERATED - self.generated;
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
+                let ((mut art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                if count > left {
                     self.generated = MAX_GENERATED;
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
                 self.generated += count;
+                self.paint_groups(&mut art);
                 self.nest += 1;
+                let art: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
+                let art = with_outlines(self.doc, &self.brushes, &art).unwrap_or(art);
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
-                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
-                if (!unsure || self.runs.len() > before) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                if undistorted && (!unsure || self.runs.len() > before) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// Convert group fills and strokes in evaluated live art to paths within the export budget.
+    fn paint_groups(&mut self, art: &mut [Node]) {
+        let mut left = usize::try_from(MAX_GENERATED.saturating_sub(self.generated)).unwrap_or(usize::MAX);
+        for c in art {
+            if !vectorcraft_effects::paint_groups_charged_where(self.doc, c, &mut left, |n| !skips_plot_paint(n, false)) {
+                self.warn(LIVE_LEFT_OUT);
+            }
+        }
+        self.generated = MAX_GENERATED - left as u64;
     }
 
     /// A symbol instance's art, placed (clip groups included), within the budget for the export.
@@ -1147,13 +1176,15 @@ impl<'a> Walk<'a> {
     }
 
     /// Placed symbol art with its geometry effects applied: the document's bake reaches the
-    /// layers, not the symbols' art.
+    /// layers, not the symbols' art. Nor does the marking of the open paths to draw as lines
+    /// ([`with_outlines`]), which goes first.
     fn baked(&mut self, art: Node) -> Node {
+        let art = Arc::new(art);
+        let art = with_outlines(self.doc, &self.brushes, std::slice::from_ref(&art)).and_then(|mut a| a.pop()).unwrap_or(art);
         if !vectorcraft_effects::needs_bake(&art) {
-            return art;
+            return Arc::unwrap_or_clone(art);
         }
         // Guides and layers left out go first, as for the document's layers.
-        let art = Arc::new(art);
         let art = match plotted(std::slice::from_ref(&art), false) {
             Some(mut kept) => match kept.pop() {
                 Some(a) => a,
@@ -1161,29 +1192,29 @@ impl<'a> Walk<'a> {
             },
             None => art,
         };
-        let art = Arc::unwrap_or_clone(art);
         let doc = self.doc;
         let scratch = self.scratch.get_or_insert_with(|| {
             let mut d = doc.clone();
             d.layers.clear();
             d
         });
-        scratch.layers = vec![Arc::new(art)];
-        let baked = vectorcraft_effects::bake_document(scratch).and_then(|b| b.layers.into_iter().next());
+        scratch.layers = vec![art];
+        // The document's bake has baked the art of the placed files already.
+        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }
 
-    /// A container's children. A clipping container's first child cuts the rest; it is drawn
+    /// A container's children. A clipping container's clipping path cuts the rest; it is drawn
     /// itself, once and whole, when it paints: where its stroke paints (over the clipped art) when
     /// it has one, else where its fill paints (below it). Nothing to clip by hides the clipped art,
     /// as on the canvas.
     fn children(&mut self, children: &[Arc<Node>], clip: bool) {
-        let Some((first, rest)) = children.split_first().filter(|_| clip) else {
+        let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        let mut paint = first.clip_paint();
+        let mut paint = clip_path.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
@@ -1194,7 +1225,7 @@ impl<'a> Walk<'a> {
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
-        let outline = vectorcraft_effects::clip_outline(first);
+        let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
         if let Some(fill) = &paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
@@ -1202,7 +1233,7 @@ impl<'a> Walk<'a> {
             let outer = std::mem::replace(&mut self.fill_clip, clip);
             if paint.stroke.is_none() {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !matches!(clip_path.kind, NodeKind::Text(_)) && clip_path.visible && clip_path.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1215,7 +1246,7 @@ impl<'a> Walk<'a> {
                 if let Some(region) = Region::new(rings, rule) {
                     self.mask_points += held;
                     self.clips.push(region);
-                    rest.iter().for_each(|c| self.node(c, false));
+                    rest.for_each(|c| self.node(c, false));
                     self.clips.pop();
                     self.mask_points -= held;
                 }
@@ -1223,7 +1254,7 @@ impl<'a> Walk<'a> {
             // A mask past the budget isn't built: the art it would clip is drawn unclipped by it.
             Some((None, _)) => {
                 self.warn(MASK_POINTS);
-                rest.iter().for_each(|c| self.node(c, false));
+                rest.for_each(|c| self.node(c, false));
             }
             None => {}
         }
@@ -1231,12 +1262,12 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if first.extras().clip_pieces {
+            if clip_path.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(first.kind, NodeKind::Text(_)) {
-                let mut foreground = (**first).clone();
+            } else if matches!(clip_path.kind, NodeKind::Text(_)) {
+                let mut foreground = (**clip_path).clone();
                 if let NodeKind::Text(t) = &mut foreground.kind {
                     t.type_path_paint = None;
                 }
@@ -1246,7 +1277,7 @@ impl<'a> Walk<'a> {
                     self.spread_warning(stroke, true);
                 }
                 let asked = std::mem::replace(&mut self.spread_asked, spread_asked);
-                self.node(first, false);
+                self.node(clip_path, false);
                 self.spread_asked = asked;
             }
         }
@@ -1289,9 +1320,11 @@ impl<'a> Walk<'a> {
             }
             (None, Some(f)) => f,
             (None, None) => {
-                // An open path that Document Setup leaves unfilled: a plot draws a fill as its
-                // outline, so this one is drawn as the path itself, which stays open.
-                if n.appearance.keeps_outline() {
+                // An open path that Document Setup leaves unfilled: a plot draws a fill that shows a
+                // color as its outline, so this one is drawn as the path itself, which stays open.
+                // The row of a path that a stroke draws can come here as a piece without that stroke,
+                // so [`with_outlines`] marks the ones to draw beforehand.
+                if n.appearance.keeps_outline() && n.appearance.lost_colored_fill() {
                     self.draw([0; 3], bp, false);
                 }
                 return;
@@ -1452,6 +1485,11 @@ fn common(a: Rect, b: Rect) -> Option<Rect> {
     overlaps(a, b).then(|| a.intersect(b))
 }
 
+/// Is `n` left out of a plot with all that is in it: hidden, unless `force`, or at no opacity?
+fn skips_plot_paint(n: &Node, force: bool) -> bool {
+    (!force && !n.visible) || n.opacity <= 0.0
+}
+
 /// Has `n` an opacity mask that applies?
 fn has_mask(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
@@ -1466,18 +1504,46 @@ pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node
     top_fill(n).is_some() || top_stroke(doc, brushes, n).is_some()
 }
 
+/// Whether the fills and strokes of `n`, a layer or group, that paint in a plot take nothing from the
+/// open subpaths of its members: they are all fills that Document Setup keeps to the closed ones
+/// ([`vectorcraft_doc::open_fills::fills_only_closed`]). A fill with another visible effect can place
+/// it by the box of all the members, so it does not count as one.
+pub fn paints_only_closed(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    use vectorcraft_doc::open_fills::{fills_only_closed, is_part_effect};
+    top_stroke(doc, brushes, n).is_none()
+        && n.appearance
+            .items
+            .iter()
+            .filter(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && draws_color(&f.paint)))
+            .all(|i| fills_only_closed(i) && i.effects().iter().all(|e| !e.visible || is_part_effect(&e.id)))
+}
+
+/// Whether a plot draws the open subpaths of `n`, a path with closed ones too, as lines because
+/// Document Setup leaves them without a fill that showed a color and no stroke of `n` draws.
+pub fn plots_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    n.appearance.lost_open_parts() && !stroke_draws(doc, brushes, n)
+}
+
+/// Whether a stroke of `n` draws in a plot: it paints ([`top_stroke`]), or a live-effect plug-in on
+/// it paints the pieces that it returns, also under a clear gradient.
+fn stroke_draws(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    top_stroke(doc, brushes, n).is_some() || vectorcraft_effects::has_painted_stroke_effect(n)
+}
+
 /// Whether a plot draws nothing of `n` wherever it is, apart from what every export leaves out
 /// (hidden objects, guides and template layers): an object at 0% opacity, a non-printing layer, a
 /// placed image, a gradient mesh whose every point is at 0% opacity, or a path, compound path or
 /// type without visible effects whose fills and strokes paint nothing. A path or compound path with a
 /// live-effect plug-in that paints its returned pieces counts as drawn, including on a clear
-/// gradient. An image or a mesh in `doc` with a visible Crop Marks effect, or with a Vector
-/// Halftone effect that makes dots, also counts as drawn.
+/// gradient, and so does an open path whose fill showed a color before Document Setup left it
+/// unfilled in a document as it is drawn ([`Document::with_open_fills_hidden`]). An image or a mesh
+/// in `doc` with a visible Crop Marks effect, or with a Vector Halftone effect that makes dots, also
+/// counts as drawn.
 /// A clipping path still clips when the plot draws nothing of it. `brushes` finds the brushes of
 /// strokes in `doc`: calls for the nodes of one document share it.
 pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
     let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
-    let painted = || paints(doc, brushes, n) || vectorcraft_effects::has_painted_effects(n) || n.appearance.keeps_outline();
+    let painted = || paints(doc, brushes, n) || vectorcraft_effects::has_painted_effects(n) || n.appearance.lost_colored_fill();
     let unpainted = || !shown(&n.appearance.effects) && !painted();
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
@@ -1513,6 +1579,7 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
 fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
     let mut changed = false;
     let mut out = Vec::with_capacity(nodes.len());
+    let clip = clipping.then(|| vectorcraft_doc::clipping_path_in(nodes)).flatten();
     for (i, n) in nodes.iter().enumerate() {
         match &n.kind {
             NodeKind::Layer { printable, template, .. } if !(n.visible && n.opacity > 0.0 && *printable && !*template) => {
@@ -1521,7 +1588,7 @@ fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
             }
             NodeKind::Path { guide: true, .. } => {
                 changed = true;
-                if clipping && i == 0 {
+                if Some(i) == clip {
                     let mut g = (**n).clone();
                     g.appearance.effects.clear();
                     out.push(Arc::new(g));
@@ -1547,6 +1614,37 @@ fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
         }
     }
     changed.then_some(out)
+}
+
+/// `nodes` with the open paths in them that lost a fill showing a color, and that have only strokes
+/// a plot does not draw ([`stroke_draws`]), marked to be drawn as lines ([`Walk::shape`]) once effects
+/// are applied: baking keeps no row for an open path that a stroke paints. `None` when there is none.
+fn with_outlines(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, nodes: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let new = if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            let ap = &n.appearance;
+            (ap.lost_colored_fill() && !ap.keeps_outline() && !stroke_draws(doc, brushes, n)).then(|| {
+                let mut c = (**n).clone();
+                c.appearance.hold_outline();
+                c
+            })
+        } else {
+            n.children().and_then(|c| with_outlines(doc, brushes, c)).map(|children| {
+                let mut c = (**n).clone();
+                if let Some(ch) = c.children_mut() {
+                    *ch = children;
+                }
+                c
+            })
+        };
+        if let Some(new) = new
+            && let Some(slot) = out.get_or_insert_with(|| nodes.to_vec()).get_mut(i)
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    out
 }
 
 /// The symbols of `doc` whose art holds geometry effects, and those whose art holds instances of

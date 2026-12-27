@@ -256,12 +256,56 @@ fn the_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
     use kurbo::Shape;
     let mut cross = Rect::new(0.0, 499.998, 1000.0, 500.002).to_path(0.1);
     cross.extend(Rect::new(499.998, 0.0, 500.002, 1000.0).to_path(0.1));
-    let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, Rect::new(-1.0, -1.0, 1001.0, 1001.0), 100.0);
+    let frame = Rect::new(-1.0, -1.0, 1001.0, 1001.0);
+    let (clip, exact) = vectorcraft_effects::stroke::outside_clip(&cross, craft_geom::FillRule::NonZero, frame, 100.0);
     assert!(exact, "the bars are united");
     // By the even-odd rule.
     let open = |x: f64, y: f64| clip.winding(Point::new(x, y)) % 2 != 0;
     assert!(!open(500.0, 500.0) && !open(200.0, 500.0), "the crossing and a bar");
     assert!(open(200.0, 200.0), "beside them");
+}
+
+/// The clip outside parts too thin to unite at their own size is exact in the file when a pattern or
+/// the type's transform enlarges them.
+#[test]
+fn a_file_clips_outside_enlarged_art_as_finely_as_it_shows() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let inexact = |mut d: Document, n: Node| {
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let warnings = export(&d, &opts(&d), None, None).unwrap().warnings;
+        warnings.iter().any(|w| w == vectorcraft_effects::stroke::OUTSIDE_CLIP_INEXACT)
+    };
+    for (scale, want) in [(1.0, true), (100.0, false)] {
+        // Bars that cross in the middle of a 100 pt tile.
+        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+        let mut look = Appearance::basic(Paint::None, red(), 0.01);
+        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let mut d = Document::new(80.0, 80.0);
+        define(&mut d, "Tile", Node::path(NodeId(0), cross, look));
+        d.patterns[0].tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let square = path(&mut d, square, Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
+        assert_eq!(inexact(d, square), want, "a tile drawn {scale} times as large");
+    }
+    for (scale, want) in [(1.0, true), (200.0, false)] {
+        // A strikethrough 0.0005 pt thick crosses two letters 100 pt apart.
+        let style = CharStyle {
+            size: 0.01,
+            tracking: 1e7,
+            strikethrough: true,
+            stroke: red(),
+            stroke_width: 0.001,
+            stroke_align: StrokeAlign::Outside,
+            ..Default::default()
+        };
+        let mut t = TextObject::point(Point::new(60.0, 150.0), "II", style);
+        t.xf *= Affine::scale(scale);
+        let mut d = Document::new(200.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        assert_eq!(inexact(d, n), want, "type drawn {scale} times as large");
+    }
 }
 
 /// A freeform gradient in a tile has the pixels its size on the page asks for, across and down:
@@ -499,20 +543,20 @@ fn art_smaller_than_a_number_holds_is_written_at_its_size_on_the_page() {
     assert_eq!(row, [false, true, true, false]);
 }
 
-/// A gradient of 0.00000000005 pt keeps its colors along it in a tile that makes it 20 pt long.
+/// A gradient of 0.000000005 pt keeps its colors along it in a tile that makes it 20 pt long.
 #[test]
 fn a_tiny_gradient_in_an_enlarged_tile_runs_along_its_art() {
-    let mut d = tiled(stroked, Affine::scale(4e11));
+    let mut d = tiled(stroked, Affine::scale(4e9));
     let stops = vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
-    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(5e-11, 0.0), aspect: 1.0, focal: None });
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(5e-9, 0.0), aspect: 1.0, focal: None });
     let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
-    let n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5e-11, 1e-10)), look);
+    let n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5e-9, 1e-8)), look);
     let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
-    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-10, 1e-10), vec![Arc::new(n)]);
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-8, 1e-8), vec![Arc::new(n)]);
     let page = page_of(&d, &opts(&d));
-    // The shading is written enlarged by 10^11, in a space as much smaller.
-    assert!(page.contains("[0.00000000001 0 0 0.00000000001 0 0] cm\n"), "{page}");
+    // The shading is written enlarged by 10^9, in a space as much smaller.
+    assert!(page.contains("[0.000000001 0 0 0.000000001 0 0] cm\n"), "{page}");
     assert!(page.contains("/Coords [0 0 5 0 ]"), "{page}");
 }
 

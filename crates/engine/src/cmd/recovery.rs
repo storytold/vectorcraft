@@ -1236,10 +1236,19 @@ struct Meta {
     /// (see [`crate::DocState::import_losses`]): a restored copy still refuses to replace it.
     imported_from: Option<String>,
     import_losses: Vec<String>,
+    /// The other files it was read from ([`crate::DocState::other_losses`]). A copy without them
+    /// has none, and a version that does not know them reads the one file above.
+    #[serde(skip_serializing_if = "fileio::OtherLosses::is_empty")]
+    other_losses: fileio::OtherLosses,
     /// The file the links' relative paths name places from, for a copy without `path` (see
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The file it was converted from, for a copy without `path`
+    /// ([`crate::DocState::source_file`]): opening that file brings the restored document to the
+    /// front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_file: Option<crate::SourceFile>,
     /// The font names the copy has as the document's file gave them, still to be looked up
     /// ([`Document::unresolved_fonts`]): it was written before the installed fonts had been read.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1800,7 +1809,9 @@ fn jobs_skipping(
             saved,
             imported_from: st.imported_from.clone(),
             import_losses: st.import_losses.clone(),
+            other_losses: st.other_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            source_file: st.converted_from().cloned(),
             unresolved_fonts: save.doc().unresolved_fonts.clone(),
             before_installed_fonts,
             text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
@@ -2244,6 +2255,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     if copy_only {
         // Keep relative links, but never direct a regular Save back to an unverified original.
         meta.links_from = meta.path.take().or(meta.links_from);
+        // The original opens from its file, not as an unverified copy.
+        meta.source_file = None;
         // Unverified metadata must not choose arbitrary entry names in a different, owned area.
         let mut safe = BTreeMap::new();
         meta.images.retain(|_, r| {
@@ -2307,14 +2320,17 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // Bind only after the copy's external resources and linked files have been restored.
     warnings.extend(Session::refresh_text_bounds_after_font_load(&mut doc, fonts.is_some()));
     warnings.extend(font_notes);
+    warnings.extend(links.warnings.iter().cloned());
     let index = s.add_document(doc, meta.path.clone());
     let st = s.doc_mut()?;
     st.recovered = true;
     st.links_from = links_from;
+    st.source_file = meta.source_file.clone();
     st.document_fonts = fonts;
     st.looked_for_document_fonts = looked;
     st.imported_from = meta.imported_from.clone();
     st.import_losses = meta.import_losses.clone();
+    st.other_losses = meta.other_losses.clone().limited();
     st.opened_text_as = meta.text_as.unwrap_or_default();
     st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
@@ -2416,7 +2432,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Recovered Documents",
             [],
             None,
-            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command), warnings}; under automation read roots, path is null when the original file is outside them. When cancellation stops a batch after at least one copy opens, the engine result includes those copies and cancelled: true. An MCP request canceled by the client receives no reply. A copy stays in this app's area until saved or closed. A copyOnly source is never moved or deleted",
+            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command), warnings}; under automation read roots, path is null when the original file is outside them. Inks of a linked file that are converted to RGB, such as those of a CMYK image with transparency, go through the CMYK profile the file embeds when it is usable, else through the restored document's CMYK space, with the black point compensation of Color Settings both times (the profile of a JPEG 2000 file is used without it). When cancellation stops a batch after at least one copy opens, the engine result includes those copies and cancelled: true. An MCP request canceled by the client receives no reply. A copy stays in this app's area until saved or closed. A copyOnly source is never moved or deleted",
             has_store,
             restore
         ),

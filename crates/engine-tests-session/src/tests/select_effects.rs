@@ -863,6 +863,8 @@ fn placed_red_square(s: &mut Session) -> NodeId {
     let art = Node::group(NodeId(0), vec![std::sync::Arc::new(Node::path(NodeId(0), square, red))]);
     vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // The document holds the bytes that were read.
+    doc.images.insert(placed.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
     let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap()
 }
@@ -1001,6 +1003,17 @@ fn the_space_between_the_copies_of_a_live_object_takes_no_click() {
         let between = Rect::new(76.0, 26.0, 84.0, 34.0);
         assert!(vectorcraft_doc::hit::marquee(&s.doc().unwrap().doc, between, None, false).is_empty(), "{kind}: a marquee between them");
     }
+}
+
+/// A Transform with Transform Objects off makes no copies, whatever number it holds: a blend still
+/// takes a click between its steps.
+#[test]
+fn a_transform_that_leaves_objects_alone_makes_no_copies_to_click_between() {
+    let mut s = session();
+    let id = live_object(&mut s, "blend");
+    give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100, "copies": 1, "objects": false}))], true);
+    assert_eq!(fresh_click(&mut s, 30.0, 50.0), [id], "between two steps");
+    assert!(fresh_click(&mut s, 130.0, 30.0).is_empty(), "no copy");
 }
 
 /// A marquee in the art of a clip group touches a turned placed document that a Transform effect of

@@ -240,7 +240,7 @@ impl PointSnap {
         snap.size_reference = true;
         if (snap.targets.is_some() || snap.pixels.is_some()) && cx.smart_guides && cx.preview_bounds {
             let (shown, ids) = (crate::drawn::shown_selection(cx.doc, cx.selection), crate::select::measurement_ids(cx));
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &ids, cx.edges_measure());
+            snap.edges = vectorcraft_effects::preview::box_bounds_with(&shown, &ids, cx.edges_measure(), cx.square_box);
             snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, &ids, g.angle));
         }
         snap
@@ -284,13 +284,6 @@ impl PointSnap {
             None
         };
         Self::onto(op, targets)
-    }
-
-    /// Snapping for a point placed anywhere, as a drawing tool's ([`DrawSnap`]) is: the art in the
-    /// window as targets ([`Targets::for_drawing`]), live text as Snap to Glyph asks.
-    pub fn drawn(cx: &ToolContext) -> Self {
-        let glyphs = (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap);
-        Self::new(cx, || Targets::for_drawing(cx.snap_art(), &[], visible(cx), glyphs))
     }
 
     /// Where `p` goes, and the guides showing why.

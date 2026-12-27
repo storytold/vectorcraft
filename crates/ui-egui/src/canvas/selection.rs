@@ -30,7 +30,8 @@ use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
-    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+    ViewHides, c32, linked_crosses, node_outline, node_outline_with_baselines, selection_hit_at, too_many_anchors, too_many_marks,
+    too_many_to_mark_anchors, walk_drawn,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -41,8 +42,6 @@ use super::{BodyKind, VectorcraftApp, Win};
 const ANCHOR_AT_DEFAULT_SIZE: f32 = 5.0;
 /// How many points smaller the anchor squares are under a tool that does not edit anchors, such as the Selection tool.
 const SELECTING_ANCHOR_SHRINK: f32 = 1.0;
-/// The default of Selection & Anchor Display › Size.
-const DEFAULT_SIZE: u32 = 3;
 /// How many points bigger than the other selected anchors the key anchor's square is drawn.
 const KEY_ANCHOR_GROW: f32 = 2.0;
 /// The gap between the key anchor's square and the frame drawn around it.
@@ -132,9 +131,10 @@ pub(super) fn outline_revision(paths: &[BezPath], key: Option<&BezPath>, extra: 
     hasher.finish()
 }
 
-/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7, one point per
-/// step) and Handles. Anchors are [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One
-/// builder, so every overlay reads the preference the same way.
+/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7: 1.5 pt per step
+/// below the default Size 3 so Size 1 reaches 2.0 pt, and 1.0 pt per step above up to 9.0 pt) and Handles. Anchors are
+/// [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One builder, so every overlay reads
+/// the preference the same way.
 #[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
 pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     let mut options = PathOptionsSettings::default();
@@ -149,15 +149,16 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
 }
 
 /// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
-/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
-/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
+/// Size, stepped by [`vectorcraft_tools::anchor_size_delta`] for Selection & Anchor Display › Size, as the anchors grow.
+/// The tools take a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
 pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
     vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
 }
 
-/// Points bigger (or smaller) than the default size, per step of Size.
+/// Points bigger (or smaller) than the default size (Size 3 = 5.0 pt): steps down by 1.5 pt for Sizes 1–2
+/// (`2.0 pt` and `3.5 pt`) and up by 1.0 pt for Sizes 4–7 (`6.0–9.0 pt`).
 fn grow(prefs: &Prefs) -> f32 {
-    prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+    vectorcraft_tools::anchor_size_delta(prefs.anchor_size) as f32
 }
 
 /// An ordinary symbol instance in a visible layer or group whose artwork is outlined.
@@ -383,13 +384,16 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
+    // Shared points that a press of the Shared Points tool picks together count as one anchor.
+    let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
         selection: PathSelection::default(),
         plain: vec![],
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
-        handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
@@ -523,7 +527,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -538,25 +542,26 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app), false)
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
-/// points.
-fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
-    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
+/// points. `baselines`: that of type has the baseline of every line ([`node_outline_with_baselines`]).
+fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides, baselines: bool) -> Option<Hovered> {
+    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides, baselines };
     cache.resolve(key, || {
         st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
         let node = drawn_object(&st.doc, id)?;
-        Some(Hovered { path: node_outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+        let outline = if baselines { node_outline_with_baselines } else { node_outline };
+        Some(Hovered { path: outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
     })
 }
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
-/// ([`eyedropper_hover`]); with a Type tool, the path its click there sets type in or along ([`type_hover`]); else the
-/// selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that type along it takes.
-/// `tool`, `zoom` and `still` are as [`hover`] takes them.
+/// ([`eyedropper_hover`]); with a Type tool, the type its click there edits or the path it sets type in or along
+/// ([`type_hover`]); else the selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that
+/// type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
 pub(super) fn hover_target(
     app: &mut VectorcraftApp,
     tool: &str,
@@ -578,17 +583,18 @@ pub(super) fn hover_target(
     hover(app, st, tool, at, zoom, still).map(|h| (h, None))
 }
 
-/// The outline of the path a Type tool's click at `at` with `mods` would set type in or along, and the arrow to the
-/// side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows which path the click takes,
-/// so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, and for a
-/// path with too many points to outline.
+/// The baselines of the type a Type tool's click at `at` with `mods` would start to edit, with the frame, path or box
+/// that the selection tools outline of it, or else the outline of the path the click would set type in or along, and the
+/// arrow to the side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows what the click
+/// takes, so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, over
+/// the type being edited, and for an object with too many points to outline.
 fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovered, Option<BezPath>)> {
     if app.session.tool_busy() {
         return None;
     }
     let info = app.view_info();
     let target = hover_object_at(app, at, mods, info)?;
-    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app), true)?;
     Some((outline, target.arrow))
 }
 
@@ -611,7 +617,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
-    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app), false)
 }
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
@@ -984,19 +990,20 @@ impl KeptMesh {
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
             return false;
         }
-        // At or below this width or height the tessellator draws a square's edge, `look.thin` wide and inside the
+        // At or below this width or height the tessellator draws a square's edge, `edge` wide and inside the
         // square, as a fill of the whole square.
-        let covers = |r: &Rect| r.size().min_elem() <= 2.0 * key.look.thin + 0.5 * feathering;
+        let covers = |r: &Rect, edge: f32| r.size().min_elem() <= 2.0 * edge + 0.5 * feathering;
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
                 return false;
             }
             for side in sides {
+                let edge = mark_edge_width(side, &key.look);
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
                 // The tessellator tests the built square's `f32` width and height, which can come out below `side` and
                 // differ before and after the move by their rounding.
-                if covers(&a) != covers(&b)
+                if covers(&a, edge) != covers(&b, edge)
                     || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
                     || !(lands(a.min.x, b.min.x, pixels[0])
                         && lands(a.max.x, b.max.x, pixels[0])
@@ -1206,6 +1213,13 @@ enum MarkFill {
     Path,
 }
 
+/// Edge stroke width for a mark of `side` pt: keeps `look.thin` at Size 2+ (`>= 3.0 pt`), and
+/// narrows proportionally on compact Size 1 marks (`< 3.0 pt`) so an inside stroke never covers
+/// the entire interior fill, keeping selected and unselected anchors distinguishable.
+fn mark_edge_width(side: f32, look: &MarkLook) -> f32 {
+    if side < 3.0 { look.thin.min((side * 0.25).max(0.25)) } else { look.thin }
+}
+
 /// The side of an anchor's mark, then of a direction handle's end, under `options`.
 fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     let anchor = options.anchor_size.unwrap_or(look.anchor);
@@ -1214,7 +1228,7 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
 
 /// The halo extends from the mark's outer edge: square strokes are inside, circle strokes outside.
 fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
-    side + if circle { 2.0 * look.thin } else { 0.0 } + 2.0 * look.halo_width
+    side + if circle { 2.0 * mark_edge_width(side, look) } else { 0.0 } + 2.0 * look.halo_width
 }
 
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
@@ -1290,7 +1304,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Look => look.fill,
             MarkFill::Path => color.unwrap_or(look.line),
         };
-        let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
+        let edge = Stroke::new(mark_edge_width(side, look), color.unwrap_or(look.edge));
         let shape = |side: f32, fill: Color32, stroke: Stroke| {
             if circle {
                 Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })

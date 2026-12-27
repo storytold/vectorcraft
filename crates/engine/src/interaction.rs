@@ -103,6 +103,10 @@ pub struct Interaction {
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
     pub(crate) deferred_color_mode: Option<crate::cmd::colormgmt::DeferredColorMode>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The stroke weight of new art before the weight steps made in this interaction, and the weight they give it
+    /// (`stroke.weightUp`). A command run directly or in a previewed batch gives it at once, and another preview when it
+    /// is committed. The undo step keeps both.
+    pub(crate) new_art_weight: Option<(f64, f64)>,
     /// A preview ran while the active tool painted with the chosen fill or stroke
     /// ([`crate::Session::tool_paints`]): the next preview and a cancel put back the new-art paints
     /// from before the interaction, whichever tool is active then.
@@ -276,6 +280,9 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// New art had the weight that steps of the preview gave it ([`Interaction::new_art_weight`]): the command runs with
+    /// the one from before them, and the preview on show again gives it back.
+    pub(crate) weight_set_aside: bool,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
     /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
@@ -518,14 +525,25 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+/// What a running `command.batch` keeps for its steps, for paint inheritance and remembered paints, or for an error to
+/// bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
+    /// A step since the last paint note (or batch start) neither chose nor kept the defaults.
+    pub(crate) ordinary: bool,
+    /// A character edit is keeping these paints until a successful step runs without noting paints.
+    pub(crate) characters_edited: bool,
+    /// The current step noted a new-art paint choice or kept it during a character edit.
+    pub(crate) noted: bool,
+    pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
     /// The documents its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
+    /// Otherwise only the last paint of the batch does, as it ends.
+    pub(crate) remembers_each_paint: bool,
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.

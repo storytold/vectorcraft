@@ -10,7 +10,7 @@ use vectorcraft_doc::{AppearanceItem, BlendOrientation, BlendSpec, Document, Nod
 use crate::stroke::without_lobe_fallback;
 
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
-const MAX_NEST: u32 = 8;
+pub(crate) const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
 /// the objects, anchors and bytes of type of the brush pieces made for them, and the objects and
 /// anchors of the art those are made of. Art past them counts as drawing.
@@ -39,7 +39,7 @@ pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: 
 }
 
 /// The path a brush of path or compound path `n` draws along.
-fn item_path(n: &Node) -> Option<BezPath> {
+pub(crate) fn item_path(n: &Node) -> Option<BezPath> {
     match &n.kind {
         NodeKind::Path { path, .. } => Some(path.to_bezpath()),
         NodeKind::Compound { children, .. } => {
@@ -112,15 +112,17 @@ impl<'a> Drawn<'a> {
             return true;
         }
         match &n.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => match children.split_first() {
-                // A clipping path draws only its own fills and strokes.
-                Some((first, rest)) if *clip => {
-                    let paint = first.clip_paint();
-                    [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.node(p, false))
-                        || rest.iter().any(|c| self.node(c, false))
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+                match vectorcraft_doc::split_clipping_path(children).filter(|_| *clip) {
+                    // A clipping path draws only its own fills and strokes.
+                    Some((path, mut clipped)) => {
+                        let paint = path.clip_paint();
+                        [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.node(p, false))
+                            || clipped.any(|c| self.node(c, false))
+                    }
+                    None => children.iter().any(|c| self.node(c, false)),
                 }
-                _ => children.iter().any(|c| self.node(c, false)),
-            },
+            }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
             NodeKind::Path { path, .. } => !path.is_empty() && n.appearance.items.iter().any(|i| self.item(n, i)),
             NodeKind::Compound { children, .. } => {

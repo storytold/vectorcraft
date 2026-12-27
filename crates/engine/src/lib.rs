@@ -7,29 +7,27 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+use vectorcraft_font::{
+    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing,
+};
+
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
 pub mod font_auto_kern;
 pub mod font_collection;
-mod font_components;
-mod font_design;
 pub mod font_export;
-mod font_feature_io;
-mod font_formats;
 mod font_gradients;
 mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
 pub mod font_letters;
-mod font_metadata;
-mod font_opentype;
+pub mod font_metric_guides;
 pub mod font_sample;
-mod font_spacing;
 pub mod font_specimen;
-pub mod guard;
 pub mod inspect;
 pub mod journal;
 pub mod link_watch;
@@ -62,7 +60,7 @@ pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{
     HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
 };
-pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
+pub use cmd::rasterfx::{export_pdf, flatten_raster_effects, flatten_raster_effects_for_print};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
@@ -148,7 +146,8 @@ pub struct Session {
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
     pub(crate) clipboard_copied: bool,
     /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
-    /// EMF of the copied objects besides its other formats. Off by default.
+    /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
+    /// Off by default.
     pub clipboard_metafile: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
@@ -205,13 +204,13 @@ pub struct Session {
     /// in it are ones picked, not the Pen's last anchor, and Copy and Cut take them with the Pen or
     /// Curvature tool back too (#6123).
     pub(crate) lent_selection: Option<(u64, vectorcraft_doc::Selection)>,
-    /// The selection tool chosen last (Selection, Direct Selection or Group Selection): the one Cmd
-    /// lends the other tools. None until one is chosen.
+    /// The selection tool chosen last (Selection, Direct Selection, Group Selection or Shared
+    /// Points): the one Cmd lends the other tools. None until one is chosen.
     pub(crate) last_selection_tool: Option<&'static str>,
     /// Temporary choice for a drawing tool's current Cmd/Ctrl hold.
     pub(crate) lent_selection_override: Option<&'static str>,
-    /// Direct Selection or Group Selection, whichever was chosen last: the one Cmd lends the
-    /// Selection tool. None until one is chosen.
+    /// Direct Selection, Group Selection or Shared Points, whichever was chosen last: the one Cmd
+    /// lends the Selection tool. None until one is chosen.
     pub(crate) last_part_selection_tool: Option<&'static str>,
     /// The selection tool Cmd lent the last press, which also takes the double-click or
     /// triple-click that follows it, with the uid of the document and the id of the tool it was
@@ -426,11 +425,15 @@ pub struct Session {
     /// The running top-level query command changed the selection and is journaled like any other
     /// command ([`Session::journal_query`]).
     journal_query: bool,
-    /// The running top-level command changed only the paint defaults, as the Live Paint Bucket
-    /// or `defaultsOnly: true` has a paint command do, when new art would have taken this
-    /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
-    /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
+    /// The selected appearance when a command chose defaults or kept them during a character edit
+    /// (inner None means no selection). Inheritance skips that appearance. After a character edit,
+    /// the next successful batch step can inherit again unless it chooses or keeps the defaults
+    /// itself ([`Session::inherit_new_art`]).
     pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
+    /// The stroke weight Undo of a weight step gave back to new art, with the appearance new art takes from the
+    /// selection then. Until the next top-level command starts, as for `defaults_only_ran`, the weight stays beside that
+    /// appearance ([`Session::inherit_new_art`]).
+    pub(crate) weight_given_back: Option<(f64, cmd::newart::NewArtSource)>,
     /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the name of the undo step (`None`: after
     /// its first edit). Each document opened or created meanwhile opens an undo group of its own
     /// ([`Session::add_document`]). `None` otherwise.
@@ -438,6 +441,12 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
+    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
+    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// `originRel` instead of the artboard-space `origin`.
+    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
+    /// The documents closed last ([`Session::closed_documents`]).
+    pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
@@ -498,14 +507,17 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What enlarges a small image for a trace that an Image Trace command makes itself, when its
+    /// settings ask for it. `None` without one, or while nobody is signed in to use it.
+    pub trace_enlarger: Option<std::sync::Arc<dyn cmd::TraceEnlarger>>,
     /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
     /// ([`cmd::CenterlineFound::hand_in`]).
     pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
-    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
-    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    /// The matches a [`cmd::RetypeSearch`] made and the installed fonts it found, until the next
+    /// `type.retype`, `type.retypeFonts` or `type.retypeScan` takes them ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
     /// Whether a click or drag of the place cursor asks the frontend to place its file
     /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the
@@ -586,6 +598,9 @@ pub struct Session {
     /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
     /// member checked its options and its file.
     pub(crate) script_unfenced: Option<&'static str>,
+    /// The offset of local time from UTC that the next run's `Date` and `XMPDateTime` use:
+    /// [`script::local_time::system`], the computer's time zone, unless it is changed.
+    pub script_local_offset: script::local_time::LocalOffset,
     /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
     /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
     pub script_printers: Option<script::printing::Printers>,
@@ -760,12 +775,11 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 #[cfg(test)]
 use tests::{
     adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
-    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+    outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, typeclip as tests_typeclip,
 };
 
 mod command_sets;
 mod doc_state;
-mod error;
 mod history;
 mod interaction;
 mod prefs;
@@ -781,8 +795,7 @@ pub use command_sets::{
     DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_fonts,
     waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
-pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
-pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
+pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, SourceFile, SourceStamp, WindowView};
 #[cfg(test)]
 use history::history_budget_for;
 pub use history::{
@@ -796,6 +809,8 @@ pub use prefs::{
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
+pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
 #[cfg(test)]
 mod tests;

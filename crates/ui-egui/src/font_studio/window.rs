@@ -55,8 +55,9 @@ const SAMPLE_LINES: usize = 3;
 pub(crate) struct View {
     /// The tab shown.
     pub(crate) tab: Tab,
-    /// Whether the next frame starts Auto Space and Kern.
-    pub(super) auto_kern: bool,
+    /// The drawings the Auto Space and Kern command was chosen for. A request waits until the window shows its drawing,
+    /// and is dropped when the window or the drawing is closed.
+    pub(super) auto_kern: std::collections::BTreeSet<u64>,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
     /// Whether the import choices still have to scroll into view.
@@ -124,6 +125,8 @@ pub(super) struct Asked {
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// Whether to make characters of the selected art.
+    pub(super) add_art: bool,
     /// What to do with the installed font, and who asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
@@ -145,6 +148,8 @@ pub(super) struct Contents<'a> {
     pub(super) lang: crate::i18n::Lang,
     /// Whether preview jobs run inline.
     pub(super) manual_preview: bool,
+    /// Whether a folder dialog can open.
+    pub(super) picks_folders: bool,
     /// What the controls of the installed font show; `None` hides them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<install::Shown>,
@@ -401,6 +406,7 @@ impl Contents<'_> {
                 changed |= text_row(ui, tr("Characters"), &mut s.sequence);
             });
         });
+        self.asked.add_art |= add_art::button(ui, !st.selection.objects.is_empty());
         self.assign_artboards(ui, st);
         if changed {
             self.s.settings_changed();
@@ -461,11 +467,14 @@ impl Contents<'_> {
             Text::new(label).show(ui);
             let choosing = self.choosing();
             TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
-            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
+            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("import");
             }
             if Button::new(tr("Browse font characters")).enabled(!choosing).show(ui).clicked() {
                 self.asked.action = Some("browse");
+            }
+            if self.picks_folders && Button::new(tr("Browse UFO font folder")).enabled(!choosing).show(ui).clicked() {
+                self.asked.action = Some("browse-ufo");
             }
         });
     }
@@ -553,6 +562,7 @@ impl Contents<'_> {
             Text::new(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins.")).show(ui);
         }
         section(ui, tr("Font metrics"), |ui| {
+            Checkbox::new(Bind::bound(&mut self.state.view.font_metric_guides)).label(tr("Show Font Metric Guides")).show(ui);
             let baseline = s.baseline.unwrap_or(800) as i16;
             let metrics = &mut s.features.font_metrics;
             for (caption, field, initial, range) in [
@@ -646,6 +656,7 @@ impl Contents<'_> {
                 *action = Some("kern-group");
             }
         });
+        changed |= kerning_classes::show(ui, s, &st.doc, lang);
         changed
     }
 
@@ -1244,7 +1255,7 @@ mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         settle(&mut panel);
         // The import runs while its button still scrolls into view.
-        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         settle(&mut panel);
         assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));

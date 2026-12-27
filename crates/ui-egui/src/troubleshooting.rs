@@ -72,16 +72,6 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_notices_name_the_command_that_copies_the_details() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        earlier_session_error(&mut app);
-        assert_eq!(app.ui.status, EARLIER_SESSION_ERROR);
-        assert!(EARLIER_SESSION_ERROR.contains("Help › Copy Troubleshooting Info"));
-        last_session_stopped(&mut app);
-        assert_eq!(app.ui.status, LAST_SESSION_STOPPED);
-    }
-
-    #[test]
     fn without_the_service_the_version_is_copied() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("help.copyTroubleshootingInfo", json!({})).unwrap();

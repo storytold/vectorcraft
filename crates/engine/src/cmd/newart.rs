@@ -22,8 +22,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Paint, cms};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeKind, StrokeLayer};
+pub(crate) use vectorcraft_engine_art::default_black;
 use vectorcraft_tools::PaintDefaults;
 
 /// The object new art takes its appearance from, with that appearance
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set New Art Appearance",
             [],
             None,
-            "{fill?: {color?, none?, swatch?, tint?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
+            "{fill?: {color?, none?, swatch?, tint?, pattern?, patternMatrix?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
             always,
             set_new_art
         ),
@@ -78,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The most dash and gap lengths `appearance.setNewArt` takes.
 const MAX_DASHES: usize = 64;
 /// The settings a `fill` or `stroke` paint of `appearance.setNewArt` takes.
-const PAINT_KEYS: [&str; 6] = ["color", "none", "swatch", "tint", "gradient", "keepModel"];
+const PAINT_KEYS: [&str; 8] = ["color", "none", "swatch", "tint", "pattern", "patternMatrix", "gradient", "keepModel"];
 /// The largest dash, gap or dash offset `appearance.setNewArt` takes, in points.
 const MAX_DASH_LENGTH: f64 = 1_000_000.0;
 
@@ -127,7 +128,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     let paint = |key: &str, fill: bool| -> Result<Option<Paint>> {
         let Some(v) = p.get(key) else { return Ok(None) };
         if !v.is_object() {
-            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch or gradient), got {v}")));
+            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch, pattern or gradient), got {v}")));
         }
         if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
             return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
@@ -139,7 +140,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         if v.get("tint").is_some() && v.get("swatch").and_then(Value::as_str).is_none_or(pattern_only) {
             return Err(bad(C, format!("{key}: `tint` goes with a global or spot `swatch`")));
         }
-        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch or gradient")))?;
+        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch, pattern or gradient")))?;
         if !fill && matches!(&given, Paint::Gradient(g) if g.gradient.dither) && v.get("swatch").and_then(Value::as_str).is_none() {
             return Err(bad(C, "`dither` applies to gradient fills"));
         }
@@ -216,7 +217,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.choose(false, st);
     }
     if let Some(w) = change.weight {
-        s.paint.stroke_width = w;
+        s.choose_new_art_weight(w);
     }
     if !change.is_empty() {
         s.edit_new_art_stroke(|st| change.apply(st));
@@ -509,6 +510,9 @@ impl Session {
     /// topmost fill and stroke that leaves.
     pub(crate) fn new_art_style(&mut self, g: &GraphicStyle, add: bool) {
         let ap = style_look(g);
+        if ap.stroke().is_some() {
+            self.forget_weight_steps();
+        }
         if add {
             let mut stacked = self.new_art();
             stacked.items.extend(ap.items);
@@ -538,9 +542,11 @@ impl Session {
     /// After each command: with New Art Has Basic Appearance off, new art takes the appearance of
     /// the first selected object (so the last selection's once nothing is selected). Not while the
     /// Live Paint Bucket is the active tool: the fill and stroke are the colors it paints with. Nor
-    /// after a command that changed only them (`defaultsOnly`), unless a later step of a batch
-    /// changed what new art would take ([`Session::new_art_source`]). While the Shape Builder is
-    /// active, the fill it paints with stays ([`Session::tool_paints`]).
+    /// after a command that changed only them (`defaultsOnly`) or edited selected characters,
+    /// unless a later step of a batch changed what new art would take
+    /// ([`Session::new_art_source`]). While the Shape Builder is active, the fill it paints with
+    /// stays ([`Session::tool_paints`]). A weight that Undo gave back
+    /// ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
     pub(crate) fn inherit_new_art(&mut self) {
         let (fill, stroke) = (self.tool_paints(false), self.tool_paints(true));
         if self.prefs.new_art_basic || (fill && stroke) {
@@ -555,7 +561,12 @@ impl Session {
         if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
             return;
         }
+        if let Some(stash) = &mut self.batch_stash {
+            stash.chosen = None;
+        }
         let before = self.paint.clone();
+        let given_back =
+            self.weight_given_back.as_ref().filter(|(weight, from)| *weight == before.stroke_width && *from == source).map(|(weight, _)| *weight);
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
         let kept_stroke = stroke.then(|| (self.paint.stroke.clone(), self.paint.stroke_width));
@@ -571,6 +582,11 @@ impl Session {
         }
         if let Some((s, w)) = kept_stroke {
             (p.stroke, p.stroke_width) = (s, w);
+        }
+        // Nor is new art with a weight of its own.
+        if let Some(w) = given_back.filter(|w| *w != p.stroke_width) {
+            p.stroke_width = w;
+            p.style = None;
         }
         // Inheriting the same look after another command does not count as a fresh choice.
         if *p != before {
@@ -588,6 +604,35 @@ impl Session {
             it.inherited_preview_paint = Some(before);
         }
         self.settle_new_art_patterns(false);
+    }
+
+    /// Undo of a weight step gives new art its earlier weight back: `after` becomes `before`, unless another weight was
+    /// chosen since.
+    pub(crate) fn give_weight_back(&mut self, before: f64, after: f64) {
+        if crate::history::turn_new_art_weight(&mut self.paint, after, before) && !self.prefs.new_art_basic {
+            self.weight_given_back = self.new_art_source().map(|source| (before, source));
+        }
+    }
+
+    /// Gives new art the stroke weight `width` chosen for it ([`Session::forget_weight_steps`]).
+    pub(crate) fn choose_new_art_weight(&mut self, width: f64) {
+        self.paint.stroke_width = width;
+        self.forget_weight_steps();
+    }
+
+    /// A weight chosen for new art stands over the one that weight steps made earlier in the interaction in progress
+    /// give it.
+    fn forget_weight_steps(&mut self) {
+        if let Some(step) = self.weight_steps_mut() {
+            *step = None;
+        }
+    }
+
+    /// The weight steps of the interaction in progress ([`crate::Interaction::new_art_weight`]), also while a command
+    /// from outside it runs.
+    pub(crate) fn weight_steps_mut(&mut self) -> Option<&mut Option<(f64, f64)>> {
+        let it = if self.in_interaction() { self.active_mut()?.interaction.as_mut()? } else { &mut self.held_interaction.as_mut()?.interaction };
+        Some(&mut it.new_art_weight)
     }
 
     /// What [`Session::inherit_new_art`] gives new art: the appearance of the active document's
@@ -642,7 +687,7 @@ impl Session {
             self.paint.choose_shown(false, unplaced(&stroke));
         }
         if let Some(width) = weight.filter(|_| !self.tool_paints(true)) {
-            self.paint.stroke_width = width;
+            self.choose_new_art_weight(width);
         }
         self.settle_new_art_patterns(false);
     }
@@ -699,6 +744,7 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
 pub(crate) fn reset(s: &mut Session) {
     let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
     s.paint.reset(mode);
+    s.forget_weight_steps();
     let style = s.doc().ok().and_then(|st| redefined_default_style(&st.doc)).cloned();
     if let Some(g) = style {
         s.paint.patterns.look_taken(true, true);
@@ -706,25 +752,10 @@ pub(crate) fn reset(s: &mut Session) {
     }
 }
 
-/// The shipped black for this color mode: process black in a print document.
-pub(crate) fn default_black(mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::BLACK,
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
-    }
-}
-
-/// The shipped white for this color mode: no ink in a print document.
-pub(crate) fn default_white(mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::WHITE,
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 0.0),
-    }
-}
-
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the
 /// shipped style's (white fill, 1 pt black stroke), the shipped colors converted to `d`'s color mode
-/// as a New Document profile's are.
+/// as a New Document profile's are: through `d`'s own color settings, or through the working spaces,
+/// which convert them in a document that is assigned its profile afterward.
 pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     let g = d.graphic_styles.iter().find(|g| g.name == DEFAULT_GRAPHIC_STYLE)?;
     let same =
@@ -735,13 +766,16 @@ pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     {
         return None;
     }
-    if d.color_mode != ColorMode::Rgb {
+    let shipped_through = |through: Arc<cms::Cms>| {
         let mut shipped = Document::new_with_mode(1.0, 1.0, ColorMode::Rgb);
         shipped.graphic_styles.retain(|o| o.name == DEFAULT_GRAPHIC_STYLE);
-        super::colormgmt::set_color_mode(&mut shipped, d.color_mode, true, None, super::colormgmt::Grays::Profile);
-        if shipped.graphic_styles.first().is_some_and(same) {
-            return None;
-        }
+        cms::with_active(through, || {
+            super::colormgmt::set_color_mode(&mut shipped, d.color_mode, true, None, super::colormgmt::Grays::Profile);
+        });
+        shipped.graphic_styles.first().is_some_and(same)
+    };
+    if d.color_mode != ColorMode::Rgb && (shipped_through(super::colormgmt::doc_cms(d)) || shipped_through(cms::working())) {
+        return None;
     }
     Some(g)
 }

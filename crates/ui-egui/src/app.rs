@@ -25,7 +25,7 @@ use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
-use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
+use craft::ui::tabs::{DocumentTabHeight, DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
@@ -82,6 +82,7 @@ impl VectorcraftApp {
         session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
+        super::dialogs::install_catalogs();
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
@@ -145,6 +146,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 patch_renderer: None,
                 reused: None,
+                no_inks: None,
                 isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,
@@ -158,6 +160,7 @@ impl VectorcraftApp {
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
+                metric_guides: None,
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
@@ -170,6 +173,7 @@ impl VectorcraftApp {
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
+                selection_angle: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
                 task_bar_anchor: None,
@@ -186,6 +190,7 @@ impl VectorcraftApp {
                 symbol_instances: None,
                 plugin_keys: Default::default(),
                 font_keys: Default::default(),
+                stand_in_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 tool_hover: Default::default(),
@@ -209,7 +214,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
-                typed_first_text: false,
+                typed_first_text: None,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -256,6 +261,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
+                palette_options: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -310,9 +316,11 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            plate_reads: Default::default(),
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
@@ -329,6 +337,7 @@ impl VectorcraftApp {
             recovery: Default::default(),
             closing: None,
             close_waits: Default::default(),
+            closed_docs: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -390,11 +399,11 @@ impl VectorcraftApp {
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]
             font_folder_warnings_shown: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             now_override: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             clock_origin: craft::ui::runtime::motion::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
         }
@@ -492,7 +501,7 @@ impl VectorcraftApp {
 impl VectorcraftApp {
     /// Seconds on the app's clock: the monotonic clock, or the time a test set in `now_override`.
     pub(crate) fn now(&self) -> f64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return now;
         }
@@ -503,7 +512,7 @@ impl VectorcraftApp {
     /// [`motion::now`](craft::ui::runtime::motion::now), or `now_override` seconds after the app was
     /// made when a test set it.
     pub(crate) fn instant(&self) -> craft::ui::runtime::motion::Instant {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return self.clock_origin + std::time::Duration::from_secs_f64(now.max(0.0));
         }
@@ -527,6 +536,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        crate::panels::separations::reads::poll(self);
         // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
         crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
@@ -649,7 +659,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            self.canvas.typed_first_text = false;
+            self.canvas.typed_first_text = None;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
@@ -785,6 +795,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -922,6 +933,7 @@ impl VectorcraftApp {
         if let Some(wait) = crate::panels::actions::tick_playback(self, now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        crate::panels::action_studio::advance_playback(self, ctx, now);
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
@@ -1084,14 +1096,14 @@ impl VectorcraftApp {
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
     /// canvas, then the windows, dialogs and messages over them → the pass's start time and whether
-    /// it draws the last step of an action playing at Step by Step, for [`Self::note_presented`].
+    /// an action playing waits for it to show its last step, for [`Self::note_presented`].
     fn ui_frame(&mut self, ui: &mut egui::Ui) -> (f64, bool) {
         let ctx = ui.ctx().clone();
         // A copy made by injected input is not the user's: the clipboard keeps it inside the app.
         self.clipboard.set_synthetic(WindowHost::of(&ctx).injected_pass());
         // A modal window opened between passes (the macOS menu bar, automation) closes the popups before they draw.
         panel_docking::close_overlays_for_modal(self, &ctx);
-        // Whether this pass draws the last step of an action playing at Step by Step.
+        // Whether an action playing waits for this pass to show its last step.
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
@@ -1197,6 +1209,7 @@ impl VectorcraftApp {
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
         panels::properties::drop_unshown_tool_draft(self);
+        panels::properties::close_hidden_popovers(self);
         panels::path_length::drop_unshown_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
@@ -1211,15 +1224,16 @@ impl VectorcraftApp {
     }
 
     /// After [`Self::ui_frame`] and the commands the pass's keys fired, `pass` being the pass's start time and
-    /// whether it draws the last step of an action playing at Step by Step: a pass egui will discard and rerun is not
+    /// whether an action playing waited for it to show its last step: a pass egui will discard and rerun is not
     /// a presented frame, so it does not become the frame-time sample and does not issue a capture of what it drew.
     fn note_presented(&mut self, ctx: &egui::Context, (t0, step_held): (f64, bool)) {
         if !ctx.will_discard() {
             self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
             self.issue_captures(ctx);
-            // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
-            if step_held && !self.viewport_hidden(ctx) {
-                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr());
+            // A hidden window's pass shows nothing, so a step at Step by Step waits for a pass the user sees.
+            if step_held {
+                let hidden = self.viewport_hidden(ctx);
+                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr(), hidden);
             }
         }
     }
@@ -1274,7 +1288,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(ToolCursorSize::Compact);
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
-    root.sizes = theme::app_sizes();
+    root.sizes = theme::app_sizes_for(prefs.compact_tabs);
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
@@ -1339,6 +1353,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Document tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
+    root.values.set(if prefs.compact_tabs { DocumentTabHeight::Compact } else { DocumentTabHeight::Standard });
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });
     // A document tab's × is a small glyph that brightens under the pointer, with no fill, as production drew it.
     root.values.set(TabCloseLook::Glyph);

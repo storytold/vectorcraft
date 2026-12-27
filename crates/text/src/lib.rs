@@ -60,14 +60,14 @@ pub use file_font::{
     build_merged_file_font, can_write_file_glyph,
 };
 pub use fontdb::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DocumentFont, DocumentFontFile, FALLBACK_FAMILY, FaceRequest,
-    FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory,
-    GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE, LentCompositeFonts, LookedAt,
-    MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN,
-    RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont,
-    WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
-    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
-    user_font_dirs, with_deep_stack,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
+    FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
+    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
+    LentCompositeFonts, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, TYPE1_FONTS_NOTE,
+    UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file, is_generic_family,
+    is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined,
+    style_weight, system_font_dirs, user_font_dirs, with_deep_stack,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use justify::is_format_control;
@@ -79,10 +79,11 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer,
 };
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
-    repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
+    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from, line_breaks,
+    line_start_space, repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 
@@ -530,9 +531,14 @@ fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
 /// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
 /// it has.
 fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    outline_ink(g).into_iter().chain(glyph_art_ink(g))
+}
+
+/// The boxes in text space of the image and the color art of glyph `g`, those it has.
+pub fn glyph_art_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
     let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
     let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-    [outline_ink(g), image, colour].into_iter().flatten()
+    [image, colour].into_iter().flatten()
 }
 
 impl TextLayout {
@@ -659,18 +665,20 @@ impl TextLayout {
     /// Snap type to the pixel grid (type-optimized anti-aliasing): move each glyph so its pen
     /// position on the baseline lands on a whole device pixel, given `to_device` (text space →
     /// device pixels). Whole baselines and glyph starts keep small type crisp and evenly spaced.
+    /// Round each coordinate to the nearest integer, with half pixels rounding toward positive
+    /// infinity on both sides of zero.
     /// Only text that is neither rotated nor skewed nor on a path is snapped; returns whether
     /// the layout changed.
     pub fn snap_to_pixels(&mut self, to_device: Affine) -> bool {
-        let [a, b, c, d, _, _] = to_device.as_coeffs();
-        if self.on_path || self.vertical || b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-12 || d.abs() < 1e-12 {
+        if self.on_path || self.vertical || !keeps_rows(to_device) {
             return false;
         }
+        let [a, _, _, d, _, _] = to_device.as_coeffs();
         let mut moved = false;
         let mut shifts = vec![];
         for (gi, g) in self.glyphs.iter_mut().enumerate().filter(|(_, g)| g.angle == 0.0) {
             let p = to_device * g.origin;
-            let shift = Vec2::new((p.x.round() - p.x) / a, (p.y.round() - p.y) / d);
+            let shift = Vec2::new(((p.x + 0.5).floor() - p.x) / a, ((p.y + 0.5).floor() - p.y) / d);
             if shift == Vec2::ZERO {
                 continue;
             }
@@ -691,6 +699,18 @@ impl TextLayout {
         }
         moved
     }
+}
+
+/// Can [`TextLayout::snap_to_pixels`] move the glyphs of `t`, given `to_device`? Not on a path, in
+/// vertical type, or in type that `to_device` turns or skews.
+pub fn snaps_to_pixels(t: &TextObject, to_device: Affine) -> bool {
+    !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }) && keeps_rows(to_device)
+}
+
+/// Does `xf` map rows to rows and columns to columns, without a turn or skew?
+fn keeps_rows(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    b.abs() <= 1e-9 && c.abs() <= 1e-9 && a.abs() >= 1e-12 && d.abs() >= 1e-12
 }
 
 fn dir(angle: f64) -> Vec2 {

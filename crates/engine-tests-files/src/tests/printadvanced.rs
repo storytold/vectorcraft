@@ -115,6 +115,24 @@ fn flattened_postscript_simulates_character_overprints() {
     prints_simulated_character_inks("postscript", json!({"overprints": "simulate"}));
 }
 
+/// An Inner Glow in Difference turns its object into images before the plates are made. The spot
+/// ink of the object still prints on its plate.
+#[test]
+fn a_spot_ink_under_an_inner_glow_in_difference_prints_on_its_plate() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [id]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"effect": "stylize.innerGlow", "params": glow, "ids": [id]})).unwrap();
+    // The plate of Ink is the only sheet.
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let gray = printed_pixel(&mut s, json!({"output": {"mode": "separations", "inks": inks}}), (60.0, 50.0));
+    assert!(near(gray, [0, 0, 0, 255]), "solid ink: {gray:?}");
+}
+
 /// Separations expand a Repeater with sampled colors before the flattener preset flattens the art,
 /// so the copy that prints no longer shows that the Repeater lost its distortion.
 #[test]
@@ -135,6 +153,33 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
         };
         assert_eq!(warned(), 0, "{format}: the Repeater fits in the allowance");
         assert_eq!(with_repeater_allowance(0, warned), 1, "{format}: the Repeater prints undistorted");
+    }
+}
+
+/// The middle step of a blend from one spot color to another prints on the first one's plate when a
+/// key has a geometry effect, also with a raster effect elsewhere on the page, which is rendered first.
+#[test]
+fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let mut rect = |x: i32, y: i32, side: i32| {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (keys, beside) = ([rect(10, 10, 40), rect(130, 10, 40)], rect(150, 70, 20));
+    for (id, name) in keys.into_iter().zip(["Ink A", "Ink B"]) {
+        s.execute("swatch.new", &json!({"name": name, "color": "#c08040", "spot": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "swatch": name})).unwrap();
+    }
+    s.execute("effect.apply", &json!({"ids": [keys[0]], "effect": "distort.transform", "params": {"moveH": 2}})).unwrap();
+    s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let inks: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black", "Ink B"].map(|name| json!({"name": name, "print": false})).into();
+    let set = json!({"output": {"mode": "separations", "inks": inks}});
+    for shadow in [false, true] {
+        if shadow {
+            s.execute("effect.apply", &json!({"ids": [beside], "effect": "stylize.dropShadow"})).unwrap();
+        }
+        let step = printed_pixel(&mut s, set.clone(), (90.0, 30.0));
+        assert!((40..=215).contains(&step[0]), "a raster effect beside it: {shadow}, {step:?}");
     }
 }
 

@@ -32,7 +32,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -55,9 +55,9 @@ use lru::FrameCache;
 pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
+pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
-pub use live::expand_live;
+pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
@@ -75,6 +75,15 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
     h.finish()
 }
 
+/// Whether `n` is a CMYK image `doc` shows through the CMYK profile its file embeds, when that one
+/// is usable: an RGB document does with [`vectorcraft_doc::NodeExtras::embedded_profile`], and a
+/// CMYK document draws every image's inks through its own profile. For [`cmyk_rgba`].
+pub fn shows_embedded_profile(doc: &Document, n: &Node) -> bool {
+    n.extras().embedded_profile
+        && doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+        && matches!(&n.kind, NodeKind::Image(im) if doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_cmyk))
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing), with its warnings.
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
@@ -83,14 +92,18 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// What pixels made from a document read from it ([`Renderer::doc_inputs`]), with the frame and the
+/// address of the document they were found for.
+type SeenInputs = ((u64, usize), Arc<fx::DocInputs>);
+
 /// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
 /// of its image were measured with, and those bounds.
 type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
 
 /// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
 struct RasterizeKey {
-    /// The view items left out when the bounds are of the brush art alone.
-    items: Option<view_items::ViewItems>,
+    /// The view items left out, with the box of what is left without its brush art.
+    shown: Option<(view_items::ViewItems, Option<Rect>)>,
     mode: Option<placed_document::LayerMode>,
     /// The inputs of the object's raster.
     inputs: fx::Inputs,
@@ -103,7 +116,7 @@ struct RasterizeKey {
 impl PartialEq for RasterizeKey {
     fn eq(&self, other: &Self) -> bool {
         let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
-        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+        (self.shown, self.mode, self.at) == (other.shown, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
     }
 }
 
@@ -132,9 +145,14 @@ type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
-/// A container, its [`Node::blends_through_in`], the frame that last asked
-/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
-type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
+/// An object, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows art by name, what the answer was found from:
+/// the document's symbols and images, its brushes ([`Document::unknown`]), the files read
+/// ([`vectorcraft_doc::placed_document::reads_revision`]) and the overprints that count
+/// ([`vectorcraft_doc::SymbolBoxes::darkened_overprints`]).
+type KeptBlend = (Arc<Node>, bool, u64, Option<NamedArtInputs>);
+type NamedArtInputs = (Arc<fx::DocInputs>, std::sync::Weak<BrushMap>, u64, (bool, bool));
+type BrushMap = vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>;
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -203,6 +221,13 @@ pub struct Renderer {
     text_fonts: u64,
     /// Clip regions per clipping path (see [`Self::clip_of`]).
     clips: FrameCache<usize, ClipEntry>,
+    /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
+    /// view's coefficients (see [`Self::drawn_clip_of`]).
+    snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
+    /// The view and edge smoothing that the last raster of an object with raster effects drew its
+    /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
+    /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.
+    letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
@@ -252,13 +277,13 @@ pub struct Renderer {
     /// were last checked (see [`Self::check_trim_lobes`]).
     trim_key: u64,
     /// The key of the brush library ([`brush_fx::BrushCache::library_key`]) when `geom`'s bounds of
-    /// 3D art were measured with it (see [`Self::check_symbols`]): set by the first such measure
-    /// and kept, whether or not those bounds still are, until the library changes. `None` until
-    /// then, and nothing is checked.
+    /// brushed strokes and of 3D art were measured with it (see [`Self::check_symbols`]): set by the
+    /// first such measure and kept, whether or not those bounds still are, until the library
+    /// changes. `None` until then, and nothing is checked.
     brush_library: Option<u64>,
-    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
-    /// that `geom`'s bounds of objects holding a placed document were measured at (see
-    /// [`Self::check_symbols`]).
+    /// The number for what placed documents could show
+    /// ([`vectorcraft_doc::placed_document::reads_state`]) when `geom`'s bounds of objects holding
+    /// one were measured (see [`Self::check_symbols`]).
     placed_reads: u64,
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
@@ -313,6 +338,13 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
+    /// The symbol instance already charged to the frame, while its Rasterize stage or the group its
+    /// image is placed in is drawn. `None` inside its symbol's art.
+    fx_stage_instance: Option<NodeId>,
+    /// How many objects whose shadows, glows and own draw charge the symbols in them once are being
+    /// drawn, one in another or in the art of a symbol that another one shows: at most
+    /// `MAX_REPEAT_LEVELS`.
+    repeat_levels: usize,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,
@@ -342,6 +374,11 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
+    /// The object whose next effect image its export has charged, and the pixels charged for it
+    /// ([`Self::prepay_effect_image`]).
+    prepaid_effect: Option<(NodeId, u64)>,
+    /// The object whose shadow or glow is drawn with a filter.
+    filter_effect_owner: Option<NodeId>,
     /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
     /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
     /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
@@ -357,8 +394,9 @@ pub struct Renderer {
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink, bool, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
-    /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
-    doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
+    /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]), the latest
+    /// first: Separations Preview reads the document and its plates by turns.
+    doc_inputs: [Option<SeenInputs>; 2],
     /// Whether the group being drawn is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
@@ -389,13 +427,18 @@ pub struct Renderer {
     measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
-    /// let go when a frame ends.
-    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
-    /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
-    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// let go when a frame ends. Each is kept with the brush art its measure made.
+    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
+    /// The painted boxes in a layer's evaluated Pathfinder and geometry art, grouped by piece.
+    /// The cache holds the source layer and its pieces for a pass over artboards until the frame ends.
+    /// Each is kept with the brush art its measure made. They hold the pieces' brush art, so all go
+    /// when placed files are read or let go, or the fonts or the plug-ins change.
+    pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
+    /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
+    /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_brushes: encode::KeptBrushArt,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
-    /// pass, with the same external-input invalidation as `pass_pieces`.
+    /// pass, with the same external-input invalidation as `pass_bounds`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
@@ -409,7 +452,7 @@ pub struct Renderer {
     /// the effect budget, or of a 3D effect whose copies carry the object's raster effects, held
     /// weakly, and the object's raster effects as they are drawn around it
     /// ([`effects::drawn_outer_effects`], [`effects::finish_solids`]). Entries whose art is gone go
-    /// when another is added.
+    /// when another is added and when a frame ends (`let_go_of_measured`).
     drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
@@ -480,6 +523,14 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
+    /// Objects of symbol art that shadows and glows draw again in this frame without charging
+    /// `symbol_nodes`, up to [`vectorcraft_doc::MAX_SYMBOL_NODES`]. A draw that starts below the limit
+    /// can pass it by the symbols it holds. Nested draws can each do so ([`Self::repeat_levels`]).
+    repeat_symbol_nodes: u64,
+    /// What the raster effects of the object being drawn charged the frame for the symbols in it.
+    repeat_charge: fx::RepeatCharge,
+    /// The content of raster effects is drawn to cast a shadow or glow around it, not as itself.
+    fx_casting: bool,
     /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
     /// shared draws included.
     band_pixels: fx::BandPixels,
@@ -525,6 +576,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
@@ -552,6 +606,9 @@ pub struct Renderer {
     proof_art: Option<proof::Prepared>,
     /// The same art prepared for overprints only, without mapping the source paints to plates.
     proof_source_art: Option<proof::Prepared>,
+    /// The swatches of the document last drawn with Separations Preview joined with those of its
+    /// placed files ([`proof::with_placed_inks`]).
+    placed_inks: Option<proof::PlacedInks>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
@@ -571,6 +628,13 @@ pub struct Renderer {
     /// The stack of the image node being drawn, set for [`Self::draw_image_in`] by its caller
     /// ([`Self::stack_of`]).
     stacked: Option<stacked::Stack>,
+    /// While the image of a mesh-warped image's piece is drawn through a clip layer or a mask, the
+    /// piece's outline in the document: all that shows of the image. It stays until the piece is
+    /// done, because a knockout group draws the image twice.
+    piece_clip: Option<BezPath>,
+    /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
+    /// of an image: neighboring pieces can draw from different levels.
+    kept_tiles: Vec<renderer::KeptTiles>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,
@@ -626,13 +690,13 @@ mod view_items;
 
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
-    rasterize_stage, rasterizes_in,
+    effect_source_bounds, export_bounds, export_bounds_each, export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds,
+    painted_bounds_with, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
-    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
-    TypeEdgeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, SnappedClipEntry, StrokeEntry,
+    StrokeKey, TypeEdgeEntry,
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};

@@ -29,6 +29,7 @@ use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(super) use vectorcraft_flatten::intertwine::{evaluated_for, marks_around};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
@@ -44,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Intertwine"],
             None,
-            "{ids?: two or more objects (default: the selection)} put the objects in an Intertwine group and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
+            "{ids?: two or more objects (in any order; default: the selection)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
             has_selection,
             make
         ),
@@ -117,7 +118,7 @@ fn refused(d: &Document, n: &Node) -> Option<&'static str> {
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.intertwine.make";
     let roots = match p.get("ids") {
-        Some(_) => super::edit::roots_of(&s.doc()?.doc, checked_ids_param(s, p, "ids", C)?),
+        Some(_) => super::edit::roots_in_paint_order(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => selected_roots(s)?,
     };
     if roots.len() < 2 {
@@ -137,7 +138,11 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit("Make Intertwine", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |children| Node::new(id, NodeKind::Intertwine { children }))?;
+        super::textwrap::wrap_objects(d, &roots, |children| {
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.gather_text_wrap();
+            group
+        })?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -163,12 +168,12 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let groups = selected_groups(s);
-    let ids = s.edit("Release Intertwine", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Intertwine", &groups, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &groups);
         for g in &groups {
             let Some(n) = d.node(*g).cloned() else { continue };
-            let members: Vec<Node> = n
+            let mut members: Vec<Node> = n
                 .children()
                 .into_iter()
                 .flatten()
@@ -178,6 +183,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            n.give_text_wrap(&mut members);
             out.extend(members.iter().map(|c| c.id));
             released.put(d, *g, members)?;
         }
@@ -393,18 +399,30 @@ pub(crate) fn check_placed(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()
         return Ok(());
     }
     let mut why = None;
-    d.visit_stored(|n, _| {
-        if why.is_none() && is_intertwine(n) {
-            for member in n.children().into_iter().flatten() {
-                member.walk(&mut |c| {
-                    if why.is_none() && stored.contains(&c.id) {
-                        why = refused_member(c);
-                    }
-                });
-            }
-        }
-    });
+    d.visit_stored(|n, _| why = why.or_else(|| refused_of(n, &stored)));
     why.map_or(Ok(()), |what| Err(refusal(what)))
+}
+
+/// [`check_placed`] for art that `d` doesn't hold as objects, such as a stored brush's: an error when
+/// one of `ids` is in an Intertwine group of `art`, opacity masks included, that can't hold it.
+pub(crate) fn check_placed_in(art: &Node, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let ids: HashSet<NodeId> = ids.iter().copied().collect();
+    let mut why = None;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| why = why.or_else(|| refused_of(n, &ids)));
+    why.map_or(Ok(()), |what| Err(bad(cmd, format!("{what} can't be intertwined"))))
+}
+
+/// Why `n`, if it is an Intertwine group, can't hold one of `ids` that is in it.
+fn refused_of(n: &Node, ids: &HashSet<NodeId>) -> Option<&'static str> {
+    let mut why = None;
+    for member in n.children().into_iter().flatten().filter(|_| is_intertwine(n)) {
+        member.walk(&mut |c| {
+            if why.is_none() && ids.contains(&c.id) {
+                why = refused_member(c);
+            }
+        });
+    }
+    why
 }
 
 /// The Intertwine groups that `ids` are members of, each once.
@@ -424,23 +442,27 @@ fn without_areas(n: &mut Node) {
 
 /// Whether Intertwine group `g` has nothing of its own that changes how its members are drawn:
 /// it is visible and unlocked, with full opacity, normal blending, no appearance and no extras
-/// (an opacity mask among them).
+/// (an opacity mask among them) but text wrap options, which its members can take.
 fn bare(g: &Node) -> bool {
     let plain = Node::new(g.id, NodeKind::Intertwine { children: vec![] });
+    let mut extras = g.extras().clone();
+    extras.wrap = None;
     (g.visible, g.locked, g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape)
         == (plain.visible, plain.locked, plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape)
         && g.appearance == plain.appearance
-        && *g.extras() == *plain.extras()
+        && extras == *plain.extras()
 }
 
 /// After objects moved in the Layers panel: each of `placed` (the objects now in place, each with
 /// the container it came from, None for a copy) that is not in the container it came from loses
 /// the areas it was drawn over other members in, so it joins an Intertwine group at no tier and
-/// leaves one as ordinary art. Then each of `left` (the Intertwine groups objects came from) that
-/// has fewer than two members is taken apart: its one member goes in its place without areas, and
-/// an empty one is removed. A group with one member and something of its own ([`bare`]) becomes a
-/// plain group of that member instead, keeping its id and all it has but its visible Pathfinder
-/// effects, which do nothing on an Intertwine group. The other members keep their areas.
+/// leaves one as ordinary art. One that left a live object or compound path has its text wrap options
+/// ([`super::textwrap::wrap_to_take_along`]). Then each of `left` (the Intertwine groups objects came
+/// from) that has fewer than two members is taken apart: its one member goes in its place without
+/// areas and with the group's text wrap options, and an empty one is removed. A group with one member
+/// and something of its own ([`bare`]) becomes a plain group of that member instead, keeping its id
+/// and all it has but its visible Pathfinder effects, which do nothing on an Intertwine group. The
+/// other members keep their areas.
 pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>)], left: &[NodeId]) -> Result<()> {
     for (id, from) in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
@@ -448,13 +470,20 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
         {
             without_areas(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?);
         }
+        if let Some(from) = *from
+            && let Some(wrap) = super::textwrap::wrap_to_take_along(d, *id, from, d.parent_of(*id))
+        {
+            d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(wrap);
+        }
     }
     let lone: Vec<NodeId> =
         left.iter().copied().filter(|g| d.node(*g).is_some_and(|n| is_intertwine(n) && n.children().is_none_or(|c| c.len() < 2))).collect();
     let (kept, lone): (Vec<NodeId>, Vec<NodeId>) =
         lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !bare(n)));
     for g in &kept {
+        let enclosing = super::live::in_knockout_group(d, *g);
         let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+        n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
         if let NodeKind::Intertwine { children } = &mut n.kind {
             let children = std::mem::take(children)
                 .into_iter()
@@ -471,7 +500,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
     let mut apart = Beside::replacing(d, &lone);
     for g in &lone {
         let Some(n) = d.node(*g) else { continue };
-        let members: Vec<Node> = n
+        let mut members: Vec<Node> = n
             .children()
             .into_iter()
             .flatten()
@@ -481,6 +510,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
                 c
             })
             .collect();
+        n.give_text_wrap(&mut members);
         apart.put(d, *g, members)?;
     }
     apart.finish(d)
@@ -488,23 +518,63 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 
 // ---------- Expand ----------
 
+/// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
+/// every compound shape and every group or layer with a Pathfinder effect: they are clip groups like
+/// others. Only what the edit changed is visited. The art of a symbol, a pattern or an opacity mask
+/// keeps its marks, also while it is edited, since it can be drawn inside such an object.
+pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
+    use vectorcraft_render::effects::holds_pathfinder;
+
+    fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, out: &mut Vec<NodeId>) {
+        let by_id = std::cell::OnceCell::new();
+        for (i, n) in after.iter().enumerate() {
+            let old = before.get(i).filter(|old| old.id == n.id).or_else(|| {
+                let by_id = by_id.get_or_init(|| before.iter().map(|old| (old.id, old)).collect::<HashMap<_, _>>());
+                by_id.get(&n.id).copied()
+            });
+            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) || holds_pathfinder(n) {
+                continue;
+            }
+            if n.extras().raised_copy {
+                out.push(n.id);
+            }
+            let old = old.filter(|old| !holds_pathfinder(old)).and_then(|old| old.children());
+            outside(old.map_or(&[], |ch| ch.as_slice()), n.children().map_or(&[], |ch| ch.as_slice()), editing, out);
+        }
+    }
+
+    let mut moved = vec![];
+    outside(&before.layers, &doc.layers, super::shaper::editing_layer(doc), &mut moved);
+    for id in moved {
+        if let Some(n) = Arc::make_mut(doc).node_mut(id) {
+            n.extras_mut().raised_copy = false;
+        }
+    }
+}
+
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
-/// clip group), keeping everything about the group itself but its visible Pathfinder effects, which
-/// do nothing on an Intertwine group and would combine its art; the generated art gets ids of its own.
-/// The objects of the blends that expand in the copies are taken from `left`.
+/// clip group), keeping everything about the group itself but two things: its visible Pathfinder
+/// effects, which do nothing on an Intertwine group and would combine its art, and a Knockout Group
+/// that would make the art knock itself out ([`vectorcraft_doc::live::group_knockout`]). The
+/// generated art gets ids of its own. The objects of the blends that expand in the copies are taken
+/// from `left`.
 fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
-    let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
+    let Some(g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
     let room = Cell::new(Some(*left));
     let charge = |count: usize| {
         room.set(room.get().and_then(|left| left.checked_sub(count)));
         room.get().is_some()
     };
-    let children = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
+    let mut g = evaluated_for(d, id, || {
+        let art = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
+        let mut art = Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() };
+        art.appearance.effects = g.effects_as_group();
+        art.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
+        Ok(art)
+    })?;
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
-    g.appearance.effects = g.effects_as_group();
-    g.kind = NodeKind::Group { children, clip: false };
     vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;

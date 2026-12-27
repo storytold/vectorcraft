@@ -1,5 +1,6 @@
 use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 
 use super::invoke::open_menu_dialog;
@@ -61,6 +62,20 @@ pub(super) fn toolbar_panel(ui: &UiState, p: &Value) -> Result<String, String> {
 /// Whether the toolbar in dock panel `panel` lays its tools out in two columns.
 pub(super) fn toolbar_double(ui: &UiState, panel: &str) -> bool {
     crate::panel_docking::column_of(crate::panel_docking::layout_of(ui), panel).is_some_and(|(_, column)| column.steps == Some(2))
+}
+
+/// Refuses params with a key that is not in `keys`, naming the key, and params that are not an object. Null counts as no
+/// params.
+pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
+    match p {
+        Value::Null => Ok(()),
+        Value::Object(o) => match o.keys().find(|k| !keys.contains(&k.as_str())) {
+            Some(key) if keys.is_empty() => Err(format!("unknown parameter `{key}`; the command takes no parameters")),
+            Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {}", keys.join(", "))),
+            None => Ok(()),
+        },
+        got => Err(format!("the params must be an object, not {got}")),
+    }
 }
 
 /// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
@@ -154,7 +169,8 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         };
         return Some(app.run("prefs.set", json!({"key": "interfaceLanguage", "value": value})).map(|_| json!(value)));
     }
-    if let Some(r) = crate::panels::character::intercept_text_command(app, id) {
+    if let Some(r) = crate::panels::character::intercept_text_paste(app, id, p).or_else(|| crate::panels::character::intercept_text_command(app, id))
+    {
         return Some(r);
     }
     if let Some(r) = crate::shortcut_editor::run_command(app, id, p)
@@ -264,12 +280,19 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::run(app, id, p),
         "type.createFont" => {
             if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
                 return Some(Err("Create Font takes no parameters.".into()));
             }
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
+        }
+        crate::font_studio::add_art::CMD => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Add Selection as Characters… takes no parameters. See document.addSelectionAsCharacters.".into()));
+            }
+            crate::font_studio::add_art::open(app, None).inspect(|_| app.ui.font_studio.get_or_insert_with(Default::default).open = true)
         }
         "type.findFont" => {
             crate::find_font::open(app);
@@ -301,6 +324,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "file.clearRecent" => {
             app.ui.recent_files.clear();
             app.ui.recent_keys.clear();
+            crate::closed_docs::clear(app);
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),
@@ -430,11 +454,16 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            app.run("prefs.set", json!({"key": "usePreciseCursors", "value": on})).map(|_| {
-                crate::prefs_dialog::snapshot(app);
-                json!(on)
-            })
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "usePreciseCursors", on)).map(|()| json!(on))
         }
+        id if let Some(option) = super::grid_options::option(id) => super::grid_options::run(app, option, p),
+        // The preference itself (General › Keep Bounding Box Square to the Page), as view.preciseCursors does.
+        crate::panels::transform::SQUARE_BOX => {
+            let on = !app.session.prefs.bounding_box_stays_square;
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on)).map(|()| json!(on))
+        }
+        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
+        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
@@ -442,11 +471,10 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            app.run("prefs.set", json!({"key": "saveToFileAutomatically", "value": on})).map(|_| {
-                crate::prefs_dialog::snapshot(app);
-                json!(on)
-            })
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
+        id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch, p),
+        id if let Some(option) = super::point_options::option(id) => super::point_options::run(app, option, p),
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),
@@ -487,6 +515,10 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
         "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
         "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
+        "view.fontMetricGuides" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err("view.fontMetricGuides takes no parameters".into())
+        }
+        "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -519,6 +551,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
+        super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
+        super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
+        id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
         super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
@@ -620,7 +655,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("nothing selected".into()));
             }
             let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
-            let angle = craft_geom::normalize_deg(shown.bbox_angle(&st.selection.objects));
+            let angle = craft_geom::normalize_deg(st.selection.box_angle(&shown));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;
@@ -635,6 +670,27 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
             Ok(Value::Null)
         }
+        "view.printSize" | "view.resetConstrainAngle" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err(format!("{id} takes no parameters"))
+        }
+        // The preferences themselves (Display Print Size at 100% Zoom and Constrain Angle, both on the General page), so the
+        // status bar, the dialog and the saved preferences share one value.
+        "view.printSize" => {
+            let on = !app.session.prefs.display_print_size;
+            app.run("prefs.set", json!({"key": "displayPrintSize", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
+        "view.resetConstrainAngle" if app.session.prefs.constrain_angle == 0.0 => Ok(Value::Null),
+        "view.resetConstrainAngle" => app.run("prefs.set", json!({"key": "constrainAngle", "value": 0.0})).map(|_| {
+            crate::prefs_dialog::snapshot(app);
+            // The status bar's button leaves with the angle, so a live region tells a screen reader.
+            if let Some(ctx) = &app.ui_ctx {
+                announce(ctx, tl!("Constrain Angle set to 0°."), Politeness::Polite);
+            }
+            Value::Null
+        }),
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
@@ -846,6 +902,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(ctx) => {
                 let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
+                crate::panel_docking::note_tab(app);
                 crate::panel_docking::invalidate_visibility(app);
                 Ok(json!(hidden))
             }

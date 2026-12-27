@@ -47,6 +47,18 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
     }
 }
 
+/// Places `n`, art of the document, by `xf` with everything it draws: its strokes, pattern tiles and
+/// opacity masks, and its effects as those in the art of a placed document follow the placement
+/// ([`follow_effects`]). The distances of the effects that do not follow it take its mean scale.
+pub(crate) fn place_drawn(n: &mut Node, xf: Affine) {
+    let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
+    vectorcraft_doc::pattern::place_art(n, xf, scaling);
+    let turn = xf.with_translation(Vec2::ZERO);
+    if turn != Affine::IDENTITY {
+        follow_placement(n, turn, Later::NONE);
+    }
+}
+
 /// The art of a placed document that live evaluation reshapes ([`crate::reshape`],
 /// [`crate::evaluate_container`]), placed: its members' own geometry effects applied
 /// ([`crate::group::members_as_drawn`]) before its symbol instances become the art they draw,
@@ -62,10 +74,13 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
 pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let resized = resized(file);
     let around = Later::around(file);
-    let corrected = around != Later::NONE && follows_around(&file.read.art);
-    if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art) || corrected) {
+    let art = file.source();
+    let corrected = around != Later::NONE && follows_around(art);
+    if !(holds_instance(art) || resized && holds_sized_effect(art) || corrected) {
         return None;
     }
+    // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
+    let _origin = crate::live::Mounted::enter(Vec2::ZERO);
     let host = file.resources(doc);
     let symbols = host.symbol_boxes();
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
@@ -74,7 +89,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if around != Later::NONE {
         // The art of these symbols counts as that of the others does.
         if nodes.left() > 0 {
-            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(file, true)) };
+            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(&host, file, true)) };
             live.nodes.restart_with(nodes.left());
             live.outline_in(&mut art, &mut shown.to_vec(), 0);
             nodes.restart_with(live.nodes.left());
@@ -104,8 +119,9 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let around = Later::around(file);
     let resized = resized(file) || around != Later::NONE;
-    let sized = resized && holds_sized_effect(&file.read.art) || around != Later::NONE && follows_around(&file.read.art);
-    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(file, resized)));
+    let shown = file.source();
+    let sized = resized && holds_sized_effect(shown) || around != Later::NONE && follows_around(shown);
+    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(doc, file, resized)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
         return None;
@@ -130,9 +146,13 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
-/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art.
-fn placed_symbols(file: &FileArt<'_>, resized: bool) -> HashSet<String> {
-    let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
+/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. Art that
+/// `doc` shows in place of the file's ([`FileArt::made`]) names the symbols of `doc`.
+fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+    if let Some(art) = file.made() {
+        return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
+    }
+    let prefix = file.resource_prefix();
     let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
 }
@@ -326,11 +346,12 @@ impl<'a> LiveInstances<'a> {
             art.appearance.effects = symbol_overrides::art_effects(n);
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
+            art.extras_mut().slice = if n.slice_for_art().is_some() { n.extras_mut().slice.take() } else { None };
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
-            let clip = usize::from(n.clips());
-            for c in n.children_mut().into_iter().flatten().skip(clip) {
-                if holds_instance(c) {
+            let clip = n.clipping_path_index();
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                if Some(i) != clip && holds_instance(c) {
                     self.outline_in(Arc::make_mut(c), shown, depth + 1);
                 }
             }
@@ -924,8 +945,8 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
         && !n.is_compound_shape()
         && !effects(&n.appearance.effects)
         && !n.appearance.items.iter().any(|i| crate::paints(i) || effects(i.effects()));
-    let (clips, inside) = (n.clips(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
-    move |i| inside.filter(|_| !(clips && i == 0))
+    let (clip, inside) = (n.clipping_path_index(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
+    move |i| inside.filter(|_| Some(i) != clip)
 }
 
 /// [`member_knockout`] for the opacity masks on the members of `n`. A clipping path at 0% opacity
@@ -933,9 +954,9 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
 /// 0% opacity in a knockout group. A geometry effect on `n`, such as a Pathfinder effect, can make
 /// other art from the path, so `None` keeps its mask then.
 fn mask_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
-    let (clips, inside) = (n.clips(), member_knockout(n, knockout));
+    let (clip_at, inside) = (n.clipping_path_index(), member_knockout(n, knockout));
     let clip = knockout.filter(|_| !crate::has_geometry(&n.appearance.effects)).map(|_| true);
-    move |i| if clips && i == 0 { clip } else { inside(i) }
+    move |i| if Some(i) == clip_at { clip } else { inside(i) }
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
@@ -1001,14 +1022,14 @@ fn masks_as_art(
             mask.art = art;
         }
     }
-    let clips = knockout.is_some() && n.clips();
+    let clip = n.clipping_path_index().filter(|_| knockout.is_some());
     let root = depth == 0 && owner.place.is_empty();
     let around_members = around.map(|around| apart.map_or_else(|| around.inside(n, root), |placed| around.inside_apart(placed)));
-    let first = crate::group::first_member(n);
+    let source = crate::group::source_member(n);
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
+        if masks_change(c, inside(i)) && (Some(i) != clip || paints_as_clip(c)) {
             // A clipping path, or the source art of a Shaper group, keeps its 3D effects.
-            owner.around = around_members.map(|around| Around { kept: around.kept || around.reshaped && i < first, ..around });
+            owner.around = around_members.map(|around| Around { kept: around.kept || around.reshaped && Some(i) == source, ..around });
             owner.place.push(i);
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, owner, (depth, inside(i)));
             owner.place.pop();
@@ -1151,6 +1172,9 @@ fn members_as_art(
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
                 crate::take_live_effects(doc, &mut expanded, n, false);
+                if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+                    expanded.knockout = vectorcraft_doc::Knockout::Off;
+                }
                 expanded
             });
             let made = art.count_with_masks();
@@ -1166,8 +1190,8 @@ fn members_as_art(
         drop(later);
         *n = art;
     } else {
-        let clipping_path = usize::from(n.clips());
-        for (i, c) in n.children_mut().into_iter().flatten().enumerate().skip(clipping_path).filter(|(_, c)| c.visible) {
+        let clip = n.clipping_path_index();
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
             members_as_art(doc, Arc::make_mut(c), outline, nodes, shown, (depth + 1, inside(i)));
         }
     }
@@ -1195,7 +1219,7 @@ fn holds_placed(n: &Node) -> bool {
 }
 
 /// Whether `n` shows a symbol instance, in its opacity masks included.
-fn holds_instance(n: &Node) -> bool {
+pub(crate) fn holds_instance(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
     found
@@ -1205,8 +1229,8 @@ fn holds_instance(n: &Node) -> bool {
 /// instance or a geometry effect, which [`draw_mask_art`] replaces by what they draw.
 fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let inside = mask_knockout(n, knockout);
-    let clips = knockout.is_some() && n.clips();
-    let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
+    let clip = n.clipping_path_index().filter(|_| knockout.is_some());
+    let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && (Some(i) != clip || paints_as_clip(c));
     draws(n, knockout) && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
 }
 
@@ -1498,5 +1522,36 @@ mod mask_tests {
         let (mut short, mut left) = (source.clone(), made - 1);
         assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
         assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
+    }
+
+    /// In bounded placement, an instance in a placed file is drawn only when its symbol's art and the
+    /// pieces that 9-slice guides cut the art into fit in the limit.
+    #[test]
+    fn art_of_an_instance_in_a_file_is_reserved_before_it_is_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 100, false), (false, 500, true), (true, 500, false), (true, 65_536, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let mut member = square(11);
+            member.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
+            let member = Arc::new(member);
+            let many = Node::group(NodeId(10), vec![member; 120]);
+            assert_eq!(many.count_with_masks(), 121);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..65_536).contains(&most), "{most} pieces");
+            }
+            let instance = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            let (mut left, mut drawn) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                drawn = drawn_instance(&doc.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(drawn, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
     }
 }

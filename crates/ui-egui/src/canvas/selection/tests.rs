@@ -9,15 +9,7 @@ use super::*;
 
 mod turned;
 
-fn id_of(made: &serde_json::Value) -> NodeId {
-    NodeId(made["id"].as_u64().unwrap())
-}
-
-fn blank() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
+include!("../../tests/support/canvas/selection/tests.rs");
 
 /// A curve with handles, a live rectangle, a group, point type and a symbol instance, all selected.
 fn scene() -> (VectorcraftApp, NodeId) {
@@ -94,38 +86,6 @@ fn outlined_and_selected_registration_marks_follow_the_instances_projection() {
     let st = app.session.active().unwrap();
     assert_eq!(outline_registrations(&st.doc, true).iter().map(|mark| mark.at).collect::<Vec<_>>(), [projected]);
     assert_eq!(dots(&app, st).registrations, [(projected, Color32::BLACK)]);
-}
-
-#[test]
-fn registration_marks_disappear_in_presentation_and_return_afterwards() {
-    let mut app = blank();
-    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
-    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
-    app.run("select.none", json!({})).unwrap();
-    app.run("view.outline", json!({})).unwrap();
-    let ctx = crate::testing::ui_context();
-    let registration_arms = |app: &mut VectorcraftApp, arm: f32| {
-        canvas_frame(app, &ctx, vec![]);
-        let out = canvas_frame(app, &ctx, vec![]);
-        let center = app.canvas_view().unwrap().to_screen(Point::new(100.0, 50.0));
-        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
-        [vec2(arm, 0.0), vec2(0.0, arm)].into_iter().filter(|&delta| {
-            shapes.iter().any(|shape| {
-                matches!(shape, Shape::LineSegment { points, stroke } if *points == [center - delta, center + delta] && *stroke == Stroke::new(1.0, Color32::BLACK))
-            })
-        }).count()
-    };
-    assert_eq!(registration_arms(&mut app, 2.0), 2, "an unselected Outline symbol has both registration arms");
-    app.run("view.presentation", json!({})).unwrap();
-    assert_eq!(registration_arms(&mut app, 2.0), 0, "Presentation hides the unselected mark");
-    app.run("view.presentation", json!({})).unwrap();
-    assert_eq!(registration_arms(&mut app, 2.0), 2, "the same unselected mark returns");
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    assert_eq!(registration_arms(&mut app, 4.0), 2, "a selected symbol has a larger mark");
-    app.run("view.presentation", json!({})).unwrap();
-    assert_eq!(registration_arms(&mut app, 4.0), 0, "Presentation hides the selected mark too");
-    app.run("view.presentation", json!({})).unwrap();
-    assert_eq!(registration_arms(&mut app, 4.0), 2, "the selected mark returns");
 }
 
 #[test]
@@ -256,6 +216,29 @@ fn no_stale_marks_after_a_change(tool: &str) {
     assert_eq!(marks(&app).handles, HandlesShown::OneAnchor);
     app.session.prefs.show_handles_multiple_anchors = true;
     assert_eq!(marks(&app).handles, HandlesShown::Selected);
+}
+
+/// With Show Handles When Multiple Anchors Are Selected off, points of two shapes at one place show
+/// their handles with the Shared Points tool; points apart don't.
+#[test]
+fn shared_points_show_the_handles_of_one_anchor() {
+    let mut app = blank();
+    let [a, b] = [(), ()].map(|()| id_of(&app.run("path.create", json!({"d": "M40 40 C60 10 90 10 110 40"})).unwrap()));
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.session.prefs.show_handles_multiple_anchors = false;
+    let pick = |app: &mut VectorcraftApp, second: usize| {
+        let anchors = &mut app.session.active_mut().unwrap().selection.anchors;
+        anchors.insert(a, [(0, 1)].into());
+        anchors.insert(b, [(0, second)].into());
+    };
+    pick(&mut app, 1);
+    assert_eq!(marks(&app).handles, HandlesShown::OneAnchor, "Direct Selection");
+    app.select_tool(vectorcraft_tools::shared::ID);
+    pick(&mut app, 1);
+    assert_eq!(marks(&app).handles, HandlesShown::Selected);
+    pick(&mut app, 0);
+    assert_eq!(marks(&app).handles, HandlesShown::OneAnchor, "points apart");
 }
 
 #[test]
@@ -523,7 +506,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default(), false).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -556,6 +539,21 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
     assert!(!too_many_anchors(&embedded, all) && !too_many_marks(&embedded, all), "embedded images");
 }
 
+/// Every line of point type counts toward the most points an outline is drawn for, as each shows its baseline.
+#[test]
+fn the_baselines_of_point_type_count_toward_the_outline_limit() {
+    let lines = |count: usize| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "a", Default::default());
+        t.cached_baselines = vec![(Point::ZERO, Point::new(10.0, 0.0)); count];
+        vectorcraft_doc::Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+    };
+    let all = ViewHides::default();
+    assert!(!too_many_anchors([&lines(2)], all));
+    let long = lines(OVERLAY_MAX_ANCHORS / 2 + 1);
+    assert!(too_many_anchors([&long], all) && too_many_marks([&long], all));
+    assert!(!too_many_to_mark_anchors([&long], all), "a baseline has no anchor squares or handles");
+}
+
 /// A selected group outlines, marks and crosses only the members the canvas draws: a hidden member and a linked image
 /// in a hidden group inside it leave no outline, anchors or crossing lines, in the selection's marks and in the hover
 /// outline. Hiding them shows the same as deleting them.
@@ -581,7 +579,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -614,7 +612,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app), false).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -848,7 +846,7 @@ fn hovered(app: &VectorcraftApp, still: bool) -> bool {
 #[test]
 fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
     let cache = HoverOutlineCache::default();
-    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden, baselines: false };
     let builds = std::cell::Cell::new(0);
     let build = || {
         builds.set(builds.get() + 1);
@@ -1223,6 +1221,99 @@ fn type_tools_outline_the_path_the_click_uses_without_smart_guides() {
     assert!(shown(&mut app, above, NO_KEYS).is_some(), "the tool changed and the pointer did not move");
 }
 
+/// The type `id` of the active document.
+fn type_of(app: &VectorcraftApp, id: NodeId) -> &vectorcraft_doc::TextObject {
+    match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t,
+        _ => panic!("type"),
+    }
+}
+
+/// The straight segments of `path` from side to side (`across`) or from top to bottom that lie inside its box, not on
+/// its edge.
+fn lines_inside(path: &BezPath, across: bool) -> usize {
+    let b = path.bounding_box();
+    let inside = |v: f64, from: f64, to: f64| v > from + 0.5 && v < to - 0.5;
+    path.segments()
+        .filter(|s| match s {
+            craft_geom::kurbo::PathSeg::Line(l) if across => (l.p0.y - l.p1.y).abs() < 0.01 && inside(l.p0.y, b.y0, b.y1),
+            craft_geom::kurbo::PathSeg::Line(l) => (l.p0.x - l.p1.x).abs() < 0.01 && inside(l.p0.x, b.x0, b.x1),
+            _ => false,
+        })
+        .count()
+}
+
+/// A Type tool shows every baseline of the point type under the pointer, as the Selection tool does, also when the type
+/// is in a group. The options that turn off the selection tools' highlight do not turn it off.
+#[test]
+fn a_type_tool_shows_the_baselines_of_the_point_type_a_click_edits() {
+    let mut app = blank();
+    let id = id_of(&app.run("text.create", json!({"x": 100, "y": 100, "text": "First line\nSecond line", "size": 24})).unwrap());
+    let dot = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap());
+    let over = Point::new(110.0, 95.0);
+    app.ui.view.smart_guides = false;
+    app.session.prefs.object_highlighting = false;
+    for grouped in [false, true] {
+        if grouped {
+            app.run("select.set", json!({"ids": [id.0, dot.0]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let (shown, arrow) = hover_target(&mut app, "type", over, NO_KEYS, 1.0, false).expect("the type under the pointer");
+        assert!(arrow.is_none(), "the click makes no type along a path");
+        let heights: Vec<f64> = shown.path.segments().map(|s| s.bounding_box().center().y).collect();
+        assert_eq!(heights.len(), 2, "a line under each line of type");
+        assert!((heights[0] - 100.0).abs() < 0.5 && heights[1] > heights[0] + 12.0, "at the type's origin and a line below: {heights:?}");
+        let st = app.session.active().unwrap();
+        let selection = outline_of(&HoverOutlineCache::default(), st, id, ViewHides::default(), false).unwrap();
+        assert_eq!(shown.path, selection.path, "as with the Selection tool");
+        assert!(outline_box(&mut app, Point::new(110.0, 250.0), NO_KEYS).is_none(), "the click there makes new type");
+    }
+}
+
+/// Over area type, a Type tool shows the frame and a baseline for every line, turned with the type. The Selection tool's
+/// outline of the same type, kept from a hover before it, is the frame alone. Locked type shows nothing.
+#[test]
+fn a_type_tool_shows_every_baseline_of_area_type_in_its_frame() {
+    let mut app = blank();
+    let text = "Several words that fill more than one line of the frame";
+    let made = app.run("text.create", json!({"x": 100, "y": 100, "text": text, "size": 12, "area": {"width": 120, "height": 90}}));
+    let id = id_of(&made.unwrap());
+    let lines = type_of(&app, id).baselines().count();
+    assert!(lines > 1, "the text wraps");
+    for turned in [false, true] {
+        if turned {
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run("object.rotate", json!({"angle": 90})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("type");
+        let st = app.session.active().unwrap();
+        let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box();
+        let frame = outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(&app), false).unwrap().path;
+        assert_eq!(lines_inside(&frame, !turned), 0, "the frame alone");
+        let (shown, _) = hover_target(&mut app, "type", over.center(), NO_KEYS, 1.0, true).expect("a click in the frame edits the type");
+        assert!(same_box(Some(shown.path.bounding_box()), over), "the frame around the lines");
+        assert_eq!(lines_inside(&shown.path, !turned), lines, "a line under each line of type");
+    }
+    let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box().center();
+    app.run("object.lock", json!({"ids": [id.0]})).unwrap();
+    assert!(outline_box(&mut app, over, NO_KEYS).is_none(), "locked type is not edited");
+}
+
+/// Over type on a path, a Type tool shows the path, which the letters stand on, and no arrow.
+#[test]
+fn a_type_tool_shows_the_path_of_type_on_a_path() {
+    let (mut app, upper, _) = two_lines();
+    app.run("text.createInPath", json!({"path": upper.0, "mode": "onPath", "text": "Along the line", "at": [100, 100]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("type");
+    let (shown, arrow) = hover_target(&mut app, "type", Point::new(104.0, 97.0), NO_KEYS, 1.0, true).expect("the type on the path");
+    assert!(same_box(Some(shown.path.bounding_box()), rect(100.0, 100.0, 300.0, 100.0)), "{:?}", shown.path.bounding_box());
+    assert!(arrow.is_none(), "the click edits the type there");
+}
+
 /// On the canvas, the outline shows with the pointer near a path, is found once while the pointer rests and again after
 /// an edit, and goes when the pointer leaves the path or the canvas.
 #[test]
@@ -1303,11 +1394,24 @@ fn curvature_marks_existing_paths_as_circles_and_leaves_a_drafts_points_to_the_t
 fn anchor_size_scales_anchors_and_handles() {
     let options =
         |size: u32, style: &str| path_options(&Prefs { anchor_size: size, handle_style: style.into(), ..Default::default() }, "directSelection");
+    assert_eq!(options(1, "solid").anchor_size, Some(2.0), "Size 1 reaches 2.0 pt (60% below default)");
+    assert_eq!(options(0, "solid").anchor_size, Some(2.0), "Size stays within 1–7");
+    assert_eq!(options(2, "solid").anchor_size, Some(3.5), "Size 2 sits halfway between 2.0 and 5.0 pt");
     assert_eq!(options(3, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE));
     let large = options(7, "large");
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
     assert_eq!(options(99, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), "Size stays within 1–7");
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
+    let look = mark_look(20.0);
+    // Size 1 anchors (2.0 pt) narrow their inside border so the fill remains visible between selected and unselected states.
+    assert!(2.0 * mark_edge_width(2.0, &look) < 2.0, "Size 1 inside stroke must leave an open interior fill");
+    assert_eq!(mark_edge_width(3.5, &look), look.thin, "Size 2 keeps the full theme border");
+    // Bounding-box handles follow the same step rule (1.5 pt below Size 3, 1.0 pt above).
+    let handle = |size: u32| box_handle_side(&Prefs { anchor_size: size, ..Default::default() }, 8.0);
+    assert_eq!(handle(1), 5.0, "Size 1 box handle steps down by 3.0 pt");
+    assert_eq!(handle(2), 6.5, "Size 2 box handle steps down by 1.5 pt");
+    assert_eq!(handle(3), 8.0, "Size 3 box handle matches theme side");
+    assert_eq!(handle(7), 12.0, "Size 7 box handle steps up by 4.0 pt");
 }
 
 #[test]
@@ -1370,7 +1474,7 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
     for (center, radius) in &dot_edges {
         assert!(
             shapes.iter().any(
-                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && (c.radius - radius - look.thin - look.halo_width).abs() < 1e-5)
+                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && (c.radius - radius - mark_edge_width(2.0 * radius, look) - look.halo_width).abs() < 1e-5)
             )
         );
     }
@@ -1396,51 +1500,54 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
 fn anchor_and_handle_halos_have_the_requested_width_outside_the_stroke() {
     let (mut app, _) = scene();
     app.select_tool("directSelection");
-    let anchors = marks(&app);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
     let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
-    for thin in [0.0, 2.0] {
-        for width in [0.0, 1.5] {
-            let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
-            for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
-                let mut shapes = Vec::new();
-                for set in mark_sets(&anchors) {
-                    mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
-                }
-                let (mut squares, mut circles) = (0, 0);
-                // Disable feathering and pixel snapping to measure the geometric painted boundary.
-                let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
-                let bounds = |shapes: &[Shape]| {
-                    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
-                    let mut mesh = egui::Mesh::default();
-                    for shape in shapes {
-                        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+    for anchor_size in [1, 3] {
+        app.session.prefs.anchor_size = anchor_size;
+        let anchors = marks(&app);
+        for thin in [0.0, 1.0, 2.0] {
+            for width in [0.0, 1.5] {
+                let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
+                for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
+                    let mut shapes = Vec::new();
+                    for set in mark_sets(&anchors) {
+                        mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
                     }
-                    assert!(!mesh.is_empty(), "the measured shape paints geometry");
-                    mesh.calc_bounds()
-                };
-                for (i, pair) in shapes.windows(2).enumerate() {
-                    let (kind, stroke) = match (&pair[0], &pair[1]) {
-                        (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
-                            squares += 1;
-                            ("square", mark.stroke)
+                    let (mut squares, mut circles) = (0, 0);
+                    // Disable feathering and pixel snapping to measure the geometric painted boundary.
+                    let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
+                    let bounds = |shapes: &[Shape]| {
+                        let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+                        let mut mesh = egui::Mesh::default();
+                        for shape in shapes {
+                            tessellator.tessellate_shape(shape.clone(), &mut mesh);
                         }
-                        (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
-                            circles += 1;
-                            ("circle", mark.stroke)
-                        }
-                        _ => continue,
+                        assert!(!mesh.is_empty(), "the measured shape paints geometry");
+                        mesh.calc_bounds()
                     };
-                    // Without joined painting the next shape supplies the mark's separate stroke.
-                    let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
-                    let expected = bounds(&shapes[i + 1..end]).expand(width);
-                    let halo = bounds(&shapes[i..i + 1]);
-                    assert!(
-                        (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
-                        "the {kind} halo extends beyond the tessellated stroke: {thin}, {width}: {halo:?} vs {expected:?}"
-                    );
+                    for (i, pair) in shapes.windows(2).enumerate() {
+                        let (kind, stroke) = match (&pair[0], &pair[1]) {
+                            (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
+                                squares += 1;
+                                ("square", mark.stroke)
+                            }
+                            (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
+                                circles += 1;
+                                ("circle", mark.stroke)
+                            }
+                            _ => continue,
+                        };
+                        // Without joined painting the next shape supplies the mark's separate stroke.
+                        let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
+                        let expected = bounds(&shapes[i + 1..end]).expand(width);
+                        let halo = bounds(&shapes[i..i + 1]);
+                        assert!(
+                            (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
+                            "the {kind} halo extends beyond the tessellated stroke: size {anchor_size}, {thin}, {width}: {halo:?} vs {expected:?}"
+                        );
+                    }
+                    assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
                 }
-                assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
             }
         }
     }
@@ -1670,14 +1777,6 @@ pub(super) fn paint_with_overlay(ui: &mut egui::Ui, rect: Rect, anchors: &Anchor
     }
 }
 
-/// One frame of the canvas alone with `events`.
-fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| super::super::show(app, ui));
-    out.textures_delta.clear();
-    out
-}
-
 /// The shapes a canvas frame paints, with the anchor marks drawn by `BezierOverlay` (`overlay`) or by
 /// [`AnchorMarks`] one shape at a time.
 fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -> Vec<egui::Shape> {
@@ -1737,15 +1836,6 @@ fn kept_like(overlay: &[egui::Shape], marks: Vec<egui::Shape>, ctx: &egui::Conte
     }
     out.extend(marks);
     (out, runs)
-}
-
-/// A canvas app with one curve, the task bar off and every frame drawn on this thread.
-fn canvas_app() -> (VectorcraftApp, NodeId) {
-    let mut app = blank();
-    app.ui.task_bar = false;
-    app.canvas.worker_started = true;
-    let curve = id_of(&app.run("path.create", json!({"d": "M40 40 C60 10 90 10 110 40 S160 70 180 40 L180 90"})).unwrap());
-    (app, curve)
 }
 
 // Apart from halos measured from each mark's outer edge, anchor marks paint the shapes `BezierOverlay` paints:
@@ -2289,28 +2379,6 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert!(kept_marks_are_current(&app), "after an undo");
 }
 
-/// A blend whose spine turns a quarter turn on the way to its last key, aligned to the path: the
-/// blend and that key, a bar (220, 240)–(280, 260) drawn turned as (240, 220)–(260, 280).
-fn turned_bar(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
-    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 20})).unwrap());
-    (turning_blend(app, bar), bar)
-}
-
-/// The blend of [`turned_bar`] with the last key `key`, centered on (250, 250).
-fn turning_blend(app: &mut VectorcraftApp, key: NodeId) -> NodeId {
-    let first = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
-    app.run("object.arrange.sendToBack", json!({"ids": [first.0]})).unwrap();
-    let blend = id_of(&app.run("object.blend.make", json!({"ids": [first.0, key.0], "steps": 1, "orientation": "path"})).unwrap());
-    app.run("object.blend.spine.addAnchor", json!({"id": blend.0, "x": 150, "y": 150})).unwrap();
-    app.run("object.blend.spine.moveAnchor", json!({"id": blend.0, "anchor": 1, "x": 250, "y": 50})).unwrap();
-    blend
-}
-
-/// Whether the box `at` is `want`, within the rounding of a turn and of screen points.
-fn is_box(at: craft_geom::Rect, want: craft_geom::Rect) -> bool {
-    [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1].iter().all(|off| off.abs() < 1e-3)
-}
-
 /// The box of the anchors that show.
 fn anchors_box(anchors: &Anchors) -> craft_geom::Rect {
     let points = shown_paths(anchors).into_iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).map(|k| k.anchor);
@@ -2341,7 +2409,7 @@ fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
     assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
     let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
     assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
-    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app), false).unwrap();
     assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
 
     app.run("select.set", json!({"ids": [blend.0]})).unwrap();

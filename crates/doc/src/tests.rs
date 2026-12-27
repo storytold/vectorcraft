@@ -745,6 +745,28 @@ fn art_on_artboard_measures_a_symbol_instance_by_its_art() {
     assert_eq!(d.art_on_artboard(Rect::new(0.0, 0.0, 15.0, 15.0), false), vec![id]);
 }
 
+/// Rounded geometry keeps the precision in a symbol's art at the symbol's natural size: a symbol
+/// 400 pt wide holds its art 20 times smaller, so the art gets two more places. The art of a symbol
+/// without a recorded size, or smaller than the square, is rounded as the layers are.
+#[test]
+fn rounded_geometry_keeps_the_precision_at_a_symbols_natural_size() {
+    let mut d = Document::new(612.0, 792.0);
+    d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Large": [400.0, 40.0], "Small": [5.0, 5.0], "Damaged": [-400.0, "wide"] }));
+    let art = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1.23456789, 0.0, 9.0, 9.0)), Appearance::default_art());
+    for name in ["Large", "Small", "Damaged", "Plain"] {
+        let art = Arc::new(art(&mut d));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    }
+    let (layer, art) = (d.layers[0].id, art(&mut d));
+    let id = art.id;
+    d.insert(Some(layer), 0, art).unwrap();
+    d.round_geometry(2);
+    let left = |n: &Node| n.geometric_bounds().unwrap().x0;
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), left(&s.art))).collect();
+    assert_eq!(symbols, [("Large", 1.2346), ("Small", 1.23), ("Damaged", 1.23), ("Plain", 1.23)]);
+    assert_eq!(left(d.node(id).unwrap()), 1.23);
+}
+
 #[test]
 fn artboard_at_counts_the_right_and_bottom_edges() {
     // Artboard 0 is (0, 0) to (100, 100), artboard 1 is to its right and artboard 2 below it.
@@ -1070,6 +1092,29 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.node(symbol).is_none(), "the symbol editing layer is left out");
     assert!(saved.node(host).is_some_and(|l| l.children().is_some_and(|c| c.is_empty())));
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
+}
+
+/// A symbol instance whose override paints the clipping path of its symbol's art holds art, wherever
+/// the path lies among its clip's members; one whose override paints another member doesn't by that.
+#[test]
+fn an_instance_that_paints_its_symbols_clipping_path_holds_art() {
+    use vectorcraft_color::{Color, Paint};
+
+    for mask_at in [0, 1] {
+        let mut mask = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        mask.set_clipping_path(true);
+        let mut children = vec![Arc::new(Node::group(NodeId(12), vec![]))];
+        children.insert(mask_at, Arc::new(mask));
+        let art = Node::new(NodeId(10), NodeKind::Group { children, clip: true });
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(art), dynamic: true });
+        for painted in [0, 1] {
+            let mut inst = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+            let fill = Some(Paint::solid(Color::BLACK));
+            inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![painted as u32], fill, ..Default::default() }];
+            assert_eq!(d.symbol_boxes().holds_art(&inst, &mut Default::default()), painted == mask_at, "{mask_at} {painted}");
+        }
+    }
 }
 
 /// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
@@ -1745,6 +1790,27 @@ fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
         assert_eq!(held_in(&out.layers[0], notes), Some(0), "on_layer {on_layer}");
         assert_eq!(held_in(&d.layers[0], notes), Some(1), "on_layer {on_layer}: the document is not changed");
     }
+}
+
+/// Type that shows a symbol inline keeps the size of the graphic when output empties the template
+/// layers in the symbol's art.
+#[test]
+fn inline_graphics_keep_their_size_when_template_sublayers_are_emptied() {
+    let mut d = Document::new(100.0, 100.0);
+    let (notes, held) = group_with_template(&mut d);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+    d.node_mut(layer).unwrap().appearance.effects.push(effect);
+
+    let out = d.without_template_sublayers();
+    assert_eq!(held_in(&out.symbols[0].art, held), Some(0));
+    assert_eq!(out.symbol_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 5.0, 5.0)));
+    assert_eq!(out.inline_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
 }
 
 /// The template layers of a symbol are emptied when an appearance around an instance reads its art:
