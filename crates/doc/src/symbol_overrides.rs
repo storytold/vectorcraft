@@ -48,12 +48,20 @@ pub struct SymbolOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<f32>,
     /// The tint came from the tint around the object, not from a fill given to the object itself, so
-    /// it goes when that one is taken back.
+    /// it goes when that one is taken back. One of 0 says that the tint around the object did not reach
+    /// it ([`Self::keeps_tint_out`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tint_inherited: bool,
 }
 
 impl SymbolOverride {
+    /// Whether it only keeps the object out of the tint around it, which did not reach the object while
+    /// it was a nested instance. It is no change of the object's own, so clearing the object's fill
+    /// leaves it. The object can have a tint from a fill of its own beside it.
+    pub fn keeps_tint_out(&self) -> bool {
+        self.tint_inherited && self.tint.is_some_and(|amount| amount <= 0.0)
+    }
+
     /// Does this override change nothing?
     pub fn is_empty(&self) -> bool {
         self.fill.is_none() && self.stroke.is_none() && self.opacity.is_none() && self.blend.is_none()
@@ -671,10 +679,12 @@ fn apply_with_plate_paints(art: &mut Node, overrides: &[SymbolOverride], plate_f
 /// `path` in it, takes the place of `inst`, as Delete Symbol and Expand place it. A fill of that
 /// nested instance stained its art, so it becomes a tint of the art, and a fill that stained nothing
 /// and a stroke go: on the art they would paint its top fill and stroke. A tint around the nested
-/// instance reached only the instance's own fill, so art that fill did not stain is kept out of it.
+/// instance reached only the instance's own fill, so art that fill did not stain is kept out of it
+/// ([`SymbolOverride::keeps_tint_out`]), also once a fill that `overrides` gave the instance is cleared.
 pub fn follow_expanded(overrides: &mut Vec<SymbolOverride>, path: &[u32], inst: &Node) {
     let holds = |o: &&SymbolOverride| o.tint.is_some() && o.path.len() < path.len() && path.starts_with(&o.path);
-    let around = overrides.iter().filter(holds).max_by_key(|o| o.path.len()).cloned();
+    // An object's own tint counts before the one that only keeps it out of the tint around it.
+    let around = overrides.iter().filter(holds).max_by_key(|o| (o.path.len(), !o.keeps_tint_out())).cloned();
     if around.is_none() && !overrides.iter().any(|o| o.path == path && (o.fill.is_some() || o.stroke.is_some())) {
         return;
     }
@@ -683,21 +693,33 @@ pub fn follow_expanded(overrides: &mut Vec<SymbolOverride>, path: &[u32], inst: 
     if let Some(around) = &around {
         around.apply_tint(&mut shown, None, &[]);
     }
+    // A Repeater color replaces the paints of the art, stained or not.
+    let stained = |n: &Node| stain(n).filter(|_| inst.extras().repeater_color.is_none());
+    let left_out = around.is_some() && stained(&shown).is_none();
     for o in overrides.iter_mut().filter(|o| o.path == path) {
         o.apply(&mut shown, None, None);
         (o.fill, o.stroke, o.tint, o.tint_inherited) = (None, None, None, false);
     }
     overrides.retain(|o| !o.is_empty());
-    // A Repeater color replaces the paints of the art, stained or not.
-    let stained = stain(&shown).filter(|_| inst.extras().repeater_color.is_none());
-    let (fill, amount) = match stained {
+    let tint = |fill, amount, tint_inherited| SymbolOverride {
+        path: path.to_vec(),
+        fill: Some(fill),
+        tint: Some(amount),
+        tint_inherited,
+        ..Default::default()
+    };
+    if left_out {
+        overrides.push(tint(Paint::None, 0.0, true));
+    }
+    let (fill, amount) = match stained(&shown) {
         Some((_, amount)) => (shown.appearance.fill_paint(), amount),
-        None if around.is_some() => (Paint::None, 0.0),
+        // A fill of its own took the stain off.
+        None if around.is_some() && !left_out => (Paint::None, 0.0),
         None => return,
     };
     // A tint of 0 keeps art out of the tint around it, and gives nothing to art inside it.
     let tint_inherited = !own_fill && amount > 0.0 && around.is_some_and(|o| o.tint.is_some_and(|t| t > 0.0));
-    overrides.push(SymbolOverride { path: path.to_vec(), fill: Some(fill), tint: Some(amount), tint_inherited, ..Default::default() });
+    overrides.push(tint(fill, amount, tint_inherited));
 }
 
 /// Symbol art `art` as every instance draws it: its root is visible, whatever the root's own

@@ -2535,6 +2535,74 @@ fn deleting_a_symbol_nested_two_levels_deep_keeps_its_tint() {
     }
 }
 
+/// Dynamic symbol "Card" in place: an instance of "Dot", at path `[0]`, and a square. Dot's art is only an
+/// instance of "Core", a square with a green stroke, which has a yellow fill of its own when `stained` is
+/// true. The instance of Card tints the nested Dot red, which reaches the art of a stained Core alone.
+fn tinted_holder_of_an_instance(s: &mut Session, stained: bool) -> NodeId {
+    let core = square(s, 10.0);
+    green_stroke(s, core);
+    let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [core.0]})).unwrap());
+    if stained {
+        s.execute("paint.setFill", &json!({"ids": [core.0], "color": "#ffff00"})).unwrap();
+    }
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0]})).unwrap());
+    let b = square(s, 60.0);
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, b.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#ff0000"})).unwrap();
+    inst
+}
+
+/// A null fill for an object inside a tinted one takes back only what the object got itself: art the
+/// outer tint did not reach stays out of it, whether or not the object had a fill of its own when it was
+/// expanded, and art it reached shows it again.
+#[test]
+fn clearing_an_inner_fill_keeps_the_outer_tint_off_art_it_did_not_reach() {
+    for stained in [false, true] {
+        for own in [None, Some(json!("#0000ff")), Some(json!({"none": true}))] {
+            let mut s = session();
+            let inst = tinted_holder_of_an_instance(&mut s, stained);
+            let before = page(&s);
+            s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+            if let Some(fill) = &own {
+                s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": fill})).unwrap();
+            }
+            s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+            let undo = undo_steps(&s);
+            s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0, 0], "fill": null})).unwrap();
+            let stroke = if stained { RED } else { [0, 255, 0, 255] };
+            assert_eq!(pixel(&s, 10, 30), stroke, "stained {stained}, own fill {own:?}");
+            assert!(page(&s) == before, "the page looks as it did without the inner fill (stained {stained}, own fill {own:?})");
+            let changes = stained || own == Some(json!("#0000ff"));
+            assert_eq!(undo_steps(&s), undo + usize::from(changes), "stained {stained}, own fill {own:?}");
+        }
+    }
+}
+
+/// Ungrouping the tinted group while its symbol is edited takes the tint off the instances, and with it
+/// what kept the object inside out of it.
+#[test]
+fn ungrouping_a_tinted_group_leaves_no_change_on_the_object_it_did_not_reach() {
+    let mut s = session();
+    let inst = tinted_holder_of_an_instance(&mut s, false);
+    let before = page(&s);
+    s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Core"})).unwrap();
+    assert_eq!(overrides(&s, inst), 2, "the group's tint, and what keeps the square out of it");
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    let mut tinted = None;
+    s.doc().unwrap().doc.walk(|n| {
+        if matches!(&n.kind, NodeKind::Group { children, .. } if children.len() == 1) {
+            tinted = Some(n.id.0);
+        }
+    });
+    let tinted = tinted.expect("the group on the editing layer");
+    s.execute("select.set", &json!({"ids": [tinted]})).unwrap();
+    s.execute("object.ungroup", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(overrides(&s, inst), 0);
+    assert!(page(&s) == before, "the page looks the same");
+}
+
 /// A nested instance whose symbol's art is only an instance of another symbol: the tint did not reach
 /// that symbol's art, and does not once the outer of the two is expanded. One further in that has a
 /// fill of its own took the tint, keeps it when it is expanded too, and a null fill takes both back.
@@ -2542,16 +2610,7 @@ fn deleting_a_symbol_nested_two_levels_deep_keeps_its_tint() {
 fn deleting_a_symbol_that_only_holds_an_instance_keeps_the_tint_off_its_art() {
     for stained in [false, true] {
         let mut s = session();
-        let core = square(&mut s, 10.0);
-        green_stroke(&mut s, core);
-        let core = id(&s.execute("symbol.new", &json!({"name": "Core", "ids": [core.0]})).unwrap());
-        if stained {
-            s.execute("paint.setFill", &json!({"ids": [core.0], "color": "#ffff00"})).unwrap();
-        }
-        let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [core.0]})).unwrap());
-        let b = square(&mut s, 60.0);
-        let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, b.0], "type": "dynamic"})).unwrap());
-        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": "#ff0000"})).unwrap();
+        let inst = tinted_holder_of_an_instance(&mut s, stained);
         let before = page(&s);
         assert_eq!(pixel(&s, 10, 30) == RED, stained, "stained {stained}");
         for name in ["Dot", "Core"] {
@@ -2563,6 +2622,7 @@ fn deleting_a_symbol_that_only_holds_an_instance_keeps_the_tint_off_its_art() {
         assert_eq!(count, 2, "the group and the object in it, each counted once (stained {stained})");
         s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [0], "fill": null, "opacity": null})).unwrap();
         assert_ne!(pixel(&s, 10, 30), RED, "null takes the tint back (stained {stained})");
+        assert_eq!(overrides(&s, inst), 0, "nothing is left that kept the object out of the tint (stained {stained})");
     }
 }
 

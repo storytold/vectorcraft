@@ -103,21 +103,32 @@ fn objects_changed(list: &[SymbolOverride]) -> usize {
     list.iter().map(|o| o.path.as_slice()).collect::<HashSet<_>>().len()
 }
 
+/// Take out of `list` what keeps an object out of the tint around it
+/// ([`SymbolOverride::keeps_tint_out`]) when no object around it has a tint above 0.
+fn drop_unused_exclusions(list: &mut Vec<SymbolOverride>) {
+    let tinted: HashSet<Vec<u32>> = list.iter().filter(|o| o.tint.is_some_and(|amount| amount > 0.0)).map(|o| o.path.clone()).collect();
+    list.retain(|o| !o.keeps_tint_out() || (0..o.path.len()).filter_map(|depth| o.path.get(..depth)).any(|outer| tinted.contains(outer)));
+}
+
 /// [`edit_part`], which also takes the object's tint back when `untint` is true, with the tints that
 /// instances inside it took from it when they were expanded. A tint that came from a fill of the inner
-/// instance's own stays, and so do the tints taken from that one.
+/// instance's own stays, and so do the tints taken from that one. What keeps an object out of the tint
+/// around it ([`SymbolOverride::keeps_tint_out`]) stays too, while there is such a tint.
 fn edit_part_and_tint(s: &mut Session, id: NodeId, path: &[u32], label: &str, untint: bool, f: impl FnOnce(&mut SymbolOverride)) -> Result<usize> {
     let list = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?.extras().symbol_overrides.clone();
     let old = own_change(&list, path);
     let mut new = old.clone();
     f(&mut new);
-    let taken = untint && list.iter().any(|o| o.path == path && o.tint.is_some());
+    let taken = untint && list.iter().any(|o| o.path == path && o.tint.is_some() && !o.keeps_tint_out());
     if new == old && !taken {
         return Ok(objects_changed(&list));
     }
     let inside = |inner: &[u32], outer: &[u32]| inner.len() > outer.len() && inner.starts_with(outer);
     let own_tints: HashSet<&[u32]> = list.iter().filter(|o| o.tint.is_some() && !o.tint_inherited).map(|o| o.path.as_slice()).collect();
     let goes = |o: &SymbolOverride| {
+        if o.keeps_tint_out() {
+            return false;
+        }
         if o.path == path {
             return o.tint.is_none() || taken;
         }
@@ -129,6 +140,9 @@ fn edit_part_and_tint(s: &mut Session, id: NodeId, path: &[u32], label: &str, un
         let mut e = n.extras_mut();
         let list = &mut e.symbol_overrides;
         list.retain(|o| !goes(o));
+        if taken {
+            drop_unused_exclusions(list);
+        }
         if !new.is_empty() {
             list.push(new);
         }
@@ -242,7 +256,7 @@ fn stains(f: &vectorcraft_color::Paint) -> bool {
 /// Keep the appearance changes `overrides` that name an object of `art` (a symbol's new art), each
 /// without a fill or stroke that object does not draw ([`paint_refusal`], [`stains`]); a change
 /// left with nothing in it is dropped. A tint stays on every kind of object: it colors the paints
-/// in it.
+/// in it. What kept an object out of a tint that is gone goes too ([`drop_unused_exclusions`]).
 pub(crate) fn fit_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
     symbol_overrides::retain_parts(overrides, art);
     for o in overrides.iter_mut().filter(|o| o.tint.is_none()) {
@@ -256,6 +270,7 @@ pub(crate) fn fit_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
         }
     }
     overrides.retain(|o| !o.is_empty());
+    drop_unused_exclusions(overrides);
 }
 
 /// The command name [`fit_parts`] gives [`paint_refusal`], whose refusal it does not show.
