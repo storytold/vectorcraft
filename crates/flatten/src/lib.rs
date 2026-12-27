@@ -33,6 +33,8 @@
 //! - `outline`: strokes and type as paths; `clipping`: art as clipping paths.
 //! - `expand`: pattern fills as their tiles; `repeats`: Repeats as their copies; `envelope`:
 //!   envelopes as the art they draw; `symbols`: symbol instances as their art.
+//! - `own_paint`: the own fills and strokes of groups as art, where expanding their members would
+//!   change what they paint.
 //! - `placed`: placed documents as editable art, with the resources the art uses (`families`: its
 //!   composite fonts, `plates`: its image plates, `names`: free names).
 //! - `wraps`: the text wrap options of the art that takes the place of other art.
@@ -77,6 +79,7 @@ pub mod intertwine;
 pub mod names;
 mod options;
 pub mod outline;
+pub mod own_paint;
 pub mod placed;
 pub mod plates;
 mod presets;

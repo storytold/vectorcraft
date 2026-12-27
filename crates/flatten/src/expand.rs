@@ -39,18 +39,41 @@ pub fn clear_own_paint(n: &mut Node) {
     n.appearance.contents_index = None;
 }
 
-/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
-/// to an image when the object is visible and a retained Outline Stroke can read a stroke row or a
-/// live-effect plug-in can read paint rows.
-pub fn discard_own_paint(n: &mut Node) -> Result<()> {
-    if n.visible && !n.appearance.items.is_empty() {
-        let effects = n.effects_as_group();
-        let outlines_stroke = n.appearance.stroke().is_some() && effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
-        let plugin_reads_paint = effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some());
-        refuse_painted(outlines_stroke || plugin_reads_paint)?;
+/// Has `n` own fills or strokes, and an effect that its group keeps and that can read them: Outline
+/// Stroke, which reads a stroke, or a live-effect plug-in, which can read each? On a live object such an
+/// effect reads those of the paths it draws, but in the faces of a 3D effect those of the object
+/// ([`reads_own_paint`]).
+pub(crate) fn may_read_own_paint(n: &Node) -> bool {
+    if n.appearance.items.is_empty() {
+        return false;
     }
+    let strokes = n.appearance.stroke().is_some();
+    let reads = |id: &str| (strokes && id == "path.outlineStroke") || vectorcraft_plugins::effect::installed(id).is_some();
+    n.effects_as_group().iter().any(|e| e.visible && reads(&e.id))
+}
+
+/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
+/// to an image when the object is visible and an effect can read that paint ([`may_read_own_paint`]).
+pub fn discard_own_paint(n: &mut Node) -> Result<()> {
+    refuse_painted(n.visible && may_read_own_paint(n))?;
     clear_own_paint(n);
     Ok(())
+}
+
+/// Do the own fills or strokes of `n`, a live object of `d`, shape faces that a 3D effect on it or
+/// around it builds? The effects before the 3D effect read them there, and a group with the same fills
+/// and strokes in place of `n` does not draw them.
+pub(crate) fn reads_own_paint(d: &Document, n: &Node) -> bool {
+    use vectorcraft_render::effects::{builds_faces, in_faces};
+    may_read_own_paint(n) && (builds_faces(d, n) || in_faces(d, n.id))
+}
+
+/// [`clear_own_paint`] for `n`, a blend or Intertwine group of `d` about to become a group, which would
+/// paint its members, unless the faces of a 3D effect follow that paint ([`reads_own_paint`]).
+pub fn drop_unused_paint(d: &Document, n: &mut Node) {
+    if !reads_own_paint(d, n) {
+        clear_own_paint(n);
+    }
 }
 
 /// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
@@ -713,7 +736,7 @@ fn moves_only(a: Affine) -> bool {
 }
 
 /// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?
-fn seeded_here(n: &Node) -> bool {
+pub(crate) fn seeded_here(n: &Node) -> bool {
     n.appearance.effects.iter().any(seeded) || n.appearance.items.iter().any(|i| i.effects().iter().any(seeded))
 }
 

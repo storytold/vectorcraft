@@ -1,0 +1,294 @@
+//! Object › Expand leaves the drawing as it was when a group has fills or strokes of its own, which paint
+//! the shapes of its members, and when a blend, Repeat or Intertwine group has some, which do not draw.
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, Rect, shapes};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, RepeatSpec, Symbol};
+
+use crate::*;
+
+include!("../../../engine/src/tests/support/objexpand.rs");
+
+fn blue() -> Appearance {
+    Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0)
+}
+
+fn red_fill() -> Appearance {
+    Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0)
+}
+
+fn red_stroke() -> Appearance {
+    Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 6.0)
+}
+
+/// A blue 30 × 30 square with its top left corner at (`x`, `y`).
+fn square(id: u64, x: f64, y: f64) -> Arc<Node> {
+    Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, y, x + 30.0, y + 30.0)), blue()))
+}
+
+/// An instance of `Dot`, a blue 30 × 30 square, at (`x`, `y`).
+fn dot(id: u64, x: f64, y: f64) -> Arc<Node> {
+    Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((x, y)) }))
+}
+
+fn blend(id: u64, keys: Vec<Arc<Node>>) -> Node {
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    Node::new(NodeId(id), NodeKind::Blend { children: keys, spec })
+}
+
+fn effect(id: &str, params: Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+/// A group with a red stroke of its own around `members`.
+fn painted_group(id: u64, members: Vec<Arc<Node>>) -> Node {
+    let mut group = Node::group(NodeId(id), members);
+    group.appearance = red_stroke().into();
+    group
+}
+
+/// A document with the symbol `Dot` that holds `nodes`, with `selected` selected.
+fn holding(nodes: Vec<Node>, selected: &[u64]) -> Session {
+    let mut s = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: square(900, 0.0, 0.0) });
+    let layer = doc.layers[0].id;
+    for n in nodes {
+        doc.insert(Some(layer), 0, n).unwrap();
+    }
+    doc.fix_next_id();
+    s.select(|_, sel| sel.set(selected.iter().map(|id| NodeId(*id)))).unwrap();
+    s
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// Expand, with the strokes and fills left as they are, does not change the drawing, and Undo takes it
+/// back in one step.
+fn expand_keeps_look(s: &mut Session, what: &str) -> Value {
+    let (before, layers, steps) = (render(s), s.doc().unwrap().doc.layers.clone(), undo_steps(s));
+    let reply = run(s, "object.expand", json!({"fill": false, "stroke": false}));
+    let changed = differing(&before, &render(s), 32);
+    assert_eq!(changed, 0, "{what}: pixels that changed");
+    assert_eq!(undo_steps(s), steps + 1, "{what}: one undo step");
+    let expanded = s.doc().unwrap().doc.clone();
+    run(s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.layers == layers, "{what}: Undo brings the art back");
+    run(s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.layers == expanded.layers, "{what}: Redo expands it again");
+    reply
+}
+
+/// The numbers of symbol instances and of blends, Repeats and Intertwine groups in the document.
+fn live_objects(s: &Session) -> (usize, usize) {
+    let (mut instances, mut live) = (0, 0);
+    s.doc().unwrap().doc.walk(|c| {
+        instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        live += usize::from(matches!(c.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }));
+    });
+    (instances, live)
+}
+
+#[test]
+fn a_painted_group_around_a_symbol_instance_keeps_its_look() {
+    let group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let mut s = holding(vec![group], &[100]);
+    let reply = expand_keeps_look(&mut s, "symbol instance");
+    assert_eq!(live_objects(&s), (0, 0));
+    assert!(reply["leftLive"].is_null() && reply["warning"].is_null(), "{reply}");
+    let doc = &s.doc().unwrap().doc;
+    for id in [100, 101, 102] {
+        assert!(doc.node(NodeId(id)).is_some(), "object {id} keeps its id");
+    }
+}
+
+/// The hidden fill of the group stays in the art, hidden.
+#[test]
+fn a_painted_group_keeps_a_hidden_fill_of_its_own() {
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let mut hidden = Appearance::basic(green.clone(), Paint::None, 0.0).fill().unwrap().clone();
+    hidden.visible = false;
+    group.appearance.items.insert(0, AppearanceItem::Fill(hidden));
+    let mut s = holding(vec![group], &[100]);
+    expand_keeps_look(&mut s, "hidden fill");
+    let mut kept = 0;
+    s.doc().unwrap().doc.walk(|n| {
+        kept += n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Fill(f) if !f.visible && f.paint == green)).count();
+    });
+    assert_eq!((kept, live_objects(&s)), (1, (0, 0)));
+}
+
+#[test]
+fn a_painted_group_around_a_blend_keeps_the_effects_of_its_keys() {
+    let mut key = Node::new(NodeId(110), NodeKind::Intertwine { children: vec![square(111, 20.0, 60.0), square(112, 30.0, 70.0)] });
+    key.appearance.effects.push(effect("path.offsetPath", json!({"offset": 8})));
+    let steps = blend(105, vec![Arc::new(key), square(113, 140.0, 60.0)]);
+    let mut s = holding(vec![painted_group(100, vec![Arc::new(steps)])], &[100]);
+    let reply = expand_keeps_look(&mut s, "blend");
+    assert_eq!(live_objects(&s), (0, 0));
+    assert!(reply["leftLive"].is_null(), "{reply}");
+}
+
+/// The canvas does not draw the fill of such an object, and the group it becomes does not have it.
+#[test]
+fn expand_drops_the_unused_fill_of_a_live_object() {
+    let members = || vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)];
+    let blended = blend(100, members());
+    let intertwined = Node::new(NodeId(100), NodeKind::Intertwine { children: members() });
+    for (what, mut n, command) in [
+        ("blend", blended.clone(), "object.expand"),
+        ("Intertwine group", intertwined, "object.expand"),
+        ("blend on its own", blended, "object.blend.expand"),
+    ] {
+        n.appearance = red_fill().into();
+        let mut s = holding(vec![n], &[100]);
+        let before = render(&s);
+        run(&mut s, command, json!({}));
+        assert_eq!(differing(&before, &render(&s), 32), 0, "{what}: pixels that changed");
+        let made = node(&s, NodeId(100));
+        assert!(matches!(made.kind, NodeKind::Group { .. }) && made.appearance.items.is_empty(), "{what}: {:?}", made.appearance.items);
+    }
+}
+
+#[test]
+fn expand_drops_the_unused_fill_of_a_repeat() {
+    let mut s = holding(vec![Node::clone(&square(100, 20.0, 60.0))], &[100]);
+    run(&mut s, "object.repeat.grid", json!({"hSpacing": 10, "vSpacing": 10, "rows": 2, "cols": 2}));
+    assert_eq!(live_objects(&s), (0, 1));
+    let id = s.doc().unwrap().selection.objects[0];
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = red_fill().into();
+    expand_keeps_look(&mut s, "Repeat");
+    let (mut red, mut blue) = (0, 0);
+    s.doc().unwrap().doc.walk(|c| {
+        let filled = |rgb: [u8; 3]| c.appearance.fill().is_some_and(|f| f.paint == Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])));
+        red += usize::from(filled([255, 0, 0]));
+        blue += usize::from(filled([0, 0, 255]));
+    });
+    assert_eq!((red, blue), (0, 4));
+}
+
+#[test]
+fn expand_outlines_strokes_made_from_group_paint_in_repeat_copies() {
+    for stroke in [false, true] {
+        let mut sampled = Node::clone(&dot(102, 100.0, 20.0));
+        sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(sampled)]);
+        let mut s = holding(vec![group], &[100]);
+        run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["stroke"], &info["symbolArt"]["stroke"]), (&json!(true), &json!(true)), "Stroke reaches the group's with Object on");
+
+        run(&mut s, "object.expand", json!({"fill": false, "stroke": stroke}));
+
+        // A square has a stroke without a paint, which does not count.
+        let mut red_strokes = false;
+        s.doc().unwrap().doc.walk(|n| {
+            let red = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.paint == Paint::solid(Color::rgb8(255, 0, 0)));
+            red_strokes |= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.items.iter().any(red);
+        });
+        assert_eq!(red_strokes, !stroke, "the group's stroke is on paths, and Stroke outlines it");
+        assert_eq!(live_objects(&s), (0, 0));
+    }
+}
+
+/// A live object of blue squares, by name, and the commands that expand it.
+type Expandable = (&'static str, Node, &'static [&'static str]);
+
+fn live_objects_of_squares() -> [Expandable; 3] {
+    let members = || vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)];
+    let intertwined = Node::new(NodeId(100), NodeKind::Intertwine { children: members() });
+    let repeated = Node::new(NodeId(100), NodeKind::Repeat(RepeatSpec::radial(vec![square(101, 85.0, 20.0)], 3, Some(50.0))));
+    [
+        ("blend", blend(100, members()), &["object.blend.expand", "object.expand"]),
+        ("Intertwine group", intertwined, &["object.expand"]),
+        ("Repeat", repeated, &["object.repeat.expand", "object.expand"]),
+    ]
+}
+
+/// `n` with `effects` and a red stroke of its own.
+fn with_red_stroke(mut n: Node, effects: &[Effect]) -> Node {
+    n.appearance = Appearance { effects: effects.to_vec(), ..red_stroke() }.into();
+    n
+}
+
+/// Outline Stroke on a live object outlines the strokes of the paths that it draws, and not a stroke
+/// of the object's own.
+#[test]
+fn expand_drops_an_own_stroke_that_outline_stroke_does_not_read() {
+    let effects = [effect("path.outlineStroke", json!({}))];
+    for (what, n, commands) in live_objects_of_squares() {
+        for &command in commands {
+            let mut bare = n.clone();
+            bare.appearance.effects.extend_from_slice(&effects);
+            let mut s = holding(vec![with_red_stroke(n.clone(), &effects)], &[100]);
+            let before = render(&s);
+            assert_eq!(differing(&render(&holding(vec![bare], &[100])), &before, 0), 0, "{what}: the canvas does not show the stroke");
+            run(&mut s, command, json!({}));
+            assert_eq!(differing(&before, &render(&s), 32), 0, "{what}: pixels that {command} changed");
+            assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
+        }
+    }
+}
+
+/// With a 3D effect after it, Outline Stroke outlines the object's own stroke, and the faces show that.
+#[test]
+fn expand_keeps_an_own_stroke_that_shapes_the_faces_of_a_3d_effect() {
+    let turn = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let effects = [effect("path.outlineStroke", json!({})), effect("threeD.rotate", turn)];
+    for (what, n, commands) in live_objects_of_squares() {
+        for &command in commands {
+            let mut bare = n.clone();
+            bare.appearance.effects.extend_from_slice(&effects);
+            let mut s = holding(vec![with_red_stroke(n.clone(), &effects)], &[100]);
+            let before = render(&s);
+            assert!(differing(&render(&holding(vec![bare], &[100])), &before, 32) > 100, "{what}: the faces follow the stroke");
+            run(&mut s, command, json!({"fill": false, "stroke": false}));
+            let changed = differing(&before, &render(&s), 32);
+            assert!(changed < 40, "{what}: {command} changed {changed} pixels");
+            assert_eq!(live_objects(&s), (0, 0), "{what}: {command}");
+        }
+    }
+}
+
+/// The step between an Intertwine group and a square is one square, also after Expand. Steps between a
+/// group and a square have an object for each member of the group.
+#[test]
+fn a_blend_of_an_intertwine_group_expands_to_the_steps_it_draws() {
+    let steps = || {
+        let key = Node::new(NodeId(110), NodeKind::Intertwine { children: vec![square(111, 20.0, 60.0), square(112, 30.0, 70.0)] });
+        blend(105, vec![Arc::new(key), square(113, 140.0, 60.0)])
+    };
+    let nested = Node::new(NodeId(100), NodeKind::Intertwine { children: vec![Arc::new(steps()), square(114, 20.0, 140.0)] });
+    for (what, n, squares) in [("blend", steps(), 4), ("blend in an Intertwine group", nested, 5)] {
+        let id = n.id.0;
+        let mut s = holding(vec![n], &[id]);
+        expand_keeps_look(&mut s, what);
+        let mut paths = 0;
+        s.doc().unwrap().doc.walk(|c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        assert_eq!((paths, live_objects(&s)), (squares, (0, 0)), "{what}");
+    }
+}
+
+/// The group is not selected, so its stroke stays, and the instance stays with it.
+#[test]
+fn an_instance_in_a_painted_group_that_is_not_selected_stays_live() {
+    let art = || vec![painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]), Node::clone(&dot(103, 100.0, 120.0))];
+    let mut s = holding(art(), &[102]);
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let error = s.execute("object.expand", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("left some objects live"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
+
+    let mut s = holding(art(), &[102, 103]);
+    let reply = expand_keeps_look(&mut s, "instances");
+    assert_eq!(reply["leftLive"], json!([102]), "{reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("left some objects live")), "{reply}");
+    assert_eq!(live_objects(&s), (1, 0), "the other instance is expanded");
+}

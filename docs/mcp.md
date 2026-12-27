@@ -14645,6 +14645,10 @@ gradient and pattern fills as they were because a geometry effect could not be a
 no step changes the art, Expand returns the Expand Appearance error:
 "Expand Appearance: the stroke is too complex to outline" or
 "Expand Appearance: a geometry effect could not be applied in full".
+The fills and strokes of a group or layer can paint other shapes once Object expands a symbol instance, placed document
+or live object in it. Expand then makes paths of them among the members first. When it can't, because the group is not
+selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
+reason, which is the error when nothing else changes (VectorCraft's own rule).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -15021,8 +15025,9 @@ ruby character, underline or strikethrough, and for a fill of the type object it
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
 only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
-holds symbol instances that `object` expands, whether only their art holds it, which Fill and Stroke reach only with
-`object` on), and `object.mesh.create` on a gradient-filled object colours the
+holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
+a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
+only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -28849,7 +28854,9 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
-Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)), and `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)). `object.blend.expand` also drops
+the blend's own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them
+to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 

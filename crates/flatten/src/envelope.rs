@@ -6,6 +6,8 @@ use vectorcraft_doc::{Document, Knockout, Node, NodeId, live};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::builds_solid;
 
+use crate::expand::reads_own_paint;
+
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
 pub const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
@@ -37,7 +39,7 @@ pub fn envelope_art(
             .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
             .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?
     })?;
-    keep_own_look(n, &mut g, enclosing);
+    keep_own_look(d, n, &mut g, enclosing);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
@@ -57,11 +59,16 @@ pub fn envelope_art(
 /// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
 /// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
 /// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
-/// fills or strokes of its own, so the group gets none. The group's Knockout Group is Off when the
+/// fills or strokes of its own, so the group gets none, unless the faces that a 3D effect builds from
+/// `n`, an object of `d`, follow them ([`reads_own_paint`]). The group's Knockout Group is Off when the
 /// parts of `n` never knock each other out but those of the group would, `enclosing` being whether
 /// the objects around `n` do ([`live::group_knockout`]), and with a visible 3D effect of `n`, so its
 /// solids draw as those of `n` ([`builds_solid`]).
-pub fn keep_own_look(n: &Node, g: &mut Node, enclosing: bool) {
+pub fn keep_own_look(d: &Document, n: &Node, g: &mut Node, enclosing: bool) {
+    if reads_own_paint(d, n) {
+        g.appearance.items = n.appearance.items.clone();
+        g.appearance.contents_index = n.appearance.contents_index;
+    }
     if builds_solid(n) || live::group_knockout(n, enclosing) == Knockout::Off {
         g.knockout = Knockout::Off;
     }

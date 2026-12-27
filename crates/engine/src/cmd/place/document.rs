@@ -30,7 +30,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 
-use super::super::expand::discard_own_paint;
+use super::super::expand::{clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -1165,9 +1165,10 @@ fn verified_placed_file(
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
-/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
-/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
-/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]), and for the fills and
+/// strokes of its own, which a placed document does not draw: Break Link and Object › Expand. In a
+/// clipping path, the copy of a document placed at the bounds of its art is clipped to its frame, so
+/// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
 /// does, and `warnings` get the notes of that, each once.
@@ -1178,7 +1179,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, c
     done
 }
 
-/// What the [`expand_all`] calls of one command share.
+/// What the [`expand_all`] calls of one command share, and what to do about paint.
 #[derive(Default)]
 pub(crate) struct Passes {
     /// What they have taken of the limits on fitting the symbols of each file, by the file's
@@ -1186,8 +1187,10 @@ pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
     /// The notes of art that nested too deep, each once.
     pub(crate) warnings: Vec<String>,
-    /// Whether to discard the placed documents' own paint.
+    /// Refuse a placed document whose own paint an effect can read, instead of dropping that paint.
     pub(crate) discard_paint: bool,
+    /// The placed documents and blends that Object › Expand leaves as they are.
+    pub(crate) kept: HashSet<NodeId>,
 }
 
 impl Passes {
@@ -1288,6 +1291,8 @@ fn expand_copies(
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {
             discard_own_paint(&mut out)?;
+        } else {
+            clear_own_paint(&mut out);
         }
         out.appearance.effects = out.effects_as_group();
         // The parts of a placed document never knock each other out.
