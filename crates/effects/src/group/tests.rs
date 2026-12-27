@@ -3,6 +3,7 @@ use craft_geom::{BezPath, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, SliceKind, SliceOptions, TextObject};
 
+mod clipped;
 mod members_3d;
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.

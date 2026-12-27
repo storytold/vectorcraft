@@ -14412,8 +14412,13 @@ On a group or layer, a Pathfinder effect combines its members as they draw. A gr
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
 limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
 effect around it.
-A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
-part with their own shapes, unclipped. A clipping path that is a blend, envelope, mesh, repeat or Intertwine with
+A clip group is the exception: its own Pathfinder effect does not run. How a clip group or clipping layer inside it takes
+part depends on the operation. Add, Intersect, Exclude, Subtract, Minus Back and Trap take the art it clips whole, with the
+clipping path as a shape below it. Divide, Trim, Merge, Crop, Outline, Hard Mix and Soft Mix take only what the clipping
+path shows of that art. For these, a clipping path takes part behind the art when it has a fill, a stroke of it adds no
+shape, and art that it hides takes no part. When a clip group is the object in front, Crop crops to its clipping path and
+keeps the art that it shows. With nested effects, each operation takes its own members in this way. A
+clipping path that is a blend, envelope, mesh, repeat or Intertwine with
 geometry effects, on it or in its contents, takes part as the one region it clips to, with the fills, strokes, opacity
 and blend mode of the topmost object that paints in it. A Shaper group, with the effect itself or inside a group that has it, takes part
 as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects
@@ -14464,9 +14469,9 @@ opaque one then hides is left out. The shadows and glows of the object still ble
 that Outline makes of an object whose top fill keeps its mode, and that fill itself when the group has an opacity below
 100% and another group around it paints on the path too. PDF export does not isolate the blending of an opaque path, so
 there the blend modes of a result with several fills and strokes reach the art below it.
-Crop still crops to the front one of the members' shapes, whatever paints it: the paths that only such a fill paints do
-not count. The own paint of a nested clipping group is in its clipping path only, while its members take part as whole
-shapes, also outside that path. The art of a symbol instance keeps its own paint and does not take the nested group's
+Unless a clip group is in front, Crop still crops to the front one of the members' shapes, whatever paints it: the paths that only such a fill paints do
+not count. The own paint of a nested clipping group is in its clipping path only, also with the operations that take its
+members whole. The art of a symbol instance keeps its own paint and does not take the nested group's
 fills and strokes, with two exceptions: where an envelope holds the nested group with the instance, and where the
 instance is a member of a compound shape in the nested group, whose whole area takes them. An
 unplaced gradient spans the whole nested group. The area of a compound shape takes only the paths of a member group

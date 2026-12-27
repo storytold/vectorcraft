@@ -3564,7 +3564,8 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    /// Count `count` more objects, as [`Self::charge_with_masks`] counts those of art.
+    /// Count `count` more objects, as [`Self::charge_with_masks`] counts those of art, or as many
+    /// segments that an operation cuts to a clipping path.
     pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.count.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
@@ -3578,7 +3579,7 @@ impl SymbolNodes {
     }
 
     /// Mark the symbol art allowance as exceeded so this counter refuses further art.
-    fn spend(&self) {
+    pub(crate) fn spend(&self) {
         self.count.set(u64::MAX);
     }
 }

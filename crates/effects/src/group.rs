@@ -7,8 +7,9 @@
 //! strokes share reshape it first, and a nested group with a Pathfinder effect takes part as the
 //! shapes that effect leaves. The fills and strokes of a nested group or layer take part on the shapes
 //! that they paint on the canvas, below or above the members as its contents slot says, and its
-//! opacity and blend mode are on each shape it takes part as. The result replaces the children at
-//! render time; each
+//! opacity and blend mode are on each shape it takes part as. The shape modes take the members of a
+//! nested clip group whole, with its clipping path below them; the other operations take what the
+//! clipping path shows of them. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them. Trim, Merge and Crop remove any strokes, and Merge then
 //! joins the shapes that look the same.
@@ -23,7 +24,7 @@
 //! effects (one combined shadow) apply to the composite and stay for the renderer and exporters.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::reshape::SymbolNodes;
 
+mod clipped;
 mod three_d;
 pub(crate) use three_d::{
     art_members, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,
@@ -108,7 +110,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (type: live Pathfinder over its letters, underlines and strikethroughs; groups and layers: over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
+        " (type: live Pathfinder over its letters, underlines and strikethroughs; groups and layers: over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; Add, Intersect, Exclude, Subtract, Minus Back and Trap take the members of a nested clip group whole, with its clipping path as a shape below them, and the other operations take what the clipping path shows of them; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
     };
 }
 
@@ -239,7 +241,7 @@ fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>,
 pub fn takes_part(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
-    out.iter().any(|l| is_empty_operand(l) || !has_no_points(l))
+    out.iter().any(shows_shape)
 }
 
 /// What an object whose Pathfinder operation or geometry effects leave nothing of it takes part as:
@@ -257,6 +259,11 @@ pub(crate) fn has_no_points(l: &Node) -> bool {
     }
 }
 
+/// Does `l`, one of [`leaves`], take part: has it points, or is it an [`empty_operand`]?
+fn shows_shape(l: &Node) -> bool {
+    is_empty_operand(l) || !has_no_points(l)
+}
+
 /// Is `l`, one of [`leaves`], an [`empty_operand`]?
 fn is_empty_operand(l: &Node) -> bool {
     is_container(l)
@@ -272,7 +279,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 }
 
 /// [`leaves`]. With `paint`, the operands of a Pathfinder effect: the fills and strokes of the groups
-/// and layers take part too ([`add_own_paint`]).
+/// and layers take part too ([`add_own_paint`]), and the clip groups and clipping layers as what they
+/// show when the operation takes them so ([`OwnPaint::for_op`]).
 fn operand_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
     let _refused = RefusedScope::enter(doc);
@@ -349,8 +357,9 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     }
     match &n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
-        // The art of a symbol instance is drawn as the instance's art below.
-        NodeKind::Group { children, .. } if is_instance_art => {
+        // The art of a symbol instance is drawn as the instance's art below. One that clips is cut to
+        // what it shows as a clip group is.
+        NodeKind::Group { children, .. } if is_instance_art && !(n.clips() && paint.is_some_and(|p| p.shown)) => {
             let first = out.len();
             for c in children {
                 operand_leaves(doc, c, hook, nodes, paint, out);
@@ -379,6 +388,8 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 note_left_out_operations(n);
                 let region = |m: &Node| region_art(hook, m);
                 let start = out.len();
+                let shown = paint.filter(|p| p.shown);
+                let cropped_before = shown.filter(|_| n.clips()).and_then(|p| p.crop_to.take());
                 // The clipping path takes part below the members it clips, wherever it lies.
                 if let Some(c) = n.clipping_path() {
                     let shaped = crate::clip::with_live_clip_shapes(c);
@@ -386,11 +397,27 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     let hook = hook.is_some().then_some(&region as OutlineHook);
                     in_region(true, || operand_leaves(doc, framed.as_ref().unwrap_or(c), hook, nodes, paint, out));
+                    // The fills in a clipping path that is a group are not drawn.
+                    if shown.is_some() {
+                        clipped::charge_outline(&out[start..], nodes);
+                        let drawn = c.clip_paint();
+                        if drawn.fill.is_none() && drawn.background.is_none() {
+                            out.iter_mut().skip(start).for_each(|l| l.appearance.items.clear());
+                        }
+                    }
                 }
                 let first = out.len();
+                // The place of the topmost leaf of the clipping path.
+                let clip_top = shown.filter(|_| n.clips()).map(|p| p.place_up_to(first));
+                // The parts of a painted clipping type beside its clip group are of the clipping path too.
+                let beside = shown.and_then(|p| Some((p, crate::reshape::painted_clip_inner(n)?.clipping_path()?.id)));
                 // The original shapes of a Shaper group are not drawn, so they take no part.
                 for c in art_members(n) {
+                    let at = out.len();
                     operand_leaves(doc, c, hook, nodes, paint, out);
+                    if let Some((p, _)) = beside.filter(|(_, clip)| *clip == c.id) {
+                        p.retain_from(at, out, |_, l| clipped::is_filled(l));
+                    }
                 }
                 // The art of a path or compound shape in a group with an effect, which its own effects
                 // left no path in. An instance's art has the marks of the objects in it. In type's art it
@@ -403,6 +430,9 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                     out.push(emptied);
                 }
                 stack_own_paint(doc, n, start, nodes, paint, out);
+                if let (Some(paint), Some(clip_top)) = (shown, clip_top) {
+                    clipped::keep_shown(doc, n, (start, clip_top), cropped_before, nodes, paint, out);
+                }
                 for l in out.iter_mut().skip(start) {
                     within(l, n);
                 }
@@ -459,26 +489,83 @@ fn item_geometry(item: &AppearanceItem) -> Vec<Effect> {
 }
 
 /// What [`leaves`] keeps while it gives the paths of one member of an operation the own fills and
-/// strokes of the groups they are in.
+/// strokes of the groups they are in, and how the operation takes clip groups.
 #[derive(Default)]
 struct OwnPaint {
+    /// Does the operation take only what the clipping paths of clip groups and clipping layers show of
+    /// their members ([`clipped::keep_shown`])? Otherwise it takes the members whole and the clipping path
+    /// as a shape below them.
+    shown: bool,
+    /// Does the operation cut along open contours, as Divide does, instead of the areas they fill?
+    lines: bool,
+    /// Does the operation crop to the object in front, as Crop does?
+    crops: bool,
+    /// For an operation that `crops`, the region of the frontmost clip group so far that shows something,
+    /// as a path without paint, and the largest place given to the leaves up to it.
+    crop_to: Cell<Option<(usize, Node)>>,
+    /// The places of the clipping paths that no fill painted so far ([`clipped::drop_unfilled`]).
+    unfilled: Cell<HashSet<usize>>,
+    /// What is left of the work of finding where the members' lines cross the clipping paths.
+    crossings: Cell<craft_pathops::addons::pathtools::Work>,
     /// The segments of the shapes that [`add_own_paint`] reshapes.
     segments: Cell<usize>,
     /// For each leaf up to the last group that [`add_own_paint`] stacked, its place in the order of
     /// the objects, whatever paints them: larger is further to the front, and 0 is a path that
     /// `add_own_paint` added.
     order: Cell<Vec<usize>>,
+    /// The largest place given so far.
+    last: Cell<usize>,
 }
 
 impl OwnPaint {
+    /// For the operands of `op`. The shape modes take the members of a clip group whole. The other
+    /// operations keep the pieces of each member apart, and take what the clip group shows.
+    fn for_op(op: PathfinderOp) -> Self {
+        OwnPaint { shown: !is_shape_mode(op), lines: op == PathfinderOp::Divide, crops: op == PathfinderOp::Crop, ..Default::default() }
+    }
+
+    /// The region of the clip group in front of `leaves`, those of one member with their places `order`
+    /// ([`Self::crop_to`]). `None` when an object that is not in it is in front.
+    fn take_crop_region(&self, leaves: &[Node], order: &[usize]) -> Option<Node> {
+        let (top, region) = self.crop_to.take()?;
+        let in_front = order.iter().zip(leaves).any(|(&at, l)| at > top && shows_shape(l));
+        (!in_front).then_some(region)
+    }
+
     /// The places of `len` leaves in the order of the objects ([`Self::order`]). Those past the last
     /// stacked group are in that order themselves.
     fn take_order(&self, len: usize) -> Vec<usize> {
         let mut order = self.order.take();
         order.truncate(len);
-        order.extend(order.len() + 1..=len);
+        let last = self.last.get();
+        order.extend(last + 1..=last + (len - order.len()));
+        self.last.set(order.last().map_or(last, |&at| at.max(last)));
         order
     }
+
+    /// The largest place of the first `len` leaves and all before them.
+    fn place_up_to(&self, len: usize) -> usize {
+        self.order.set(self.take_order(len));
+        self.last.get()
+    }
+
+    /// Keep the leaves of `out` from `at` on that `keep`, given the place and the leaf, says to.
+    fn retain_from(&self, at: usize, out: &mut Vec<Node>, mut keep: impl FnMut(usize, &mut Node) -> bool) {
+        let mut order = self.take_order(out.len());
+        let places = order.split_off(at);
+        for (place, mut l) in places.into_iter().zip(out.split_off(at)) {
+            if keep(place, &mut l) {
+                order.push(place);
+                out.push(l);
+            }
+        }
+        self.order.set(order);
+    }
+}
+
+/// Is `op` one of the shape modes, which make one shape of each member and one result of them all?
+fn is_shape_mode(op: PathfinderOp) -> bool {
+    matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack)
 }
 
 /// One of the shapes that the own fills and strokes of a group paint, for [`add_own_paint`]: how many
@@ -1084,6 +1171,10 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
     let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     *m.children_mut()? = pieces;
+    // The clipping path of a clipping layer was one of the shapes combined, and does not clip the result.
+    if m.clips() {
+        m.set_clips(false);
+    }
     Some(m)
 }
 
@@ -2123,11 +2214,10 @@ fn put_in_object_order(all: &mut [Vec<Node>], orders: &mut [Vec<usize>], by_pain
 /// their own. `orders` has the places of the leaves in the order of the objects ([`OwnPaint::order`]);
 /// the paths that `add_own_paint` added are no objects.
 fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
-    let shows = |l: &Node| is_empty_operand(l) || !has_no_points(l);
     // The leaves of each member that are objects, back to front.
     let objects_of = |lv: &[Node], order: &[usize]| -> Vec<usize> {
         let mut objects: Vec<(usize, usize)> =
-            order.iter().zip(lv).enumerate().filter(|(_, (at, l))| **at > 0 && shows(l)).map(|(i, (at, _))| (*at, i)).collect();
+            order.iter().zip(lv).enumerate().filter(|(_, (at, l))| **at > 0 && shows_shape(l)).map(|(i, (at, _))| (*at, i)).collect();
         objects.sort_unstable();
         objects.into_iter().map(|(_, i)| i).collect()
     };
@@ -2136,7 +2226,7 @@ fn put_crop_object_last(all: &mut Vec<Vec<Node>>, orders: &[Vec<usize>]) {
         (!objects.is_empty()).then_some((k, objects))
     });
     let Some((k, mut objects)) = found else { return };
-    let shown = |lv: &[Node]| lv.iter().filter(|l| shows(l)).count();
+    let shown = |lv: &[Node]| lv.iter().filter(|l| shows_shape(l)).count();
     if objects.is_sorted() && objects.len() == shown(&all[k]) && all[k + 1..].iter().all(|lv| shown(lv) == 0) {
         return;
     }
@@ -2491,7 +2581,7 @@ fn pathfinder_pieces(
             PlacedTotal::restore(placed);
             crate::bake::restore_nested(nested);
             let nodes = SymbolNodes::default();
-            let (mut lv, paint) = (vec![], OwnPaint::default());
+            let (mut lv, paint) = (vec![], OwnPaint::for_op(PathfinderOp::HardMix));
             for c in group.children_over_clipping_path() {
                 operand_leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
             }
@@ -2528,7 +2618,8 @@ fn pathfinder_pieces(
         group.children_over_clipping_path().cloned().collect()
     };
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
-    let _marked = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::reshape::ShapeSources::mark);
+    // The operations that keep a clipping path only for its fills tell its strokes apart as well.
+    let _marked = effects().any(|e| op_of(&e.id).is_some_and(|op| !is_shape_mode(op))).then(crate::reshape::ShapeSources::mark);
     for (at, e) in effects().enumerate() {
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
@@ -2563,22 +2654,30 @@ fn pathfinder_pieces(
         }
         let Some(op) = op_of(&e.id) else { continue };
         let options = PathfinderEffectOptions::from_params(&e.params);
-        let shape_mode =
-            matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
+        let shape_mode = is_shape_mode(op);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let (mut segments, paint) = (0, OwnPaint::default());
+        let (mut segments, paint) = (0, OwnPaint::for_op(op));
+        // What Crop crops to when the object in front is a clip group: the region of its clipping path, so
+        // that the art the clip group shows stays.
+        let mut crop_region: Option<Node> = None;
         // The leaves of each member, and their places in the order of the objects.
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
             .iter()
             .map(|c| {
                 let mut lv = vec![];
                 operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+                clipped::drop_unfilled(&paint, &mut lv);
                 let order = paint.take_order(lv.len());
+                let region = paint.take_crop_region(&lv, &order);
+                if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
+                    crop_region = region;
+                }
                 (shaped_leaves(doc, lv, &mut segments), order)
             })
             .unzip();
-        if nodes.spent() || !within_budget(all.iter().flatten()) || !spend_leaves(all.iter().flatten()) {
+        let taken = || all.iter().flatten().chain(&crop_region);
+        if nodes.spent() || !within_budget(taken()) || !spend_leaves(taken()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
         taken_in = true;
@@ -2596,7 +2695,10 @@ fn pathfinder_pieces(
         // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
         if op == PathfinderOp::Crop {
-            put_crop_object_last(&mut all, &orders);
+            match crop_region {
+                Some(region) => all.push(vec![region]),
+                None => put_crop_object_last(&mut all, &orders),
+            }
             // A path without points takes no part, so it is not the front object.
             for lv in &mut all {
                 lv.retain(|l| !has_no_points(l) || is_empty_operand(l));

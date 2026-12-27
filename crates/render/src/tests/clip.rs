@@ -468,6 +468,30 @@ fn a_view_of_only_the_art_a_clip_hides_draws_a_pathfinder_result_made_from_it() 
     }
 }
 
+/// A group whose Trim effect takes a clip group: the clipping path covers x 0 to 50 and the art it
+/// clips x 0 to 100. Trim takes what the clip shows, so the canvas, the bounds and an export's bounds
+/// leave out the hidden art.
+#[test]
+fn a_trim_result_and_its_bounds_leave_out_the_art_a_nested_clip_hides() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut trimmed = add_over_clip(&mut d, 100.0);
+    trimmed.appearance.effects[0].id = "pathfinder.trim".into();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, trimmed).unwrap();
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!((whole.pixel(25, 50), whole.pixel(80, 50)), (BLACK, CLEAR));
+    let top = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    for (what, bounds) in [
+        ("effect bounds", effect_bounds(&symbols, &top)),
+        ("drawn bounds", crate::bounds::drawn_bounds(&d, &top)),
+        ("export bounds", crate::encode::drawn_bounds(&symbols, &top)),
+        ("export art bounds", crate::encode::art_bounds(&d)),
+    ] {
+        assert!(bounds.is_some_and(|b| b.x0 < 1.0 && b.x1 > 49.0 && b.x1 < 60.0), "{what}: {bounds:?}");
+    }
+}
+
 /// A group whose Add effect unites a clip group: the clipping path covers x 0 to 50 and the black
 /// art it clips x 0 to `width`, so the result covers x 0 to `width`.
 fn add_over_clip(d: &mut Document, width: f64) -> Node {
@@ -477,6 +501,16 @@ fn add_over_clip(d: &mut Document, width: f64) -> Node {
     let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
     united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
     united
+}
+
+/// A group whose Add effect takes `far` whole out of a clip group that shows x 0 to 50 of it, so only the
+/// result reaches `far`.
+fn added_past_a_clip(d: &mut Document, far: Arc<Node>) -> Arc<Node> {
+    let clip = path(d, rect(Rect::new(0.0, 0.0, 50.0, 100.0)), FillRule::NonZero);
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, far], clip: true });
+    let mut added = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    added.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    Arc::new(added)
 }
 
 #[test]
@@ -826,12 +860,11 @@ fn artboard_bounds_test_a_copied_pathfinder_sublayers_members_and_result_pieces_
 fn artboard_bounds_leave_out_unpainted_divide_pieces_in_a_moved_evaluated_sublayer() {
     let mut d = Document::new(400.0, 300.0);
     let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
-    let mut clipped = Arc::unwrap_or_clone(children[0].clone());
+    // Beside the clip group, which would hide it.
     let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
-    clipped.children_mut().unwrap().push(unpainted);
     let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
     let sub = sublayer.id;
-    sublayer.children_mut().unwrap().push(Arc::new(clipped));
+    *sublayer.children_mut().unwrap() = vec![children[0].clone(), unpainted];
     sublayer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, sublayer).unwrap();
@@ -863,10 +896,9 @@ fn artboard_bounds_leave_out_unpainted_divide_pieces_in_a_moved_evaluated_sublay
 fn artboard_bounds_leave_out_unpainted_divide_pieces_in_a_moved_evaluated_group() {
     let mut d = Document::new(400.0, 300.0);
     let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
-    let mut clipped = Arc::unwrap_or_clone(children[0].clone());
+    // Beside the clip group, which would hide it.
     let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
-    clipped.children_mut().unwrap().push(unpainted);
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    let mut group = Node::group(d.alloc_id(), vec![children[0].clone(), unpainted]);
     let g = group.id;
     group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
     let l = d.layers[0].id;
@@ -1070,17 +1102,18 @@ fn effect_bounds_leave_out_unpainted_divide_pieces_past_a_clip() {
     for group in [true, false] {
         let mut d = Document::new(400.0, 100.0);
         let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
-        let mut clipped = Arc::unwrap_or_clone(children[0].clone());
-        let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
-        clipped.children_mut().unwrap().push(unpainted);
+        let clipped = children[0].clone();
+        let far = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
+        let unpainted = added_past_a_clip(&mut d, far);
         let l = d.layers[0].id;
         let id = if group {
-            let container = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+            let container = Node::group(d.alloc_id(), vec![unpainted, clipped]);
             let id = container.id;
             d.insert(Some(l), 0, container).unwrap();
             id
         } else {
-            d.insert(Some(l), 0, clipped).unwrap();
+            d.insert(Some(l), 0, Arc::unwrap_or_clone(clipped)).unwrap();
+            d.insert(Some(l), 0, Arc::unwrap_or_clone(unpainted)).unwrap();
             l
         };
         d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
@@ -1122,18 +1155,17 @@ fn export_bounds_through_a_shadow_leave_out_unpainted_divide_pieces() {
         ] {
             let mut d = Document::new(400.0, 200.0);
             let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
-            let mut clipped = Arc::unwrap_or_clone(children[0].clone());
             let far = Node::path(
                 d.alloc_id(),
                 rect(Rect::new(300.0, 0.0, 350.0, 100.0)),
                 Appearance::basic(if painted { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::None, 0.0),
             );
-            clipped.children_mut().unwrap().push(Arc::new(far));
+            let members = vec![added_past_a_clip(&mut d, Arc::new(far)), children[0].clone()];
             let mut divided = if group {
-                Node::group(d.alloc_id(), vec![Arc::new(clipped)])
+                Node::group(d.alloc_id(), members)
             } else {
                 let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
-                *layer.children_mut().unwrap() = vec![Arc::new(clipped)];
+                *layer.children_mut().unwrap() = members;
                 layer
             };
             divided.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
