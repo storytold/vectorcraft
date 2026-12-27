@@ -841,7 +841,7 @@ fn rect(v: &Value) -> Option<Rect> {
 
 /// An object from the client, its values kept within their ranges as a file's are.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let mut node: Node = serde_json::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let mut node = Node::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
     node.keep_values_in_range();
     Ok(node)
 }

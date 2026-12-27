@@ -106,6 +106,26 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(n.extras(), &NodeExtras::default());
 }
 
+/// A copy of a node has the node's own value of every field, with each switch on by itself, and
+/// shares the appearance and the children.
+#[test]
+fn a_copied_node_keeps_every_field() {
+    let mut n = Node::group(NodeId(5), vec![Arc::new(Node::group(NodeId(6), vec![]))]);
+    n.name = Some("art".into());
+    n.opacity = 0.25;
+    n.blend = BlendMode::Multiply;
+    n.knockout = Knockout::On;
+    n.bbox_angle = 30.0;
+    n.extras_mut().series_index = Some(2);
+    for on in 0..4 {
+        (n.visible, n.locked, n.isolate, n.knockout_shape) = (on == 0, on == 1, on == 2, on == 3);
+        let copy = n.clone();
+        assert_eq!(copy, n);
+        assert!(crate::Shared::ptr_eq(&copy.appearance, &n.appearance));
+        assert!(Arc::ptr_eq(&copy.children().unwrap()[0], &n.children().unwrap()[0]));
+    }
+}
+
 /// An image that shows its inks through the profile its file embeds is saved and read back that
 /// way; an image saved without the field, or with it false, shows them through the working
 /// profile, and the field is not read for other objects.
