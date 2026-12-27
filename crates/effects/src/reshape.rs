@@ -13552,6 +13552,7 @@ mod row_effect_transfer_tests {
             let mut art = Node::new(NodeId(30), NodeKind::PlacedDocument(Box::new(placed)));
             let mut doc = Document::new(500.0, 500.0);
             doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+            crate::tests::store_empty_files(&mut doc);
 
             add_instance_row_effects(Some(&doc), &instance, &mut art);
             // Whether each painted row is a fill, and the moves of its effects.

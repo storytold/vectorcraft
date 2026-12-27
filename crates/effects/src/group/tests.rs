@@ -2660,6 +2660,7 @@ fn an_image_drawn_with_its_own_effects_adds_no_shape() {
 fn doc_with_symbols(symbols: Vec<(&str, Node)>) -> Document {
     let mut doc = Document::new(800.0, 800.0);
     doc.symbols.extend(symbols.into_iter().map(|(name, art)| vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: Arc::new(art) }));
+    crate::tests::store_empty_files(&mut doc);
     doc
 }
 
@@ -11078,7 +11079,8 @@ fn a_placed_document_in_a_clipping_path_is_a_leaf_of_its_frame() {
         Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
     };
     let blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![placed(2, 0.0), placed(3, 100.0)], spec: Default::default() });
-    let doc = Document::new(100.0, 100.0);
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("leaf-frame-small-art".into(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
     let hook = |n: &Node| crate::outline_object(Some(&doc), n);
     for (what, clip) in
         [("alone", placed(2, 0.0)), ("in a group", Arc::new(Node::group(NodeId(4), vec![placed(2, 0.0)]))), ("in a blend", Arc::new(blend))]

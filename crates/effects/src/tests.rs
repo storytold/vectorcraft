@@ -21,6 +21,16 @@ mod transformfx;
 mod typereach;
 mod typestroke;
 
+/// Store an empty file in `d` for each placed document in it without one. A document shows a kept
+/// read only when it holds the bytes that read was made from, and these tests keep reads of no bytes.
+pub(crate) fn store_empty_files(d: &mut vectorcraft_doc::Document) {
+    let mut keys = vec![];
+    d.visit_placed(|_, p| keys.push(p.key.clone()));
+    for key in keys {
+        d.images.entry(key).or_insert_with(|| vectorcraft_doc::ImageBlob::new("application/json", vec![]));
+    }
+}
+
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
 }

@@ -311,6 +311,11 @@ fn nested_envelopes_cut_art_past_a_symbols_square_into_a_bounded_number_of_piece
     assert!(most > 4 && most <= 200_000, "{most} anchors");
 }
 
+/// What a document stores for a file that [`placed`] read: its bytes, of which there are none.
+fn empty_file() -> vectorcraft_doc::ImageBlob {
+    vectorcraft_doc::ImageBlob::new("application/json", vec![])
+}
+
 /// A placed document of 400 by 400 pt that shows `art` with the symbols of `file`, read already.
 fn placed(key: &str, file: Document, art: Node) -> Node {
     let p = vectorcraft_doc::PlacedDocument {
@@ -342,6 +347,8 @@ fn an_effect_on_a_group_bends_the_stroke_of_stored_outlines_in_a_placed_document
         outlines
     };
     let placed = placed("envelope-stored-outlines", doc.clone(), outlines(130));
+    let mut doc = doc;
+    doc.images.insert("envelope-stored-outlines".into(), empty_file());
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(200.0, 100.0), "I", Default::default());
     let text = Node::new(NodeId(130), NodeKind::Text(Box::new(text)));
     let mut key = Node { id: NodeId(121), ..placed.clone() };
@@ -468,6 +475,7 @@ fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
     let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
     let bent = |n| effected_group(103, vec![squeezed(n, options)]);
     let file = placed("envelope-mounted-patterns", doc.clone(), effected_group(131, vec![squeezed(bent(instance()), options)]));
+    doc.images.insert("envelope-mounted-patterns".into(), empty_file());
     let origin = Vec2::new(30.0, 7.0);
     let starts = |art: &Node| {
         let mut starts = vec![];
@@ -1335,7 +1343,8 @@ fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
 /// that Outline mode shows for it draws flat.
 #[test]
 fn a_placed_document_in_an_envelope_builds_the_solid_of_its_3d_effect() {
-    let doc = Document::new(400.0, 400.0);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.images.insert("envelope-solid".into(), empty_file());
     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
     let object = extruded(&placed("envelope-solid", Document::new(400.0, 400.0), square), false);
     let faces = || painted_faces(&doc, &expand_live_deep(Some(&doc), &squeezed(object.clone(), EnvelopeOptions::default())));

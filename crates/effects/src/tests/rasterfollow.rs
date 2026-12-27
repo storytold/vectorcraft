@@ -3569,6 +3569,7 @@ fn baked(n: Node) -> Node {
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, n).unwrap();
+    super::store_empty_files(&mut d);
     bake_document(&d).unwrap().node(id).unwrap().clone()
 }
 
