@@ -1,7 +1,8 @@
-use super::actual_text::SpanGlyph;
+use super::actual_text::Waiting;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::layer_clips::SharedClip;
+use super::reshaped::CarriedType;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
@@ -207,7 +208,7 @@ fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
 }
 
 /// The transparency groups open now, as far as knockout goes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct OpenGroups {
     /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
     groups: Vec<(bool, bool)>,
@@ -732,8 +733,8 @@ pub(super) struct OpenType {
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
     fill_pass: crate::import_text::FillPass,
-    /// The glyphs of a span that wait for its end.
-    waiting: Vec<SpanGlyph>,
+    /// The glyphs of a span that wait for its end, and the changes among them.
+    waiting: Waiting,
     /// How many of the import's objects are set aside for all of it.
     objects: usize,
 }
@@ -901,6 +902,8 @@ pub(super) struct Builder<'p> {
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
     pub(super) file_glyphs: FileFontGlyphs,
+    /// The lines of type in those fonts whose letters reorder and join, and the fonts to set them in.
+    pub(super) carried: CarriedType,
     /// Font (cache key) → its font among `file_glyphs`; `None`: its type takes the font it names.
     pub(super) file_fonts: HashMap<u128, Option<usize>>,
     /// Font (cache key) → its characters by glyph, for CID-keyed fonts embedded without a
@@ -968,6 +971,7 @@ pub(super) struct Builder<'p> {
     pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
+    pub(super) scans_repeatable: bool,
     pub(super) tag_at: usize,
     /// The fills and strokes of paths drawn so far ([`Scan::paints`]).
     pub(super) paint_at: usize,

@@ -50,7 +50,9 @@ use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{
+    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES,
+};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 #[cfg(test)]
@@ -234,6 +236,8 @@ pub(crate) struct Exporter<'a> {
     pub tagging: crate::tags::Tagging,
     /// The type objects marked so far.
     pub tags: Vec<crate::tags::Tag>,
+    /// The links of the page being drawn, in a tagged file: the type each one is over.
+    linked: crate::tags::PageLinks,
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,

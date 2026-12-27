@@ -132,6 +132,40 @@ fn a_linked_instance_keeps_its_link_under_its_own_effect() {
     assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
 }
 
+/// The copies that a Transform effect makes of a linked path or compound path have one link around all
+/// of them, when they are written as one path and when each is a path of its own.
+#[test]
+fn a_linked_objects_copies_share_one_link() {
+    let one = |fills: usize| {
+        let mut n = linked(Rect::new(10.0, 10.0, 30.0, 30.0), "https://example.com/copies");
+        let fill = n.appearance.items[0].clone();
+        // Two fills paint the copies apart.
+        n.appearance.items = vec![fill; fills];
+        n
+    };
+    let compound = {
+        let mut n = one(2);
+        let mut path = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(1.0, 0.0, 0.0));
+        path.id = NodeId(1);
+        n.kind = NodeKind::Compound { children: vec![Arc::new(path)], rule: craft_geom::FillRule::NonZero };
+        n
+    };
+    for (what, mut n) in [("one path", one(1)), ("a path for each copy", one(2)), ("compound path", compound)] {
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 40.0, "copies": 2}),
+            visible: true,
+        });
+        let mut d = doc(200.0, 100.0);
+        let n = d.reid(&n);
+        add(&mut d, n);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let [(uri, rect)] = pages[0].as_slice() else { panic!("{what}: one link: {pages:?}") };
+        assert_eq!(uri, "https://example.com/copies", "{what}");
+        assert!(near(*rect, [10.0, 70.0, 110.0, 90.0]), "{what}: {rect:?}");
+    }
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);
@@ -145,6 +179,28 @@ fn each_page_links_its_own_artboard_objects() {
     let [(uri, rect)] = pages[1].as_slice() else { panic!("one link: {pages:?}") };
     assert_eq!(uri, "mailto:a@example.com");
     assert!(near(*rect, [10.0, 60.0, 30.0, 80.0]), "{rect:?}");
+}
+
+/// The writer of a PDF 1.4 file refuses a longer array of links.
+#[test]
+fn a_pdf_14_page_leaves_out_the_links_past_8191() {
+    let mut d = doc(200.0, 100.0);
+    for i in 0..8192u32 {
+        let x = f64::from(i % 190);
+        add(&mut d, linked(Rect::new(x, 10.0, x + 5.0, 30.0), "https://example.com/"));
+    }
+    // The left edges of the first link and of the last one written.
+    for (compatibility, written, edges) in [("1.4", 8191, [0.0, 20.0]), ("1.7", 8192, [0.0, 21.0])] {
+        let settings = serde_json::from_value(serde_json::json!({"compatibility": compatibility})).unwrap();
+        let report = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+        let pages = links(&report.bytes);
+        assert_eq!(pages[0].len(), written, "{compatibility}");
+        let (first, last) = (pages[0][0].1, pages[0][written - 1].1);
+        assert!(near(first, [edges[0], 70.0, edges[0] + 5.0, 90.0]), "{compatibility}: {first:?}");
+        assert!(near(last, [edges[1], 70.0, edges[1] + 5.0, 90.0]), "{compatibility}: {last:?}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("more linked objects")).count();
+        assert_eq!(warnings, usize::from(written < 8192), "{compatibility}");
+    }
 }
 
 #[test]

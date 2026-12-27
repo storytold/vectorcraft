@@ -8,7 +8,7 @@ use super::entry::{
     max_objects,
 };
 use super::layer_clips::{Part, SharedClip};
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes};
+use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
@@ -24,10 +24,10 @@ use super::{
 };
 use crate::import_fonts::program_facts;
 use crate::import_scan::MAX_NESTING;
-use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, LineStrokes, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
-use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -148,6 +148,7 @@ impl<'p> Builder<'p> {
             installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
+            carried: reshaped::CarriedType::default(),
             file_fonts: HashMap::new(),
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
@@ -180,6 +181,7 @@ impl<'p> Builder<'p> {
             plain_groups: HashMap::new(),
             stencil_masks: HashSet::new(),
             scan: Scan::default(),
+            scans_repeatable: true,
             tag_at: 0,
             paint_at: 0,
             aligned: true,
@@ -201,6 +203,20 @@ impl<'p> Builder<'p> {
             sized: false,
             outlined_lines: HashMap::new(),
         }
+    }
+
+    /// Whether repeating the work this reading spent fits within the import's budgets.
+    pub(super) fn can_read_again(&self) -> bool {
+        self.scans_repeatable
+            && self.function_budget.can_read_again()
+            && self.mapped_images.can_read_again()
+            && self.transfers_left >= crate::import_transfer::MAX_READS.div_ceil(2)
+            && self.clip_anchors_left >= MAX_CLIP_COPY_ANCHORS.div_ceil(2)
+            && self.mask_points_left.min(self.split_points_left) >= MAX_MASK_COPY_POINTS.div_ceil(2)
+            && self.cover_corners_left >= MAX_COVER_CORNERS.div_ceil(2)
+            && self.below_frames_left >= MAX_BELOW_FRAMES.div_ceil(2)
+            && self.line_pairs_left >= crate::import_reach::MAX_LINE_PAIRS.div_ceil(2)
+            && self.outlined <= MAX_OUTLINED / 2
     }
 
     pub(super) fn id(&mut self) -> NodeId {
@@ -285,6 +301,7 @@ impl<'p> Builder<'p> {
     }
 
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
+        self.scans_repeatable &= scan.form_content <= crate::import_scan::form_content_limit() / 2;
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
         self.open_groups = Default::default();
@@ -2122,7 +2139,7 @@ impl<'p> Builder<'p> {
     }
 
     /// Is art drawn now at `opacity` see-through, blended, or under any soft mask?
-    fn composites(&self, opacity: f32) -> bool {
+    pub(super) fn composites(&self, opacity: f32) -> bool {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
@@ -2162,6 +2179,7 @@ impl<'p> Builder<'p> {
     /// of lines finished before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
         self.end_text();
+        self.actual.end_pass();
         self.write_glyphs();
         self.lost = None;
         self.fill_pass.clear();
@@ -2478,9 +2496,8 @@ impl<'p> Builder<'p> {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
-            } else if checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink) {
-                // The characters may be the text's in another order: the one the glyphs are read in.
-                match as_drawn.and_then(|s| in_reading_order(&t, *s)).filter(|read| reshaped::draws_as(read, &facts.ink)) {
+            } else if checked && reshaped::reshapes(&t.plain_text()) {
+                match self.reshaped_line(&t, as_drawn, &mut facts, !strokes.is_empty()) {
                     Some(read) => {
                         t = read;
                         None
@@ -2490,7 +2507,7 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
-            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, &strokes) } else { None });
+            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -2526,8 +2543,14 @@ impl<'p> Builder<'p> {
     /// runs when their line ends.
     /// A line of ActualText spans keeps its replacement text and warns when its glyphs overlap only through
     /// `strokes` (see [`TextLine::split_strokes`]) or the first overlap check is inconclusive.
-    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, strokes: &LineStrokes) -> Option<&'static str> {
-        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.see_through) {
+    /// So does one whose glyphs knock each other out, at `opacity`, when those strokes cover later
+    /// glyphs ([`Self::note_covering_strokes`]).
+    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, opacity: f32, strokes: &LineStrokes) -> Option<&'static str> {
+        if !glyphs.iter().any(|g| g.text.see_through) {
+            return None;
+        }
+        if self.open_groups.draws_elements() {
+            self.note_covering_strokes(glyphs, opacity, strokes, true);
             return None;
         }
         let kept = &self.glyphs;
@@ -2538,11 +2561,15 @@ impl<'p> Builder<'p> {
         // The glyphs of one text object are one element with text knockout on.
         let object = glyphs.first()?.text.object;
         if object.is_some() && glyphs.iter().all(|g| g.text.object == object) {
+            self.note_covering_strokes(glyphs, opacity, strokes, false);
             return None;
         }
         let with_fills = over_fill && glyphs.iter().any(|g| g.text.apart && g.text.fill_stroke);
         let note = match paint_over_each_other(glyphs, with_fills, &mut self.overlap_work_left) {
-            Some(false) => return None,
+            Some(false) => {
+                self.note_covering_strokes(glyphs, opacity, strokes, false);
+                return None;
+            }
             Some(true) => OVERLAPPING_GLYPHS_NOTE,
             None => UNTOLD_OVERLAPS_NOTE,
         };
@@ -2556,6 +2583,22 @@ impl<'p> Builder<'p> {
             return None;
         }
         Some(note)
+    }
+
+    /// Warn when `strokes`, which come off a line of ActualText spans at `opacity`
+    /// ([`TextLine::split_strokes`]), are over `glyphs` of the line that cover them in the file, or when
+    /// that can't be told. The glyphs of one text object are one element with text knockout on, in which
+    /// a later glyph replaces the earlier ones where it paints (ISO 32000-1, 9.3.8): a see-through stroke
+    /// of an earlier glyph shows nothing under a later one. The line stays type with its replacement text
+    /// all the same, which is VectorCraft's own rule. `in_group`: in a knockout group of the file.
+    fn note_covering_strokes(&mut self, glyphs: &[GlyphRun], opacity: f32, strokes: &LineStrokes, in_group: bool) {
+        let opacities = strokes.opacities();
+        if opacities.is_empty() || self.warnings.iter().any(|w| w == SPAN_STROKES_OVER_FILLS) {
+            return;
+        }
+        if strokes_cover_later_glyphs(glyphs, opacity, &opacities, in_group, &mut self.overlap_work_left) != Some(false) {
+            self.warn(SPAN_STROKES_OVER_FILLS);
+        }
     }
 
     /// Keep glyph `g`, drawn now with text knockout off, as an outline of its own, which no glyph after it
@@ -3975,11 +4018,15 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
     }
 }
 
+/// How many gradient stops `p` holds.
+pub(super) fn paint_stops(p: &Paint) -> usize {
+    if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 }
+}
+
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
 /// objects in it, and how many of them a copy of `n` does not share with it ([`MaskCopy::unshared`]). The
 /// pixels of an image are shared by its copies.
 fn points_of(n: &Node) -> (usize, usize) {
-    let stops = |p: &Paint| if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 };
     let (own, unshared) = match &n.kind {
         // The copies of a path share its anchors, in chunks of 256, until one of them changes.
         NodeKind::Path { path, .. } => {
@@ -3988,13 +4035,13 @@ fn points_of(n: &Node) -> (usize, usize) {
         }
         NodeKind::Mesh(m) => (m.points.len(), m.points.len()),
         NodeKind::Text(t) => {
-            let held: usize = t.runs.iter().map(|r| r.text.len() + stops(&r.style.fill) + stops(&r.style.stroke)).sum();
+            let held: usize = t.runs.iter().map(|r| r.text.len() + paint_stops(&r.style.fill) + paint_stops(&r.style.stroke)).sum();
             (held, held)
         }
         _ => (0, 0),
     };
-    let painted = n.appearance.items.iter().map(|i| stops(i.paint())).sum::<usize>();
-    let colorized = n.extras().colorize.as_deref().map_or(0, stops);
+    let painted = n.appearance.items.iter().map(|i| paint_stops(i.paint())).sum::<usize>();
+    let colorized = n.extras().colorize.as_deref().map_or(0, paint_stops);
     (own.saturating_add(painted).saturating_add(colorized), unshared.saturating_add(colorized))
 }
 

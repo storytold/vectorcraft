@@ -181,6 +181,8 @@ thread_local! {
     /// Whether the objects looked at are members of a blend, whose steps can show the hidden ones
     /// ([`unwritten`]).
     static IN_BLEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a whole document is baking for export.
+    static FOR_EXPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`bake_node`] is baking the clipping path of a clip group or clipping layer, where
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are, and
     /// live objects supply a region and stay live ([`bake_live_contents`]).
@@ -328,6 +330,25 @@ impl Drop for Written {
     fn drop(&mut self) {
         UNWRITTEN.with(|c| c.set(self.0));
     }
+}
+
+/// Sets [`FOR_EXPORT`] until it is dropped.
+struct ForExport(bool);
+
+impl ForExport {
+    fn enter() -> Self {
+        Self(FOR_EXPORT.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ForExport {
+    fn drop(&mut self) {
+        FOR_EXPORT.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn baking_for_export() -> bool {
+    FOR_EXPORT.with(std::cell::Cell::get)
 }
 
 /// Whether art shows, for the counts of [`group_effects_left_out`] and [`blend_steps_left_out`].
@@ -844,10 +865,10 @@ fn within_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
-/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes,
-/// and the knockout between the copies off, as the canvas draws them. Writers expand a Repeater
-/// without the boundary's effects. `None` for other objects and inside an object the export leaves
-/// out ([`UNWRITTEN`]).
+/// boundary's effects, followed by the Repeater's own ([`take_live_effects`]), with its attributes
+/// and slice options, and the knockout between the copies off, as the canvas draws them. Writers
+/// expand a Repeater without the boundary's effects. `None` for other objects and inside an object
+/// the export leaves out ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
@@ -857,12 +878,13 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// Live object `n` as Expand makes it, with its own effects after those its group has already
-/// ([`take_live_effects`]) and with its attributes and text wrap options. The canvas knocks out
-/// between the steps of a blend alone.
+/// ([`take_live_effects`]) and with its attributes, slice options and text wrap options. The canvas
+/// knocks out between the steps of a blend alone.
 fn expanded_with_look(d: &Document, n: &Node) -> Node {
     let mut m = crate::expanded_live_group_for_drawing(Some(d), n);
     take_live_effects(d, &mut m, n, baking_clipping_path());
     m.extras_mut().attrs = n.extras().attrs.clone();
+    m.extras_mut().slice = n.slice_for_art();
     m.extras_mut().wrap = n.extras().wrap;
     if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
         m.knockout = Knockout::Off;
@@ -2136,7 +2158,7 @@ pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
 /// places, as the art it draws: the symbol's art with the instance's own appearance changes and
 /// its stain ([`vectorcraft_doc::symbol_overrides::instance_art`]), placed by the instance as the exporters
 /// place it, in a group with the instance's id, name, visibility, transparency, opacity mask,
-/// raster effects and attributes (its URL among them). The art is placed before its effects are baked, as the canvas draws it, so an
+/// raster effects, attributes (its URL among them) and slice options. The art is placed before its effects are baked, as the canvas draws it, so an
 /// instance that scales its art does not scale what its effects do. `None` for other objects,
 /// for instances the export does not write ([`unwritten`], hidden or inside such an object), for
 /// instances nested [`vectorcraft_doc::depth::MAX_DEPTH`] deep in such art, and when the art
@@ -2199,11 +2221,9 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
 }
 
 /// `placed`, the art symbol instance `n` places, in a group with `n`'s id, name, visibility,
-/// transparency, opacity mask, raster effects and attributes.
+/// transparency, opacity mask, raster effects, attributes and slice options.
 fn group_of_placed(n: &Node, placed: Node) -> Node {
-    let mut g = dressed(Node::group(n.id, vec![Arc::new(placed)]), n);
-    g.extras_mut().attrs = n.extras().attrs.clone();
-    g
+    crate::reshape::with_attributes(dressed(Node::group(n.id, vec![Arc::new(placed)]), n), n)
 }
 
 /// During export preparation, track a fallback with the geometry it produced.
@@ -2516,7 +2536,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
     // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
-    if let Some(m) = crop_marks_art(Some(d), n) {
+    if let Some(mut m) = crop_marks_art(Some(d), n) {
+        // The export group holds the slice options that describe its link.
+        if let Some(slice) = n.slice_for_art()
+            && let Some(object) = m.children_mut().and_then(|children| children.first_mut())
+        {
+            Arc::make_mut(object).extras_mut().slice = None;
+            m.extras_mut().slice = Some(slice);
+        }
         // The group of the two takes the place of the object.
         let _around = AtPlace::at(place.0);
         let _members = AtPlace::enter(&m);
@@ -2923,15 +2950,18 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     Some(crate::reshape::wrap_clip(n, m, members, None, stroke))
 }
 
-/// `part`, or when it has attributes or there is a `name`, a group of `part` that has them instead.
+/// `part`, or when it has attributes or there is a `name`, a group of `part` that has them instead,
+/// with its slice options for replacement art.
 fn identified(mut part: Node, name: Option<String>) -> Node {
     if name.is_none() && part.extras().attrs.is_none() {
         return part;
     }
     let attrs = part.extras_mut().attrs.take();
+    let slice = if part.slice_for_art().is_some() { part.extras_mut().slice.take() } else { None };
     let mut group = Node::group(part.id, vec![Arc::new(part)]);
     group.name = name;
     group.extras_mut().attrs = attrs;
+    group.extras_mut().slice = slice;
     group
 }
 
@@ -3234,11 +3264,11 @@ pub(crate) fn apart(offsets: &[Vec2], b: Rect) -> bool {
 }
 
 /// Type `n` whose own geometry effects only move it ([`transform_moves`]) as a group of the moved
-/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask and
-/// remaining (raster) effects, and the type in it has none of them. The crop marks that the copies
-/// carry go above them ([`crate::marks::marks_apart`]). `None` otherwise, and for type whose copies
-/// each carry the raster effects listed before their Transform effect ([`crate::outer_effects`]) or
-/// marks that the other copies' reach, which is baked through its outlines as the canvas draws it.
+/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask,
+/// attributes and remaining (raster) effects, and the type in it has none of them. The crop marks that
+/// the copies carry go above them ([`crate::marks::marks_apart`]). `None` otherwise, and for type whose
+/// copies each carry the raster effects listed before their Transform effect ([`crate::outer_effects`])
+/// or marks that the other copies' reach, which is baked through its outlines as the canvas draws it.
 fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) {
         return None;
@@ -3255,6 +3285,7 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
     plain.isolate = false;
     plain.knockout_shape = false;
     plain.extras_mut().mask = None;
+    crate::reshape::drop_attributes(&mut plain);
     plain.appearance.effects.clear();
     let copies = moved_type(&plain, &moves)?;
     let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).chain(marks).collect());
@@ -3272,7 +3303,7 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
     }
     g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
     g.appearance.effects.retain(|e| e.id != crate::CROP_MARKS);
-    Some(g)
+    Some(crate::reshape::with_attributes(g, n))
 }
 
 /// Does `n` hold type, itself included? Type in a placed document is not seen.
@@ -3302,7 +3333,8 @@ fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
 
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
-/// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
+/// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]) with its
+/// attributes.
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
@@ -3336,7 +3368,13 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                     *kept = true;
                     match copies.pop() {
                         Some(only) if copies.is_empty() => Some(only),
-                        last => Some(Node::group(c.id, copies.into_iter().chain(last).map(Arc::new).collect())),
+                        last => {
+                            let copies = copies.into_iter().chain(last).map(|mut copy| {
+                                crate::reshape::drop_attributes(&mut copy);
+                                Arc::new(copy)
+                            });
+                            Some(crate::reshape::with_attributes(Node::group(c.id, copies.collect()), c))
+                        }
                     }
                 }
                 None if clipping => clipping_text_outline(c),
@@ -3418,10 +3456,9 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
     extras.trace = None;
     extras.wrap = None;
     extras.graph = None;
-    // The group keeps the URL (one link around the pieces) and the slice options (one slice).
-    extras.attrs = None;
-    extras.slice = None;
     drop(extras);
+    // The group keeps the URL (one link around the pieces) and the slice options (one slice).
+    crate::reshape::drop_attributes(&mut out);
     out
 }
 
@@ -4141,6 +4178,7 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
+    let _export = ForExport::enter();
     let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[]) };
     let every: &dyn Fn(&Node) -> WrittenLayers = &|_| layers;
     bake_with(doc, Some((clip_slices, most_nodes, every)), Some(layers.masks), &[])

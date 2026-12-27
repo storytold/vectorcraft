@@ -2254,6 +2254,12 @@ pub fn charge_generated(n: usize) -> bool {
     Generating::charge(n)
 }
 
+/// Charge the generation budget and leave placement to the caller that reserves the objects.
+/// A generation refusal also ends the placement.
+pub fn charge_generated_only(n: usize) -> bool {
+    Generating::charge_unplaced(n)
+}
+
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
@@ -3078,6 +3084,21 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn generation_only_charge_leaves_placement_room() {
+        let mut left = 10;
+        let made = with_placement_work(&mut left, || {
+            with_generation_budget(10, || {
+                assert!(charge_generated_only(6));
+                assert_eq!(generation_left(), Some(4));
+                assert!(reserve_placement_work(|| 10));
+                assert!(!charge_generated_only(5));
+            });
+            ((), 0)
+        });
+        assert!(made.is_none());
+    }
 
     /// Art evaluated a second time leaves both budgets as the first evaluation left them.
     #[test]

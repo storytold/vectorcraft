@@ -18,6 +18,8 @@
 //! - A stroke over filled glyphs is of their style: those under different strokes, or of which only
 //!   some are stroked, are in different ones. A part that stays whole over several styles has the fill
 //!   and the stroke of the glyph that takes it, and none of the others' strokes.
+//! - Glyphs on the same baseline in different clips, transparency groups, blend modes or soft masks
+//!   are on different lines.
 //! - Whitespace the replacement starts with goes to the spaces drawn before the first glyph that shows
 //!   something, if there are any ([`give_leading_spaces`]).
 //! - A space its font draws with an outline takes the space it draws, in a style of its own too. It

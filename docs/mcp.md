@@ -1723,7 +1723,9 @@ while a long call runs (#2165, #2171, #2172):
   In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
   art or linked pages start at 0, report the number of pages read between pages, and finish at
   the number selected. The progress notifications use `"pdf page"` as the message and the number
-  selected as `total`. A one-page import reports no page steps.
+  selected as `total`. A PDF whose pages are read twice, to open type in its own fonts, goes on after
+  the last page with `"pdf page, second reading"`: after `i` of `n` pages, `progress` is
+  `n × (n − 1) + i` and `total` is `n × n`. A one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
@@ -3455,10 +3457,20 @@ stroke), are written out of character order or in separate passes along a curved
 or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
 Arabic or Hebrew mark is painted apart from its letter,
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
-pattern tile or brush art isn't in the tree, nor are links. Type that a geometry effect turned into paths, or that a
+pattern tile or brush art isn't in the tree. Type that a geometry effect turned into paths, or that a
 raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
 Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
 it out, each has all its characters.
+Each link of an object's URL has a paragraph with a `/Link` element that names the link annotation in an object
+reference (ISO 32000-1, 14.7.4.3 and 14.8.4.4.2), and the annotation's `/StructParent` leads back to it. The rest is
+VectorCraft's own rule. The type objects of the linked object are `/Span` elements in the `/Link` instead of paragraphs,
+each in the innermost link around it, and the link is read where the first of them is. The type in a symbol instance is
+in the instance's link. A link over no type is read where its object lies in the stack, and its alternate text (`/Alt`) is
+the description of the object's Image slice (Slice Options › Alt), or its address if the description is absent, blank,
+or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at
+most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
+written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
+or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is
@@ -3660,11 +3672,15 @@ conflict if a retained embedded font cannot draw the glyphs shown in that line. 
 the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
 divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
 glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
-fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
-other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
-A stroke drawn after that over the first glyph of a part comes in as editable type of its own with the text of that
-part. One over only the other glyphs of the part comes in as an outline, and so does one in a retained embedded font
-that doesn't draw all of the part.
+fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. The
+glyphs before and after a clip or a transparency change are on different lines for this, except that a clip of a `.ai` page to its artboard box divides nothing:
+the glyphs before and after it can share a line and its part of the text. When the file clips twice to the same open path there,
+the line can still end where the inner clip ends. Where other art comes between
+its glyphs, only the glyphs before that share the replacement. A stroke that other art or a transparency change keeps
+apart from the first glyph of a part it goes over comes in as editable type of its own with the text of that part. One
+over only the other glyphs of the part comes in as an outline, and so does one over the first glyph that is drawn after
+such a stroke, and one in a retained embedded font that doesn't draw all of the part. See-through strokes at one opacity on glyphs of a span are one object where the boxes round them
+overlap, mitered corners included.
 A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
 conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
 contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
@@ -8645,7 +8661,10 @@ more than 2,048 elements, is written as a PDF knockout group or a plain SVG grou
 warning. An SVG group has neither limit when no element above its lowest has its own opacity or opacity mask, other than
 one that defines the element's knockout shape. With such an element, the limit of 2,048 elements applies even when no
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
-a group's masks draw count toward that group's 65,536 objects.
+a group's masks draw count toward that group's 65,536 objects. In a knockout clip group, PDF writes the fill of the
+clipping path as the lowest element when an element knocks out more of it than it covers. When the masks can't be written
+then, because of their limits or a brushed stroke in them, opaque or translucent, the fill is written below the group and
+shows through its translucent elements, and the export reports a warning.
 
 SVG export marks a knockout group that import can restore, and SVG import reads a marked group back as a knockout group
 without its masks. The group can hold paths, compound paths, placed raster images, and groups of them, without effects
@@ -24970,6 +24989,10 @@ disabled while no paragraph in scope uses a single-line composer. The UI command
 in remote mode `press_key {key: "H", mods: {cmd: true, alt: true, shift: true}}` or `invoke_menu`) does what the
 Hyphenate checkbox does: it turns `hyphenate` off when every paragraph of the selected type (or every paragraph the
 Type tool's selection touches) hyphenates, else on, and returns the new value.
+
+In a font without a hyphen, the hyphen at a line break comes from a fallback font, a loaded one before an installed
+one, and a font whose hyphen draws nothing is passed over. When no font has a hyphen, words are not hyphenated, and a
+line that ends at a soft hyphen shows none.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"hyphenate":true,"wordsLongerThan":8,"hyphenLimit":2}}}

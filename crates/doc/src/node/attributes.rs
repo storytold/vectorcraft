@@ -48,6 +48,15 @@ pub struct ObjectAttributes {
     pub tags: Vec<ObjectTag>,
 }
 
+impl ObjectAttributes {
+    /// Only the data that VectorCraft's tools keep on a path (names that start with `vc-`: a fold
+    /// angle, the settings a shape was drawn with), which exports leave out. `None` without any.
+    pub fn tool_data(&self) -> Option<Box<Self>> {
+        let data: Vec<_> = self.data.iter().filter(|(k, _)| k.starts_with("vc-")).cloned().collect();
+        (!data.is_empty()).then(|| Box::new(Self { data, ..Self::default() }))
+    }
+}
+
 impl Clone for ObjectAttributes {
     fn clone(&self) -> Self {
         ATTRIBUTE_COPIES.set(ATTRIBUTE_COPIES.get().saturating_add(1));

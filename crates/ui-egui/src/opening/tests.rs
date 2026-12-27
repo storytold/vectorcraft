@@ -1214,16 +1214,28 @@ fn a_pdf_being_opened_counts_its_pages_in_the_progress_window() {
     start(&mut app, "/art/Pages.pdf", pdf(&pages, None));
     // The file has been read; its result waits for the next poll, so the window still shows it.
     wait_read(&mut app);
-    assert_eq!(app.opening.pending[0].pages.counts(), Some((4, 4)), "the report after the last page");
+    assert_eq!(app.opening.pending[0].pages.step().map(|s| (s.done, s.total)), Some((4, 4)), "the report after the last page");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Pages.pdf…") && texts.contains("Page 4 of 4"), "{texts}");
+    // The steps of a second reading: the bar goes on from the last page of the first one.
+    let report = PageCount::sink(&app.opening.pending[0].pages);
+    report(3, 4, vectorcraft_pdf::PAGE_STEP);
+    assert_eq!(shown(&mut app).and_then(|s| s.fraction), Some(0.75));
+    for (done, fraction, line) in
+        [(12, 0.75, "Second reading: page 1 of 4"), (14, 0.875, "Second reading: page 3 of 4"), (16, 1.0, "Second reading: page 4 of 4")]
+    {
+        report(done, 16, vectorcraft_pdf::PAGE_AGAIN_STEP);
+        assert_eq!(shown(&mut app).and_then(|s| s.fraction), Some(fraction));
+        let texts = progress(&mut app, &ctx);
+        assert!(texts.contains(line), "{line}: {texts}");
+    }
     open_ready(&mut app);
     assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 4);
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     wait_read(&mut app);
-    assert_eq!(app.opening.pending[0].pages.counts(), None, "a VectorCraft document reports no pages");
+    assert!(app.opening.pending[0].pages.step().is_none(), "a VectorCraft document reports no pages");
     age(&mut app);
     progress(&mut app, &ctx);
     let texts = progress(&mut app, &ctx);

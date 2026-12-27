@@ -104,6 +104,15 @@ impl Exporter<'_> {
         if self.groups_overprints() && !whole() { Sought::Mixing } else { Sought::Blending }
     }
 
+    /// Whether `n`, or art it draws, that of its brushes included, blends with or overprints what is
+    /// below it. It also does when the search runs out of the objects it may visit.
+    #[inline(never)]
+    pub(super) fn mixes_below(&self, n: &Node) -> bool {
+        let mut search = Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes));
+        search.pattern_depth = self.pattern_depth;
+        search.node(n, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
     /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
     /// art counts as visible.
     pub(super) fn mask_art_blends(&self, art: &Node) -> bool {
