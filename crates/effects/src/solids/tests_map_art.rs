@@ -11,6 +11,25 @@ const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
 const GREEN: Color = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
 const BLUE: Color = Color::Rgb { r: 0.0, g: 0.0, b: 1.0 };
 
+#[test]
+fn a_collapsed_cells_window_keeps_the_lap_on_its_shared_edge() {
+    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
+    let cell = MapCell { surface: 0, page: vec![a, b, c, a], uv: vec![a, b, c, a] };
+    let page = [c, d, e, a];
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &page, page: &page, outline: None, highlighted: false });
+    let [alone, _] = edges.reach(face, 0.75);
+    // The shared edge runs from c to the second copy of a and moves right by 0.375 + 0.5.
+    for window in [[a, b, c], [c, b, a]] {
+        let past = window_past(&window, &cell, &alone.past);
+        let grown = lap::lapped(&window, &past).unwrap();
+        let right = grown.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((right - 10.875).abs() < 1e-9, "{grown:?}");
+    }
+}
+
 fn square(id: u64, r: Rect, c: Color) -> Node {
     Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
 }
@@ -225,7 +244,7 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
@@ -273,10 +292,40 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
         place: Affine::IDENTITY,
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
-    let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut copies).unwrap();
     let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
+
+    // A facet that has its cell's corners and a hole leaves the art out of the hole.
+    let hole = [(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 4.0)].map(Point::from).to_vec();
+    let pierced = Facet { contours: vec![cell.page.clone(), hole], outline: None, ..facet.clone() };
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &pierced, &|c| c, &mut budget, &mut copies).unwrap();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    assert!((area - 96.0).abs() < 1e-6, "{area} drawn");
+
+    // The projective cell maps normalized u to x = 8u / (1 + u). The outline reaches x = 5.
+    let page = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 8.0)].map(Point::from);
+    let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
+    let neighbor = [(-8.0, 0.0), (0.0, 0.0), (0.0, 8.0), (-8.0, 8.0)].map(Point::from);
+    let outline = PathData::from_bezpath(&BezPath::from_svg("M0 0H5V3L0 8Z").unwrap());
+    let face = lap::Face { surface: 0, page: &page, uv: &uv, outline: Some(&outline), highlighted: false };
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 1, page: &neighbor, uv: &neighbor, outline: None, highlighted: false });
+    // Half the seam is 0.875. Growing for that lap crosses the map's horizon.
+    let reaching = edges.reach(face, 1.75);
+    assert_eq!(reaching[0].most(), 0.875);
+    let facet = Facet { contours: vec![page.to_vec()], outline: Some(outline), ..facet };
+    let cell = MapCell { surface: 0, page: page.to_vec(), uv: uv.to_vec() };
+    let mut art = art;
+    for opacity in [1.0, 0.5] {
+        art.opacity = opacity;
+        let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &reaching), &facet, &|c| c, &mut MapBudget::default(), &mut 0).unwrap();
+        assert_eq!(out.len(), 1);
+        let right = out[0].path_data().unwrap().bounds().unwrap().x1;
+        assert!((right - 5.0).abs() < 1e-6, "{opacity}: {right}");
+    }
 }
 
 #[test]
@@ -320,7 +369,135 @@ fn the_bounds_tests_of_contours_away_from_a_cell_count_as_cuts() {
         place: Affine::IDENTITY,
     };
     let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - 10, ..MapBudget::default() };
-    assert!(cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut 0).is_none());
+    assert!(cell_art(NodeId(1), &[art], (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
+    use craft_geom::kurbo::{ParamCurve, Shape};
+
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: None,
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let bounds = Rect::new(-2.0, -2.0, 12.0, 12.0);
+    let hole = Rect::new(-1.0, 3.0, 11.0, 7.0);
+    let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from).to_vec();
+    let art = [Unrolled {
+        polygons: vec![corners(bounds), corners(hole)],
+        boxes: vec![bounds, hole],
+        bounds,
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    for (start, cleared, rule) in [(MAX_SURFACE_CUTS - 1, false, FillRule::EvenOdd), (0, true, FillRule::NonZero)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        assert_eq!(crate::graphics_work() - before, if cleared { 8 * 8 } else { 0 });
+        assert_eq!(drawn.len(), 1);
+        let NodeKind::Path { rule: actual, .. } = &drawn[0].kind else { panic!("expected a path") };
+        assert_eq!(*actual, rule);
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let bridges = path.segments().any(|s| (s.start().y.min(s.end().y) <= 3.0) && (s.start().y.max(s.end().y) >= 7.0));
+        assert_eq!(bridges, !cleared, "{path:?}");
+        // Both cut contours wind the same way. Clearing replaces them with two filled bands.
+        let signed_area = if cleared { 60.0 } else { 140.0 };
+        assert!((path.area().abs() - signed_area).abs() < 1e-6, "{path:?}");
+        // Two clipped rectangles have four points each.
+        assert_eq!(budget.clear_work, if cleared { 8 * 8 } else { start });
+        assert_eq!(budget.cuts, 2 + 8);
+    }
+
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let neighbor = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let partial = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
+    let mut edges = lap::Edges::default();
+    edges.add(face);
+    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial), highlighted: false });
+    let reaching = edges.reach(face, 0.75);
+    let rim = lap::with_strips(None, &cell.page, &reaching[0]).unwrap();
+    let steps = (8 + anchors(&rim)).pow(2);
+    for (start, swept) in [(MAX_SURFACE_CUTS - steps + 1, false), (MAX_SURFACE_CUTS - steps, true)] {
+        let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
+        let before = crate::graphics_work();
+        let drawn = cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).unwrap();
+        // Without the cut to the shared span, the part is cut to the cell again and cleared.
+        let charged = if swept { steps } else { 8 * 8 };
+        assert_eq!(budget.clear_work, start + charged);
+        assert_eq!(crate::graphics_work() - before, charged as u64);
+        assert_eq!(budget.cuts, 2 + 8 + if swept { 0 } else { 8 });
+        let path = drawn[0].path_data().unwrap().to_bezpath();
+        let covers = |x: f64, y: f64| path.winding(Point::new(x, y)) != 0;
+        assert_eq!(covers(10.1, 1.0), swept, "{path:?}");
+        assert!(covers(9.9, 1.0) && covers(9.9, 9.0), "{path:?}");
+        assert!(!covers(9.9, 5.0) && !covers(10.1, 9.0), "{path:?}");
+    }
+    // The points cut again count against the limit on cuts.
+    let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - (2 + 8), clear_work: MAX_SURFACE_CUTS, ..MapBudget::default() };
+    assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
+}
+
+#[test]
+fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
+    let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
+    let outline = BezPath::from_svg("M0 0H10V10H0Z").unwrap();
+    let facet = Facet {
+        contours: vec![quad.clone()],
+        depth: 0.0,
+        brightness: 1.0,
+        illumination: [1.0; 3],
+        normal: [0.0, 0.0, 1.0],
+        rgb_gradient: None,
+        highlight: None,
+        outline: Some(PathData::from_bezpath(&outline)),
+        side: true,
+        away: false,
+        end: None,
+        plane: None,
+        surface: None,
+        membrane: None,
+        cell: None,
+    };
+    let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
+    let polygons: Vec<Vec<Point>> = [[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]]
+        .map(|p| p.map(Point::from).to_vec())
+        .into();
+    let cut_points = polygons.iter().map(Vec::len).sum::<usize>();
+    let art = [Unrolled {
+        boxes: polygons.iter().map(|p| box_of(p).unwrap()).collect(),
+        polygons,
+        bounds: Rect::new(1.0, 1.0, 9.0, 9.0),
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }];
+    let draw = |budget: &mut MapBudget| cell_art(NodeId(1), &art, (&cell, &Default::default()), &facet, &|c| c, budget, &mut 0);
+    let out = draw(&mut MapBudget::default()).unwrap();
+    let drawn: usize = out.iter().filter_map(|n| n.path_data()).map(anchors).sum();
+    assert!(drawn > cut_points);
+    let mut budget = MapBudget { points: MAX_SURFACE_POINTS - cut_points, ..MapBudget::default() };
+    assert!(draw(&mut budget).is_none());
 }
 
 #[test]
@@ -512,6 +689,60 @@ fn revolve_classic_wraps_its_map_around_the_side() {
     // A map of another surface draws nothing.
     n.appearance.effects[0].params["mapArt"] = json!([{"surface": 2, "symbol": "Corner"}]);
     assert!(filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED).is_empty());
+}
+
+/// Symbol "Ring" of one red path filled under `rule`: a 40 × 40 square around a 24 × 24 hole. The
+/// inner contour runs against the outer one under Non-zero. Under Even-odd both are one contour
+/// that runs the same way round twice, so the hole is where the path overlaps itself.
+fn ring(rule: FillRule) -> Symbol {
+    let d = match rule {
+        FillRule::NonZero => "M0 0L40 0L40 40L0 40Z M8 8L8 32L32 32L32 8Z",
+        FillRule::EvenOdd => "M0 0L40 0L40 40L0 40L0 0L8 8L32 8L32 32L8 32L8 8Z",
+    };
+    let path = PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+    let mut art = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    if let NodeKind::Path { rule: r, .. } = &mut art.kind {
+        *r = rule;
+    }
+    Symbol { dynamic: false, name: "Ring".into(), art: Arc::new(art) }
+}
+
+/// The parts of [`ring`] mapped onto a revolved side that narrows toward its middle, so its faces
+/// are cut across as well as down, with or without the faces themselves.
+fn ring_on_a_waist(rule: FillRule, invisible: bool) -> Vec<PathData> {
+    let profile = BezPath::from_svg("M100 0C93 30 90 40 90 50C90 60 93 70 100 100").unwrap();
+    let mut n = Node::path(NodeId(7), PathData::from_bezpath(&profile), Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.5, 0.5, 0.5)), 1.0));
+    let mut view =
+        json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "offset": 40, "mapArt": [{"surface": 1, "symbol": "Ring"}]});
+    view[MAP_INVISIBLE] = json!(invisible);
+    n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &view).unwrap());
+    let mut d = Document::new(1000.0, 1000.0);
+    d.symbols.push(ring(rule));
+    filled(&crate::revolve_art_in(Some(&d), &n).unwrap(), RED)
+}
+
+#[test]
+fn mapped_art_without_its_faces_overlaps_less() {
+    let area = |invisible: bool| {
+        let drawn = ring_on_a_waist(FillRule::NonZero, invisible);
+        drawn.iter().map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum::<f64>()
+    };
+    let (over_faces, alone) = (area(false), area(true));
+    assert!(alone > 0.0 && over_faces > alone + 1.0, "{over_faces} {alone}");
+}
+
+#[test]
+fn no_edge_of_a_mapped_ring_crosses_its_hole() {
+    use craft_geom::kurbo::ParamCurve;
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let drawn = ring_on_a_waist(rule, false);
+        assert!(drawn.len() > 8, "the ring falls on many faces: {}", drawn.len());
+        let hole = Rect::from_center_size(bounds_of(&drawn).center(), (12.0, 12.0));
+        let inside = |s: craft_geom::PathSeg| (0..=40).any(|k| hole.contains(s.eval(f64::from(k) / 40.0)));
+        for path in &drawn {
+            assert!(!path.to_bezpath().segments().any(inside), "{rule:?}: {path:?}");
+        }
+    }
 }
 
 #[test]

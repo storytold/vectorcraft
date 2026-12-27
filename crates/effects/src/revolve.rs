@@ -47,7 +47,7 @@ struct Copies {
 pub(crate) const MAX_OVERLAP_TESTS: usize = 1 << 22;
 
 /// The width of the stroke around each face that covers the seams between faces.
-const SEAM_WIDTH: f64 = 0.75;
+pub(crate) const SEAM_WIDTH: f64 = 0.75;
 
 /// About the bytes one copy of `paint` takes, with the strings it owns (swatch and pattern names).
 pub(crate) fn paint_bytes(paint: &Paint) -> usize {
@@ -641,7 +641,7 @@ fn surface(
             if let Some(g) = face.rgb_gradient
                 && (paint.color().is_some() || matches!(paint, Paint::Gradient(_)))
             {
-                return Arc::new(crate::lighting::rgb_gradient_art(n.id, &face.path, &paint, g));
+                return Arc::new(crate::lighting::rgb_gradient_art(n.id, &face.path, &paint, g, SEAM_WIDTH));
             }
             if let (true, Paint::Gradient(_), Some(g)) = (colored, &paint, face.light_gradient) {
                 return Arc::new(crate::lighting::gradient_art(n.id, &face.path, &paint, g));
