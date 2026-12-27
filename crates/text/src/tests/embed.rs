@@ -6,6 +6,7 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
+use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
 use crate::*;
 
 #[test]
@@ -81,8 +82,11 @@ fn a_subset_holds_only_the_glyphs_used_and_maps_their_characters() {
         assert!(f.table_data(Tag::new(t)).is_some(), "{}", String::from_utf8_lossy(t));
     }
     let os2 = f.os2().unwrap();
-    assert_eq!(os2.fs_type(), face.skrifa().unwrap().os2().unwrap().fs_type());
+    let source = face.skrifa().unwrap();
+    assert_eq!(os2.fs_type(), source.os2().unwrap().fs_type());
     assert_eq!((os2.us_first_char_index(), os2.us_last_char_index()), (' ' as u16, 'o' as u16));
+    let (post, source_post) = (f.post().unwrap(), source.post().unwrap());
+    assert_eq!((post.version(), post.underline_position()), (source_post.version(), source_post.underline_position()));
     let (words, rest) = e.data.as_chunks::<4>();
     assert!(rest.is_empty());
     assert_eq!(words.iter().fold(0u32, |s, w| s.wrapping_add(u32::from_be_bytes(*w))), 0xb1b0_afba);
@@ -106,6 +110,131 @@ fn cmaps_map_runs_and_characters_beyond_the_basic_plane() {
     }
     assert_eq!(cmap.map_codepoint('C'), None);
     assert!(embed::cmap(&[]).is_none());
+}
+
+/// `font` with each table of `changes` replaced by its bytes, or left out (`None`).
+fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Vec<u8> {
+    let f = skrifa::FontRef::new(font).unwrap();
+    let mut builder = write_fonts::FontBuilder::new();
+    for r in f.table_directory.table_records() {
+        let tag = r.tag().to_be_bytes();
+        let data = match changes.iter().find(|(changed, _)| **changed == tag) {
+            Some((_, data)) => data.clone(),
+            None => f.table_data(r.tag()).map(|d| d.as_bytes().to_vec()),
+        };
+        if let Some(data) = data {
+            builder.add_raw(write_fonts::types::Tag::new(&tag), data);
+        }
+    }
+    builder.build()
+}
+
+/// The table `tag` of `font`.
+fn table_of(font: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+    skrifa::FontRef::new(font).unwrap().table_data(Tag::new(tag)).unwrap().as_bytes().to_vec()
+}
+
+/// Browsers refuse a font without an `OS/2` or `post` table, or with an `OS/2` table shorter than a
+/// version 0 one, so an embedded copy gets the whole tables.
+#[test]
+fn embedded_copies_have_the_tables_browsers_require() {
+    let licensed = licensed_font("Os2les Sans 3", 0);
+    for post in [None, Some(vec![0, 3])] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(with_tables(&licensed, &[(b"OS/2", None), (b"post", post)])), 1);
+        let face = db.face("Os2les Sans 3", "Regular").unwrap();
+        let embedded = face.embed(&['H', 'e']).unwrap();
+        assert!(embedded.subset);
+        let copy = skrifa::FontRef::new(&embedded.data).unwrap();
+        let (os2, hhea, head) = (copy.os2().unwrap(), copy.hhea().unwrap(), copy.head().unwrap());
+        assert_eq!((os2.version(), os2.fs_type(), os2.us_weight_class(), os2.us_width_class()), (0, 0, 400, 5));
+        let typo = (os2.s_typo_ascender(), os2.s_typo_descender(), os2.s_typo_line_gap());
+        assert_eq!(typo, (hhea.ascender().to_i16(), hhea.descender().to_i16(), hhea.line_gap().to_i16()));
+        assert!(i32::from(os2.us_win_ascent()) >= i32::from(head.y_max()) && i32::from(os2.us_win_descent()) >= -i32::from(head.y_min()));
+        let chars: Vec<u32> = copy.charmap().mappings().map(|(c, _)| c).collect();
+        let ends = (u32::from(os2.us_first_char_index()), u32::from(os2.us_last_char_index()));
+        assert_eq!(Some(ends), chars.iter().copied().min().zip(chars.iter().copied().max()));
+        assert_eq!(copy.post().unwrap().version(), skrifa::raw::types::Version16Dot16::VERSION_3_0);
+    }
+}
+
+#[test]
+fn a_named_instance_with_a_short_post_table_can_be_embedded() {
+    let font = with_tables(&variable_font().unwrap(), &[(b"post", Some(vec![0, 3]))]);
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(font), 3);
+    let bold = db.face(VARIABLE_FAMILY, "Bold").unwrap();
+    assert!(!bold.variations().is_empty());
+    let embedded = bold.embed(&['l']).unwrap();
+    assert!(embedded.subset);
+    assert!(skrifa::FontRef::new(&embedded.data).unwrap().post().is_ok());
+}
+
+/// The 68-byte `OS/2` table of old Mac fonts keeps its fields and gets the ones it lacks.
+#[test]
+fn a_short_os2_table_keeps_its_fields_in_an_embedded_copy() {
+    let licensed = licensed_font("Os2cut Sans 3", 0x0004);
+    let mut short = table_of(&licensed, b"OS/2");
+    short.truncate(68);
+    short[4..6].copy_from_slice(&600_u16.to_be_bytes());
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(with_tables(&licensed, &[(b"OS/2", Some(short.clone()))])), 1);
+    let face = db.face("Os2cut Sans 3", "Regular").unwrap();
+    let embedded = face.embed(&['H', 'e']).unwrap();
+    let written = table_of(&embedded.data, b"OS/2");
+    // All but the version and the first and last character.
+    assert_eq!(written[2..64], short[2..64]);
+    let copy = skrifa::FontRef::new(&embedded.data).unwrap();
+    let os2 = copy.os2().unwrap();
+    assert_eq!((os2.version(), os2.fs_type(), os2.us_weight_class()), (0, 4, 600));
+    assert_eq!((os2.us_first_char_index(), os2.us_last_char_index()), ('H' as u16, 'e' as u16));
+    assert_eq!(os2.s_typo_ascender(), copy.hhea().unwrap().ascender().to_i16());
+}
+
+/// The license flags of a 68-byte `OS/2` table count as those of a longer one do, and a table that
+/// ends before them states no restriction.
+#[test]
+fn a_short_os2_table_decides_the_embedding() {
+    let whole = licensed_font("Os2lic Sans 3", 0);
+    for (fs_type, len, want) in [(0x0002_u16, 68, Embedding::Forbidden), (0x0100, 68, Embedding::Whole), (0x0002, 8, Embedding::Subset)] {
+        let mut os2 = table_of(&whole, b"OS/2");
+        os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
+        os2.truncate(len);
+        let db = FontDb::with_font_dirs(vec![]);
+        let mut changes = vec![(b"OS/2", Some(os2))];
+        if want == Embedding::Whole {
+            changes.push((b"post", None));
+        }
+        assert_eq!(db.add_font(with_tables(&whole, &changes)), 1);
+        let face = db.face("Os2lic Sans 3", "Regular").unwrap();
+        assert_eq!(face.embedding(), want, "fsType {fs_type:#06x} in {len} bytes");
+        let copy = face.embed(&['H']);
+        assert_eq!(copy.as_ref().map(|c| c.subset), (want != Embedding::Forbidden).then_some(want == Embedding::Subset));
+        // The copy holds a whole table.
+        assert!(copy.as_ref().is_none_or(|c| table_of(&c.data, b"OS/2").len() >= 78), "{len} bytes");
+        if want == Embedding::Whole {
+            let copy = copy.unwrap();
+            assert!(skrifa::FontRef::new(&copy.data).unwrap().post().is_ok());
+        }
+    }
+}
+
+/// A written `OS/2` table takes bold and italic from the `head` table; a font without a `head` table
+/// gets none, and a table that is long enough is used as it is.
+#[test]
+fn a_written_os2_table_has_the_style_of_the_head_table() {
+    let bold = include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf").as_slice();
+    let italic = include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf").as_slice();
+    for (font, weight, selection) in [(bold, 700, 0x20), (italic, 400, 0x01)] {
+        let bare = with_tables(font, &[(b"OS/2", None)]);
+        let table = embed::os2_table(&skrifa::FontRef::new(&bare).unwrap()).unwrap();
+        let os2 = skrifa::raw::tables::os2::Os2::read(FontData::new(&table)).unwrap();
+        assert_eq!((os2.us_weight_class(), os2.fs_selection().bits()), (weight, selection));
+        assert!(os2.x_avg_char_width() > 0 && os2.y_strikeout_size() > 0);
+    }
+    let headless = with_tables(bold, &[(b"OS/2", None), (b"head", None)]);
+    assert!(embed::os2_table(&skrifa::FontRef::new(&headless).unwrap()).is_none());
+    assert_eq!(embed::os2_table(&skrifa::FontRef::new(bold).unwrap()).unwrap().as_ref(), table_of(bold, b"OS/2"));
 }
 
 /// Counts outline commands.
