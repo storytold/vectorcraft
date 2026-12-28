@@ -1270,6 +1270,36 @@ fn a_gradient_stop_naming_a_mesh_process_color_leaves_its_swatch_process() {
     }
 }
 
+/// A gradient stop at a tint of an ink defined in RGB that only a mesh names as a global process color is
+/// a tint of that color's CMYK values, as its swatch is.
+#[test]
+fn a_gradient_stop_naming_a_meshs_process_color_has_its_cmyk_tint() {
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_1 0 1 6 50 100 Bs\n%_{RGB_INK} 0.5 1 4 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    let filled = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mesh = mesh_in("[0.18 1 1 0.1 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    for (kind, color) in [("Process", INK_CMYK.tinted(0.5)), ("Spot", INK_RGB.tinted(0.5))] {
+        let mesh = mesh.replace("/Process", &format!("/{kind}"));
+        let doc = read_ok(&format!("{CMYK_MODEL}{gradient}{}", layer(&(filled.clone() + &mesh)))).doc;
+        assert_eq!(doc.swatch("Ink Red").unwrap().spot, kind == "Spot");
+        let Paint::Gradient(g) = fill(&art(&doc)[0]) else { panic!("{:?}", fill(&art(&doc)[0])) };
+        let stop = g.gradient.stops.iter().find(|s| s.swatch.is_some()).expect("the linked stop");
+        assert_eq!((stop.color, stop.tint, stop.tint_source().is_some()), (color, 0.5, kind == "Spot"), "{kind}");
+    }
+}
+
+/// An RGB tint that comes before a global process color of its name makes a spot swatch in that color's
+/// CMYK values, whose new tints are mixed from the RGB color.
+#[test]
+fn a_spot_ink_known_by_its_tint_keeps_its_rgb_color_beside_a_process_color_of_its_name() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let art_ = format!("{RGB_INK} 0.5 1 Xx\n{square}f\n0.18 1 1 0.1 (Ink Red) 0 0 Xk\n{square}f\n");
+    let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&art_))).doc;
+    let swatch = doc.swatch("Ink Red").unwrap();
+    assert_eq!((swatch.spot, swatch.paint.color()), (true, Some(INK_CMYK)));
+    assert_eq!(doc.tint_paint("Ink Red", 0.25).unwrap().color(), Some(INK_RGB.tinted(0.25)));
+}
+
 /// In an RGB document, a path's RGB color defines the swatch of the same name as an earlier CMYK mesh corner.
 #[test]
 fn an_rgb_path_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
@@ -15529,6 +15559,16 @@ fn a_placed_pdfs_spot_ink_named_like_a_default_swatch_takes_the_files_swatch() {
     let mut plates = vec![];
     r.doc.visit_images(|_, image| plates.extend(r.doc.images[&image.key].spot_plates().into_iter().map(|(name, _)| name)));
     assert_eq!(plates, [ink]);
+}
+
+/// An ink of the file defined in RGB keeps the RGB color of its tints when a placed PDF has the same ink.
+#[test]
+fn an_ink_defined_in_rgb_keeps_its_tints_beside_the_same_ink_of_a_placed_pdf() {
+    let pdf = patterned_pdf(&[], &harbor("0 1 1 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let own = format!("0 1 1 0 0.8 0.1 0.2 (Harbor) 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&(own + &placed_pdf(&pdf, 0.0, 50.0))))).doc;
+    assert_eq!(spot_names(&doc), ["Harbor"]);
+    assert_eq!(doc.tint_paint("Harbor", 0.5).unwrap().color(), Some(Color::rgb(0.8, 0.1, 0.2).tinted(0.5)));
 }
 
 /// A separated image in a placed PDF names its plate after the swatch of its ink, which has a number

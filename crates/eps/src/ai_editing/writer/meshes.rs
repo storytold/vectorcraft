@@ -117,13 +117,12 @@ struct MeshInk {
 }
 
 impl MeshInk {
-    /// Whether `p`, linked to this swatch, shows its color at its tint, or that tint of its RGB color.
+    /// Whether `p`, linked to this swatch, shows its color at its tint: below 100%, the tint of its RGB
+    /// color where it has one, as the reader shows it.
     fn shows(&self, p: &MeshPoint) -> bool {
         let tint = unit(p.tint);
-        [Some(self.own), self.rgb.filter(|_| tint < 1.0)].into_iter().flatten().any(|full| {
-            let own = full.tinted(tint);
-            p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
-        })
+        let own = self.rgb.filter(|_| tint < 1.0).unwrap_or(self.own).tinted(tint);
+        p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
     }
 }
 

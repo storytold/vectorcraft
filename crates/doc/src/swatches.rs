@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::gradient::TintSource;
 use vectorcraft_color::swatch::{InkColor, REGISTRATION};
-use vectorcraft_color::{Color, Gradient, Paint, Swatch, tint_percent};
+use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch, tint_percent};
 
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
@@ -126,11 +126,15 @@ impl Document {
         }
         let mut changed = false;
         for s in &mut g.stops {
-            let source = s.swatch.as_deref().and_then(|name| self.ink_color(name)?.stop_source(s));
+            let source = self.stop_source(s);
             changed |= s.tints != source;
             s.tints = source;
         }
         changed
+    }
+    /// The source of the tints of gradient stop `s` that [`Document::source_stops`] gives it.
+    pub fn stop_source(&self, s: &GradientStop) -> Option<TintSource> {
+        self.ink_color(s.swatch.as_deref()?)?.stop_source(s)
     }
     /// The colour art linked to a swatch of `color` shows and prints from: a Lab spot colour is
     /// its working-CMYK equivalent when the Spot Colors options use CMYK values

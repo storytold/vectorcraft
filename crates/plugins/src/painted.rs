@@ -21,7 +21,7 @@
 use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
 use vectorcraft_color::gradient::MAX_REPEATS;
-use vectorcraft_color::{BlendMode, Color, GradientSpread, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, LineCap, LineJoin};
 
 use crate::gradients::GivenGradients;
@@ -624,17 +624,21 @@ fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> O
     doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
-/// Does `p` hold a color older than the global swatch it is linked to?
+/// Does `p` hold a color older than the global swatch it is linked to, or a gradient stop without the
+/// source of its swatch's tints ([`Document::stop_source`])?
 fn behind_swatches(p: &Paint, doc: &Document) -> bool {
     match p {
         Paint::Solid { color, swatch, tint } => newer_color(*color, swatch.as_deref(), *tint, doc).is_some(),
-        Paint::Gradient(g) => g.gradient.stops.iter().any(|s| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some()),
+        Paint::Gradient(g) => {
+            let behind = |s: &GradientStop| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some() || s.tints != doc.stop_source(s);
+            g.gradient.stops.iter().any(behind)
+        }
         Paint::None | Paint::Pattern { .. } => false,
     }
 }
 
 /// Gives a solid paint or gradient stop of `p` linked to a global swatch that swatch's current
-/// color at its own tint.
+/// color at its own tint, and a stop the source of the swatch's tints.
 fn take_swatch_colors(p: &mut Paint, doc: &Document) {
     match p {
         Paint::Solid { color, swatch, tint } => {
