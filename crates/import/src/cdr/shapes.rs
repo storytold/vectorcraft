@@ -107,8 +107,9 @@ pub(super) struct Builder {
     pub(super) fountain_approximated: bool,
     /// The chains of blends between objects of the drawing.
     pub(super) blends: super::blends::Chains,
-    /// Work left for copying mapped keys, including mask art and anchors, and finding keys on blend
-    /// paths ([`super::blends::MAX_COPIES`] at the start).
+    /// The subpath and segment counts of shared blend paths.
+    pub(super) blend_path_costs: HashMap<*const cd::BlendPath, usize>,
+    /// Work left for key copies, searches along blend paths, and flattened spine points.
     pub(super) blend_copies_left: usize,
     /// A blend has settings that a live blend does not have or only comes near to.
     pub(super) blends_approximated: bool,
@@ -158,6 +159,7 @@ impl Builder {
             line_heights: HashMap::new(),
             fountain_approximated: false,
             blends: super::blends::Chains::new(),
+            blend_path_costs: HashMap::new(),
             blend_copies_left: super::blends::MAX_COPIES,
             blends_approximated: false,
             blends_split: false,

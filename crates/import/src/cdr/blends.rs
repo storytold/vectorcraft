@@ -7,14 +7,13 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, BlendColors, BlendSteps, Geometry, Object};
 use kurbo::{Affine, Point};
 use vectorcraft_doc::blend::{Spine, blend_layout_line, blend_steps};
-use vectorcraft_doc::geom::PathData;
+use vectorcraft_doc::geom::{PathData, SubPath};
 use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
 
 use super::shapes::{Builder, affine, in_range, outline_of, with_flags};
 
-/// The budget for copies of mapped keys ([`vectorcraft_doc::pattern::art_size`]) and for finding
-/// each key on its blend path.
+/// The budget for key copies, searches along blend paths, and flattened spine points.
 pub(super) const MAX_COPIES: usize = 1 << 23;
 
 /// The steps of each chain of blends, front to back, by the address of the chain's front object in
@@ -135,6 +134,8 @@ impl Builder {
             starts,
             ..BlendSpec::default()
         };
+        // Fixed step counts do not need the spine.
+        self.blend_steps_lost |= blend_steps(&children, &spec).iter().any(|&n| n < usize::from(steps.count));
         if let Some(path) = &steps.path {
             match self.path_spine(path, &children, to_doc) {
                 Some((spine, anchors)) => (spec.spine, spec.key_anchors) = (Some(spine), anchors),
@@ -149,8 +150,6 @@ impl Builder {
             spec.key_anchors = (0..children.len()).map_while(|i| u32::try_from(i).ok()).collect();
             spec.spine = Some(line);
         }
-        // A live blend draws fewer steps than it asks for past its limit on them all together.
-        self.blend_steps_lost |= blend_steps(&children, &spec).iter().any(|&n| n < usize::from(steps.count));
         // The drawing's steps are ordinary objects, so translucent ones show through each other: the
         // blend is no knockout group.
         let blend = Node::new(self.doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
@@ -160,13 +159,10 @@ impl Builder {
     /// The path that the steps between `keys` follow, with an anchor at the point nearest each key's
     /// center, and those anchors. `None` when two keys are nearest the same point, or the path does
     /// not fit the document or what blends may still copy.
-    fn path_spine(&mut self, path: &cd::BlendPath, keys: &[Arc<Node>], to_doc: Affine) -> Option<(PathData, Vec<u32>)> {
+    fn path_spine(&mut self, path: &Arc<cd::BlendPath>, keys: &[Arc<Node>], to_doc: Affine) -> Option<(PathData, Vec<u32>)> {
         // The search for the nearest point reads the whole path for each key, and each key can add an
         // anchor to it.
-        let segments = match &path.geometry {
-            Geometry::Path(p) => super::segments_cost(p),
-            Geometry::Rect { .. } | Geometry::Ellipse { .. } => 8,
-        };
+        let segments = self.blend_path_cost(path);
         self.blend_copies_left = self.blend_copies_left.checked_sub(segments.saturating_add(keys.len()).saturating_mul(keys.len()))?;
         let (mut outline, _) = outline_of(&path.geometry, to_doc * affine(&path.matrix))?;
         if !in_range(&outline) {
@@ -176,13 +172,14 @@ impl Builder {
         let (part, ..) = outline.nearest(*centers.first()?)?;
         let mut spine = PathData::single(outline.subpaths.swap_remove(part));
         let mut anchors: Vec<usize> = Vec::with_capacity(keys.len());
-        for center in centers {
-            let (_, segment, t, ..) = spine.nearest(center)?;
+        for &center in &centers {
+            let (_, segment, t, projected, _) = spine.nearest(center)?;
             let line = spine.subpaths.first_mut()?;
-            let at = if t < NEAR_ANCHOR {
+            let next = (segment + 1) % line.anchors.len();
+            let at = if t < NEAR_ANCHOR && projected.distance(line.anchors[segment].p) <= NEAR_ANCHOR_PT {
                 segment
-            } else if t > 1.0 - NEAR_ANCHOR {
-                (segment + 1) % line.anchors.len()
+            } else if t > 1.0 - NEAR_ANCHOR && projected.distance(line.anchors[next].p) <= NEAR_ANCHOR_PT {
+                next
             } else {
                 let at = line.insert_anchor(segment, t);
                 for before in anchors.iter_mut().filter(|a| **a >= at) {
@@ -196,13 +193,45 @@ impl Builder {
             self.blends_approximated |= center.distance(line.anchors.get(at)?.p) > SPINE_TOLERANCE_PT;
             anchors.push(at);
         }
+        // Drawing moves the pinned anchors and handles to the key centers.
+        let mut drawn = spine.subpaths.first()?.clone();
+        for (&at, center) in anchors.iter().zip(centers) {
+            let anchor = &mut drawn.anchors[at];
+            anchor.translate(center - anchor.p);
+        }
+        self.blend_copies_left = self.blend_copies_left.checked_sub(flatten_cost(&drawn))?;
         let anchors = anchors.into_iter().map(|a| u32::try_from(a).ok()).collect::<Option<_>>()?;
         Some((spine, anchors))
     }
+
+    /// Count the subpaths and segments of each shared blend path once.
+    fn blend_path_cost(&mut self, path: &Arc<cd::BlendPath>) -> usize {
+        *self.blend_path_costs.entry(Arc::as_ptr(path)).or_insert_with(|| match &path.geometry {
+            Geometry::Path(p) => super::segments_cost(p),
+            Geometry::Rect { .. } | Geometry::Ellipse { .. } => 8,
+        })
+    }
+}
+
+/// Estimate the points from flattening the spine at 0.1 pt.
+fn flatten_cost(spine: &SubPath) -> usize {
+    (0..spine.segment_count())
+        .map(|i| {
+            if spine.segment_is_line(i) {
+                return 1;
+            }
+            let c = spine.segment(i);
+            let length = c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3);
+            ((length / 0.1).sqrt().ceil() as usize).max(1)
+        })
+        .fold(1, usize::saturating_add)
 }
 
 /// How near the end of a segment, in its parameter, a point counts as the anchor there.
 const NEAR_ANCHOR: f64 = 1e-6;
+
+/// How close a projected point must be to reuse an endpoint, in points.
+const NEAR_ANCHOR_PT: f64 = 1e-3;
 
 /// How far off the path of a blend, in points, a key object's center may lie without a warning. The
 /// document moves the anchor for the object to that center and bends the path with it.
@@ -510,6 +539,45 @@ mod tests {
             let (keys, spec) = parts(blended);
             assert_eq!((widths(keys), spec.spacing, blend_steps(keys, spec)), (vec![30, 10], BlendSpacing::Steps(4), vec![4]));
             assert_eq!((&spec.spine, spec.key_anchors.as_slice()), (&None, &[] as &[u32]));
+        }
+    }
+
+    /// A long cubic with one key at its start and one just beyond it.
+    fn long_path_blend_file() -> Vec<u8> {
+        let v = V(1600);
+        let points = v.points(&[(0.0, 0.0, 0), (108_000.0, 0.0, 0xc0), (216_000.0, 108_000.0, 0xc0), (324_000.0, 0.0, 0x80)]);
+        let path = synth::numbered(synth::object(v, 3, &[(30, points)], None), 5);
+        let objects = vec![square_centered(v, 1, 10.0, 0.15, 0.0), blend(v, 7, BlendSettings::even(4)), square_centered(v, 2, 30.0, 0.0, 0.0), path];
+        file(1600, &[[0x20, 7, 1, 2, 5]], objects)
+    }
+
+    /// A blend stays live and straight when the search fits but flattening does not.
+    #[test]
+    fn a_spine_over_the_flattening_budget_falls_back() {
+        let read = craft_cdr::read_with_blends(&long_path_blend_file(), Limits::default()).unwrap();
+        let mut b = Builder::new();
+        b.blend_copies_left = 20;
+        b.blends = chains(&read.drawing, &read.blends);
+        let mut doc = b.document(&read.drawing);
+        assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_APPROXIMATED]);
+        let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let (keys, spec) = parts(blended);
+        assert!(spec.spine.is_none());
+        assert_eq!(blend_steps(keys, spec), [4]);
+    }
+
+    /// A small curve parameter can still put a key far enough from the endpoint for its own anchor.
+    #[test]
+    fn a_key_near_the_start_of_a_long_curve_gets_its_own_anchor() {
+        let (doc, warnings) = import(&long_path_blend_file()).unwrap();
+        assert_eq!(warnings, [UNSUPPORTED_OBJECTS]);
+        let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let (keys, spec) = parts(blended);
+        let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
+        let [back, front] = spec.key_anchors.as_slice() else { panic!("{:?}", spec.key_anchors) };
+        assert_ne!(back, front);
+        for (key, &at) in keys.iter().zip(&spec.key_anchors) {
+            assert!(anchors[at as usize].p.distance(key.geometric_bounds().unwrap().center()) < NEAR_ANCHOR_PT);
         }
     }
 

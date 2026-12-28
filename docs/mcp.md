@@ -24652,8 +24652,8 @@ accelerations or flags, each run of equal ones opens as a blend of its own, with
 upper one has a hidden copy. If the shared object cannot be copied, the steps above it are left out with a warning.
 The steps are also left out, with a warning, when they are hidden and one of their objects shows, when one of their
 objects is left out, or when the blend is nested deeper than the 32 levels a document holds. The objects stay in
-their place. A chain that asks for more than the 100,000 steps a live blend draws keeps its step count and draws
-fewer, with a warning.
+their place. Each live blend keeps its requested step count and draws fewer steps with a warning if it would exceed
+100,000 steps, including steps from blends nested in its key objects and generated steps.
 
 Text of versions before 7, blends of versions before 9, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
 without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
