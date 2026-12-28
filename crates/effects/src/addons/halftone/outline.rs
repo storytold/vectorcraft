@@ -74,6 +74,10 @@ fn art_outline_within(doc: &Document, nodes: &[Node], brush_pieces: BrushPieces,
     for n in nodes {
         walk.add(&doc.with_open_fills_hidden_in(n), DEEPEST);
     }
+    // The dots stay whole without an outline.
+    if walk.left_out > 0 && !has_area(&outline.0) {
+        return None;
+    }
     if walk.grown_out > 0 {
         crate::note_incomplete_effect();
     }
@@ -81,9 +85,6 @@ fn art_outline_within(doc: &Document, nodes: &[Node], brush_pieces: BrushPieces,
         return (!walk.missed || has_area(&outline.0)).then_some(outline);
     }
     let outline = has_area(&outline.0).then_some(outline);
-    if walk.left_out > 0 && outline.is_none() && walk.grown.is_empty() {
-        return None;
-    }
     match unite(outline.iter().chain(&walk.regions).chain(&walk.grown)) {
         Some(united) => (!walk.missed || has_area(&united)).then_some((united, FillRule::NonZero)),
         None => outline,
@@ -778,8 +779,10 @@ mod tests {
             assert_eq!(holds(&o, 50.0, 89.0), fits);
             assert_eq!(incomplete, !fits);
         }
-        let o = art_outline_within(&doc, &nodes[2..], UNBRUSHED, (0, MOST_ELEMENTS)).unwrap();
-        assert!(holds(&o, 50.0, 89.0));
+        // Lines alone go without an outline when a stroke is left out: the gradient around one of them
+        // must not clip the others away.
+        let lines = [nodes[0].clone(), nodes[2].clone()];
+        assert!(art_outline_within(&doc, &lines, UNBRUSHED, (0, MOST_ELEMENTS)).is_none());
 
         let small = shapes::line(Point::new(0.0, 60.0), Point::new(100.0, 60.0));
         let region = crate::stroke::try_outline_region(&small, FillRule::NonZero, &StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)).unwrap();

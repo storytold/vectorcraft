@@ -79,6 +79,23 @@ fn halftone_keeps_the_dots_around_type_with_an_inline_graphic() {
     assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0 && b.y1 > own.y1 + 80.0, "{b:?} around {own:?}");
 }
 
+/// A graphic in moved type keeps the dots around it when no letter has such a gradient.
+#[test]
+fn halftone_keeps_the_dots_around_a_moved_inline_graphic() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": "Mark"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 150}})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    // The moved baseline is at 210, where the letters and the graphic end.
+    assert!(b.y0 > 150.0 && b.y1 > 214.0, "{b:?}");
+}
+
 /// The gradient of scaled type is scaled with it, and its dots reach as far.
 #[test]
 fn halftone_keeps_the_dots_of_scaled_type_with_an_outward_gradient() {
@@ -87,7 +104,7 @@ fn halftone_keeps_the_dots_of_scaled_type_with_an_outward_gradient() {
     s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 10}}})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
-    t.xf = t.xf * craft_geom::Affine::scale(3.0);
+    t.xf *= craft_geom::Affine::scale(3.0);
     let own = node(&s, id).geometric_bounds().unwrap();
     let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
     let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();

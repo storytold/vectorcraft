@@ -162,8 +162,9 @@ fn read_art(doc: &Document, nodes: &[Node], ht: &Halftone, (region, scale): (Rec
     Ok(sample(incomplete))
 }
 
-/// Whether contour paint needs bounds measured after geometry effects.
-fn needs_drawn_bounds(n: &Node, reshaped_by_container: bool) -> bool {
+/// Whether contour paint, that of the symbols `n` shows too, needs bounds measured after geometry
+/// effects.
+fn needs_drawn_bounds(doc: &Document, n: &Node, reshaped_by_container: bool) -> bool {
     let outward = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(|c| c.outset() > 0.0);
     let rows = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| outward(item.paint()));
     let row_geometry = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| effects::has_geometry(item.effects()));
@@ -172,12 +173,23 @@ fn needs_drawn_bounds(n: &Node, reshaped_by_container: bool) -> bool {
         NodeKind::Text(t) => t.type_path_appearance(),
         _ => None,
     };
+    let characters = |t: &vectorcraft_doc::TextObject| t.runs.iter().any(|r| outward(&r.style.fill) || outward(&r.style.stroke));
+    let in_symbol = |name: &str| {
+        doc.symbol(name).is_some_and(|symbol| {
+            let mut found = false;
+            symbol.art.walk(&mut |n| found |= rows(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if characters(t)));
+            found
+        })
+    };
     let contour = rows(&n.appearance)
         || type_path.is_some_and(rows)
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| outward(&r.style.fill) || outward(&r.style.stroke)));
+        || match &n.kind {
+            NodeKind::Text(t) => characters(t) || (reshaped && t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol))),
+            _ => false,
+        };
     let reshapes_members = reshaped && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     (contour && (reshaped || row_geometry(&n.appearance) || type_path.is_some_and(row_geometry)))
-        || n.children().into_iter().flatten().any(|child| needs_drawn_bounds(child, reshapes_members))
+        || n.children().into_iter().flatten().any(|child| needs_drawn_bounds(doc, child, reshapes_members))
 }
 
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
@@ -223,7 +235,7 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| st.doc.node(*id))
         .filter_map(|n| {
-            needs_drawn_bounds(n, false)
+            needs_drawn_bounds(&st.doc, n, false)
                 .then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n))
                 .flatten()
                 .or_else(|| n.visual_bounds_with(&symbols))
