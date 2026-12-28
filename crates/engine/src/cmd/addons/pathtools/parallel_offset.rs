@@ -545,12 +545,13 @@ mod tests {
         // Explicit id on the clipping mask is refused.
         assert!(s.execute(COMMAND, &json!({"id": mask, "distance": 10, "side": 1})).is_err());
 
-        // Selecting the clip group offsets only the content path, keeping the clipping mask first.
+        // Selecting the clip group offsets only the content path, keeping the clipping mask on top.
         s.execute("select.set", &json!({"ids": [clip_group]})).unwrap();
         let res = s.execute(COMMAND, &json!({"distance": 10, "side": 1})).unwrap();
         assert_eq!(res["ids"].as_array().unwrap().len(), 1);
-        let first_child = &s.doc().unwrap().doc.node(NodeId(clip_group)).unwrap().children().unwrap()[0];
-        assert_eq!(first_child.id, NodeId(mask), "clipping mask stays first in the clip group");
+        let group = s.doc().unwrap().doc.node(NodeId(clip_group)).unwrap();
+        assert_eq!(group.clipping_path_index(), Some(2), "clipping mask stays on top in the clip group");
+        assert_eq!(group.children().unwrap()[2].id, NodeId(mask));
 
         // Compound clipping masks and their member paths are also skipped and refused.
         let mut s2 = Session::new();
@@ -568,8 +569,9 @@ mod tests {
         s2.execute("select.set", &json!({"ids": [comp_clip]})).unwrap();
         let comp_res = s2.execute(COMMAND, &json!({"distance": 10, "side": 1})).unwrap();
         assert_eq!(comp_res["ids"].as_array().unwrap().len(), 1, "only clipped content is offset");
-        let comp_first = &s2.doc().unwrap().doc.node(NodeId(comp_clip)).unwrap().children().unwrap()[0];
-        assert_eq!(comp_first.id, NodeId(comp_mask), "compound clipping mask stays first");
+        let group = s2.doc().unwrap().doc.node(NodeId(comp_clip)).unwrap();
+        assert_eq!(group.clipping_path_index(), Some(2), "compound clipping mask stays on top");
+        assert_eq!(group.children().unwrap()[2].id, NodeId(comp_mask));
     }
 
     #[test]
