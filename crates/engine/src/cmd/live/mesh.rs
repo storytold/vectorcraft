@@ -5,15 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
 use craft_geom::{Affine, Anchor, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_color::cms::{IccProfile, ProfileKind};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
-use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -39,6 +41,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
+    check_named_editable(s, p, &roots, C)?;
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();
@@ -947,14 +950,19 @@ fn image_mesh_samples(
     cols: u32,
 ) -> std::result::Result<ImageMeshSamples, &'static str> {
     const UNREADABLE: &str = "the image's pixels can't be read";
+    const NO_MEMORY: &str = "there isn't enough memory for the image's inks";
     const RECOVERED: &str = "The image's inks couldn't be read. The mesh uses the recovered RGB pixels.";
     let unit = |v| f32::from(v) / 255.0;
     let (ink_grid, recovered) = match blob.grid_cmyk_samples(rows, cols) {
         Ok(grid) => (grid, false),
+        // RGB points in place of the inks would be stored in the document.
+        Err(TooLarge::MESSAGE) => return Err(NO_MEMORY),
         Err(_) => (None, true),
     };
     if let Some(grid) = ink_grid {
-        let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
+        // A CMYK document already shows the image's inks through its own profile.
+        let own = embedded_profile && d.color_mode != ColorMode::Cmyk;
+        let warning = own.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
             let cms = doc_cms(d);
             let same = cms.cmyk_icc_bytes().is_ok_and(|document| vectorcraft_color::cms::same_cmyk_profile(&profile, &document));
             (!same && cms.with_cmyk_icc(&profile).is_ok())
@@ -1307,10 +1315,13 @@ pub(super) fn place_outline_point(
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
+/// A mesh or envelope with the indexes of points of it.
+pub(in crate::cmd) type PointItem = (NodeId, BTreeSet<usize>);
+
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
-    let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let one = |q: &Value| -> Result<PointItem> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
             None | Some(Value::Null) => BTreeSet::from([index_param(q, "index", cmd)?]),
@@ -1322,7 +1333,7 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
         };
         Ok((id, points))
     };
-    let items: Vec<(NodeId, BTreeSet<usize>)> = match p.get("items") {
+    let items: Vec<PointItem> = match p.get("items") {
         None | Some(Value::Null) => vec![one(p)?],
         Some(Value::Array(v)) if v.len() <= MAX_POINTS => v.iter().map(one).collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`items` must be a list of {id, points}")),
@@ -1337,13 +1348,91 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
     Ok(merged.into_iter().collect())
 }
 
+/// The mesh and envelope points the `meshPoints` of `p` lists, as [`point_items`] reads `items`. An index out of range
+/// and an object without points, locked, hidden or outside the isolated object are refused. During a drag, which a
+/// command can lock or hide an object in, that object is left out instead, there and in the journal.
+pub(in crate::cmd) fn listed_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let Some(list) = super::super::given(p, "meshPoints") else { return Ok(vec![]) };
+    if !list.is_array() {
+        return Err(bad(cmd, "`meshPoints` must be a list of {id, points}"));
+    }
+    let mut items = point_items(&json!({ "items": list }), cmd)?;
+    let count = items.len();
+    let previewing = s.previewing;
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        if previewing {
+            items.retain(|(id, _)| in_scope(*id));
+        }
+        for (id, points) in &items {
+            let n = st.doc.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if !in_scope(*id) {
+                return Err(bad(cmd, format!("meshPoints: object {id} is locked, hidden or outside the isolated object")));
+            }
+            if is_top_object(n) {
+                edit_anchors(&mut n.clone(), points, cmd, &|_, _| Ok(()))?;
+                continue;
+            }
+            let grid = grid_to_edit(&st.doc, *id, cmd, true)?;
+            if points.last().is_some_and(|i| *i >= grid.points.len()) {
+                return Err(bad(cmd, "index out of range"));
+            }
+        }
+    }
+    if items.len() < count {
+        let kept: Vec<Value> = items.iter().map(|(id, points)| json!({"id": id.0, "points": points})).collect();
+        s.note_journal("meshPoints", Value::Array(kept));
+    }
+    Ok(items)
+}
+
+/// Move the points `items` names of meshes and envelopes of `d`, their handles with them, by the offset `by` gives
+/// their object. A move past the canvas's coordinate range is an error.
+pub(in crate::cmd) fn move_points(d: &mut Document, items: &[PointItem], by: impl Fn(NodeId) -> Vec2, cmd: &str) -> Result<()> {
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(by(id));
+        Ok(())
+    };
+    edit_points(d, items, cmd, Some(&anchors), |id, pt| {
+        pt.p += by(id);
+        Ok(())
+    })
+}
+
+/// [`with_points`]'s edit of `d`.
+fn edit_points(
+    d: &mut Document,
+    items: &[PointItem],
+    cmd: &str,
+    anchors: Option<AnchorEdit>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
+) -> Result<()> {
+    for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+        {
+            edit_anchors(n, points, cmd, anchors)?;
+            continue;
+        }
+        edit_grid(d, *id, cmd, anchors.is_some(), |m| {
+            for i in points {
+                f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+            }
+            Ok(())
+        })?;
+    }
+    let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+    check_edited_mesh_bounds(d, &ids, cmd)
+}
+
 /// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
 /// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
 /// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
 /// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
-    items: &[(NodeId, BTreeSet<usize>)],
+    items: &[PointItem],
     cmd: &str,
     label: &str,
     anchors: Option<AnchorEdit>,
@@ -1375,24 +1464,7 @@ fn with_points(
     if !changes {
         return Ok(());
     }
-    s.edit(label, |d, _| {
-        for (id, points) in items {
-            if let Some(anchors) = anchors
-                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
-            {
-                edit_anchors(n, points, cmd, anchors)?;
-                continue;
-            }
-            edit_grid(d, *id, cmd, envelopes, |m| {
-                for i in points {
-                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
-                }
-                Ok(())
-            })?;
-        }
-        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
-        check_edited_mesh_bounds(d, &ids, cmd)
-    })
+    s.edit(label, |d, _| edit_points(d, items, cmd, anchors, f))
 }
 
 /// The `handle` parameter (0 right, 1 left, 2 down, 3 up), if any.
@@ -1647,8 +1719,12 @@ impl MeshExpansion {
 
     /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
     /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
+    /// The files placed in it are read first.
     fn draws_solids(&self, d: &Document, n: &Node) -> bool {
-        let draws = || takes_three_d_art(Some(d), n) && draws_solids(d, n);
+        let draws = || {
+            let within = three_d_document(d, [n]);
+            takes_three_d_art(Some(&within), n) && draws_solids(&within, n)
+        };
         exports_three_d(n) && *self.solids.borrow_mut().entry(n.id).or_insert_with(draws)
     }
 }
@@ -1763,14 +1839,12 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     if !m.is_valid() {
         return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
     }
-    let (mut wraps, mut solid, mut knocked_out) = (false, false, d.page_knockout);
+    let (mut wraps, mut solid) = (false, false);
     for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
         wraps |= p.extras().wrap.is_some();
         solid = solid || expansion.draws_solids(d, p);
-        if p.id != n.id {
-            knocked_out = p.knocks_out(knocked_out);
-        }
     }
+    let enclosing = in_knockout_group(d, n.id);
     let meeting = if wraps {
         Some(m.pieces(8))
     } else if solid {
@@ -1783,12 +1857,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     left.take(&pieces)?;
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    // A mesh is one element. An explicit knockout setting on the leaf cannot become active
-    // between its pieces when it becomes a group.
-    if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
-        g.knockout = vectorcraft_doc::Knockout::Off;
-    }
-    keep_own_look(n, &mut g);
+    keep_own_look(d, n, &mut g, enclosing);
     fix_ids(d, &mut g);
     Ok(g)
 }

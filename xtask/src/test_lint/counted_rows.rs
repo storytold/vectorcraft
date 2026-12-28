@@ -23,7 +23,7 @@ use super::flow::{type_name, unborrowed};
 use super::loops::test_only;
 use super::tag_count::comparisons;
 use super::{
-    File, Hit, Rule, associated_item_header, block_close, cfg_expr_value, cfg_requires_test, cfgs_at, enclosing_block, in_regions,
+    File, Hit, Rule, associated_item_header, block_close, can_run_in_tests, cfg_requires_test, cfgs_at, enclosing_block, in_regions,
     inline_module_blocks, inner_binding, integer_literal, is_assert_macro, is_ident, item_at, let_binding_for, macro_calls, matching, module_parent,
     name_at, norm, norm_words, skip_ws, split_args, statement_end, use_leaves, words,
 };
@@ -36,8 +36,6 @@ const NUMBERS: &[&str] = &["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i1
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let m = &file.m;
-    // `any()` holds in no build at all.
-    let can_run_in_tests = |pred: &str| cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)) != Some(false);
     let in_tests = |pred: &String| test_only(pred) && can_run_in_tests(pred);
     let loaded_by_tests = module_cfgs.iter().any(in_tests);
     let mut hits = vec![];

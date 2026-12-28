@@ -4,6 +4,77 @@ use vectorcraft_doc::{Document, NodeKind, Selection};
 
 mod turned;
 
+/// #6618: the Selection tool isolates a live blend from a key or an intermediate step,
+/// subject to Double Click To Isolate, without expanding the blend.
+#[test]
+fn double_click_isolates_a_live_blend_when_enabled() {
+    use craft_geom::shapes;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+
+    let mut d = Document::new(600.0, 400.0);
+    let layer = d.layers[0].id;
+    let blend = d.alloc_id();
+    let keys = [100.0, 300.0]
+        .into_iter()
+        .map(|x| std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + 40.0, 140.0)), Appearance::default_art())))
+        .collect();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    d.insert(Some(layer), 0, Node::new(blend, NodeKind::Blend { children: keys, spec })).unwrap();
+    let mut selected = Selection::default();
+    selected.set([blend]);
+    let paint = paint();
+    for x in [120.0, 220.0, 320.0] {
+        let event = ev(PointerKind::DoubleClick, x, 120.0);
+        let enabled = cx(&d, &selected, &paint);
+        assert_eq!(
+            SelectionTool::default().pointer(&enabled, &event),
+            vec![Action::Exec("object.isolate".into(), json!({"id": blend.0}))],
+            "a double-click at {x} isolates the live blend"
+        );
+        let disabled = ToolContext { double_click_isolate: false, ..enabled };
+        assert!(SelectionTool::default().pointer(&disabled, &event).is_empty(), "disabled at {x}");
+    }
+}
+
+/// A press of the Selection tool on empty canvas starts no selection of the clipping path of a layer
+/// whose Exclude and Transform effects draw the art elsewhere, also where the clipping path is
+/// stored. A press on the drawn result selects the object it is drawn from. A selected object is not
+/// held by the part of it that the clipping path would hide without the effects.
+#[test]
+fn a_press_on_empty_canvas_leaves_the_clipping_path_of_a_moved_layer_alone() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let (mask, art) = (d.alloc_id(), d.alloc_id());
+    let square = |x0: f64, x1: f64| craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0));
+    d.insert(Some(layer), 0, Node::path(mask, square(100.0, 160.0), Appearance::default())).unwrap();
+    d.insert(Some(layer), 1, Node::path(art, square(100.0, 200.0), Appearance::default_art())).unwrap();
+    let n = d.node_mut(layer).unwrap();
+    n.set_clips(true);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    n.appearance.effects.extend([effect("pathfinder.exclude", json!({})), effect("distort.transform", json!({"moveH": 200}))]);
+    let (mut s, p) = (Selection::default(), paint());
+    // The ids of the `select.set` that a press at `x` runs.
+    let pressed = |d: &Document, s: &Selection, x: f64| {
+        let actions = SelectionTool::default().pointer(&cx(d, s, &p), &ev(PointerKind::Down, x, 150.0));
+        actions.iter().find_map(|a| match a {
+            Action::Exec(c, v) if c == "select.set" => Some(v["ids"].clone()),
+            _ => None,
+        })
+    };
+    // Exclude leaves the art from 160 to 200, which the Transform effect draws from 360 to 400.
+    let ids = |id: NodeId| Some(json!([id.0]));
+    assert_eq!([100.0, 160.0].map(|x| pressed(&d, &s, x)), [None, None], "the stored outline");
+    assert_eq!(pressed(&d, &s, 380.0), ids(art), "the drawn result");
+    s.set([art]);
+    assert_eq!(selected_hidden_at(&d, Point::new(180.0, 150.0), cx(&d, &s, &p).selection_hit_options(), &s.objects), None);
+    s.clear();
+    d.node_mut(layer).unwrap().appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    assert_eq!(pressed(&d, &s, 160.0), ids(mask), "the plain clipping layer");
+}
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.
@@ -5074,8 +5145,9 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
-/// With Select Blends and Envelopes by Artwork on, a double-click between the keys of a blend acts
-/// on the art underneath, as a press there does.
+/// A double-click between the keys of a blend acts on the art underneath with Select Blends and
+/// Envelopes by Artwork on, as a press there does; with it off, the blend's bounds take the press,
+/// so the double-click isolates the blend (#6618).
 #[test]
 fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
     use vectorcraft_doc::{Appearance, Node, NodeKind, live};
@@ -5094,7 +5166,7 @@ fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
         let c = ToolContext { painted_live_art_only: by_art, ..cx(&d, &s, &p) };
         SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, 120.0, 150.0))
     };
-    assert_eq!(double(false), vec![], "the blend's bounds take it");
+    assert_eq!(double(false), vec![Action::Exec("object.isolate".into(), json!({"id": blend.0}))], "the blend's bounds take it");
     assert_eq!(double(true), vec![Action::Exec("object.isolate".into(), json!({"id": rect.0}))]);
 }
 
@@ -5767,6 +5839,142 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
         hidden.visible = true;
         hidden.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true });
         assert!(raster_coverage(&c, &hidden, Point::ORIGIN, &mut 100, &mut |_| None), "failed evaluation keeps a conservative hit");
+    }
+}
+
+/// The shadow of a clipped member shows inside the clipping path only, whether that path lies below
+/// or above the art it clips.
+#[test]
+fn a_clipped_shadow_is_hit_inside_the_clipping_path_wherever_it_lies() {
+    use vectorcraft_doc::{Appearance, ClippingPathAt, Effect, Node};
+    let mut d = Document::new(400.0, 400.0);
+    let mut rect =
+        |x0: f64, x1: f64| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0)), Appearance::default_art());
+    let (mut clip, mut art) = (rect(0.0, 300.0), rect(100.0, 200.0));
+    clip.appearance = Appearance::default().into();
+    art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 150, "y": 0, "blur": 0}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![clip.into(), art.into()]);
+    group.set_clips(true);
+    let id = d.insert(d.default_layer(), 0, group).unwrap();
+    let (s, paint) = (Selection::default(), paint());
+    for (at, index) in [(ClippingPathAt::First, 0), (ClippingPathAt::Top, 1)] {
+        d.put_clipping_paths(at);
+        let c = cx(&d, &s, &paint);
+        let node = d.node(id).unwrap();
+        assert_eq!(node.clipping_path_index(), Some(index));
+        assert!(raster_coverage(&c, node, Point::new(280.0, 150.0), &mut 100, &mut |_| None), "the shadow inside, {at:?}");
+        assert!(!raster_coverage(&c, node, Point::new(330.0, 150.0), &mut 100, &mut |_| None), "the shadow outside, {at:?}");
+    }
+}
+
+/// The margin of a Rasterize image that a Transform effect turns is where the image is drawn, for an
+/// object alone and in a group whose Transform effect moves it by 10 pt: the corners of the turned square
+/// of an unclipped image on white. Clipping to the circle clears those corners. An image without a
+/// background paints only the art, its wide stroke included, which is no margin.
+#[test]
+fn selection_edge_raster_margin_follows_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for (background, clipping_mask, grouped) in
+        [("white", false, false), ("white", false, true), ("white", true, false), ("transparent", false, false), ("transparent", false, true)]
+    {
+        let mut d = Document::new(400.0, 400.0);
+        let mut id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background, "clippingMask": clipping_mask});
+        n.appearance.effects = vec![effect("rasterize", raster), effect("distort.transform", json!({"rotate": 45}))];
+        if background == "transparent" {
+            n.appearance.stroke_mut().unwrap().width = 20.0;
+        }
+        if grouped {
+            id = d.alloc_id();
+            n = Node::group(id, vec![std::sync::Arc::new(n)]);
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 10})));
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        let center = Point::new(if grouped { 160.0 } else { 150.0 }, 150.0);
+        // The unclipped white image reaches 51 pt from the center on each side and 72 pt to each corner. The circle
+        // with the wide stroke reaches 60 pt.
+        let cases = match background {
+            "white" => [((65.0, 0.0), !clipping_mask, "a corner of the image"), ((55.0, 30.0), false, "beside a side of the image")],
+            _ => [((58.0, 10.0), false, "the stroke"), ((65.0, 0.0), false, "beside the stroke")],
+        };
+        for (at, over, what) in cases {
+            assert_eq!(over_raster_margin(&c, center + Vec2::from(at)), over, "{background}, clipped {clipping_mask}, grouped {grouped}: {what}");
+        }
+        if !grouped {
+            // In the strip that shears, right of the object's own box.
+            let b = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+            let shears = |y: f64| shear_edge(&c, &b, Point::new(208.0, y), Mods::default()).is_some();
+            assert_eq!(shears(160.0), background == "transparent" || clipping_mask, "{background}, clipped {clipping_mask}: on the image");
+            assert!(shears(180.0), "{background}: beside the image");
+        }
+    }
+}
+
+/// The Drop Shadow of an object falls from the moved image of one fill and from the other fill where it
+/// is, and the space between them and between their shadows is no margin.
+#[test]
+fn selection_edge_raster_margin_keeps_the_parts_around_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(400.0, 400.0);
+    let id = d.alloc_id();
+    let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 120.0, 120.0)), Appearance::default_art());
+    let fill = n.appearance.items[0].clone();
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    let mut image = fill.clone();
+    image.effects_mut().extend([effect("rasterize", raster), effect("distort.transform", json!({"moveH": 60}))]);
+    n.appearance.items = vec![fill, image];
+    n.appearance.effects = vec![effect("stylize.dropShadow", json!({"x": 0, "y": 50, "blur": 0}))];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let (mut s, paint) = (Selection::default(), paint());
+    s.set([id]);
+    let c = cx(&d, &s, &paint);
+    for (at, over, what) in [
+        ((170.0, 110.0), false, "the image, in the box of the art"),
+        ((170.0, 160.0), true, "the shadow of the image"),
+        ((110.0, 160.0), true, "the shadow of the fill"),
+        ((140.0, 110.0), false, "between them"),
+        ((140.0, 160.0), false, "between the shadows"),
+    ] {
+        assert_eq!(over_raster_margin(&c, Point::from(at)), over, "{what}");
+    }
+}
+
+/// The Drop Shadow of a turned image without a background falls from its wide stroke, and with Create
+/// Clipping Mask only from what the image keeps inside the path.
+#[test]
+fn selection_edge_raster_margin_clips_the_shadow_of_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for clipping_mask in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        n.appearance.stroke_mut().unwrap().width = 40.0;
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": clipping_mask});
+        n.appearance.effects = vec![
+            effect("rasterize", raster),
+            effect("distort.transform", json!({"rotate": 45})),
+            effect("stylize.dropShadow", json!({"x": 0, "y": 100, "blur": 0})),
+        ];
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        // The shadow is around (150, 250). The path reaches 50 pt from there, and its stroke 70 pt.
+        for (at, over, what) in [
+            ((190.0, 250.0), true, "the shadow of the fill"),
+            ((210.0, 250.0), !clipping_mask, "the shadow of the stroke, beside the path"),
+            ((190.0, 290.0), !clipping_mask, "the shadow of the stroke, in the corner of the path's box"),
+            ((205.0, 305.0), false, "outside the shadow"),
+        ] {
+            assert_eq!(over_raster_margin(&c, Point::from(at)), over, "clipped {clipping_mask}: {what}");
+        }
     }
 }
 

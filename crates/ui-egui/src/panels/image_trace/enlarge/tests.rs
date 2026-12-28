@@ -418,6 +418,128 @@ fn the_box_in_properties_keeps_the_preset_that_is_traced() {
     }
 }
 
+/// The box changed in Properties while a trace from the panel runs is changed in the panel too once the trace has landed.
+/// Canceled, the panel keeps its own setting, and so it does with a preset chosen since, also when another setting of it
+/// was changed then.
+#[test]
+fn the_panel_takes_the_box_that_properties_set_for_its_trace() {
+    for (canceled, chosen, custom, own) in
+        [(false, false, false, false), (true, false, false, true), (false, false, true, false), (false, true, false, true), (false, true, true, true)]
+    {
+        let case = format!("canceled: {canceled}, chosen: {chosen}, custom: {custom}");
+        let (mut app, _) = app(20, true, Does::Takes);
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+        app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": false}})).unwrap();
+        app.trace_runs.off_the_ui_thread = true;
+        let mut panel = Panel::new(app, super::super::show);
+        panel.click(ROW);
+        assert!(on(&panel));
+        assert_eq!(panel.app().trace_runs.running.len(), 1);
+        let (doc, id) = target(&mut panel.app()).object.unwrap();
+        crate::trace_runs::set_enlarge(&mut panel.app(), doc, id, false);
+        if canceled {
+            crate::trace_runs::cancel_all(&mut panel.app());
+        }
+        // With Preview off: the settings wait in the panel.
+        panel.app().ui.image_trace_preview = false;
+        if chosen {
+            panel.click("Preset");
+            panel.click("Mine");
+            assert_eq!(panel.app().ui.image_trace_panel.shown.preset, "Mine");
+            assert!(on(&panel));
+        }
+        if custom {
+            panel.app().ui.image_trace_panel.shown.preset = "Custom".into();
+        }
+        assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+        crate::trace_runs::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!((&stored(&panel)["params"]["enlarge"], on(&panel)), (&json!(false), own), "{case}");
+    }
+}
+
+/// The box that Properties set for a picture stays as it is when the panel shows again after the drawing it showed was
+/// closed or left, also with a preset that has a box of its own.
+#[test]
+fn a_box_set_for_a_picture_outlives_the_object_that_is_gone() {
+    for closed in [true, false] {
+        let (mut app, _) = app(20, true, Does::Enlarges);
+        let picture = app.session.active().unwrap().uid;
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        place(&mut app, 20);
+        app.run("imageTrace.make", json!({"preset": "Mine"})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        assert!(on(&panel));
+        {
+            let mut app = panel.app();
+            if closed {
+                app.ui.image_trace_panel.retain_open_drawings(&[picture]);
+            }
+            let i = app.session.documents().iter().position(|st| st.uid == picture).unwrap();
+            app.session.set_active(i);
+            super::set(&mut app, false);
+        }
+        panel.frame();
+        assert!(target(&mut panel.app()).is_image);
+        assert!(!on(&panel), "closed: {closed}");
+    }
+}
+
+/// So does the box set for the picture that File › Revert brought back in place of the object the panel showed.
+#[test]
+fn a_box_set_for_a_picture_after_revert_stays() {
+    let (mut app, _) = app(20, true, Does::Enlarges);
+    app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("trace-enlarge-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Picture.vectorcraft")})).unwrap();
+    let picture = target(&mut app).object.unwrap().1;
+    app.run("imageTrace.make", json!({"preset": "Mine"})).unwrap();
+    let mut panel = Panel::new(app, super::super::show);
+    assert!(on(&panel));
+    {
+        let mut app = panel.app();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.set", json!({"ids": [picture.0]})).unwrap();
+        super::set(&mut app, false);
+    }
+    panel.frame();
+    assert!(target(&mut panel.app()).is_image);
+    assert!(!on(&panel));
+}
+
+/// The setting of an Image Trace object that went with its document, or by Revert, is not the next picture's.
+#[test]
+fn a_picture_does_not_get_the_box_of_an_object_that_is_gone() {
+    for reverted in [false, true] {
+        let (mut app, _) = app(20, true, Does::Enlarges);
+        app.ui.image_trace_enlarge = false;
+        let picture = app.session.active().unwrap().uid;
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        place(&mut app, 20);
+        app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": true}})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        assert!(on(&panel));
+        {
+            let mut app = panel.app();
+            let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+            let shown = &mut app.ui.image_trace_panel;
+            if reverted {
+                super::super::discard_retired_drafts(&mut shown.shown, Some((uid, reverts + 1)));
+            } else {
+                shown.retain_open_drawings(&[picture]);
+            }
+            let i = app.session.documents().iter().position(|st| st.uid == picture).unwrap();
+            app.session.set_active(i);
+        }
+        panel.frame();
+        assert!(target(&mut panel.app()).is_image);
+        assert!(!on(&panel), "reverted: {reverted}");
+    }
+}
+
 /// A saved preset keeps the box as it shows.
 #[test]
 fn a_saved_preset_brings_its_box() {

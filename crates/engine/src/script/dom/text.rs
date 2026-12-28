@@ -41,8 +41,11 @@
 //!   value; set on an empty range it changes nothing. A paragraph attribute reads the first
 //!   paragraph the range touches and sets every one of them. A text range has the members of
 //!   both its `characterAttributes` and its `paragraphAttributes`.
-//! - `fillColor` and `strokeColor` take and give color objects as a path's do; a `NoColor` takes
-//!   the paint away. `strokeWeight` is 0 to 1000 points.
+//! - `fillColor` and `strokeColor` take and give color objects as a path's do, a `SpotColor`,
+//!   `GradientColor` or `PatternColor` of the text's document among them; a `NoColor` takes the
+//!   paint away. A stroke color other than the one the characters have gives characters without
+//!   a stroke weight 1 point.
+//!   `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,15 +57,18 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
+use super::links::Linked;
+use super::resources::paint_color;
 use super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command, doc_of,
     doc_ref, edit_item, editable, float, frame, function, get, handle_of, id_parts, item_of, item_ref, method, named, num, number, on_doc,
-    page_items, point, property, returns, text, typed, typename_of, whole, with_doc,
+    page_items, patterns, point, property, returns, text, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
 pub(super) mod clip;
 mod edits;
+mod layout;
 mod lists;
 pub(super) mod selection;
 pub(super) mod styles;
@@ -546,7 +552,7 @@ fn span_and_number(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<
 }
 
 /// The text frame `this` names.
-fn this_frame(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
+pub(super) fn this_frame(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     if handle_of(arg(a, 0), "TextFrame").is_none() {
         return Err(HostError::Type("this is not a TextFrame".into()));
     }
@@ -1018,6 +1024,18 @@ enum Attr {
     StrokeWeight,
 }
 
+impl Attr {
+    /// Whether this is the color of the fill (`true`) or of the stroke, or `None` when it is no
+    /// color.
+    fn color_of_fill(self) -> Option<bool> {
+        match self {
+            Self::FillColor => Some(true),
+            Self::StrokeColor => Some(false),
+            _ => None,
+        }
+    }
+}
+
 const ATTRS: [(&str, Attr); 14] = [
     ("size", Attr::Size),
     ("leading", Attr::Leading),
@@ -1244,10 +1262,56 @@ fn attr_span(h: &Host, a: &[Data], class: &str) -> std::result::Result<Span, Hos
     this_text(h, a, class)
 }
 
+/// The color object of the first character in bytes `a..b` of `item`, naming the Spot, Gradient or
+/// Pattern it is painted with.
+fn read_color(h: &Host, item: Item, (a, b): (usize, usize), fill: bool) -> Answer {
+    let paint = with_doc(h, item.doc, |_, st| {
+        let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        let first = styles_in(t, a, b, true)?.into_iter().next();
+        Ok::<_, HostError>(first.map(|(s, _)| patterns::on_page_from(if fill { &s.fill } else { &s.stroke }, t.xf)))
+    })?;
+    paint.map_or(Ok(Data::Undefined), |p| paint_color(h, item.doc, &p))
+}
+
+/// Paints the characters in `bytes` of `item` with `color`, keeping matching paints in place.
+/// A range with no characters (`empty`) changes nothing.
+fn write_color(h: &Host, item: Item, bytes: (usize, usize), empty: bool, fill: bool, color: &Linked) -> Answer {
+    if empty || bytes.0 == bytes.1 {
+        return Ok(Data::Undefined);
+    }
+    let (start, end) = bytes;
+    let paint = with_doc(h, item.doc, |_, st| {
+        let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        let mut at = 0;
+        for run in &t.runs {
+            let next = at + run.text.len();
+            if at >= end {
+                break;
+            }
+            if start.max(at) < end.min(next) {
+                let now = if fill { &run.style.fill } else { &run.style.stroke };
+                if let Some(paint) = color.params(h, item.doc, now, t.xf)? {
+                    return Ok::<_, HostError>(Some(paint));
+                }
+            }
+            at = next;
+        }
+        Ok(None)
+    })?;
+    if let Some(paint) = paint {
+        let key = if fill { "fill" } else { "stroke" };
+        edit_text(h, item, "text.setRangeStyle", &json!({"id": item.id.0, "start": start, "end": end, key: paint, "keepSame": true}))?;
+    }
+    Ok(Data::Undefined)
+}
+
 fn read_attr(h: &Host, a: &[Data], attr: Attr) -> Answer {
     let r = attr_span(h, a, "CharacterAttributes")?;
     let (index, s, e, _) = resolve(h, r)?;
     let (ba, bb) = (index.byte(s, false), index.byte(e, true));
+    if let Some(fill) = attr.color_of_fill() {
+        return read_color(h, r.item, (ba, bb), fill);
+    }
     with_doc(h, r.item.doc, |_, st| {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         Ok(styles_in(t, ba, bb, true)?.first().map_or(Data::Undefined, |(st, p)| attr_value(h, attr, t, st, *p)))
@@ -1258,6 +1322,11 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let r = attr_span(h, a, "CharacterAttributes")?;
     let (index, s, e, _) = resolve(h, r)?;
     let (ba, bb) = (index.byte(s, false), index.byte(e, true));
+    if let Some(fill) = attr.color_of_fill()
+        && let Some(color) = Linked::assigned(h, r.item.doc, arg(a, 1))?
+    {
+        return write_color(h, r.item, (ba, bb), s == e, fill, &color);
+    }
     let (param, unchanged, fixed) = with_doc(h, r.item.doc, |_, st| {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let styles = styles_in(t, ba, bb, false)?;
@@ -1599,8 +1668,9 @@ fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// Turns the path argument 1 names into area type or type on a path with `text.createInPath`, on top
-/// of the contents of the collection's layer or group when there is one.
-fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
+/// of the contents of the collection's layer or group when there is one. Type on a path takes its
+/// start and end from the T values given; one that is not on the path leaves the path as it was.
+fn in_path(h: &Host, a: &[Data], on_path: bool) -> Answer {
     let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
         return Err(HostError::Type("textPath must be a PathItem".into()));
@@ -1609,9 +1679,7 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     if path.doc.uid != doc.uid {
         return Err(HostError::Error(super::CROSS_DOCUMENT.into()));
     }
-    if rest.iter().any(|i| !matches!(arg(a, *i), Data::Undefined)) {
-        return Err(HostError::Error("TextFrames: path positions are not available yet".into()));
-    }
+    let places = if on_path { layout::path_values(h, path, arg(a, 2), arg(a, 3))? } else { None };
     refuse_protected(h, path, "PathItem")?;
     let (orientation, base) = if on_path { (4, 5) } else { (2, 3) };
     let vertical = vertical_of(arg(a, orientation))?;
@@ -1625,11 +1693,14 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
         check_open(h, doc, c)?;
         params["parent"] = json!(c.0);
     }
-    // The new type is threaded after or before the base frame when there is one, and type that
-    // cannot be threaded is not made.
+    // The new type takes its start and end and is threaded after or before the base frame when there
+    // is one, and type that cannot take them or be threaded is not made.
     let id = super::atomically(h, |h| {
         let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
         let id = result_id(&r);
+        if let Some(places) = places {
+            layout::set_path_values(h, &new_ref(h, doc, id)?, places)?;
+        }
         if let (Some((base, postfix)), Some(id)) = (base, id) {
             threads::thread_new(h, base, id, postfix)?;
         }
@@ -1645,12 +1716,12 @@ fn check_open(h: &Host, doc: Doc, container: NodeId) -> std::result::Result<(), 
 
 /// `areaText(textPath, orientation?, baseFrame?, postFix?)`.
 fn frames_area_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, false, &[])
+    in_path(h, a, false)
 }
 
 /// `pathText(textPath, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)`.
 fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, true, &[2, 3])
+    in_path(h, a, true)
 }
 
 /// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
@@ -1931,6 +2002,7 @@ fn para_members(link: &Link) -> Vec<Described> {
 const ENUMS: &[(&str, &[&str])] = &[
     ("TextType", &["AREATEXT", "PATHTEXT", "POINTTEXT"]),
     ("TextOrientation", &["HORIZONTAL", "VERTICAL"]),
+    ("TextAntialias", &["CRISP", "NONE", "SHARP", "STRONG"]),
     (
         "Justification",
         &["CENTER", "FULLJUSTIFY", "FULLJUSTIFYLASTLINECENTER", "FULLJUSTIFYLASTLINELEFT", "FULLJUSTIFYLASTLINERIGHT", "LEFT", "RIGHT"],
@@ -1958,31 +2030,16 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("words", get(l, words), collection("Words")),
         ("paragraphs", get(l, paragraphs), collection("Paragraphs")),
         ("orientation", read_only(l, frame_orientation, "TextFrame", "orientation"), typed("TextOrientation")),
+        super::paths::text_path::frame_member(l),
         ("createOutline", method(l, frame_outline), returns("GroupItem", &[])),
         ("convertAreaObjectToPointObject", method(l, frame_to_point), returns("TextFrame", &[])),
         ("convertPointObjectToAreaObject", method(l, frame_to_area), returns("TextFrame", &[])),
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.extend(layout::frame_members(l));
     frame.push(selection::member(l));
     frame.extend(lists::members(l));
-    frame.extend(
-        [
-            "textPath",
-            "anchor",
-            "antialias",
-            "columnCount",
-            "columnGutter",
-            "rowCount",
-            "rowGutter",
-            "startTValue",
-            "endTValue",
-            "opticalAlignment",
-            "matrix",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextFrame", m)),
-    );
     let mut range = named(vec![
         ("typename", get(l, range_typename), typed("string")),
         ("parent", get(l, range_parent), typed("*")),

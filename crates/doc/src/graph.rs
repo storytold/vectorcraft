@@ -1,8 +1,10 @@
 //! Graphs (Illustrator's graph tools): a group whose art is generated from a [`GraphSpec`].
 
+pub mod scale;
+
 use std::collections::HashSet;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Color;
 
@@ -84,6 +86,16 @@ impl GraphKind {
         let horizontal = |k| matches!(k, Bar | StackedBar);
         self == graph || (vertical(self) && vertical(graph)) || (horizontal(self) && horizontal(graph))
     }
+
+    /// The weight in points of the white line around the filled marks of a series of this type that keeps no stroke of
+    /// its own: between stacked segments, area bands and pie wedges. 0 for the types whose marks have none.
+    pub fn default_mark_stroke_width(self) -> f64 {
+        match self {
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => 0.25,
+            GraphKind::Pie => 0.5,
+            GraphKind::Column | GraphKind::Bar | GraphKind::Line | GraphKind::Scatter | GraphKind::Radar => 0.0,
+        }
+    }
 }
 
 /// A graph design (Object › Graph › Design…): named art that graphs draw in place of their default marks.
@@ -106,6 +118,18 @@ impl GraphDesign {
         Some(n.trim().to_string()).filter(|n| !n.is_empty())
     }
 
+    /// The start of the numbered variants of the design name `name` (`Coin` of `Coin 2`): `name`, cut so that a
+    /// variant is no longer than [`Self::MAX_NAME`].
+    pub fn numbered_stem(name: &str) -> &str {
+        // A space and the number. Two documents hold at most twice as many designs as one can.
+        const NUMBER: usize = 5;
+        if name.chars().count() + NUMBER <= Self::MAX_NAME {
+            return name;
+        }
+        let end = name.char_indices().nth(Self::MAX_NAME - NUMBER).map_or(name.len(), |(at, _)| at);
+        name[..end].trim_end()
+    }
+
     /// `art` as plain design art: a graph inside it becomes the plain group it draws as, so a marker never holds a
     /// graph of its own (that its commands would then edit).
     pub fn plain_art(art: &crate::Node) -> crate::Node {
@@ -115,6 +139,7 @@ impl GraphDesign {
             e.graph = None;
             e.series_index = None;
             e.graph_design_art = false;
+            e.filled_line = None;
         }
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
@@ -144,8 +169,13 @@ impl crate::Document {
     /// Whether a graph regenerates this object's appearance from a design.
     /// A path directly in a series group is a mark whose own paint can be edited.
     pub fn is_graph_design_art(&self, id: crate::NodeId) -> bool {
+        self.is_graph_design_art_with(id, |n| self.is_graph_series_group(n))
+    }
+
+    /// Whether `id` belongs to a generated design, with `is_series_group` available to reuse group checks in a batch.
+    pub fn is_graph_design_art_with(&self, id: crate::NodeId, mut is_series_group: impl FnMut(&crate::Node) -> bool) -> bool {
         let Some(chain) = self.ancestry(id) else { return false };
-        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(|n| self.is_graph_series_group(n))) else { return false };
+        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(&mut is_series_group)) else { return false };
         match chain.len() - at {
             1 => false,
             2 => self.node(id).is_some_and(|n| !matches!(n.kind, crate::NodeKind::Path { .. })),
@@ -223,6 +253,13 @@ pub struct LabelStyles {
     /// The object rows the rings of a radar graph keep, as [`Self::axis_rows`]. `None`: the default 0.25 pt gray stroke.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_rows: Option<LabelRows>,
+    /// The fold angle, in degrees from -180 to 180, of the axis lines and tick marks. `None`: each folds at its role's
+    /// angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_fold_angle: Option<f64>,
+    /// The fold angle of the rings of a radar graph, as [`Self::axis_fold_angle`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_fold_angle: Option<f64>,
 }
 
 impl LabelStyles {
@@ -542,6 +579,22 @@ pub struct SeriesPaint {
     /// the graph's type back to one with lines leaves the line empty.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line: bool,
+    /// The fill of the series' Filled Lines bands while [`Self::stroke`] is the stroke of its markers and legend swatch
+    /// alone and [`Self::fill`] is absent. Absent: the bands take [`Self::fill`], else [`Self::stroke`]. Graph labels and
+    /// lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_fill: Option<vectorcraft_color::Paint>,
+    /// A gradient in [`Self::band_fill`] is placed relative to the unit box, as [`Self::fill_unit_box`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub band_unit_box: bool,
+    /// Whether the outline of the series' Filled Lines bands overprints. Absent: the outline takes
+    /// [`Self::stroke_overprint`], like the markers and legend swatch. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_overprint: Option<bool>,
+    /// The fold angle, in degrees from -180 to 180, of each path directly in the series group, taken from the angle set on
+    /// one of them. Absent: each folds at its role's angle. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_angle: Option<f64>,
 }
 
 /// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity, blend mode
@@ -690,16 +743,20 @@ pub struct GraphSpec {
     /// group are measured on these when present; graphs saved without them are measured on [`Self::placed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_art: Option<Rect>,
-    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn square to: 0 for a graph square to
+    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn along: 0 for a graph square to
     /// the page, and turned with the art when the graph is rotated ([`Node::transform`](crate::Node::transform)), but not
     /// by a change to its bounding box alone. [`Self::rect`], [`Self::placed`] and [`Self::placed_art`] are measured
-    /// along these axes.
-    #[serde(skip_serializing_if = "no_angle")]
+    /// along these axes ([`Self::axes`]).
+    #[serde(skip_serializing_if = "is_unset")]
     pub angle: f64,
+    /// How far the graph's y axis slants along its x axis, per point down: 0 while the axes are perpendicular. A shear
+    /// of the graph sets it, and so does an uneven scale along other axes than its own.
+    #[serde(skip_serializing_if = "is_unset")]
+    pub shear: f64,
 }
 
-fn no_angle(a: &f64) -> bool {
-    *a == 0.0
+fn is_unset(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn at_most_one(n: &usize) -> bool {
@@ -718,6 +775,10 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
+
+/// A [`GraphSpec::shear`] no greater than this is what rounding leaves of perpendicular axes, the rounding of
+/// [`transformed_angle`](crate::orient::transformed_angle) included.
+const EPS_SHEAR: f64 = 2e-8;
 
 /// The weight of the line joining a series' data points when the series keeps no stroke of its own, in points.
 pub const SERIES_LINE_WIDTH: f64 = 1.0;
@@ -741,9 +802,59 @@ pub fn default_series_color(i: usize, mode: ColorMode) -> Color {
 }
 
 impl GraphSpec {
+    /// The frame of the graph's own axes → the page: the slant of its y axis ([`Self::shear`]), then the turn of both
+    /// axes about the page origin ([`Self::angle`]). The identity for a graph square to the page.
+    pub fn axes(&self) -> Affine {
+        let turn = if self.angle == 0.0 { Affine::IDENTITY } else { Affine::rotate(-self.angle.to_radians()) };
+        if self.shear == 0.0 { turn } else { turn * Affine::new([1.0, 0.0, self.shear, 1.0, 0.0, 0.0]) }
+    }
+
+    /// Takes the graph's axes ([`Self::axes`]) to where `a`, a transform of its art, moves them. What is left of `a` in
+    /// the new frame is a move and a scale along each axis. A transform that flattens the graph to a line leaves the
+    /// slant as it is, whichever axis it collapses.
+    pub fn transform_axes(&mut self, a: Affine) {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        if (xx, xy, yx, yy) == (1.0, 0.0, 0.0, 1.0) {
+            return;
+        }
+        let [ax, ay, x, y, _, _] = self.axes().as_coeffs();
+        let moved = |x: f64, y: f64| Vec2::new(xx * x + yx * y, xy * x + yy * y);
+        let (along, down) = (moved(ax, ay), moved(x, y));
+        self.angle = crate::orient::transformed_angle(self.angle, a);
+        let (sin, cos) = (-self.angle.to_radians()).sin_cos();
+        let (slide, drop) = (down.x * cos + down.y * sin, down.y * cos - down.x * sin);
+        // An x axis no longer than this has no direction, and [`crate::orient::transformed_angle`] keeps the angle.
+        // A transform with no area flattens the graph also where the rounded angle leaves the y axis a little beside it.
+        if a.determinant() != 0.0 && along.hypot() > 1e-12 && drop.abs() > 1e-9 * down.hypot() {
+            let shear = slide / drop;
+            self.shear = if shear.abs() <= EPS_SHEAR { 0.0 } else { shear };
+        }
+    }
+
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
+    }
+
+    /// The names of the designs that the series name for their markers and their columns.
+    pub fn design_names(&self) -> impl Iterator<Item = &str> {
+        let columns = self.series_columns.iter().flatten().map(|c| c.design.as_str());
+        self.series_markers.iter().flatten().map(String::as_str).chain(columns)
+    }
+
+    /// Visit the name of each design that a series names for its markers or its columns, to change it. `None` gives
+    /// the series its default marks.
+    pub fn map_designs(&mut self, mut f: impl FnMut(&mut Option<String>)) {
+        self.series_markers.iter_mut().filter(|marker| marker.is_some()).for_each(&mut f);
+        for series in &mut self.series_columns {
+            let Some(column) = series else { continue };
+            let mut design = Some(std::mem::take(&mut column.design));
+            f(&mut design);
+            match design {
+                Some(design) => column.design = design,
+                None => *series = None,
+            }
+        }
     }
 
     /// How wide Draw Filled Lines draws a line, in points: [`Self::line_width`], else [`DEFAULT_FILLED_LINE_WIDTH`]. A
@@ -782,17 +893,18 @@ fn without_type(n: &crate::Node) -> (Option<Rect>, bool) {
     let mut bounds: Option<Rect> = None;
     let mut had_type = false;
     let mut clip_has_type = false;
+    let clip = matches!(n.kind, Group { clip: true, .. } | Layer { clip: true, .. });
+    let clip_at = if clip { crate::clipping_path_in(children) } else { None };
     let hidden_layer_member = |c: &crate::Node| !c.visible && matches!(n.kind, Layer { clip: false, .. });
     for (i, c) in children.iter().enumerate().filter(|(_, c)| !hidden_layer_member(c)) {
         let (b, t) = without_type(c);
         had_type |= t;
-        clip_has_type |= i == 0 && t;
+        clip_has_type |= Some(i) == clip_at && t;
         bounds = match (bounds, b) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
         };
     }
-    let clip = matches!(n.kind, Group { clip: true, .. } | Layer { clip: true, .. });
     if had_type && (!clip || clip_has_type) { (bounds, true) } else { (n.geometric_bounds(), false) }
 }
 
@@ -1037,6 +1149,64 @@ impl Default for GraphSpec {
             placed: None,
             placed_art: None,
             angle: 0.0,
+            shear: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear(a: Affine) -> [f64; 4] {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        [xx, xy, yx, yy]
+    }
+
+    /// After a transform of a graph, all that is left of it in the frame of the graph's new axes is a scale along each
+    /// of them, whatever turn and slant the graph had before.
+    #[test]
+    fn a_graphs_axes_take_the_turn_and_slant_of_a_transform() {
+        let uneven = Affine::scale_non_uniform(1.5, 1.0);
+        let down = Affine::new([1.0, 0.4, 0.0, 1.0, 0.0, 0.0]);
+        let mirror = Affine::scale_non_uniform(-1.0, 1.0);
+        let mut g = GraphSpec::default();
+        for (step, a) in
+            [("a turn", Affine::rotate(-0.5)), ("an uneven scale", uneven), ("a shear", down), ("a mirror", mirror), ("a turn", Affine::rotate(2.0))]
+        {
+            let before = g.axes();
+            g.transform_axes(a);
+            let [_, across, along, _] = linear(g.axes().inverse() * a * before);
+            assert!(across.abs() < 1e-7 && along.abs() < 1e-7, "{step} leaves {across} and {along} off the axes {g:?}");
+        }
+        assert!(g.shear.abs() > 0.1, "{g:?}");
+    }
+
+    /// Turns, moves and scales along the graph's own axes leave them perpendicular with no rounding kept, a shear and
+    /// its inverse leave no slant, and a transform that flattens the graph keeps the slant it has.
+    #[test]
+    fn a_graphs_axes_slant_only_under_a_shear() {
+        let turn = Affine::rotate(-0.3);
+        let slant = Affine::new([1.0, 0.0, -0.7, 1.0, 5.0, 5.0]);
+        let mut g = GraphSpec::default();
+        for a in [turn, Affine::translate((40.0, 7.0)), Affine::scale(3.0), turn * Affine::scale_non_uniform(2.0, 0.3) * turn.inverse()] {
+            g.transform_axes(a);
+            assert_eq!(g.shear, 0.0, "{a:?}");
+        }
+        g.transform_axes(slant);
+        let slanted = g.shear;
+        assert!(slanted.abs() > 0.1, "{g:?}");
+        g.transform_axes(Affine::scale(0.0));
+        assert_eq!(g.shear, slanted, "flattened to a point");
+        // The x axis collapses to a point while the y axis stays as long and points another way.
+        let mut square = GraphSpec::default();
+        square.transform_axes(Affine::new([0.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        assert_eq!((square.angle, square.shear), (0.0, 0.0), "flattened to a line across the axes");
+        // Both axes land on one line, which is too close to the x axis for the angle to turn to it.
+        square.transform_axes(Affine::new([1.0, 1e-8, 1.0, 1e-8, 0.0, 0.0]));
+        assert_eq!(square.shear, 0.0, "flattened to a line along the x axis");
+        g.transform_axes(slant.inverse());
+        assert_eq!(g.shear, 0.0);
+        assert!((g.angle - 0.3_f64.to_degrees()).abs() < 1e-6, "{g:?}");
     }
 }

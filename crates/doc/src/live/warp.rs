@@ -499,11 +499,23 @@ pub fn map_nonlinear(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point
     map_nonlinear_within(path, max_piece, usize::MAX, f)
 }
 
-/// How many anchors [`map_nonlinear`] gives `path` with pieces of `max_piece`.
+/// Most anchors an envelope cuts one path into. Art far outside the box an envelope maps from grows
+/// with each envelope around it, so that every one of them would cut each piece of the last into
+/// [`MAX_PIECES`] more.
+pub(super) const MAX_BENT_ANCHORS: usize = 200_000;
+
+/// [`map_nonlinear`] for an envelope, which gives a path at most [`MAX_BENT_ANCHORS`] anchors, or as
+/// many as it has when that is more.
+pub(super) fn map_bent(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point) -> PathData {
+    map_nonlinear_within(path, max_piece, MAX_BENT_ANCHORS, f)
+}
+
+/// How many anchors at most [`map_bent`] gives `path` with pieces of `max_piece`.
 pub(super) fn mapped_anchors(path: &PathData, max_piece: f64) -> usize {
     let max_piece = max_piece.max(1e-3);
     let added = |sp: &SubPath| (0..sp.segment_count()).map(|i| pieces(poly_len(&seg_cubic(sp, i)), max_piece, MAX_PIECES) - 1).sum::<usize>();
-    path.subpaths.iter().map(added).fold(path.anchor_count(), usize::saturating_add)
+    let count = path.anchor_count();
+    path.subpaths.iter().map(added).fold(count, usize::saturating_add).min(MAX_BENT_ANCHORS.max(count))
 }
 
 /// [`map_nonlinear`] whose result has at most `max` anchors, or `path`'s count when that is more:

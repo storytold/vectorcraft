@@ -10,6 +10,16 @@ thread_local! {
     pub(crate) static ENTRY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Gives new art painted with `paint` the stroke weight `to` a step moves it to, while it has the weight `from` on the
+/// other side of the step: a weight chosen since stays. Returns whether new art had `from`.
+pub(crate) fn turn_new_art_weight(paint: &mut vectorcraft_tools::PaintDefaults, from: f64, to: f64) -> bool {
+    let turns = (paint.stroke_width - from).abs() < 1e-9;
+    if turns {
+        paint.stroke_width = to;
+    }
+    turns
+}
+
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {
@@ -49,6 +59,9 @@ pub struct HistoryEntry {
     /// Original and changed new-art paints, only for steps that change them: a document color mode
     /// change, and a pattern Cancel, Delete or rename that clears or renames a pattern paint.
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The stroke weight of new art before and after the step, for one that stepped it along with the selection's
+    /// (`stroke.weightUp`): undo and redo put it back while new art still has the weight of the side they leave.
+    pub(crate) new_art_weight: Option<(f64, f64)>,
     /// Owned new-art snapshots and identity edits included in both directional estimates.
     metadata_bytes: usize,
     /// The state that changes without an undo step as the next state had it: undo and redo compare
@@ -225,6 +238,7 @@ impl Clone for HistoryEntry {
             subject: self.subject.clone(),
             serial: self.serial,
             color_mode_paints: self.color_mode_paints.clone(),
+            new_art_weight: self.new_art_weight,
             metadata_bytes: self.metadata_bytes,
             unrecorded: self.unrecorded.clone(),
             gradient_marks: self.gradient_marks,
@@ -582,6 +596,7 @@ impl HistoryEntry {
             serial,
             group_redo: false,
             color_mode_paints: None,
+            new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(next)),
             gradient_marks: None,
@@ -655,6 +670,7 @@ impl HistoryEntry {
             serial: next_serial(),
             group_redo: false,
             color_mode_paints: None,
+            new_art_weight: None,
             metadata_bytes: 0,
             unrecorded: Arc::new(crate::cmd::Unrecorded::of(now)),
             gradient_marks: None,

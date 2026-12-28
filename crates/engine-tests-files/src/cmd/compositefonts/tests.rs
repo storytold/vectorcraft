@@ -938,6 +938,28 @@ fn type_pasted_back_is_measured_in_the_composite_font_defined_since_the_copy() {
     assert_eq!(text(&s, copy.0).cached_bounds, Some(now));
 }
 
+/// Paste centers type by the bounds it has in the composite font the document has now, and Undo
+/// takes the paste back in one step.
+#[test]
+fn type_is_centered_in_the_composite_font_defined_since_the_copy() {
+    const NAME: &str = "CF Centered Since";
+    let mut s = session();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap()["id"].as_u64().unwrap();
+    let before = text(&s, id).cached_bounds.unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    let now = text(&s, id).cached_bounds.unwrap();
+    assert!((now.center().x - before.center().x).abs() > 0.1, "CONTROL: the composite font moves its center: {before:?} to {now:?}");
+    let start = steps(&s);
+    let copy = NodeId(s.execute("edit.paste", &json!({"center": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap());
+    let b = s.doc().unwrap().doc.bounds_of(&[copy], true).unwrap();
+    assert!((b.center() - craft_geom::Point::new(200.0, 150.0)).hypot() < 1e-6, "{b:?}");
+    assert_eq!(steps(&s), start + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(copy).is_none());
+}
+
 /// The font lists hold the composite fonts of the session's own document only, while another
 /// session of the process has its own registered: a font of the other session is not listed, and
 /// an installed font of its name is.
@@ -946,6 +968,10 @@ fn font_lists_leave_out_the_composite_fonts_of_other_sessions() {
     const OWN: &str = "CF Listed Own";
     const OTHER: &str = "CF Listed Elsewhere";
     const HIDING: &str = "CF Listed Hiding";
+
+    if !crate::tests::in_own_process("cmd::compositefonts::tests::font_lists_leave_out_the_composite_fonts_of_other_sessions") {
+        return;
+    }
     let (bytes, _, _) = full_roman_file(HIDING);
     install(HIDING);
     let mut others = [session(), session()];
@@ -967,13 +993,9 @@ fn font_lists_leave_out_the_composite_fonts_of_other_sessions() {
     assert!(similar.contains(&OWN) && !similar.contains(&OTHER));
     assert!(s.execute("text.glyphCategories", &json!({"family": OTHER})).is_err());
     assert_eq!(s.execute("text.glyphCategories", &json!({"family": HIDING})).unwrap()["family"], HIDING, "the installed font");
-    {
-        // Fonts that tests running alongside add wait, so the count and the list are of the same fonts.
-        let _steady = vectorcraft_text::test_fonts::steady_fonts(db);
-        let count = s.execute("text.rescanFonts", &json!({})).unwrap()["families"].clone();
-        let list = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
-        assert_eq!(count, json!(list.as_array().unwrap().len()));
-    }
+    let count = s.execute("text.rescanFonts", &json!({})).unwrap()["families"].clone();
+    let list = s.execute("text.fontList", &json!({})).unwrap()["families"].clone();
+    assert_eq!(count, json!(list.as_array().unwrap().len()));
     // A script lists the installed font, under its own PostScript name, without `getByName` adding it.
     let source = format!(
         "var f = app.textFonts, n = f.length, k = f.getByName('{HIDING} Regular');\
@@ -1127,9 +1149,13 @@ fn pasted_type_does_not_take_the_look_of_the_documents_composite_font() {
 }
 
 /// Paste without Formatting sets type in the default font of the document it is pasted into, also
-/// when a composite font of the copied document has the default font's name.
+/// when a composite font of the copied document has the default font's name. It runs in a process of
+/// its own: the font database would set the type of the tests beside it in that composite font.
 #[test]
 fn unformatted_type_does_not_bring_a_composite_font_named_like_the_default_font() {
+    if !crate::tests::in_own_process("cmd::compositefonts::tests::unformatted_type_does_not_bring_a_composite_font_named_like_the_default_font") {
+        return;
+    }
     let default = vectorcraft_doc::CharStyle::default().font_family;
     let mut s = session();
     let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": default})).unwrap()["id"].as_u64().unwrap();

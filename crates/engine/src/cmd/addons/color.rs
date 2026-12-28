@@ -212,8 +212,7 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
     };
     if p.get("ids").is_none()
         && p.get("id").is_none()
-        && let Some((id, a, b)) = super::super::textedit::editing_range(s)?
-        && a != b
+        && let Some((id, a, b)) = super::super::textedit::editing_characters(s)?
     {
         // After Select All in threaded text, every frame's text takes it.
         let story = super::super::textedit::editing_story(s);
@@ -221,7 +220,7 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
             if story.is_empty() { vec![(id, a, b)] } else { story.iter().map(|f| (*f, 0, usize::MAX)).collect() };
         let ids: Vec<NodeId> = ranges.iter().map(|(f, _, _)| *f).collect();
         let before = s.doc()?.doc.clone();
-        let n = super::super::overprint::edit_counted(s, label, |d| {
+        let n = s.keeping_new_art_paints(label, |d| {
             for &(id, a, b) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 vectorcraft_text::edit::style_range(&mut t.runs, a, b, copy_run);
@@ -282,7 +281,8 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
         if to_stroke && s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
             s.paint.stroke_width = 1.0;
         }
-        s.paint.choose(!to_stroke, from);
+        let place = s.paint.swatch_place(to_stroke);
+        s.paint.choose_placed(!to_stroke, from, place);
     }
     Ok(json!({"objects": objects}))
 }

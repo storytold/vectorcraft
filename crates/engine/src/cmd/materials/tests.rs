@@ -50,6 +50,51 @@ fn avif_material_maps_are_refused() {
     assert!(e.contains("read AVIF images"), "{e}");
 }
 
+/// The messages `source`, a script played with `actions`, logged.
+#[cfg(not(target_arch = "wasm32"))]
+fn script_log(s: &mut Session, source: &str, actions: &Value) -> Vec<Value> {
+    command(s, "script.run", json!({"source": source, "name": "t.js", "actions": actions}))["log"].as_array().cloned().unwrap()
+}
+
+/// A script cannot save to the user's material library or remove from it, by itself, in a batch or
+/// through an action, and no plug-in may run those commands; it lists the library and loads from
+/// it. Outside a script the commands work.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_reads_the_user_material_library_but_does_not_change_it() {
+    let directory = vectorcraft_testkit::TempDir::new("script-material-library");
+    let mut s = set_up();
+    s.material_library_dir = Some(directory.to_string_lossy().into_owned());
+    let name = import(&mut s);
+    let id = command(&mut s, "material.library.save", json!({"name": name}))["id"].as_str().unwrap().to_string();
+    let package = directory.join(&id);
+    let bytes = std::fs::read(&package).unwrap();
+    command(&mut s, "material.new", json!({"name": "Plain"}));
+    for (refused, params) in [("material.library.remove", json!({"id": id})), ("material.library.save", json!({"name": "Plain"}))] {
+        let want = format!("a script cannot run `{refused}`");
+        let step = json!({"command": refused, "params": params});
+        let batch = json!({"commands": [step]});
+        for call in [format!("vc.run('{refused}', {params})"), format!("vc.run('command.batch', {batch})")] {
+            let log = script_log(&mut s, &format!("try {{ {call}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}"), &json!([]));
+            assert_eq!(log.len(), 1, "{call}: {log:?}");
+            assert!(log[0].as_str().unwrap().contains(&want), "{call}: {log:?}");
+        }
+        let actions = json!([{"set": "Set", "name": "Library", "steps": [step]}]);
+        let log = script_log(&mut s, "try { app.doScript('Library', 'Set'); vc.log('ran'); } catch (e) { vc.log(e.message); }", &actions);
+        assert_eq!(log, [json!(format!("step 1 of “Library” runs `{refused}`, which a script cannot run"))]);
+        assert!(crate::cmd::plugin_call::denied(crate::find_command(refused).unwrap()).is_some(), "{refused}");
+    }
+    assert_eq!(std::fs::read(&package).unwrap(), bytes, "the installed material is as it was");
+    assert_eq!(std::fs::read_dir(directory.as_path()).unwrap().count(), 1, "nothing was added");
+    command(&mut s, "material.delete", json!({"name": name}));
+    let load = json!({"id": id});
+    let source = format!("vc.run('material.library.load', {load}); vc.log(vc.run('material.library.list', {{}}).materials.length);");
+    assert_eq!(script_log(&mut s, &source, &json!([])), [json!(1)]);
+    assert_eq!(s.doc().unwrap().doc.materials.len(), 2, "the script loaded the material into the document");
+    command(&mut s, "material.library.remove", json!({"id": id}));
+    assert!(!package.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_material_reference_cannot_follow_a_link_outside_its_source_folder() {

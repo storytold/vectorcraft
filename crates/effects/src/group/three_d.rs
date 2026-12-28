@@ -128,6 +128,15 @@ fn with_state<T>(change: impl FnOnce(&mut State), f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(super) fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = STATE.get();
+    let out = attempt();
+    if out.is_err() {
+        STATE.set(before);
+    }
+    out
+}
+
 /// Run `f`, which evaluates groups or layers to draw or export them: the members' 3D effects in Render
 /// Settings › Rendered give their image, at Low quality with `draft`, as those of an object outside a
 /// group do ([`crate::solid_art_drawn_in`], [`crate::solid_art_draft_in`]). Outside such a call they give
@@ -192,9 +201,10 @@ fn holds_measured_art(n: &Node) -> bool {
     n.extras().measured_by_last || n.children().into_iter().flatten().any(|c| holds_measured_art(c))
 }
 
-/// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group in it that its last member
-/// measures measured by that member.
-pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
+/// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
+/// ([`Node::geometric_bounds_in`]), with each group in it that its last member measures measured by that
+/// member.
+pub(crate) fn measured_bounds(doc: Option<&Document>, n: &Node) -> Option<craft_geom::Rect> {
     fn keep_last(n: &mut Node) {
         let marked = n.extras().measured_by_last;
         let Some(children) = n.children_mut() else { return };
@@ -206,11 +216,11 @@ pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
         }
     }
     if !holds_measured_art(n) {
-        return n.geometric_bounds();
+        return n.geometric_bounds_in(doc);
     }
     let mut art = n.clone();
     keep_last(&mut art);
-    art.geometric_bounds()
+    art.geometric_bounds_in(doc)
 }
 
 /// [`super::evaluate_container`] of `n` with the 3D effects of its members left on them, unprojected: each
@@ -265,7 +275,8 @@ pub(super) fn note_members_left() {
 /// Do the geometry effects of `n`, or of a group or layer around it, reshape the 3D art of the members of
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
-/// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
+/// members, not their faces), and one with crop marks around its whole art, a Vector Halftone or a 3D
+/// effect of its own.
 pub fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
@@ -274,15 +285,22 @@ fn has_three_d(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
-/// Does `n` have crop marks or a Vector Halftone, which take its 3D art as their object?
+/// Does `n` have crop marks around its whole art ([`crate::has_outer_crop_marks`]) or a Vector Halftone,
+/// which take its 3D art as their object? Marks that its copies carry are made with the copies.
 fn is_marked(n: &Node) -> bool {
-    crate::has_crop_marks(n) || crate::addons::halftone::has_halftone(n)
+    crate::has_outer_crop_marks(n) || crate::addons::halftone::has_halftone(n)
 }
 
-/// The members of `n` that its effects reshape: without its clipping path, and without the source art of
-/// a Shaper group.
-pub(crate) fn first_member(n: &Node) -> usize {
-    usize::from(n.clips() || n.extras().shaper.is_some())
+/// The index of the member of `n` that its effects do not reshape as art: its clipping path, or the source
+/// art of a Shaper group.
+pub(crate) fn source_member(n: &Node) -> Option<usize> {
+    n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0))
+}
+
+/// The members of `n` that its effects reshape: without its [`source_member`].
+pub(crate) fn art_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let source = source_member(n);
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
 }
 
 /// Does the linked opacity mask of `n` take the effects around `n` as its paths do?
@@ -317,7 +335,7 @@ fn holds_three_d_shown(n: &Node) -> bool {
     !stays_shown(n)
         && (has_three_d(n)
             || drawn_mask_follows(n) && n.extras().mask.as_deref().is_some_and(mask_holds_three_d)
-            || reshapes_three_d_members(n) && n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)))
+            || reshapes_three_d_members(n) && art_members(n).any(|c| holds_three_d(c)))
 }
 
 /// [`holds_three_d`] for the art of `mask`. An enabled mask draws the root of its art whether that is shown
@@ -337,10 +355,10 @@ struct NoRoom;
 /// [`State::beside`] each member stays, in a group with its art ([`vectorcraft_doc::NodeExtras::measured_by_last`]).
 fn draw_members(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
     let faces = faces || crate::rendered::reshapes_paths_only(&n.appearance.effects);
-    let first = first_member(n);
+    let source = source_member(n);
     // The members' raster effects then follow the Transform effects of `n` as well.
     let _later = crate::raster::LaterGroups::enter(n);
-    for c in n.children_mut().into_iter().flatten().skip(first).filter(|c| holds_three_d(c)) {
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && holds_three_d(c)) {
         draw(doc, Arc::make_mut(c), faces)?;
     }
     Ok(())
@@ -481,7 +499,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
         s.paths_only |= crate::rendered::reshapes_paths_only(&n.appearance.effects);
     };
     with_state(scope, || {
-        if !n.children().into_iter().flatten().skip(first_member(n)).any(|c| holds_three_d(c)) {
+        if !art_members(n).any(|c| holds_three_d(c)) {
             return evaluate(n);
         }
         if STATE.get().dropped.is_some_and(|dropped| dropped.objects >= crate::SYMBOL_ART_MAX_NODES) {
@@ -550,7 +568,7 @@ fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
     if has_three_d(n) {
         return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
     }
-    let mut members = n.children().into_iter().flatten().skip(first_member(n)).filter(|c| c.visible);
+    let mut members = art_members(n).filter(|c| c.visible);
     mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
 }
 
@@ -566,7 +584,7 @@ fn reshaped_around(doc: &Document, n: &Node, reshapes: impl Fn(&Node) -> bool) -
     let up = doc.ancestry(n.id).unwrap_or_default();
     let (mut around, mut kept, mut inside) = (false, false, n.id);
     for p in up.iter().rev().skip(1).filter_map(|id| doc.node(*id)) {
-        let source = p.children().into_iter().flatten().take(first_member(p)).any(|c| c.id == inside);
+        let source = source_member(p).and_then(|i| p.children()?.get(i)).is_some_and(|c| c.id == inside);
         inside = p.id;
         kept |= source || !reshapes_three_d_members(p);
         // The effects of a group or layer whose members keep their 3D effects run before those.

@@ -34,6 +34,10 @@ impl Parts {
     }
 
     fn open_layout(self, layout: Option<&str>) -> Imported {
+        self.open_with(ImportOptions { layout: layout.map(str::to_string), ..ImportOptions::default() })
+    }
+
+    fn open_with(self, options: ImportOptions) -> Imported {
         let sections =
             [("HEADER", self.header), ("TABLES", self.tables), ("BLOCKS", self.blocks), ("ENTITIES", self.entities), ("OBJECTS", self.objects)];
         let mut s = String::new();
@@ -46,8 +50,7 @@ impl Parts {
         }
         s.push_str("  0\nEOF\n");
         // Points at 1:1, not centred: drawing (x, y) lands at document (x, artboard height − y).
-        let layout = layout.map(str::to_string);
-        let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, layout, ..ImportOptions::default() };
+        let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..options };
         import(s.as_bytes(), &o).unwrap()
     }
 }
@@ -253,6 +256,29 @@ fn a_leader_is_its_line_and_a_filled_arrowhead() {
     assert_extent(&r.document, arrow, (0.0, 12.0), (-2.0, 2.0));
     assert_eq!((stroke(line), fill(arrow)), (RED, RED), "no style sets another color");
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_leader_whose_style_says_by_block_takes_its_stored_color() {
+    let by_block = overrides(&[("41", (1040, "12")), ("176", (1070, "0"))]);
+    let green = overrides(&[("41", (1040, "12")), ("176", (1070, "3"))]);
+    for (stored, vars, want) in [
+        (Some("5"), &by_block, BLUE),
+        // The style's own color comes first.
+        (Some("5"), &green, GREEN),
+        // "By block", "by layer" and no color leave the entity's.
+        (Some("0"), &by_block, RED),
+        (Some("256"), &by_block, RED),
+        (None, &by_block, RED),
+    ] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(stored.map(|v| (77, v)));
+        p.entities.extend(vars.iter().copied());
+        let r = p.open();
+        let parts = parts(&r.document);
+        let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+        assert_eq!((stroke(line), fill(arrow)), (want, want), "group 77 is {stored:?}");
+    }
 }
 
 #[test]
@@ -494,6 +520,85 @@ fn a_leaders_arrowhead_can_be_a_block() {
 }
 
 #[test]
+fn an_arrowhead_whose_block_is_missing_is_a_filled_arrow_with_a_warning() {
+    // The arrowheads are 10 long on leaders and 5 long on multileaders.
+    let leader = |block: &'static str| {
+        let mut e = LEADER.to_vec();
+        e.extend(overrides(&[("41", (1040, "10")), ("341", (1005, block))]));
+        Parts::entities(&e)
+    };
+    let multileader = |block: &'static str| note(&[(170, "1"), (172, "0"), (342, block)]);
+    // `A3` is a block record without a block, `A9` is nothing, and `0` stands for the filled arrow.
+    for (block, missing) in [("A3", true), ("A9", true), ("0", false)] {
+        for mut p in [leader(block), multileader(block)] {
+            arrow_blocks(&mut p);
+            p.tables.extend([(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A3"), (2, "_Open30"), (0, "ENDTAB")]);
+            let r = p.open();
+            let parts = parts(&r.document);
+            let [_, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+            assert_eq!(fill(arrow), RED, "{block}");
+            assert_eq!(warned(&r, "arrowhead block is missing"), missing, "{block}: {:?}", r.warnings);
+        }
+    }
+    // One too long for the line is not drawn, so there is nothing to report.
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "51")), ("341", (1005, "A9"))]));
+    let r = p.open();
+    assert_extent(&r.document, &art_only(&r.document), (0.0, 120.0), (0.0, 20.0));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_box_around_a_leaders_text_is_reported() {
+    // The gap asks for the box when it is below 0, above the line or beside it (position 0), but
+    // only a leader (type 0) to a text the drawing has shows one.
+    for (kind, to, gap, position, boxed) in [
+        ("0", "B7", "-2", "1", true),
+        ("0", "B7", "-2", "0", true),
+        ("0", "B7", "2", "1", false),
+        ("0", "B7", "0", "1", false),
+        ("0", "B8", "-2", "1", false),
+        ("3", "B7", "-2", "1", false),
+    ] {
+        let mut p = leader_to_text(to, "30", &[]);
+        p.entities.iter_mut().filter(|t| t.0 == 73).for_each(|t| t.1 = kind);
+        let text = p.entities.iter().position(|t| *t == (0, "MTEXT")).unwrap();
+        p.entities.splice(text..text, overrides(&[("147", (1040, gap)), ("77", (1070, position))]));
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "type {kind} to {to}, gap {gap}, position {position}: {:?}", r.warnings);
+    }
+    // Text that is invisible (group 60) or blank has no box; the gap can be the style's own.
+    for (more, text, boxed) in [(vec![], "Drill", true), (vec![(60, "1")], "Drill", false), (vec![], " ", false)] {
+        let mut p = leader_to_text("B7", "30", &more);
+        p.entities.iter_mut().filter(|t| t.0 == 1).for_each(|t| t.1 = text);
+        p.tables.iter_mut().filter(|t| t.0 == 147).for_each(|t| t.1 = "-2");
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "{text:?} with {more:?}: {:?}", r.warnings);
+    }
+    // A block doesn't draw its text on a layer that is off, unless that is layer 0. Outside blocks
+    // the text comes in on its hidden layer.
+    for (layer, in_block, boxed) in [("Off", true, false), ("On", true, true), ("0", true, true), ("Off", false, true)] {
+        let mut p = leader_to_text("B7", "30", &[]);
+        let text = p.entities.iter().position(|t| *t == (0, "MTEXT")).unwrap();
+        p.entities[text..].iter_mut().filter(|t| t.0 == 8).for_each(|t| t.1 = layer);
+        p.tables.iter_mut().filter(|t| t.0 == 147).for_each(|t| t.1 = "-2");
+        p.tables.extend([(0, "TABLE"), (2, "LAYER")]);
+        for (name, color) in [("0", "-7"), ("On", "7"), ("Off", "-7")] {
+            p.tables.extend([(0, "LAYER"), (2, name), (70, "0"), (62, color), (6, "CONTINUOUS")]);
+        }
+        p.tables.push((0, "ENDTAB"));
+        if in_block {
+            p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+            p.blocks.append(&mut p.entities);
+            p.blocks.push((0, "ENDBLK"));
+            p.entities = vec![(0, "INSERT"), (8, "On"), (2, "Note"), (10, "0"), (20, "0")];
+        }
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "on layer {layer}, in a block: {in_block}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn leader_lines_take_the_linetype_their_look_names() {
     let mut leader = LEADER.to_vec();
     leader.extend(overrides(&[("41", (1040, "12")), ("345", (1005, "E1"))]));
@@ -679,6 +784,45 @@ fn multileaders_report_what_is_left_out() {
 }
 
 #[test]
+fn fills_and_frames_of_multiline_text_are_reported() {
+    // Group 292 of a multileader's context is the fill, and 291 which color it has; at the entity's
+    // level they are its frame and its dogleg.
+    let lines = [(170, "1"), (172, "2")];
+    for (tag, filled) in [((291, "1"), false), ((292, "1"), true), ((292, "0"), false)] {
+        let r = Parts::entities(&[NOTE, &[tag], TWO_LINES, &lines].concat()).open();
+        assert_eq!(warned(&r, "fills behind"), filled, "{tag:?}: {:?}", r.warnings);
+        assert!(!warned(&r, "frames"), "{:?}", r.warnings);
+    }
+    for tag in [(291, "1"), (292, "1")] {
+        let r = note(&[&lines[..], &[tag]].concat()).open();
+        assert!(!warned(&r, "fills behind"), "{tag:?}: {:?}", r.warnings);
+    }
+    // Group 90 of multiline text: 1 and 2 are fills, 16 is a frame.
+    let text = [(0, "MTEXT"), (8, "Off"), (10, "4"), (20, "30"), (40, "7"), (1, "Drill two holes")];
+    for (flags, filled, framed) in [("0", false, false), ("1", true, false), ("2", true, false), ("16", false, true), ("17", true, true)] {
+        let r = Parts::entities(&[&text[..], &[(90, flags)]].concat()).open();
+        let got = (warned(&r, "fills behind multiline"), warned(&r, "frames around multiline"));
+        assert_eq!(got, (filled, framed), "{flags}: {:?}", r.warnings);
+    }
+    // A block's text or multileader on a layer that is off never shows: its fill, its frame and the
+    // line under a multileader's text (173) are not missed.
+    let mut leader = [NOTE, &[(292, "1")], TWO_LINES, &lines, &[(292, "1"), (173, "6")]].concat();
+    leader[1] = (8, "Off");
+    let text = [&text[..], &[(90, "17")]].concat();
+    for (art, color, back, under) in
+        [(&text, "7", true, false), (&text, "-7", false, false), (&leader, "7", true, true), (&leader, "-7", false, false)]
+    {
+        let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Holes"), (10, "0"), (20, "0")]);
+        p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")];
+        p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Holes"), (70, "0"), (10, "0"), (20, "0")];
+        p.blocks.extend(art.iter().copied().chain([(0, "ENDBLK")]));
+        let r = p.open();
+        let got = (warned(&r, "fills behind"), warned(&r, "frames around"), warned(&r, "lines under"));
+        assert_eq!(got, (back, back, under), "layer color {color}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn a_multileader_line_without_points_shows_nothing() {
     let mut lines = TWO_LINES.to_vec();
     // The first line loses its point; the second still draws the dogleg.
@@ -730,8 +874,14 @@ fn tag_block(n: usize) -> (OwnedTags, OwnedTags) {
 
 /// A drawing of `tables`, `blocks` and `entities`.
 fn owned_drawing(tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    drawing_in_mode(None, tables, blocks, entities)
+}
+
+/// [`owned_drawing`] with `$ATTMODE` `mode`.
+fn drawing_in_mode(mode: Option<&str>, tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    let header: OwnedTags = mode.map(|m| vec![(9, "$ATTMODE".to_string()), (70, m.to_string())]).unwrap_or_default();
     let mut s = String::new();
-    for (name, tags) in [("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
+    for (name, tags) in [("HEADER", &header[..]), ("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
         s.push_str(&format!("  0\nSECTION\n  2\n{name}\n"));
         for (code, value) in tags {
             s.push_str(&format!("{code:>3}\n{value}\n"));
@@ -879,6 +1029,146 @@ fn attributes_the_block_does_not_show_stay_the_inserts() {
     assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 1));
 }
 
+/// [`tag_insert`] with a second attribute, which is invisible.
+fn insert_with_an_invisible_attribute() -> OwnedTags {
+    let mut e = tag_insert("shown");
+    let own = [(0, "ATTRIB"), (8, "0"), (10, "62"), (20, "40"), (40, "2"), (1, "hidden"), (2, "note"), (70, "1")];
+    let end = e.len() - 1;
+    e.splice(end..end, own.map(|(c, v)| (c, v.to_string())));
+    e
+}
+
+#[test]
+fn the_drawings_attribute_mode_says_which_attributes_show() {
+    let (tables, blocks) = tag_block(1);
+    // Without a mode, and with one that is not listed or damaged, each attribute shows as it is set.
+    let cases: [(Option<&str>, &[&str]); 6] = [
+        (None, &["shown"]),
+        (Some("0"), &[]),
+        (Some("1"), &["shown"]),
+        (Some("2"), &["shown", "hidden"]),
+        (Some("7"), &["shown"]),
+        (Some("bad"), &["shown"]),
+    ];
+    for (mode, want) in cases {
+        let r = drawing_in_mode(mode, &tables, &blocks, &insert_with_an_invisible_attribute());
+        assert_eq!(words(&texts(&r.document)), want, "{mode:?}");
+        assert_eq!(r.document.symbols.len(), 1, "the block itself shows in mode {mode:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn the_attribute_mode_holds_for_constant_attributes() {
+    let (tables, blocks) = tag_block(1);
+    let (constant, invisible) = (with_flags(&blocks, "2"), with_flags(&blocks, "3"));
+    // The block's own text, and what comes in of an insert's attribute that repeats it.
+    for (blocks, mode, own, repeated) in
+        [(&constant, "0", 0, 0), (&constant, "2", 1, 0), (&invisible, "0", 0, 0), (&invisible, "1", 0, 1), (&invisible, "2", 1, 0)]
+    {
+        let r = drawing_in_mode(Some(mode), &tables, blocks, &tag_insert("default"));
+        assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (own, repeated), "mode {mode} with {blocks:?}");
+    }
+    // One visible and one invisible attribute of a tag, with one text: the visible one shows it.
+    let mut two = tag_block(2).1;
+    for (t, flags) in two.iter_mut().filter(|t| t.0 == 70 && t.1 == "0").zip(["2", "3"]) {
+        t.1 = flags.to_string();
+    }
+    let r = drawing_in_mode(Some("1"), &tables, &two, &tag_insert("default"));
+    assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 0));
+    // The same of two invisible ones, the second left out for its layer, which is off.
+    // (The first flags are the block's own.)
+    for t in two.iter_mut().filter(|t| t.0 == 70).skip(1) {
+        t.1 = "3".to_string();
+    }
+    let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
+    let second = two.iter().rposition(|t| t.1 == "ATTDEF").unwrap();
+    two[second + 1].1 = "Off".to_string();
+    let r = drawing_in_mode(Some("2"), &tables, &two, &tag_insert("default"));
+    assert_eq!((symbol_words(&r).len(), texts(&r.document).len()), (1, 0));
+}
+
+#[test]
+fn the_attribute_mode_holds_for_multileaders() {
+    let (tables, blocks) = tag_block(1);
+    let invisible = with_flags(&blocks, "1");
+    let cases: [(&OwnedTags, &str, &[&str]); 4] =
+        [(&blocks, "0", &[]), (&blocks, "2", &["No 0"]), (&invisible, "1", &[]), (&invisible, "2", &["No 0"])];
+    for (blocks, mode, want) in cases {
+        let r = drawing_in_mode(Some(mode), &tables, blocks, &block_note(1));
+        assert_eq!(words(&texts(&r.document)), want, "mode {mode} with {blocks:?}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+    // A constant attribute that does not show is not reported as differing from the value.
+    for (flags, mode, over) in [("2", "0", false), ("3", "1", false), ("3", "2", true)] {
+        let r = drawing_in_mode(Some(mode), &tables, &with_flags(&blocks, flags), &block_note(1));
+        assert_eq!(warned(&r, "the constant attributes of their block"), over, "flags {flags}, mode {mode}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_constant_attribute_that_shows_no_text_takes_no_value() {
+    let (tables, blocks) = tag_block(1);
+    let mut blank = with_flags(&blocks, "2");
+    blank.iter_mut().filter(|t| t.1 == "default").for_each(|t| t.1 = " ".to_string());
+    // Placed out of range, the block does not have it.
+    let far = |blocks: &OwnedTags| -> OwnedTags {
+        blocks.iter().cloned().map(|t| if t == (10, "3".to_string()) { (10, "1e13".to_string()) } else { t }).collect()
+    };
+    let (far_text, far_blank) = (far(&with_flags(&blocks, "2")), far(&blank));
+    for (constant, reported) in [(&blank, true), (&far_text, false), (&far_blank, false)] {
+        let r = owned_drawing(&tables, constant, &block_note(1));
+        assert!(symbol_words(&r).is_empty());
+        assert!(texts(&r.document).is_empty(), "the multileader's value for {constant:?}");
+        assert_eq!(warned(&r, "the constant attributes of their block"), reported, "{:?}", r.warnings);
+    }
+    // One that is not constant shows the multileader's value, whatever its own text is.
+    blank.iter_mut().filter(|t| **t == (70, "2".to_string())).for_each(|t| t.1 = "0".to_string());
+    assert_eq!(words(&texts(&owned_drawing(&tables, &blank, &block_note(1)).document)), ["No 0"]);
+    // Next to one with its tag that shows a text, it does not bring in an insert's copy of that text.
+    let mut two = with_flags(&with_flags(&tag_block(2).1, "2"), "2");
+    two.iter_mut().rfind(|t| t.1 == "default").unwrap().1 = " ".to_string();
+    let r = owned_drawing(&tables, &two, &tag_insert("default"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty(), "the insert's copy");
+}
+
+/// `entities` with the first `kind` on `layer`.
+fn on_layer(entities: &[(i32, String)], kind: &str, layer: &str) -> OwnedTags {
+    let mut out = entities.to_vec();
+    let at = out.iter().position(|t| t.0 == 0 && t.1 == kind).unwrap();
+    out[at + 1] = (8, layer.to_string());
+    out
+}
+
+#[test]
+fn attributes_on_hidden_layers_stay_out() {
+    let (tables, blocks) = tag_block(1);
+    let mut layers = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS")];
+    layers.extend([(0, "LAYER"), (2, "Frozen"), (70, "1"), (62, "7"), (6, "CONTINUOUS")]);
+    layers.extend([(0, "LAYER"), (2, "Notes"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (0, "ENDTAB")]);
+    let tables: OwnedTags = tables.into_iter().chain(layers.into_iter().map(|(c, v)| (c, v.to_string()))).collect();
+    let insert = tag_insert("A-1");
+    for (layer, shown) in [("off", 0), ("Frozen", 0), ("Notes", 1)] {
+        // Mode 2 shows invisible attributes, not the ones on hidden layers.
+        for mode in ["1", "2"] {
+            let r = drawing_in_mode(Some(mode), &tables, &blocks, &on_layer(&insert, "ATTRIB", layer));
+            assert_eq!(texts(&r.document).len(), shown, "{layer} in mode {mode}");
+            assert_eq!(r.document.symbols.len(), 1);
+        }
+    }
+    // An insert or multileader on the hidden layer comes in whole, on a layer that is hidden.
+    let whole = on_layer(&on_layer(&insert, "INSERT", "Off"), "ATTRIB", "OFF");
+    let note = on_layer(&block_note(1), "MULTILEADER", "Off");
+    for (blocks, entities) in [(blocks.clone(), whole), (on_layer(&blocks, "ATTDEF", "OFF"), note)] {
+        let r = owned_drawing(&tables, &blocks, &entities);
+        assert_eq!(texts(&r.document).len(), 1);
+        let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
+        assert!(!layer.visible);
+    }
+}
+
 #[test]
 fn one_shown_constant_attribute_of_several_alike_is_enough() {
     // Two constant attributes with one tag and text, the first or the second on a layer that is off:
@@ -899,6 +1189,29 @@ fn one_shown_constant_attribute_of_several_alike_is_enough() {
 }
 
 #[test]
+fn a_blank_constant_attribute_takes_no_value() {
+    // The block shows nothing for it, so a multileader's value is left out with a warning.
+    let (tables, blocks) = tag_block(1);
+    let mut blank = with_flags(&blocks, "2");
+    blank.iter_mut().filter(|t| t.1 == "default").for_each(|t| t.1 = " ".to_string());
+    let r = owned_drawing(&tables, &blank, &block_note(1));
+    assert!(texts(&r.document).is_empty(), "the multileader's value");
+    assert!(warned(&r, "the constant attributes of their block"), "{:?}", r.warnings);
+    // An invisible one asks for nothing.
+    let r = owned_drawing(&tables, &with_flags(&blocks, "3"), &block_note(1));
+    assert!(texts(&r.document).is_empty() && r.warnings.is_empty(), "{:?}", r.warnings);
+    // Without a text of its own but not constant, it shows the multileader's.
+    blank.iter_mut().filter(|t| t.0 == 70).for_each(|t| t.1 = "0".to_string());
+    assert_eq!(words(&texts(&owned_drawing(&tables, &blank, &block_note(1)).document)), ["No 0"]);
+    // Next to one with the same tag that shows its text, it doesn't make an insert's copy come in.
+    let mut two = with_flags(&with_flags(&tag_block(2).1, "2"), "2");
+    two.iter_mut().rfind(|t| t.1 == "default").unwrap().1 = " ".to_string();
+    let r = owned_drawing(&tables, &two, &tag_insert("default"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty(), "the insert's copy");
+}
+
+#[test]
 fn codes_in_an_inserts_attribute_are_read_only_for_multiline_constants() {
     let (tables, blocks) = tag_block(1);
     let line = with_flags(&blocks, "2");
@@ -912,6 +1225,40 @@ fn codes_in_an_inserts_attribute_are_read_only_for_multiline_constants() {
     let r = owned_drawing(&tables, &lines, &tag_insert("{default}"));
     assert_eq!(symbol_words(&r), ["default"]);
     assert!(texts(&r.document).is_empty());
+}
+
+#[test]
+fn an_invisible_constant_definition_leaves_the_shown_one_of_its_tag() {
+    // Two constant attributes with one tag and text, the first or the second an invisible entity
+    // (group 60): the block shows the other, so an insert that repeats the text adds nothing.
+    let (tables, blocks) = tag_block(2);
+    let constant = with_flags(&with_flags(&blocks, "2"), "2");
+    let definitions: Vec<usize> = (0..constant.len()).filter(|i| constant[*i].1 == "ATTDEF").collect();
+    assert_eq!(definitions.len(), 2);
+    for at in definitions {
+        let mut blocks = constant.clone();
+        blocks.insert(at + 2, (60, "1".to_string()));
+        let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
+        assert_eq!(symbol_words(&r), ["default"]);
+        assert!(texts(&r.document).is_empty(), "a copy with the definition at {at} invisible");
+    }
+}
+
+#[test]
+fn attributes_on_layer_0_are_on_the_layer_of_what_they_belong_to() {
+    // Layer 0 is off, and the insert or multileader is on a layer that is on: its attribute on
+    // layer 0 shows, in that layer's color (index 1, red).
+    let (tables, blocks) = tag_block(1);
+    let layers = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "0"), (70, "0"), (62, "-7"), (6, "CONTINUOUS")];
+    let notes = [(0, "LAYER"), (2, "Notes"), (70, "0"), (62, "1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(layers.into_iter().chain(notes).map(|(c, v)| (c, v.to_string()))).collect();
+    for (kind, entities) in [("INSERT", tag_insert("A-1")), ("MULTILEADER", block_note(1))] {
+        let r = owned_drawing(&tables, &blocks, &on_layer(&entities, kind, "Notes"));
+        let texts = texts(&r.document);
+        let [text] = &texts[..] else { panic!("{} texts of {kind}", texts.len()) };
+        let NodeKind::Text(t) = &text.kind else { panic!("not text: {:?}", text.kind) };
+        assert_eq!(rgb(Some(&t.first_style().fill)), RED, "{kind}");
+    }
 }
 
 #[test]
@@ -971,6 +1318,39 @@ fn multiline_attributes_keep_their_lines() {
 }
 
 #[test]
+fn fills_and_frames_of_multiline_attributes_are_reported() {
+    let (tables, blocks) = tag_block(1);
+    let reported = |r: &Imported| (warned(r, "fills behind"), warned(r, "frames around"));
+    for (flags, want) in [("0", (false, false)), ("1", (true, false)), ("16", (false, true))] {
+        let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (90, flags), (1, "LINE A\\PLINE B")];
+        // Before the ENDBLK or SEQEND, so in the attribute or its definition.
+        let with_lines = |entities: &[(i32, String)]| {
+            let mut out = entities.to_vec();
+            out.splice(out.len() - 1..out.len() - 1, embedded.map(|(c, v)| (c, v.to_string())));
+            out
+        };
+        // Of a constant definition, in the block's art.
+        let r = owned_drawing(&tables, &with_lines(&with_flags(&blocks, "2")), &tag_insert(""));
+        assert_eq!(symbol_words(&r), ["LINE A\nLINE B"]);
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
+        // Of a multileader, whose definition holds the flags.
+        let r = owned_drawing(&tables, &with_lines(&blocks), &block_note(1));
+        assert_eq!(words(&texts(&r.document)), ["No 0"]);
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
+        // Of an insert.
+        let r = owned_drawing(&tables, &blocks, &with_lines(&tag_insert("LINE A\\PLINE B")));
+        assert_eq!(words(&texts(&r.document)), ["LINE A\nLINE B"]);
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
+        // Empty lines show the attribute's own text, which has neither.
+        let mut own = with_lines(&tag_insert("A-1"));
+        own.iter_mut().filter(|t| t.1 == "LINE A\\PLINE B").for_each(|t| t.1.clear());
+        let r = owned_drawing(&tables, &blocks, &own);
+        assert_eq!(words(&texts(&r.document)), ["A-1"]);
+        assert_eq!(reported(&r), (false, false), "{:?}", r.warnings);
+    }
+}
+
+#[test]
 fn missing_multileader_blocks_and_attributes_are_reported() {
     // The value of a definition the block does not have.
     let (tables, blocks) = tag_block(1);
@@ -995,6 +1375,30 @@ fn the_attributes_of_multileaders_are_limited() {
     let r = owned_drawing(&tables, &blocks, &entities);
     assert_eq!(texts(&r.document).len(), 1000);
     assert!(warned(&r, "attributes in all"), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_multileader_past_its_limits_is_reported() {
+    // Leaders of one line each: 256 are kept. With splines (2) and without lines (0) too.
+    let root = [&TWO_LINES[..12], &[(303, "}")]].concat();
+    for (leaders, kind, over) in [(256, "1", false), (257, "1", true), (257, "2", true), (257, "0", false)] {
+        let e = [NOTE, &root.repeat(leaders), &[(301, "}"), (170, kind), (172, "2")]].concat();
+        let r = Parts::entities(&e).open();
+        assert_eq!(warned(&r, "256 leaders"), over, "{leaders} of type {kind}: {:?}", r.warnings);
+    }
+    // Values for one attribute: 4,096 are kept. An application's groups before the multileader's
+    // own hold no value.
+    let (tables, blocks) = tag_block(1);
+    for (values, over) in [(4_096, false), (4_097, true)] {
+        let mut e = block_note(1);
+        let value = e.split_off(e.len() - 4);
+        e.splice(2..2, [(102, "{APP"), (330, "C0"), (302, "note"), (102, "}")].map(|(c, v)| (c, v.to_string())));
+        e.extend([(1001, "APP"), (1000, "note")].map(|(c, v)| (c, v.to_string())));
+        e.extend(std::iter::repeat_n(value, values).flatten());
+        let r = owned_drawing(&tables, &blocks, &e);
+        assert_eq!(words(&texts(&r.document)), ["No 0"]);
+        assert_eq!(warned(&r, "4,096 attribute values"), over, "{values}: {:?}", r.warnings);
+    }
 }
 
 // ---------- multilines ----------
@@ -1025,13 +1429,72 @@ fn wall_style(flags: &'static str) -> Tags {
 
 #[test]
 fn a_multiline_is_its_parallel_lines() {
-    let r = Parts::entities(&wall(false, "1")).open();
+    // It names no style.
+    let mut e = wall(false, "1");
+    e.retain(|t| t.0 != 2);
+    let r = Parts::entities(&e).open();
     let rails = parts(&r.document);
     let [above, below] = &rails[..] else { panic!("{} parts", rails.len()) };
     assert_extent(&r.document, above, (0.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, below, (0.0, 200.0), (-5.0, -5.0));
-    assert_eq!((stroke(above), stroke(below)), (RED, RED), "without its style, in its own color");
+    assert_eq!((stroke(above), stroke(below)), (RED, RED), "without a style, in its own color");
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_multiline_whose_style_is_missing_is_plain_lines_with_a_warning() {
+    // A style of its name (2) or handle (340) that the drawing does not define.
+    let handle_only = wall(false, "1").into_iter().map(|t| if t.0 == 2 { (340, "D9") } else { t }).collect();
+    for e in [wall(false, "1"), handle_only] {
+        let r = Parts::entities(&e).open();
+        let rails = parts(&r.document);
+        assert_eq!(rails.iter().map(|n| stroke(n)).collect::<Vec<_>>(), [RED, RED]);
+        assert!(warned(&r, "whose style is missing"), "{:?}", r.warnings);
+    }
+    // The name finds the style that the handle does not.
+    let mut p = Parts::entities(&wall(false, "1"));
+    p.entities.push((340, "D9"));
+    p.objects = wall_style("0");
+    let r = p.open();
+    assert_eq!(stroke(&parts(&r.document)[0]), GREEN);
+    assert!(!warned(&r, "whose style is missing"), "{:?}", r.warnings);
+}
+
+#[test]
+fn names_past_the_limit_are_not_reported_as_missing() {
+    // A lookup keeps names of up to 1,024 bytes.
+    let own = |t: &[(i32, &str)]| t.iter().map(|(c, v)| (*c, v.to_string())).collect::<OwnedTags>();
+    for (bytes, long) in [(1024, false), (1025, true)] {
+        // The linetype of a multiline style, named (2) or by its handle (340).
+        let name: &'static str = Box::leak("L".repeat(bytes).into_boxed_str());
+        let by_handle = wall(false, "1").into_iter().map(|t| if t.0 == 2 { (340, "D1") } else { t }).collect();
+        for e in [wall(false, "1"), by_handle] {
+            let mut p = Parts::entities(&e);
+            p.objects = wall_style("0");
+            p.objects.iter_mut().filter(|t| t.0 == 6).for_each(|t| t.1 = name);
+            let r = p.open();
+            assert_eq!(stroke(&parts(&r.document)[0]), if long { RED } else { GREEN });
+            assert_eq!(warned(&r, "style has a linetype name longer"), long, "{:?}", r.warnings);
+            assert!(!warned(&r, "whose style is missing"), "{:?}", r.warnings);
+        }
+        // The block of a multileader.
+        let (tables, blocks) = tag_block(1);
+        let renamed = |t: &[(i32, String)]| t.iter().map(|t| if t.1 == "Tag" { (t.0, "T".repeat(bytes)) } else { t.clone() }).collect::<OwnedTags>();
+        let (tables, blocks) = (renamed(&tables), renamed(&blocks));
+        let r = owned_drawing(&tables, &blocks, &block_note(1));
+        assert_eq!(warned(&r, "whose block has a name longer"), long, "{:?}", r.warnings);
+        assert!(!warned(&r, "whose block is missing"), "{:?}", r.warnings);
+        // The arrowhead of a leader.
+        let mut leader = own(LEADER);
+        leader.extend(own(&overrides(&[("41", (1040, "10")), ("341", (1005, "B1"))])));
+        let r = owned_drawing(&tables, &blocks, &leader);
+        assert_eq!(warned(&r, "arrowhead block has a name longer"), long, "{:?}", r.warnings);
+        assert!(!warned(&r, "arrowhead block is missing"), "{:?}", r.warnings);
+        // A record without a block is missing one, however long its name is.
+        let r = owned_drawing(&tables, &[], &leader);
+        assert!(warned(&r, "arrowhead block is missing"), "{:?}", r.warnings);
+        assert!(!warned(&r, "has a name longer"), "{:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -1043,6 +1506,20 @@ fn cuts_in_a_multilines_lines_stay_open() {
     assert_extent(&r.document, before, (0.0, 30.0), (5.0, 5.0));
     assert_extent(&r.document, after, (60.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, &rails[1], (0.0, 200.0), (-5.0, -5.0));
+}
+
+#[test]
+fn cuts_are_measured_from_where_a_multilines_line_starts() {
+    // The first line starts 10 along its first segment: a cut from 30 to 60 is at 40 to 70.
+    let mut e = wall(true, "1");
+    let start = e.iter().position(|t| *t == (41, "0")).unwrap();
+    e[start].1 = "10";
+    let r = Parts::entities(&e).open();
+    let rails = parts(&r.document);
+    let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+    let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+    assert_extent(&r.document, before, (10.0, 40.0), (5.0, 5.0));
+    assert_extent(&r.document, after, (70.0, 200.0), (5.0, 5.0));
 }
 
 #[test]
@@ -1263,6 +1740,23 @@ fn the_first_layer_of_a_name_says_whether_a_blocks_points_show() {
     p.blocks.extend([(0, "POINT"), (8, "Walls"), (10, "50"), (20, "60"), (0, "ENDBLK")]);
     p.header = vec![(9, "$PDMODE"), (70, "2"), (9, "$PDSIZE"), (40, "4")];
     assert_eq!(p.open().document.symbols.len(), 1);
+}
+
+#[test]
+fn merged_layers_hide_and_lock_the_group_of_an_entitys_parts() {
+    // A leader's line and arrowhead on a layer that is off, locked or neither.
+    for (name, flags, color, state) in [("Off", "0", "-1", (false, false)), ("Locked", "4", "1", (true, true)), ("Notes", "0", "1", (true, false))] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(overrides(&[("41", (1040, "12"))]));
+        p.entities.iter_mut().filter(|t| t.0 == 8).for_each(|t| t.1 = name);
+        p.tables = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, name), (70, flags), (62, color), (6, "CONTINUOUS"), (0, "ENDTAB")];
+        let r = p.open_with(ImportOptions { merge_layers: true, ..ImportOptions::default() });
+        let art = art(&r.document);
+        let [group] = &art[..] else { panic!("{} objects on {name}", art.len()) };
+        assert_eq!((group.visible, group.locked), state, "{name}");
+        let NodeKind::Group { children, .. } = &group.kind else { panic!("not a group: {:?}", group.kind) };
+        assert_eq!(children.iter().map(|n| (n.visible, n.locked)).collect::<Vec<_>>(), [(true, false); 2], "{name}");
+    }
 }
 
 #[test]

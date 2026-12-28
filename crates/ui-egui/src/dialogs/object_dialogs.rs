@@ -1,5 +1,7 @@
 //! The object dialogs' shared record, their per-frame pump and the menu routing for them.
 
+use vectorcraft_ui_dialogs::OpenDialogs;
+
 use super::path_ops::PathOp;
 use super::preview::LivePreview;
 use super::simplify_slider::StripKind;
@@ -25,8 +27,8 @@ pub(crate) struct ObjectDialogs {
     pub path: Vec<path_ops::Open>,
     /// The open Split Into Grid dialog's record.
     pub split: Option<path_ops::SplitOpen>,
-    /// The Simplify or Smooth strip on the canvas.
-    pub strip: Option<simplify_slider::Strip>,
+    /// What the dialogs of `vectorcraft-ui-dialogs` keep; its fields read as this record's own.
+    pub(super) shared: OpenDialogs,
     /// The open Flare Tool Options dialog's record.
     pub flare: Option<flare_options::Open>,
     /// The open shape dialog's Constrain state, shared with its link control.
@@ -35,16 +37,24 @@ pub(crate) struct ObjectDialogs {
     pub blend: Option<blend_options::Open>,
     /// The open Blend Options dialog of Make's drawing and live preview.
     pub blend_make: Option<blend_options::Making>,
-    /// The open Indexed Color dialog's live preview.
-    pub indexed: Option<indexed_color::Open>,
-    /// The open Gap Options dialog's live preview.
-    pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
     pub dimension: Option<dimension::Pick>,
-    /// The pending color pick for Live Paint's Properties controls.
-    pub(super) live_paint_color: Option<option_form::ToolColorPick>,
     /// The Artboard Properties section's pending Guide Label color pick.
     pub artboard_guide_label: Option<super::artboard_guide_label::Pick>,
+}
+
+impl std::ops::Deref for ObjectDialogs {
+    type Target = OpenDialogs;
+
+    fn deref(&self) -> &OpenDialogs {
+        &self.shared
+    }
+}
+
+impl std::ops::DerefMut for ObjectDialogs {
+    fn deref_mut(&mut self) -> &mut OpenDialogs {
+        &mut self.shared
+    }
 }
 
 /// Pushes app data into the open dialogs that read it, so a caller reaching an open dialog sees it current.

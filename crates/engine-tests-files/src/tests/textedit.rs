@@ -3722,6 +3722,35 @@ fn a_fill_chosen_with_characters_selected_colours_only_them() {
     assert!(obj(&s, id).runs.iter().all(|r| r.style.fill == before));
 }
 
+/// A pattern swatch chosen for selected characters that have a pattern keeps that pattern's placement,
+/// as on a path (#1970).
+#[test]
+fn a_pattern_swatch_chosen_with_characters_selected_keeps_the_placement() {
+    let mut s = session();
+    for name in ["Dots", "Bars"] {
+        let tile = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": name, "edit": false})).unwrap();
+    }
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, 50.0, 300.0);
+    let id = s.doc().unwrap().selection.objects[0];
+    s.tool_text("Sample Text", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 6}));
+    for (cmd, fill) in [("paint.setFill", true), ("paint.setStroke", false)] {
+        let paint = |s: &Session| {
+            let t = obj(s, id);
+            assert_eq!(t.runs[0].text, "Sample");
+            if fill { t.runs[0].style.fill.clone() } else { t.runs[0].style.stroke.clone() }
+        };
+        s.execute(cmd, &json!({"pattern": "Dots", "patternMatrix": [2, 0, 0, 2, 5, 7]})).unwrap();
+        let Paint::Pattern { xf, .. } = paint(&s) else { panic!("{cmd}: no pattern") };
+        assert_ne!(xf, craft_geom::Affine::IDENTITY);
+        s.execute(cmd, &json!({"swatch": "Bars"})).unwrap();
+        assert_eq!(paint(&s), Paint::Pattern { pattern: "Bars".into(), xf }, "{cmd}");
+    }
+}
+
 /// A fill or stroke that the characters selected with the Type tool have already records no undo
 /// step: the step to redo stays and the document stays unmodified.
 #[test]
@@ -3737,6 +3766,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     // A blue fill, undone, leaves a step to redo.
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
+    // A glyph choice on the S, in a run that goes on past it, as a file may have.
+    let id = s.doc().unwrap().selection.objects[0];
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+    text.runs[0].style.glyph_alternate = Some(vectorcraft_doc::GlyphChoice { ch: 'S', gid: 1, font: "Other".into(), version: String::new() });
     s.doc_mut().unwrap().mark_saved();
     let history = |s: &Session| {
         let st = s.doc().unwrap();
@@ -3747,6 +3781,11 @@ fn a_fill_the_selected_characters_have_records_no_undo_step() {
     s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     assert_eq!(history(&s), before);
+    // Part of the run has them too, and the run stays whole.
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!((history(&s), obj(&s, id).runs[0].text.as_str()), (before, "Sample"));
 }
 
 fn left(s: &Session, id: NodeId) -> f64 {
@@ -3876,6 +3915,128 @@ fn ending_typing_for_another_edit_keeps_the_typing() {
     typed(&|s| {
         s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
     });
+}
+
+fn selected_pending_characters() -> (Session, NodeId) {
+    let mut s = session();
+    let id = text(&mut s, "Hello");
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 5, "end": 5}));
+    s.tool_text(" world", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 6, "end": 11}));
+    super::unapply_typing(&mut s);
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+    (s, id)
+}
+
+#[test]
+fn a_fill_on_pending_characters_colors_only_the_selected_range() {
+    let (mut s, id) = selected_pending_characters();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+    s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.runs.len(), 2);
+    assert_eq!((&*t.runs[0].text, &t.runs[0].style.fill), ("Hello ", &before));
+    assert_eq!((&*t.runs[1].text, t.runs[1].style.fill.color()), ("world", vectorcraft_color::Color::from_hex("#00a000")));
+}
+
+#[test]
+fn a_gradient_edit_on_pending_characters_colors_only_the_selected_range() {
+    let (mut s, id) = selected_pending_characters();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "radial"})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.runs.len(), 2);
+    assert_eq!((&*t.runs[0].text, &t.runs[0].style.fill), ("Hello ", &before));
+    assert_eq!(t.runs[1].text, "world");
+    assert!(matches!(&t.runs[1].style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
+}
+
+#[test]
+fn a_gradient_edit_after_select_all_includes_a_frame_filled_by_pending_typing() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = NodeId(
+        s.execute(
+            "text.create",
+            &json!({
+                "x": 10, "y": 10, "text": "A", "area": {"width": 100, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let b = NodeId(
+        s.execute(
+            "shape.rectangle",
+            &json!({
+                "x": 10, "y": 80, "width": 100, "height": 50
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 1, "caret": 1}));
+    s.tool_text(&" more words".repeat(20), v).unwrap();
+    assert!(!obj(&s, b).plain_text().is_empty());
+    let editing = s.tool_options()["editing"].clone();
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": editing}));
+    assert!(s.in_interaction());
+    super::unapply_typing(&mut s);
+    assert!(obj(&s, b).plain_text().is_empty());
+
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+
+    let frame = obj(&s, b);
+    assert!(!frame.plain_text().is_empty());
+    assert!(
+        frame
+            .runs
+            .iter()
+            .filter(|run| !run.text.is_empty())
+            .all(|run| { matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial) })
+    );
+}
+
+#[test]
+fn a_gradient_edit_uses_the_boundaries_of_pending_replacement_text() {
+    let mut s = session();
+    let id = text(&mut s, "AéZ");
+    let v = ViewInfo::default();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 3}));
+    s.tool_text("ab", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    super::unapply_typing(&mut s);
+    assert_eq!(obj(&s, id).plain_text(), "AéZ");
+
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "radial"})).unwrap();
+    let runs = &obj(&s, id).runs;
+    assert_eq!(runs.len(), 3);
+    assert_eq!((&*runs[0].text, &runs[0].style.fill), ("A", &before));
+    assert_eq!(runs[1].text, "a");
+    assert!(matches!(&runs[1].style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
+    assert_eq!((&*runs[2].text, &runs[2].style.fill), ("bZ", &before));
+}
+
+#[test]
+fn a_fill_with_opacity_on_pending_characters_is_refused_without_ending_typing() {
+    let (mut s, id) = selected_pending_characters();
+    let before = undo_labels(&s);
+
+    let error = s.execute("paint.setFill", &json!({"color": "#00a000", "opacity": 50})).unwrap_err();
+    assert!(error.to_string().contains("type characters have no opacity of their own"), "{error}");
+    assert!(s.in_interaction(), "still typing");
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+    assert_eq!(undo_labels(&s), before);
 }
 
 /// An effect applied while typing keeps the typing as its own step first, and the effect's own

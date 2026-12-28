@@ -170,6 +170,25 @@ fn line_break_hyphens_are_written_as_text_where_the_canvas_draws_them() {
     assert!(off < 0.5, "{real:?} vs {outlined:?}");
 }
 
+/// The hyphen that a font without one takes from the fallback font is written as text in that font:
+/// reopened, the export reads back whole, each hyphen where the canvas draws it.
+#[test]
+fn a_line_break_hyphen_from_the_fallback_font_is_written_as_text() {
+    let font = vectorcraft_text::test_fonts::limited_font("Pdfnohyphen Sans", "PdfnohyphenSans-Regular", "internatolz ").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let st = CharStyle { font_family: "Pdfnohyphen Sans".into(), ..style(20.0) };
+    let d = doc(vec![hyphenated("internationalization internationalization", st, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "the layout hyphenates: {drawn}");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    assert_eq!(solid(&texts(&back).concat()), solid(&drawn));
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "a hyphen at {p:?}: {got:?}");
+    }
+}
+
 #[test]
 #[ignore = "requires pinned language data; run in packed-hyphenation workflow"]
 fn rfc93_packed_regional_pdf_de_ch() {
@@ -642,6 +661,25 @@ fn variable_font_settings_are_real_text_in_their_own_glyphs() {
         widths.push(real.width());
     }
     assert!(widths[0] * 1.1 < widths[1] && widths[1] < widths[2], "{widths:?}");
+}
+
+/// A font whose `post` table ends inside its version, or whose list of glyph names is missing, is
+/// embedded all the same: such a table once made the whole export fail.
+#[test]
+fn type_in_a_font_with_a_damaged_post_table_is_real_text() {
+    use vectorcraft_text::test_fonts::{limited_font, with_tables};
+    let mut no_list = vec![0; 32];
+    no_list[1] = 2;
+    for (family, postscript, post) in
+        [("Pdfshortpost Sans", "PdfshortpostSans-Regular", vec![0, 3]), ("Pdfcutpost Sans", "PdfcutpostSans-Regular", no_list)]
+    {
+        let font = limited_font(family, postscript, "Type").unwrap();
+        assert_eq!(FontDb::global().add_font(with_tables(&font, &[(b"post", Some(post))]).unwrap()), 1, "{family}");
+        let st = CharStyle { font_family: family.into(), ..style(24.0) };
+        let r = pdf(&doc(vec![TextObject::point(Point::new(20.0, 60.0), "Type", st)]), false);
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Type"], "{family}");
+    }
 }
 
 #[test]

@@ -542,7 +542,8 @@ impl<'a> TypeEditor<'a> {
 
     /// Applies a frame's inputs and commands in the order they came. After a refused surrounding deletion, or a refused
     /// preedit that ended a composition, the text queued with the next IME commit is dropped, unless a later preedit in
-    /// the frame started a composition that the commit ends.
+    /// the frame started a composition that the commit ends. After a Paste that opens a question, nothing more of the
+    /// frame is applied: the question has the keys.
     fn apply_steps(&mut self, steps: Vec<EditorStep<TypeEditorCommand>>, view: ViewInfo, pasted: Option<String>, mut interrupt_ime: impl FnMut()) {
         // Inputs and commands in the order they came: once a command (Cmd+Enter) ended the edit, the frame's later
         // typing is not the edit's, as production read the frame's keys in order.
@@ -560,7 +561,11 @@ impl<'a> TypeEditor<'a> {
                     {
                         let _ = steps.next();
                     }
+                    let paste = matches!(input, EditorInput::Edit(EditCommand::Paste));
                     drop_commit_text |= self.apply(input, view, pasted.clone(), &mut interrupt_ime);
+                    if paste && self.app.modal_pending() {
+                        break;
+                    }
                 }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
@@ -756,7 +761,8 @@ impl Component for TypeEditor<'_> {
         let view = self.app.view_info();
         self.apply_steps(steps, view, pasted, || cx.ime_interrupt());
         for command in fired {
-            if self.app.session.tool_wants_text() {
+            // A question that a Paste of the frame opened has the keys.
+            if self.app.session.tool_wants_text() && !self.app.modal_pending() {
                 self.run(command, view);
             }
         }
@@ -801,18 +807,18 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<e
 }
 
 /// Types the text of the pass's events in the edited text, and deletes there with Backspace and Delete, in the order they
-/// came. The keys run no command ([`crate::caches::CanvasCache::typed_first_text`]).
+/// came. The keys that type run no command ([`crate::caches::CanvasCache::typed_first_text`]).
 fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
     use egui::Event;
     for event in ctx.input(|i| i.events.clone()) {
         match event {
             Event::Text(text) => {
-                app.canvas.typed_first_text = true;
+                app.canvas.typed_first_text.get_or_insert_with(|| crate::shortcuts::RightAlt::in_pass(ctx));
                 let r = app.session.tool_typed_text(&text, view);
                 crate::canvas::apply_requests(app, r);
             }
             Event::Key { key: key @ (egui::Key::Backspace | egui::Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => {
-                app.canvas.typed_first_text = true;
+                app.canvas.typed_first_text.get_or_insert_with(|| crate::shortcuts::RightAlt::in_pass(ctx));
                 text_key(app, if key == egui::Key::Delete { ToolKey::Delete } else { ToolKey::Backspace }, Mods::default());
             }
             _ => {}
@@ -891,6 +897,14 @@ pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: e
     if back {
         focus::request(ctx, FocusTarget::Id(editor));
     }
+}
+
+/// Applies `inputs`, which came in one frame, to the type being edited.
+#[cfg(test)]
+pub(crate) fn apply_inputs(app: &mut VectorcraftApp, inputs: impl IntoIterator<Item = EditorInput>) {
+    let view = app.view_info();
+    let mut editor = TypeEditor::new(app, Rect::NOTHING, egui::Context::default());
+    editor.apply_steps(inputs.into_iter().map(EditorStep::Input).collect(), view, None, || {});
 }
 
 #[cfg(test)]

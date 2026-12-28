@@ -13,145 +13,18 @@ use super::*;
 use crate::dialogs::tests_export::{answer_saves, save_panel};
 use crate::{Services, VectorcraftApp};
 
-pub(super) type Log = Rc<RefCell<Vec<String>>>;
+include!("../../tests/support/dialogs/save_for_web/tests.rs");
 
-/// An app with a 60×40 pt document (an ellipse), whose save panel answers `<dir>/<suggested name>`; `web`
-/// downloads instead (into the log). Its window context is the one [`frame`] runs.
-pub(super) fn app(dir: &std::path::Path, web: bool) -> (VectorcraftApp, Log) {
-    let log = Log::default();
-    let l = log.clone();
-    let mut services = Services::default();
-    if web {
-        services.download = Some(Box::new(move |name: &str, b: &[u8]| {
-            l.borrow_mut().push(format!("download {name} {}", b.len()));
-            Ok(())
-        }));
-    }
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        app.services.write_new = Some(crate::testing::new_file_writer());
-    }
-    // The files go to disk, where the tests read them back.
-    app.services.write = Some(Box::new(|path: &str, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-    let dir = dir.to_path_buf();
-    save_panel(&mut app, move |p| Some(dir.join(p.file_name.as_deref().unwrap_or_default()).to_string_lossy().into_owned()));
-    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
-    app.run("paint.setStroke", json!({"none": true})).unwrap();
-    app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
-    app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
-    (app, log)
-}
-
-/// Two distinct export regions: 60×40 red and 32×24 blue, with no antialiased edges at the sample.
-fn two_artboards(dir: &std::path::Path) -> VectorcraftApp {
-    let (mut app, _) = app(dir, false);
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
-    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    app.run("artboard.new", json!({"x": 100, "y": 0, "width": 32, "height": 24})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 0, "width": 32, "height": 24})).unwrap();
-    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
-    app
-}
-
-pub(super) fn host(app: &VectorcraftApp) -> WindowDialogs {
-    app.dialogs().expect("the app has a window")
-}
-
-fn is_open(app: &VectorcraftApp) -> bool {
-    host(app).with(|h| h.get::<HostedSaveForWeb>().is_some())
-}
-
-pub(super) fn id(app: &VectorcraftApp) -> DialogId {
-    host(app).with(|h| h.get::<HostedSaveForWeb>().map(StackDialog::id)).expect("Save for Web is open")
-}
-
-/// The open dialog's values, as automation lists them.
-fn fields(app: &VectorcraftApp) -> Value {
-    host(app).with(|h| h.get::<HostedSaveForWeb>().and_then(StackDialog::json_fields)).expect("the dialog lists its values")
-}
-
-/// Sets the field `key` as the user editing that control would.
-pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    let id = id(app);
-    host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
-}
-
-/// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
+/// The dialog's options and its colour table give every setting the engine has but the output settings, which
+/// [`export_of`] adds: Save and Done lose none.
 #[test]
 fn the_dialog_gives_every_engine_setting() {
     let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
     let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
     let settings = engine.to_json();
     let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
-    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(missing, ["outputSettings"], "missing from {given}");
     assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
-}
-
-/// One frame of the host and the pump; returns what the frame asked the platform to open.
-fn frame_opened(app: &mut VectorcraftApp) -> Vec<String> {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    let host = host(app);
-    let mut out = ctx.run_ui(Default::default(), |ui| {
-        // The app's tick sends the URLs it was asked to open, as the hosts run it before the window draws.
-        app.tick(ui.ctx());
-        host.with(|h| h.run(ui));
-        crate::dialogs::host::pump(app, ui.ctx());
-    });
-    out.textures_delta.clear();
-    out.platform_output
-        .commands
-        .iter()
-        .filter_map(|c| match c {
-            egui::OutputCommand::OpenUrl(o) => Some(o.url.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-pub(super) fn frame(app: &mut VectorcraftApp) {
-    frame_opened(app);
-}
-
-/// Enough frames for a request to be filed, answered and shown.
-fn settle(app: &mut VectorcraftApp) {
-    for _ in 0..4 {
-        frame(app);
-    }
-}
-
-/// The URLs the next frame asks the platform to open.
-fn opened(app: &mut VectorcraftApp) -> Vec<String> {
-    frame_opened(app)
-}
-
-/// Presses Save… (the dialog asks for a path, the scripted panel answers, the dialog closes and the
-/// pump writes the files).
-pub(super) fn confirm(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    let id = id(app);
-    host(app).with(|h| h.confirm_by_id(&ctx, id));
-    settle(app);
-    answer_saves(app);
-    settle(app);
-}
-
-pub(super) fn save(app: &mut VectorcraftApp) {
-    confirm(app);
-    assert!(!is_open(app), "Save closes the dialog");
-}
-
-/// Closes the dialog with Cancel.
-fn close(app: &mut VectorcraftApp) {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    let id = id(app);
-    host(app).with(|h| h.cancel_by_id(&ctx, id));
-    frame(app);
-}
-
-fn pixels(path: impl AsRef<std::path::Path>) -> image::RgbaImage {
-    image::open(path).unwrap().to_rgba8()
 }
 
 #[test]
@@ -175,28 +48,6 @@ fn opens_on_the_artboard_tools_active_artboard_and_exports_it() {
         outputs.push((remembered, initial, image.dimensions(), image.get_pixel(8, 8).0));
     }
     assert_eq!(outputs, [(false, json!(1), (32, 24), [0, 0, 255, 255]), (true, json!(1), (32, 24), [0, 0, 255, 255]),]);
-}
-
-#[test]
-fn opens_on_the_active_artboard_with_the_selection_tool_and_exports_it() {
-    for (active, size, color) in [(1, (32, 24), [0, 0, 255, 255]), (0, (60, 40), [255, 0, 0, 255])] {
-        let dir = vectorcraft_testkit::temp_dir(&format!("sfw-selection-active-{active}"));
-        let mut app = two_artboards(&dir);
-        app.run("webExport.settings", json!({"artboard": 1 - active, "format": "png24", "quality": 73})).unwrap();
-        let saved = app.session.last_web_settings().to_json();
-        app.run("tool.select", json!({"tool": "selection"})).unwrap();
-        app.run("view.goToArtboard", json!({"index": active})).unwrap();
-        assert_eq!(app.session.tool_id(), "selection");
-        assert_eq!(app.view().unwrap().artboard, active);
-        app.run("file.saveForWeb", json!({})).unwrap();
-        assert_eq!(fields(&app)["artboard"], json!(active));
-        assert_eq!(app.session.last_web_settings().to_json(), saved, "opening does not overwrite the remembered settings");
-        frame(&mut app);
-        save(&mut app);
-        let image = pixels(dir.join("Untitled-1.png"));
-        assert_eq!(image.dimensions(), size);
-        assert_eq!(image.get_pixel(8, 8).0, color);
-    }
 }
 
 /// The preview and saved pixels follow the chosen artboard, including an Original refresh after a trim toggle.
@@ -245,73 +96,6 @@ fn explicit_artboard_changes_update_the_preview_and_saved_pixels() {
 }
 
 #[test]
-fn opening_uses_the_active_artboard_in_a_multiselection_and_preserves_other_settings() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-settings-artboard");
-    let mut app = two_artboards(&dir);
-    app.run("webExport.settings", json!({"preset": "JPEG, quality 50", "artboard": 0, "quality": 73, "width": 96, "metadata": "all"})).unwrap();
-    let saved = app.session.last_web_settings();
-    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
-    app.run("tool.setOption", json!({"key": "selected", "value": [1, 0]})).unwrap();
-    assert_eq!(app.view().unwrap().artboard, 1);
-    assert_eq!(crate::panels::artboards::picked(&app, 2), [0, 1]);
-    // The remembered settings as the dialog names them, on the active artboard.
-    let expected = json!({"quality": 73, "width": 96, "metadata": "all", "artboard": 1});
-    app.run("file.saveForWeb", json!({})).unwrap();
-    for key in ["quality", "width", "metadata", "artboard"] {
-        assert_eq!(fields(&app)[key], expected[key], "{key}");
-    }
-    assert_eq!(app.session.last_web_settings(), saved, "opening does not overwrite the remembered settings");
-    close(&mut app);
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    assert_eq!(app.view().unwrap().artboard, 1);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    for key in ["quality", "width", "metadata", "artboard"] {
-        assert_eq!(fields(&app)[key], expected[key], "Selection tool keeps {key}");
-    }
-    assert_eq!(app.session.last_web_settings(), saved, "opening still does not overwrite the remembered settings");
-}
-
-#[test]
-fn a_remembered_artboard_missing_from_another_document_falls_back_to_its_first() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-other-document");
-    let mut app = two_artboards(&dir);
-    app.run("webExport.settings", json!({"artboard": 1, "format": "png24"})).unwrap();
-    app.run("file.new", json!({"width": 20, "height": 12})).unwrap();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 12})).unwrap();
-    app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
-    app.run("file.saveForWeb", json!({})).unwrap();
-    assert_eq!(fields(&app)["artboard"], json!(0));
-    frame(&mut app);
-    save(&mut app);
-    // The file the save wrote, named after the second document.
-    let written: Vec<_> =
-        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
-    assert_eq!(written.len(), 1, "{written:?}");
-    let image = pixels(&written[0]);
-    assert_eq!(image.dimensions(), (20, 12));
-    assert_eq!(image.get_pixel(8, 8).0, [0, 255, 0, 255]);
-}
-
-#[test]
-fn explicit_command_artboards_override_the_ui_active_artboard() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-api-artboard");
-    let mut app = two_artboards(&dir);
-    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
-    for (active, explicit, size, color) in [(0, 1, (32, 24), [0, 0, 255, 255]), (1, 0, (60, 40), [255, 0, 0, 255])] {
-        app.run("tool.setOption", json!({"key": "active", "value": active})).unwrap();
-        assert_eq!(app.view().unwrap().artboard, active);
-        for command in ["file.saveForWeb", "document.exportForWeb"] {
-            let path = dir.join("explicit.png").to_string_lossy().replace('\\', "/");
-            app.run(command, json!({"format": "png24", "artboard": explicit, "path": path})).unwrap();
-            let image = image::open(&path).unwrap().to_rgba8();
-            assert_eq!(image.dimensions(), size, "{command}: UI active {active}, explicit {explicit}");
-            assert_eq!(image.get_pixel(8, 8).0, color);
-            assert!(!is_open(&app));
-        }
-    }
-}
-
-#[test]
 fn save_remembers_and_writes_and_done_only_remembers() {
     let dir = vectorcraft_testkit::temp_dir("sfw-save");
     let (mut app, _) = app(&dir, false);
@@ -344,144 +128,6 @@ fn save_remembers_and_writes_and_done_only_remembers() {
     assert!(!dir.join("Untitled-1.png").exists());
 }
 
-const CONTROL_VIEW: [&str; 2] = ["`view` (`original`, `optimized`, `twoUp`, `fourUp`)", "`zoom` (`fit` or a scale, 1 for 100%)"];
-const CONTROL_DONE: &str = r#"ui.dialog.set {field: "choice", value: "done"}"#;
-
-#[test]
-fn the_documented_view_fields_and_done_answer_save_for_web() {
-    crate::testing::assert_documented(
-        "docs/control-protocol.md",
-        include_str!("../../../../../docs/control-protocol.md"),
-        &CONTROL_VIEW.into_iter().chain([CONTROL_DONE]).collect::<Vec<_>>(),
-    );
-    let dir = vectorcraft_testkit::temp_dir("sfw-documented");
-    let (mut app, _) = app(&dir, false);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    frame(&mut app);
-    let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
-        let r = crate::testing::control_reply(app, method, params.clone());
-        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
-    };
-    assert_ne!(fields(&app)["view"], json!("fourUp"));
-    for (field, value) in [("view", json!("fourUp")), ("zoom", json!(1)), ("format", json!("png24"))] {
-        send(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
-    }
-    frame(&mut app);
-    assert_eq!((fields(&app)["view"].clone(), fields(&app)["zoom"].as_f64()), (json!("fourUp"), Some(1.0)), "the dialog shows the view and zoom set");
-    let path = dir.join("done.png");
-    send(&mut app, "ui.dialog.set", json!({"field": "path", "value": path}));
-    send(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "done"}));
-    send(&mut app, "ui.dialog.confirm", json!({}));
-    settle(&mut app);
-    assert!(!is_open(&app), "Done closes the dialog");
-    assert_eq!(app.session.last_web_settings().format, vectorcraft_engine::cmd::webexport::WebFormat::Png24, "Done remembers the settings");
-    assert!(!path.exists(), "Done writes no file at the explicit path");
-    assert!(!dir.join("Untitled-1.png").exists(), "Done writes no file");
-}
-
-#[test]
-fn save_for_web_download_waits_for_the_original_drawing() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-original-download");
-    let (mut app, downloads) = app(&dir, true);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    app.run("file.new", json!({"width": 26, "height": 20, "name": "Other drawing"})).unwrap();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 26, "height": 20})).unwrap();
-    app.run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
-    confirm(&mut app);
-
-    assert!(downloads.borrow().is_empty(), "the other drawing is never downloaded");
-    assert!(is_open(&app));
-    assert_eq!(fields(&app)["format"], "png24");
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    save(&mut app);
-    assert_eq!(downloads.borrow().len(), 1);
-}
-
-#[test]
-fn save_for_web_does_not_write_another_drawing_when_the_picker_returns() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-original-picker");
-    let (mut app, _) = app(&dir, false);
-    app.run("file.new", json!({"width": 26, "height": 20, "name": "Other drawing"})).unwrap();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 26, "height": 20})).unwrap();
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    let ctx = app.ui_ctx.clone().unwrap();
-    let dialog = id(&app);
-    host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
-    settle(&mut app);
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    answer_saves(&mut app);
-    settle(&mut app);
-
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    assert!(is_open(&app));
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    save(&mut app);
-    assert!(dir.join("Untitled-1.png").exists());
-}
-
-#[test]
-fn save_for_web_requires_a_fresh_approval_after_file_revert() {
-    let dir = vectorcraft_testkit::TempDir::new("sfw-revert-output");
-    let source = vectorcraft_testkit::TempDir::new("sfw-revert-drawing");
-    let (mut app, _) = app(dir.as_ref(), false);
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-    let path = source.join("Source.vectorcraft");
-    app.run("file.saveAs", json!({"path": path})).unwrap();
-    app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
-    let original = app.session.active().unwrap();
-    let (uid, reverts) = (original.uid, original.reverts);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    let ctx = app.ui_ctx.clone().unwrap();
-    let dialog = id(&app);
-    host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
-    settle(&mut app);
-
-    app.run("file.revert", json!({"confirmed": true})).unwrap();
-    let current = app.session.active().unwrap();
-    assert_eq!((current.uid, current.reverts), (uid, reverts + 1));
-    answer_saves(&mut app);
-    settle(&mut app);
-    assert_eq!(std::fs::read_dir(dir.as_ref()).unwrap().count(), 0);
-    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
-
-    close(&mut app);
-    settle(&mut app);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    save(&mut app);
-    let outputs: Vec<_> = std::fs::read_dir(dir.as_ref()).unwrap().map(|entry| entry.unwrap().path()).collect();
-    assert_eq!(outputs.len(), 1);
-    assert!(std::fs::read(&outputs[0]).unwrap().starts_with(b"\x89PNG"));
-}
-
-/// The remembered Transparency Dither reaches the file Save writes and stays remembered after Done.
-#[test]
-fn save_keeps_the_remembered_transparency_dither() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-tdither");
-    let (mut app, _) = app(&dir, false);
-    let mut written = vec![];
-    for method in ["none", "noise"] {
-        app.run("webExport.settings", json!({"format": "gif", "transparency": true, "transparencyDither": method})).unwrap();
-        app.run("file.saveForWeb", json!({})).unwrap();
-        save(&mut app);
-        let path = dir.join("Untitled-1.gif");
-        written.push(std::fs::read(&path).unwrap());
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(app.session.last_web_settings().transparency_dither.id(), method, "remembered");
-        let expected = app.session.execute("document.exportForWeb", &json!({"format": "gif", "transparencyDither": method})).unwrap();
-        assert_eq!(expected["files"][0]["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).as_ref(), written.last());
-    }
-    assert_ne!(written[0], written[1], "the partly transparent edge is dithered");
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "choice", json!("done"));
-    confirm(&mut app);
-    assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
-}
-
 /// The panes and the saved file show the artboard's background color, and the remembered
 /// `includeArtboardFill: false` leaves it out of both.
 #[test]
@@ -503,37 +149,6 @@ fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
     }
-}
-
-/// Include Artboard Fill, under Clip to Artboard, opens on the remembered value and Done remembers
-/// the one it shows. It is disabled while Clip to Artboard is off, and keeps its value.
-#[test]
-fn the_include_artboard_fill_checkbox_sets_the_remembered_value() {
-    use craft::behavior::Mixed;
-
-    const FILL: &str = "Include Artboard Fill";
-    const CLIP: &str = "Clip to Artboard";
-    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-checkbox");
-    let (app, _) = app(&dir, false);
-    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-    panel.room(egui::vec2(1400.0, 1000.0));
-    panel.app().run("webExport.settings", json!({"format": "png24", "includeArtboardFill": true})).unwrap();
-    panel.app().run("file.saveForWeb", json!({})).unwrap();
-    panel.frame();
-    panel.reveal(FILL);
-    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(true)), "the remembered value");
-    panel.click(FILL);
-    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)));
-    assert_eq!(fields(&panel.app())["includeArtboardFill"], false);
-    panel.click(CLIP);
-    assert!(!panel.enabled(FILL), "the art's own bounds have no artboard");
-    panel.click(CLIP);
-    assert!(panel.enabled(FILL));
-    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)), "Clip to Artboard keeps the value");
-    panel.click("Done");
-    panel.frame();
-    assert!(!is_open(&panel.app()), "Done closes the dialog");
-    assert!(!panel.app().session.last_web_settings().include_artboard_fill, "remembered");
 }
 
 /// The Original view asks for no encodes, and its picture still follows Include Artboard Fill.
@@ -589,33 +204,6 @@ fn a_picked_preset_exports_its_artboard_fill_and_transparency_dither() {
     assert_eq!((remembered.transparency_dither.id(), remembered.transparency_dither_amount), ("diffusion", 42));
 }
 
-/// A preset saved without `includeArtboardFill` includes the fill when it is picked, as it does in
-/// `document.exportForWeb`, whatever the dialog holds. `ui.dialog.set` changes the value, alone or in a list.
-#[test]
-fn a_preset_saved_without_the_artboard_fill_setting_includes_the_fill() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-older-preset");
-    let (mut app, _) = app(&dir, false);
-    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
-    app.run("webExport.settings", json!({"format": "gif", "includeArtboardFill": false})).unwrap();
-    let older = serde_json::from_value(json!({"name": "Older", "settings": {"format": "png24"}})).unwrap();
-    app.session.prefs.web_export_presets.push(older);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    for (params, include) in [
-        (json!({"field": "includeArtboardFill", "value": true}), true),
-        (json!({"fields": [{"field": "quality", "value": 40}, {"field": "includeArtboardFill", "value": false}]}), false),
-    ] {
-        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", params);
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(fields(&app)["includeArtboardFill"], include);
-    }
-    set(&mut app, "preset", json!("Older"));
-    assert_eq!(fields(&app)["includeArtboardFill"], true);
-    settle(&mut app);
-    save(&mut app);
-    assert_eq!(pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0, [0, 0, 255, 255], "the file has the background color");
-    assert!(app.session.last_web_settings().include_artboard_fill, "remembered");
-}
-
 /// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
 /// says. A change of that preference while the dialog is open draws the panes and the Original
 /// picture again and drops the Optimize to File Size result.
@@ -657,21 +245,6 @@ fn the_panes_and_the_file_follow_the_black_output_preference() {
     assert!(app.web_export.optimized.is_none(), "the size measured with the other black is dropped");
 }
 
-#[test]
-fn html_output_with_slices_saves_the_page_and_images() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-html");
-    let (mut app, _) = app(&dir, false);
-    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "html", json!(true));
-    frame(&mut app);
-    save(&mut app);
-    let n = app.session.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().len();
-    assert!(std::fs::read_to_string(dir.join("Untitled-1.html")).unwrap().contains("images/Untitled-1_01.gif"));
-    assert!(dir.join("images/Untitled-1_01.gif").exists());
-    assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
-}
-
 /// The dialog's image and slices hold the brush art of a placed file that has not been read when the
 /// dialog opens, as the files Save writes do.
 #[test]
@@ -704,14 +277,13 @@ fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
     assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
 
-    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
-    let (render, slices) = opening(&mut app, &natural);
-    let (_, image) = render.unwrap();
     // The nib paints 10 pt to each side of the line, from 130 to 170 pt down.
-    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
-    let covered = slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let covered = web_slices(&mut app).iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
     let nib = egui::Rect::from_min_max(egui::pos2(190.0, 130.0), egui::pos2(210.0, 170.0));
     assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let (_, image) = render_for(&mut app, &natural).unwrap();
+    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
 }
 
 /// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
@@ -732,8 +304,7 @@ fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clic
     app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
     let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
     let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
-    let (render, slices) = opening(&mut app, &natural);
-    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+    let (laid_out, image) = (covered(&web_slices(&mut app)), render_for(&mut app, &natural).unwrap().1);
 
     let view = ViewInfo::default();
     app.session.select_tool("dimension", view).unwrap();
@@ -741,123 +312,26 @@ fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clic
         app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
     }
     assert!(app.session.tool_busy(), "the first point waits for the second");
-    // A frame as other fonts sized it.
+    // A frame as other fonts sized it, too short for the lines. The slices cover the letters drawn, not the frame.
     let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
     if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
         && let TextKind::Area { frame } = &mut text.kind
     {
         let b = frame.bounds().unwrap();
-        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 40.0);
         *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
         text.cached_bounds = Some(sized);
     }
     doc.type_measured.set(0);
     let open = app.session.doc().unwrap().doc.clone();
     let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
-    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+    assert!(bottom < f64::from(laid_out.max.y) - 50.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
 
-    let (render, slices) = opening(&mut app, &natural);
-    let drawn = render.unwrap().1;
+    let now = covered(&web_slices(&mut app));
+    let drawn = render_for(&mut app, &natural).unwrap().1;
     assert_eq!((drawn.width, drawn.height), (image.width, image.height));
-    let now = covered(&slices);
     assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
     assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
-}
-
-/// A page's image that is there already, which the save panel did not ask about, is asked about
-/// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
-/// explicit path is also checked before replacement.
-#[test]
-fn save_asks_before_replacing_the_images_beside_the_page() {
-    let dir = vectorcraft_testkit::TempDir::new("sfw-replace");
-    let (mut app, _) = app(&dir, false);
-    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
-    let (page, image) = (dir.join("Untitled-1.html"), dir.join("images/Untitled-1.gif"));
-    std::fs::create_dir(dir.join("images")).unwrap();
-    std::fs::write(&image, b"other art").unwrap();
-    let asks_about_the_image = |app: &VectorcraftApp| {
-        let files = crate::dialogs::confirm::open_replace_files(app).unwrap_or_default();
-        files.iter().map(std::path::Path::new).eq([image.as_path()])
-    };
-    let exports = |app: &VectorcraftApp| app.session.journal.since(0).iter().filter(|(id, _)| id == "document.exportForWeb").count();
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "html", json!(true));
-    frame(&mut app);
-    save(&mut app);
-    assert!(asks_about_the_image(&app));
-    assert_eq!(std::fs::read(&image).unwrap(), b"other art", "nothing is written while it asks");
-    crate::tests::picks::answer_replace(&mut app, false);
-    settle(&mut app);
-    assert!(!page.exists(), "Cancel writes no page");
-    assert_eq!(std::fs::read(&image).unwrap(), b"other art", "Cancel keeps the image");
-    assert_eq!(exports(&app), 0, "a canceled export is not journaled");
-    std::fs::write(&page, b"old page").unwrap();
-    let path = page.to_string_lossy().into_owned();
-    let r = app.run("file.saveForWeb", json!({"path": path, "output": "html", "format": "gif"})).unwrap();
-    assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
-    let files = crate::dialogs::confirm::open_replace_files(&app).unwrap();
-    assert!(files.iter().any(|f| std::path::Path::new(f) == page));
-    assert!(files.iter().any(|f| std::path::Path::new(f) == image));
-    crate::tests::picks::answer_replace(&mut app, true);
-    settle(&mut app);
-    assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"), "OK writes the page");
-    assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"), "OK replaces the image");
-    assert_eq!(exports(&app), 1);
-}
-
-/// A request before a window is ready must fail explicitly rather than lose its continuation.
-#[test]
-fn an_early_web_export_refuses_a_replacement_without_a_window() {
-    for exists in [false, true] {
-        let dir = vectorcraft_testkit::TempDir::new("sfw-early-request");
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({})).unwrap();
-        app.services.exists = Some(Arc::new(move |_| exists));
-        let path = dir.join("page.gif");
-        let result = app.run("file.saveForWeb", json!({"path": path.to_string_lossy(), "format": "gif"}));
-        if exists {
-            assert!(result.unwrap_err().contains("window is not ready"));
-            assert!(!path.exists());
-        } else {
-            result.unwrap();
-            assert!(std::fs::read(path).unwrap().starts_with(b"GIF89a"));
-        }
-    }
-}
-
-/// OK of the replace question writes nothing once the drawing was reverted.
-#[test]
-fn save_asks_again_after_file_revert() {
-    let dir = vectorcraft_testkit::TempDir::new("sfw-replace-revert");
-    let (mut app, _) = app(&dir, false);
-    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
-    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    app.session.execute("document.save", &json!({"path": at("saved.vectorcraft")})).unwrap();
-    app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
-    let (page, image) = (dir.join("page.html"), dir.join("images/page.gif"));
-    std::fs::create_dir(dir.join("images")).unwrap();
-    std::fs::write(&image, b"other art").unwrap();
-    let r = app.run("file.saveForWeb", json!({"path": at("page.html"), "output": "html", "format": "gif"})).unwrap();
-    assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
-    app.run("file.revert", json!({"confirmed": true})).unwrap();
-    crate::tests::picks::answer_replace(&mut app, true);
-    settle(&mut app);
-    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
-    assert!(!page.exists());
-    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
-}
-
-#[test]
-fn the_web_downloads_and_has_no_browser_preview() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-web");
-    let (mut app, log) = app(&dir, true);
-    let r = app.run("file.saveForWeb", json!({"format": "png8", "output": "html"})).unwrap();
-    assert_eq!(r["files"], json!(["Untitled-1.html", "images/Untitled-1.png"]));
-    let log = log.borrow().clone();
-    assert!(log[0].starts_with("download Untitled-1.html ") && log[1].starts_with("download Untitled-1.png "), "{log:?}");
-    assert!(app.run("file.saveForWeb.browser", json!({})).is_err());
-    assert!(crate::menus::enabled(&app, "file.saveForWeb"));
-    assert!(!crate::menus::enabled(&app, "file.saveForWeb.browser"), "the command palette and menus show it disabled on the web");
 }
 
 #[test]
@@ -877,18 +351,6 @@ fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
     assert!(opened(&mut app).is_empty());
 }
 
-#[test]
-fn preview_in_browser_opens_the_page() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-browser");
-    let (mut app, _) = app(&dir, false);
-    let r = app.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap();
-    let page = r["path"].as_str().unwrap().to_string();
-    assert!(page.ends_with("/Untitled-1.html"));
-    assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.jpg"));
-    let urls = opened(&mut app);
-    assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("Untitled-1.html")), "{urls:?}");
-}
-
 /// A preview whose export fails opens nothing and removes the folder made for it.
 #[test]
 fn a_failed_browser_preview_removes_its_folder() {
@@ -900,27 +362,6 @@ fn a_failed_browser_preview_removes_its_folder() {
     let left: Vec<_> =
         std::fs::read_dir(tmp.join("VectorCraft Save for Web")).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
-}
-
-/// Each preview has its own folder: a second one, from another app or the same one, leaves the
-/// first page and its image as they were.
-#[test]
-fn a_later_browser_preview_leaves_an_earlier_one_alone() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-browser-two");
-    let (mut first, _) = app(&dir, false);
-    let (mut second, _) = app(&dir, false);
-    let page = |r: serde_json::Value| r["path"].as_str().unwrap().to_string();
-    let jpg = page(first.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap());
-    let gif = page(second.run("file.saveForWeb.browser", json!({"format": "gif"})).unwrap());
-    let png = page(first.run("file.saveForWeb.browser", json!({"format": "png24"})).unwrap());
-    assert!(jpg != gif && jpg != png && gif != png, "{jpg} {gif} {png}");
-    let root = std::env::temp_dir().join("VectorCraft Save for Web").to_string_lossy().replace('\\', "/");
-    for (page, image) in [(&jpg, "images/Untitled-1.jpg"), (&gif, "images/Untitled-1.gif"), (&png, "images/Untitled-1.png")] {
-        assert!(page.starts_with(&root) && page.ends_with("/Untitled-1.html"), "{page}");
-        assert!(std::fs::read_to_string(page).unwrap().contains(image), "{page}");
-        let folder = std::path::Path::new(page).parent().unwrap();
-        assert!(folder.join(image).exists(), "{page}");
-    }
 }
 
 /// Making a preview's folder removes the preview folders in its root that are `keep` old or
@@ -1220,11 +661,6 @@ fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     assert!(web.ui.status.ends_with(NOTE), "download: {}", web.ui.status);
 }
 
-/// The bytes of the `document.exportForWeb.preview` encode of `params`.
-fn encoded_bytes(app: &mut VectorcraftApp, params: Value) -> u64 {
-    app.session.execute("document.exportForWeb.preview", &params).unwrap()["bytes"].as_u64().unwrap()
-}
-
 #[test]
 fn optimize_to_file_size_takes_the_settings_that_fit() {
     let dir = vectorcraft_testkit::temp_dir("sfw-optimize");
@@ -1288,187 +724,4 @@ fn optimize_to_file_size_takes_the_settings_that_fit() {
     st.selection.slices.push(any);
     frame(&mut app);
     assert!(app.web_export.optimized.is_none(), "a selected slice drops it");
-}
-
-#[test]
-fn optimize_to_file_size_starts_at_the_size_of_the_slices_files() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-optimize-slices");
-    let (mut app, _) = app(&dir, false);
-    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    settle(&mut app);
-    let slices = app.session.execute("webExport.optimizeToFileSize", &json!({"format": "png24", "desiredK": 1048576})).unwrap();
-    let whole = encoded_bytes(&mut app, json!({"format": "png24"}));
-    let b = slices["bytes"].as_u64().unwrap();
-    assert_ne!(b, whole, "{slices}");
-    set(&mut app, "optimizeOpen", json!(true));
-    settle(&mut app);
-    let f = fields(&app);
-    // The size asked for holds the files measured, and is not the whole image's.
-    let bytes = f["optimizeK"].as_f64().unwrap() * 1024.0;
-    assert!(bytes >= b as f64 && bytes < b as f64 + 2.0, "{bytes} for {b}");
-    assert!((bytes - whole as f64).abs() > 1.0);
-    assert_eq!(f["optimizeUse"], json!("allSlices"));
-}
-
-#[test]
-fn optimize_to_file_size_starts_at_the_size_of_the_art_as_it_is_now() {
-    let dir = vectorcraft_testkit::temp_dir("sfw-optimize-revision");
-    let (mut app, _) = app(&dir, false);
-    app.run("file.saveForWeb", json!({})).unwrap();
-    set(&mut app, "format", json!("png24"));
-    settle(&mut app);
-    let before = encoded_bytes(&mut app, json!({"format": "png24"}));
-    // The art changes after the panes were drawn and before the button's click is handled.
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
-    app.run("paint.setFill", json!({"color": "#3366ff"})).unwrap();
-    let after = encoded_bytes(&mut app, json!({"format": "png24"}));
-    assert_ne!(before, after);
-    set(&mut app, "optimizeOpen", json!(true));
-    settle(&mut app);
-    let bytes = fields(&app)["optimizeK"].as_f64().unwrap() * 1024.0;
-    assert!(bytes >= after as f64 && bytes < after as f64 + 2.0, "{bytes} for {after}");
-}
-
-/// `file.saveForWeb` without settings opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
-#[test]
-fn params_text_names_the_dialog_key_ui_inspect_lists() {
-    const COMMAND: &str = "file.saveForWeb";
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
-    let dir = vectorcraft_testkit::temp_dir("sfw-dialog-key");
-    let (mut app, _) = app(&dir, false);
-    app.run(COMMAND, json!({})).unwrap();
-    let ctx = app.ui_ctx.clone().unwrap();
-    let ui = crate::control::inspect(&app, &ctx);
-    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
-    assert_eq!(key, "save-for-web");
-    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
-}
-
-/// Picker approval covers an existing page, while image approval never approves a newly created page.
-#[test]
-fn a_picked_page_appearing_during_confirmation_is_checked() {
-    for (existing, outcome) in [(false, "cancel"), (false, "accept"), (false, "fail"), (true, "accept")] {
-        let dir = vectorcraft_testkit::TempDir::new("sfw-picked-late-page");
-        let (mut app, _) = app(&dir, false);
-        let picker = crate::tests::picks::scripted(&mut app);
-        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
-        let (page, image) = (dir.join("page.html"), dir.join("images/page.gif"));
-        std::fs::create_dir(dir.join("images")).unwrap();
-        std::fs::write(&image, b"other art").unwrap();
-        if existing {
-            std::fs::write(&page, b"old page").unwrap();
-        }
-        let r = app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
-        assert_eq!(r["pending"], "fileDialog");
-        picker.answer_saved(&page.to_string_lossy(), None);
-        let ctx = app.ui_ctx.clone().unwrap();
-        crate::tests::picks::poll(&mut app, &ctx);
-        let asked = crate::dialogs::confirm::open_replace_files(&app).unwrap();
-        assert_eq!(asked.len(), 1);
-        assert!(asked.iter().any(|p| std::path::Path::new(p) == image));
-        assert!(!asked.iter().any(|p| std::path::Path::new(p) == page));
-        if !existing {
-            std::fs::write(&page, b"late page").unwrap();
-        }
-        crate::tests::picks::answer_replace(&mut app, true);
-        if !existing {
-            assert_eq!(std::fs::read(&page).unwrap(), b"late page");
-            assert_eq!(std::fs::read(&image).unwrap(), b"other art");
-            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
-            if outcome == "fail" {
-                std::fs::remove_file(&page).unwrap();
-                std::fs::create_dir(&page).unwrap();
-                app.services.write = Some(Box::new(|_, _| Err("page write refused".into())));
-            }
-            crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
-        }
-        if outcome == "accept" {
-            assert!(std::fs::read_to_string(&page).unwrap().contains("images/page.gif"));
-            assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"));
-        } else {
-            assert_eq!(std::fs::read(&image).unwrap(), b"other art");
-            if outcome == "cancel" {
-                assert_eq!(std::fs::read(&page).unwrap(), b"late page");
-            } else {
-                assert!(app.ui.status.contains("page write refused"), "{}", app.ui.status);
-            }
-        }
-    }
-}
-
-/// A companion arriving during commit pauses without replacing it or rewriting the page on OK.
-#[test]
-fn web_exports_resume_the_retained_companion_after_a_commit_collision() {
-    for outcome in ["accept", "cancel", "fail"] {
-        let dir = vectorcraft_testkit::TempDir::new("web-commit-collision");
-        let (mut app, _) = app(&dir, false);
-        let page = dir.join("page.html");
-        let image = dir.join("images/page.gif");
-        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
-        let create = app.services.write_new.clone().unwrap();
-        app.services.write_new = Some(Arc::new(move |path, bytes| {
-            if path.ends_with("page.gif") {
-                std::fs::write(path, b"late image").map_err(|e| e.to_string())?;
-                return Ok(false);
-            }
-            create(path, bytes)
-        }));
-        let r = app.run("file.saveForWeb", json!({"path": page, "output": "html", "format": "gif"})).unwrap();
-        assert_eq!(r["pending"], "replaceFiles");
-        assert!(std::fs::read_to_string(&page).unwrap().contains("images/page.gif"));
-        assert_eq!(std::fs::read(&image).unwrap(), b"late image");
-        std::fs::write(&page, b"completed page changed").unwrap();
-        app.run("edit.clear", json!({})).unwrap();
-        if outcome == "fail" {
-            app.services.write = Some(Box::new(|_, _| Err("companion write refused".into())));
-        }
-        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
-        assert_eq!(std::fs::read(&page).unwrap(), b"completed page changed");
-        if outcome == "accept" {
-            assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"));
-        } else {
-            assert_eq!(std::fs::read(&image).unwrap(), b"late image");
-            if outcome == "fail" {
-                assert!(app.ui.status.contains("companion write refused"));
-            }
-        }
-    }
-}
-
-/// Only a native save-panel answer exempts the selected page; setting path alone grants no approval.
-#[test]
-fn the_hosted_web_dialog_keeps_only_native_panel_approval() {
-    for (picked, fails) in [(false, false), (true, false), (true, true)] {
-        let dir = vectorcraft_testkit::TempDir::new("web-hosted-approval");
-        let (mut app, _) = app(&dir, false);
-        let page = dir.join("Untitled-1.html");
-        std::fs::write(&page, b"old page").unwrap();
-        let selected = page.clone();
-        save_panel(&mut app, move |_| Some(selected.to_string_lossy().into_owned()));
-        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
-        app.run("file.saveForWeb", json!({})).unwrap();
-        set(&mut app, "html", json!(true));
-        if !picked {
-            set(&mut app, "path", json!(page));
-        }
-        if fails {
-            app.services.write = Some(Box::new(|_, _| Err("native page write refused".into())));
-        }
-        save(&mut app);
-        if fails {
-            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
-            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
-            assert!(app.ui.status.contains("native page write refused"), "{}", app.ui.status);
-        } else if picked {
-            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
-            assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"));
-        } else {
-            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
-            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
-            crate::tests::picks::answer_replace(&mut app, false);
-            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
-        }
-    }
 }

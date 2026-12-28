@@ -6,6 +6,7 @@ use vectorcraft_doc::NodeKind;
 use super::*;
 use crate::cmd::parse_range;
 
+include!("../../../../engine/src/tests/support/cmd/fileio/exif_block.rs");
 include!("../../../../engine/src/tests/support/cmd/fileio/tests.rs");
 
 fn open(s: &mut Session, name: &str, bytes: &[u8]) -> Value {
@@ -241,6 +242,140 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
     }
 }
 
+/// Open and Place warn of the channels of a TIFF that aren't shown, in RGB, Lab, gray and CMYK, and
+/// not of its alpha.
+#[test]
+fn a_tiff_with_channels_that_are_not_shown_opens_and_places_with_a_warning() {
+    const ONE: &str = "an extra channel of this TIFF image isn't shown";
+    const TWO: &str = "2 extra channels of this TIFF image aren't shown";
+    for (photometric, color) in [(1, 1), (2, 3), (5, 4), (8, 3)] {
+        for (extra, want) in [(&[2][..], None), (&[0][..], Some(ONE)), (&[2, 0][..], Some(ONE)), (&[0, 0][..], Some(TWO))] {
+            let what = format!("photometric {photometric}, extra samples {extra:?}");
+            let file = hand_tiff(photometric, 8, extra, false, &vec![vec![100; 6]; color + extra.len()]);
+            let note = |r: &Value| {
+                let warnings = r["warnings"].as_array().unwrap();
+                warnings.iter().filter_map(Value::as_str).find(|w| w.contains("TIFF image")).map(str::to_string)
+            };
+            let mut s = Session::new();
+            let opened = note(&open(&mut s, "a.tif", &file));
+            let args = json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)});
+            let placed = note(&s.execute("file.place", &args).unwrap());
+            for got in [opened, placed] {
+                assert_eq!(got.is_some(), want.is_some(), "{what}: {got:?}");
+                assert!(want.is_none_or(|want| got.is_some_and(|got| got.contains(want))), "{what}");
+            }
+        }
+    }
+}
+
+/// A 16-bit gray BigTIFF with alpha opens with its samples at 16 bits.
+#[test]
+fn a_gray_bigtiff_with_alpha_keeps_its_depth() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let samples = [300u16, 65_535, 40_000, 1000];
+    let data = samples.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+    let img = Image::from_raw(2, 1, ChannelLayout::GrayA, SampleType::U16, data).unwrap();
+    let file = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let opened = raster_image(&file).unwrap();
+    match image::load_from_memory(&opened.blob.bytes).unwrap() {
+        image::DynamicImage::ImageLumaA16(img) => assert_eq!(img.into_raw(), samples),
+        other => panic!("16-bit gray with alpha: {:?}", other.color()),
+    }
+    assert_eq!(opened.note, None);
+}
+
+/// A BigTIFF of CMYK inks opens with its inks, as a TIFF does.
+#[test]
+fn a_cmyk_bigtiff_opens_with_its_inks() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    let inks = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut out = Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut out).unwrap().write_image::<CMYK8>(2, 1, &inks).unwrap();
+    let mut s = Session::new();
+    open(&mut s, "a.tif", &out.into_inner());
+    let blob = &s.doc().unwrap().doc.images[&image_of(&s).key];
+    assert_eq!(blob.cmyk().map(|i| i.data), Some(inks.to_vec()));
+}
+
+/// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
+/// after it, at that image's resolution and the way its orientation turns it.
+#[test]
+fn a_tiff_after_a_reduced_copy_with_alpha_places_as_the_full_image() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut out).unwrap();
+    let mut copy = enc.new_image::<colortype::CMYKA8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::ExtraSamples, &[2u16][..]).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
+    copy.write_data(&[0, 200, 0, 0, 128]).unwrap();
+    let mut full = enc.new_image::<colortype::RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height, img.ppi), (3, 1, Some((300.0, 300.0))));
+    let rgba = image::load_from_memory(&img.blob.bytes).unwrap().to_rgba8().into_raw();
+    assert_eq!(rgba, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255], "opaque, turned by half");
+}
+
+/// A BigTIFF opens and places at the resolution of the image it shows and the way that image's
+/// orientation turns it, not as the reduced copy before it says.
+#[test]
+fn a_bigtiff_places_at_the_resolution_and_orientation_of_the_image_it_shows() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new_big(&mut out).unwrap();
+    let mut copy = enc.new_image::<RGB8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
+    copy.write_data(&[9, 9, 9]).unwrap();
+    let mut full = enc.new_image::<RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 8u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height, img.ppi), (1, 3, Some((300.0, 300.0))));
+    let rgb = image::load_from_memory(&img.blob.bytes).unwrap().to_rgb8().into_raw();
+    assert_eq!(rgb, [0, 0, 255, 0, 255, 0, 255, 0, 0], "a quarter turn counterclockwise");
+}
+
+/// A CMYK TIFF written again as the full image after a reduced copy keeps that image's clipping
+/// path, not the copy's, and turns it the way that image's orientation turns its pixels.
+#[test]
+fn a_cmyk_tiff_after_a_reduced_copy_keeps_its_clipping_path() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    use tiff::tags::Tag;
+    let clip = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, x, 1.0));
+    let marker = |x: f64| format!("VectorCraft clip\n{}", serde_json::to_string(&clip(x)).unwrap());
+    let open = |orientation: u16| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut copy = enc.new_image::<CMYK8>(1, 1).unwrap();
+        copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+        copy.encoder().write_tag(Tag::ImageDescription, marker(1.0).as_str()).unwrap();
+        copy.write_data(&[0, 200, 0, 0]).unwrap();
+        let mut full = enc.new_image::<CMYK8>(3, 1).unwrap();
+        full.encoder().write_tag(Tag::ImageDescription, marker(2.0).as_str()).unwrap();
+        full.encoder().write_tag(Tag::Orientation, orientation).unwrap();
+        full.write_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap();
+        raster_image(&out.into_inner()).unwrap()
+    };
+    let img = open(1);
+    assert_eq!((img.width, img.height), (3, 1));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    assert_eq!(img.clip, Some((clip(2.0), craft_geom::FillRule::EvenOdd)));
+    // A quarter turn counterclockwise puts the first pixel at the bottom.
+    let img = open(8);
+    assert_eq!((img.width, img.height), (1, 3));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    let (path, rule) = img.clip.expect("its clipping path is kept");
+    assert_eq!((path.bounds(), rule), (Some(craft_geom::Rect::new(0.0, 1.0, 1.0, 3.0)), craft_geom::FillRule::EvenOdd));
+}
+
 /// A 16-bit RGB TIFF whose samples need more than the allowance (6 bytes a pixel), though its RGBA
 /// pixels would fit, is refused as too large to draw before it is decoded.
 #[test]
@@ -254,7 +389,7 @@ fn tiffs_whose_samples_pass_the_allowance_are_too_large() {
         file[at..at + 4].copy_from_slice(&side.to_le_bytes());
     }
     let e = raster_image(&file).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw: it needs 2.3 GB of memory, and one image can use up to 2 GB");
 }
 
 /// A planar CMYK TIFF opens and places with its ink amounts, stored as a TIFF the image decoder
@@ -556,6 +691,7 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pct",
             "dwg"
@@ -595,6 +731,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pict",
             "dwg"
@@ -948,6 +1085,32 @@ fn a_save_refuses_disagreeing_options_and_names_unread_native_ones() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A native export that the encoder refuses, or that is canceled, leaves the file at its path as it
+/// was, and no temporary file behind.
+#[test]
+fn a_native_export_that_fails_leaves_the_file_as_it_was() {
+    let d = vectorcraft_testkit::TempDir::new("native-export-fails");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = d.join("a.vectorcraft");
+    std::fs::write(&path, b"before").unwrap();
+    let canceled = crate::cancel::CancelToken::new();
+    canceled.cancel();
+    for command in ["document.export", "document.exportSelection"] {
+        let e = s.execute(command, &json!({"path": path, "version": 1, "compress": true})).unwrap_err();
+        assert!(!matches!(e, EngineError::Cancelled), "{command}: {e}");
+        let e = crate::cancel::scope(&canceled, None, || s.execute(command, &json!({"path": path}))).unwrap_err();
+        assert!(matches!(e, EngineError::Cancelled), "{command}: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{command}");
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1, "{command} left a temporary file");
+    }
+    // With options the encoder takes, both write the file.
+    for command in ["document.export", "document.exportSelection"] {
+        let r = s.execute(command, &json!({"path": path})).unwrap();
+        assert_eq!(r["bytes"], std::fs::metadata(&path).unwrap().len(), "{command}: {r}");
+    }
+}
+
 /// A native save whose file write fails partway (a full disk) leaves the file as it was, and no
 /// temporary file behind.
 #[test]
@@ -984,7 +1147,7 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "compress": compress})).unwrap();
         let job = save_job(&mut s, plan).unwrap();
         let e = job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut FailAfter { inner: w, left: 10_000 }))).unwrap_err();
-        assert!(e.to_string().contains("disk full") || e.to_string().contains("couldn't be encoded"), "{e}");
+        assert_eq!(e.to_string(), format!("{path}: disk full"), "compress: {compress}");
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }

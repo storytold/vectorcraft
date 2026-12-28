@@ -162,7 +162,8 @@ enum SelDrag {
     /// the plane's normal (5 pressed while dragging); `shift`: Shift at the last event; `copy`: whether
     /// the move copies ([`ToolContext::drag_copies`]).
     Move { ids: Vec<NodeId>, from: Point, last: Point, plane: Plane, began: bool, perp: bool, copy: bool, shift: bool },
-    /// Dragging `handle` of the perspective bounding box `rect` (plane space, on `plane` at `depth`).
+    /// Dragging `handle` of the perspective bounding box `rect` (plane space, on `plane` at `depth`):
+    /// scales `ids`, the selected objects on `plane` ([`PerspectiveGrid::resized_together`]).
     Scale { ids: Vec<NodeId>, plane: Plane, depth: f64, rect: Rect, handle: BoxHandle },
     /// Dragging a plane widget.
     Plane(PlaneDrag),
@@ -171,7 +172,9 @@ enum SelDrag {
 /// The Perspective Selection tool: selects, moves (Shift constrains to plane-space 45° directions,
 /// Alt copies; press 5 while dragging to move perpendicular to the plane) and scales (bounding-box
 /// handles; Shift proportional, Alt from the center) objects within their perspective planes; the
-/// arrow keys nudge them in perspective.
+/// arrow keys nudge them in perspective. Moves and nudges take the whole selection, each object along
+/// its own plane; the handles scale only the objects on the box's plane. A selected object that reaches
+/// past its plane's horizon stays where it is ([`PerspectiveGrid::left_out`]), and a status message says so.
 #[derive(Default)]
 pub struct PerspectiveSelectionTool {
     drag: SelDrag,
@@ -183,8 +186,15 @@ pub struct PerspectiveSelectionTool {
 /// The selection's perspective bounding box: plane, depth, plane-space rect and the homography
 /// that draws it.
 fn selection_persp_box(cx: &ToolContext, g: &PerspectiveGrid) -> Option<(Plane, f64, Rect, Homography)> {
-    let (plane, depth, rect) = g.plane_bounds(cx.doc, &cx.selection.objects)?;
+    let targets = g.selection_targets(cx.doc, &cx.selection.objects);
+    let (plane, depth, rect) = g.plane_bounds(cx.doc, &targets)?;
     Some((plane, depth, rect, g.homography_at(plane, depth)?))
+}
+
+/// The status message about the selected objects that a drag leaves out ([`PerspectiveGrid::left_out`]).
+fn left_out_status(cx: &ToolContext, g: &PerspectiveGrid) -> Option<Action> {
+    let out = g.left_out(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects));
+    super::left_out_message(out.len()).map(Action::Status)
 }
 
 /// The handle of the perspective box (`rect` drawn by `h`) within `tol` of `p`.
@@ -273,24 +283,32 @@ impl Tool for PerspectiveSelectionTool {
                 }
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
+                    && let Some(ids) = g.resized_together(cx.doc, &g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects)))
                 {
-                    self.drag = SelDrag::Scale { ids: cx.selection.objects.clone(), plane, depth, rect, handle };
-                    return vec![Action::Begin("Scale in Perspective".into())];
+                    self.drag = SelDrag::Scale { ids, plane, depth, rect, handle };
+                    let mut out = vec![Action::Begin("Scale in Perspective".into())];
+                    out.extend(left_out_status(cx, &g));
+                    return out;
                 }
                 let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) else {
                     return vec![Action::Exec("select.set".into(), json!({"ids": []}))];
                 };
                 let top = hit.top_object(cx.isolation);
                 let mut acts = vec![];
-                let ids = if cx.selection.objects.contains(&top) {
-                    cx.selection.objects.clone()
+                let pressed = g.selection_targets(cx.doc, &[top]);
+                let together = g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects));
+                // A press on one of these objects, or on what goes with one, keeps the selection. A press
+                // on a selected object that an edit leaves out selects it alone.
+                let with_top: Vec<NodeId> = together.iter().copied().chain([top]).collect();
+                let ids = if !together.is_empty() && g.selection_targets(cx.doc, &with_top) == together {
+                    together
                 } else {
                     acts.push(Action::Exec("select.set".into(), json!({"ids": [top.0]})));
-                    vec![top]
+                    pressed.clone()
                 };
                 // Selecting an object in perspective makes its plane the active one.
                 let mut plane = g.plane;
-                if let Some((pl, _)) = g.attachment_of(cx.doc, top)
+                if let Some((pl, _)) = pressed.first().and_then(|id| g.attachment_of(cx.doc, *id))
                     && pl != g.plane
                 {
                     acts.push(Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()})));
@@ -308,6 +326,7 @@ impl Tool for PerspectiveSelectionTool {
                 let copy = cx.drag_copies(m.alt, began && copied);
                 if !began {
                     out.push(Action::Begin(if copy { "Copy in Perspective" } else { "Move in Perspective" }.into()));
+                    out.extend(left_out_status(cx, &g));
                 }
                 self.drag = SelDrag::Move { ids, from, last: p, plane, began: true, perp, copy, shift: m.shift };
                 out.extend(self.move_preview(cx));
@@ -320,7 +339,9 @@ impl Tool for PerspectiveSelectionTool {
                 let a = scale_for_drag(rect, handle, q, m.shift, m.alt);
                 let nr = a.transform_rect_bbox(rect);
                 self.measure = Some((p, cx.size_label(nr.width(), nr.height())));
-                vec![Action::Preview("perspective.transform".into(), json!({"ids": crate::json_ids(&ids), "matrix": crate::select::matrix_json(a)}))]
+                // `onePlane` makes Transform Again leave out the objects on other planes too.
+                let params = json!({"ids": crate::json_ids(&ids), "matrix": crate::select::matrix_json(a), "onePlane": true});
+                vec![Action::Preview("perspective.transform".into(), params)]
             }
             (PointerKind::Drag, SelDrag::Plane(mut d)) => {
                 let out = d.preview(cx, &g, p, m).into_iter().collect();
@@ -397,7 +418,7 @@ impl Tool for PerspectiveSelectionTool {
             && cx.selection.anchors.is_empty()
             && {
                 let g = PerspectiveGrid::current(cx.doc);
-                cx.selection.objects.iter().any(|id| g.attachment_of(cx.doc, *id).is_some())
+                g.selection_targets(cx.doc, &cx.selection.objects).iter().any(|id| g.attachment_of(cx.doc, *id).is_some())
             }
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

@@ -2,10 +2,11 @@
 //! which holds a [`DateTime`].
 //!
 //! Local time is that of the script's `Date`. VectorCraft's own rules: a value without a time zone is
-//! local time where an instant is needed, except between two such values; setting a field adds the
-//! larger parts its text needs; a value that is no date throws when its text or its instant is
-//! asked for; and a number of the wrong type or with a fraction throws, while one outside the range
-//! of its field is set to the nearest end, as the reference says.
+//! local time where an instant is needed, except between two such values; local time's offset
+//! counts in whole minutes, as the text of an XMP date writes it; setting a field adds the larger
+//! parts its text needs; a value that is no date throws when its text or its instant is asked for;
+//! and a number of the wrong type or with a fraction throws, while one outside the range of its
+//! field is set to the nearest end, as the reference says.
 
 use super::{accessor, arg, ids, method, shown, spend, string, wrong_object};
 use crate::heap::{Class, OBJECT_BYTES, ObjId, Object};

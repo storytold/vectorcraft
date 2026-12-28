@@ -1120,7 +1120,7 @@ fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarIt
     for row in rows {
         match row {
             items::Row::Menu(title, inner) => {
-                Menu::submenu_row(ui, crate::i18n::tr(lang, title).to_string(), |ui, _| menu_item_rows(ui, inner, all, held, bar));
+                Menu::submenu_row(ui, all.shown_title(title, inner, lang), |ui, _| menu_item_rows(ui, inner, all, held, bar));
             }
             items::Row::Item(at, label) => {
                 let Some(item) = all.items.get(*at) else { continue };
@@ -1181,11 +1181,12 @@ pub(crate) fn add_menu(
         let beside = egui::Rect::from_x_y_ranges(bar.x_range(), plus.rect.y_range());
         menu = menu.anchor(Anchor::Rect(beside)).side(Side::End);
     }
+    let lang = crate::i18n::current();
     menu.show(ui, |ui, _| {
         if !held.is_empty() {
             MenuItem::heading(crate::i18n::colon(tl!("Remove Tool"))).show(ui);
             for tool in held.iter().filter_map(|id| tool_info(id)) {
-                MenuItem::command(command("toolbar.removeTool", tool.id)).label(tool.label).show(ui);
+                MenuItem::command(command("toolbar.removeTool", tool.id)).label(crate::i18n::tool_name(lang, tool).into_owned()).show(ui);
             }
             Divider::horizontal().show(ui);
         }
@@ -1193,7 +1194,10 @@ pub(crate) fn add_menu(
             for (cat, tools) in crate::edit_toolbar::sections() {
                 MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
                 for tool in tools {
-                    MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
+                    MenuItem::command(command("toolbar.addTool", tool.id))
+                        .label(crate::i18n::tool_name(lang, tool).into_owned())
+                        .enabled(!held.contains(&tool.id))
+                        .show(ui);
                 }
             }
         };

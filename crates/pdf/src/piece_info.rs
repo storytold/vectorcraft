@@ -38,6 +38,10 @@ pub struct PrivateData {
     pub roundtrip_stream_type: u32,
     /// Use the stream keys for an editable PDF. The .ai keys imply AI-specific page import.
     pub editable_pdf: bool,
+    /// The index of the artboard `data` names as its active one. With the native document embedded
+    /// too, that file's description says it ([`crate::Editing::active_artboard`]), so that opening
+    /// the native document needn't read `data`.
+    pub active_artboard: usize,
 }
 
 /// `pdf` with `p` in every page's `PieceInfo`, dated `modified` (Unix seconds, UTC).
@@ -50,8 +54,8 @@ pub(crate) fn add(pdf: Vec<u8>, p: &PrivateData, modified: i64) -> Result<Vec<u8
     let dicts = pages.iter().map(|&n| xref.dict(&pdf, n).map(|(at, _)| at)).collect::<Option<Vec<usize>>>();
     let dicts = dicts.ok_or_else(|| failed("a page can't be read"))?;
     let mut patch = Patch::new(&xref);
-    let metadata = patch.add_object(stream(&p.metadata));
-    let blocks: Vec<u32> = p.data.chunks(PRIVATE_CHUNK).map(|c| patch.add_object(stream(c))).collect();
+    let metadata = patch.add_stream(&p.metadata);
+    let blocks: Vec<u32> = p.data.chunks(PRIVATE_CHUNK).map(|c| patch.add_stream(c)).collect();
     let mut private = format!("<< /AIMetaData {metadata} 0 R");
     let key = if p.editable_pdf { "AIPDFPrivateData" } else { "AIPrivateData" };
     for (i, n) in blocks.iter().enumerate() {
@@ -73,14 +77,6 @@ pub(crate) fn add(pdf: Vec<u8>, p: &PrivateData, modified: i64) -> Result<Vec<u8
         patch.replace(dict, dict, format!("/PieceInfo << /{OWNER} {owner} 0 R >> /LastModified {date} ").into_bytes());
     }
     patch.apply(&pdf, &xref)
-}
-
-/// A stream object of `bytes`, not filtered.
-fn stream(bytes: &[u8]) -> Vec<u8> {
-    let mut s = format!("<< /Length {} >>\nstream\n", bytes.len()).into_bytes();
-    s.extend_from_slice(bytes);
-    s.extend_from_slice(b"\nendstream");
-    s
 }
 
 /// `at` (Unix seconds) as a PDF date string in UTC (ISO 32000-1 §7.9.4), with the offset written
@@ -105,6 +101,7 @@ mod tests {
             roundtrip_version: 24,
             roundtrip_stream_type: 2,
             editable_pdf: false,
+            active_artboard: 0,
         }
     }
 

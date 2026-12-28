@@ -27,14 +27,16 @@
 //! - A stop's `color` takes a `SpotColor`, which links the stop to the spot at its tint, or a solid
 //!   color; an `RGBColor` in a CMYK document is stored as CMYK. `midPoint` is 13 to 87, and
 //!   `rampPoint` and `opacity` are 0 to 100; another value throws a `RangeError`. A midpoint past
-//!   that range, which a file can hold, moves into it when the gradient is changed.
-//! - The `gradient` of a `GradientColor` read from a path or a swatch names the gradient swatch it
-//!   was painted with, and is null when the document does not have it; one read from text or from
-//!   the default colors of a document is always null. Assigning a `GradientColor` whose
-//!   `gradient` is null throws; one that was never given a `gradient` stands for the default
-//!   gradient, from white to black. The angle, origin and other placement members of a
-//!   `GradientColor` are not read or written, and a path that draws the gradient already keeps it at
-//!   the angle and place it has.
+//!   that range, which a file can hold, moves into it when the gradient's type or stops change.
+//! - The `gradient` of a `GradientColor` read from an object, a swatch, a character or paragraph
+//!   style or the default colors names the gradient swatch it was painted with, and is null when the
+//!   document does not have it.
+//!   Assigning a `GradientColor` whose `gradient` is null throws; one that was never given a
+//!   `gradient` stands for the default gradient, from white to black. The angle, origin and other
+//!   placement members of a `GradientColor` are not read or written, and a path, text or style that
+//!   draws the gradient already keeps it at the angle and place it has. A style given another
+//!   gradient fits it to each type object that uses the style, without the aspect ratio its swatch
+//!   was saved with, as a default color does.
 
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{insert_stop, move_stop, remove_stop};
@@ -47,6 +49,7 @@ use super::{
     Answer, Doc, Host, Link, NOT_FOUND, arg, class, colors, float, function, get, handle_of, method, named, num, number, property, returns, text,
     typed, typename_of, whole, with_doc,
 };
+use crate::cmd::gradient::unplaced;
 
 /// The result of a function that can throw.
 type Outcome<T> = std::result::Result<T, HostError>;
@@ -91,17 +94,40 @@ pub(super) fn holds(h: &Host, doc: Doc, given: Option<&str>, now: &Paint) -> boo
 }
 
 /// Whether the paint `now` of an object is linked to the gradient swatch `given` and has its kind,
-/// stops and contour settings, or is the default gradient, linked to no swatch, when `given` is
-/// `None`. The angle and the place of the gradient on the object do not count.
+/// stops (stored or unplaced) and contour settings, or is the default gradient with no swatch
+/// when `given` is `None`. The angle and the place of the gradient on the object do not count.
 pub(super) fn draws(h: &Host, doc: Doc, given: Option<&str>, now: &Paint) -> bool {
     let Paint::Gradient(now) = now else { return false };
     if now.swatch.as_deref() != given {
         return false;
     }
     match given {
-        Some(name) => gradient_of(h, doc, name).is_some_and(|g| g.gradient == now.gradient && g.contour() == now.contour()),
+        Some(name) => gradient_of(h, doc, name)
+            .is_some_and(|stored| stored.gradient == now.gradient && stored.contour() == now.contour() || paints_as(stored, now)),
         None => now.gradient == default_gradient(h, doc),
     }
+}
+
+/// Whether art painted with the gradient `held` of a swatch has the kind, stops and contour
+/// settings of `now`. A freeform gradient `now` that has points is compared by their colors and
+/// opacities, since the art places as many points as its shape takes and colors them along the
+/// stops.
+fn paints_as(held: GradientPaint, now: &GradientPaint) -> bool {
+    if held.contour() != now.contour() {
+        return false;
+    }
+    let Paint::Gradient(given) = unplaced(&Paint::Gradient(Box::new(held))) else { return false };
+    let Some(points) = now.freeform.as_ref().filter(|f| now.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) else {
+        return given.gradient == now.gradient;
+    };
+    let options = |g: &Gradient| Gradient { stops: vec![], ..g.clone() };
+    let own = given.gradient.stops.iter().map(|s| (s.color, s.opacity)).eq(points.points.iter().map(|p| (p.color, p.opacity)));
+    let along = || {
+        let mut colored = points.clone();
+        colored.recolor(&given.gradient);
+        colored == *points
+    };
+    options(&given.gradient) == options(&now.gradient) && (own || along())
 }
 
 /// A Gradient an object names: its swatch and the gradient it holds now, with the stops by offset.

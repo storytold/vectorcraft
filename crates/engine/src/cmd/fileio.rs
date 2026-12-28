@@ -3,6 +3,7 @@
 //! `action.batch` (the Actions panel menu's Batch…).
 //!
 //! - `load`: `document.open` (native, legacy, SVG/SVGZ, PDF/.ai/.ait, DXF, HP-GL, raster images).
+//! - `losses`: what reading each of a document's files left out, which a write over it would lose.
 //! - `action_batch`: play an action on every file in a folder or every data set.
 //! - `encode`: one encoder per writable format, with typed options parsed from the params.
 //! - `svg`: the SVG Options (styling, fonts, images, object ids, artboards…).
@@ -18,29 +19,28 @@
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
 //! - `metafile`: EMF and WMF export, open and place; PICT and CGM open and place.
-//! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
-//!   32-bit coordinates, open and place.
 //! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
+//! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
+//! Affinity, FreeHand and `.cdr` documents.
+//!
 //! [`FORMATS`] is the single list of formats (append-only); open dialogs use [`open_filters`],
 //! agents query `document.formats`.
 
 mod action_batch;
-mod affinity;
 mod batch;
-mod cdr;
 mod cmx;
+mod crop;
 pub mod dxf;
 pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
-mod freehand;
-pub(crate) use freehand::freehand_font;
+pub(crate) use freehand::{freehand_font, seat_shape};
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {
@@ -49,88 +49,96 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::rgb_icc;
+pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
-pub mod jxlread;
 mod legacy_ai;
 mod load;
+mod losses;
 mod mesh3d;
 pub(crate) use load::{
-    MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
-    preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
+    MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, name_story_fonts, pixels_png,
+    preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, reflow_edited_threads,
+    reflow_threads_keeping_file_fonts, size_note,
 };
-#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
-mod avifbox;
-mod avifread;
-mod heifread;
 pub mod hpgl;
-mod jp2read;
 mod metafile;
 mod naming;
 mod native;
 mod outlines;
-mod pcraftread;
-pub(crate) use pcraftread::is_pcraft;
-mod pcxread;
 pub mod pdf;
 mod pdfimport;
-pub mod pngtext;
-pub mod ppi;
 pub mod progress;
-mod psdcomps;
-mod psdlayers;
-pub mod psdread;
-mod psdslices;
-mod psdvector;
-mod pxrread;
+mod psdinfo;
+mod reader;
 mod save;
 mod screens;
 mod svg;
 mod text;
-mod tgaread;
-pub mod zip;
+pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
+#[cfg(test)]
+use vectorcraft_import::test_access::{jp2read, pcraftread, pcxread, psdlayers, pxrread};
+use vectorcraft_import::{affinity, avifread, cdr, freehand, heifread, psdcomps, psdslices, tgaread};
+#[cfg(not(test))]
+use vectorcraft_import::{jp2read, pcraftread, pcxread, psdlayers, pxrread};
+pub use vectorcraft_import::{jxlread, pngtext, ppi, psdread};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
-    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REPEAT_COMMITTED_TRANSFORM,
-    RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
+    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
+    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection,
+    save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
-    note_texts,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes, encode_with_warnings,
+    export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
-pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, export_crop, isolated};
-pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
+pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, shows_blend_left_out};
+pub use export::{
+    NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
+    unused_option_notes, write_native_with,
+};
+pub(crate) use export::{
+    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
+    uncut_strokes_warning_over,
+};
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
+use load::is_loss_of;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
+pub(crate) use load::load_shared_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
-pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
-pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
-    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read,
-    open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
+    FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
+    check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
+    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
+    read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
 };
+pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
+pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
+pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
+pub use losses::{FileLosses, LossySource, MAX_OTHER_FILES, OtherLosses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
 pub(crate) use mesh3d::{
-    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures,
+    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget, TextureReads, image_maps, may_match_larger, mesh_file_names, mesh_files_in,
+    textures,
 };
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
@@ -138,12 +146,15 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
 pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
 pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
+pub(crate) use psdread::SpotError;
+pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
+pub use reader::{FileInput, OpenFile, Read, ReadSource, Reader, Reading, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
@@ -154,7 +165,7 @@ pub use save::{
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
     UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
-    file_names_of as screen_file_names_of, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
+    file_names_of as screen_file_names_of, fold, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
     with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
@@ -186,6 +197,9 @@ mod access;
 mod commands;
 mod export_names;
 mod formats;
+mod new_names;
+
+pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
@@ -207,12 +221,15 @@ pub use access::{
 mod tests_readonly;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
+pub(crate) use access::{
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
+    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    write_new_file,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
-pub(crate) use access::{
-    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
-    shown_link, shown_path, write_file, write_new_file, write_placed_file,
-};
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
 #[cfg(test)]
@@ -243,7 +260,7 @@ pub use formats::{
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, readable_format,
     readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
-pub(crate) use formats::{is_own_title, reads};
+pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads};
 
 #[cfg(test)]
 mod tests;
@@ -270,6 +287,9 @@ mod tests_svgedit;
 
 #[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_reader;
 
 #[cfg(test)]
 mod tests_exportas;
@@ -312,8 +332,6 @@ mod tests_metafile;
 #[cfg(test)]
 mod tests_tiffbmp;
 
-#[cfg(test)]
-mod tests_jxlread;
 #[cfg(test)]
 mod tests_pdfx;
 #[cfg(test)]

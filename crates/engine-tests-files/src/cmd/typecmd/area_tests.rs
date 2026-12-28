@@ -329,6 +329,36 @@ fn fractional_widths_is_set_per_object_and_saved_only_when_off() {
     assert!(serde_json::from_value::<TextObject>(old).unwrap().fractional_widths);
 }
 
+/// Scale Text Attributes keeps whole-point advances as wide as they are drawn, also in the saved
+/// file, and turning Fractional Widths on and off again makes them whole points of the new size.
+#[test]
+fn whole_point_advances_keep_their_width_through_scale_text_attributes() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 40, "size": 13, "text": "Office"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("type.fractionalWidths", &json!({"on": false})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 150})).unwrap();
+    let read = |d: &vectorcraft_doc::Document| match &d.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    let pens = |t: &TextObject| {
+        let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        l.glyphs.iter().map(|g| (t.xf * g.origin).x).collect::<Vec<_>>()
+    };
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let before = pens(&read(&s.doc().unwrap().doc));
+    s.execute("type.scaleTextAttributes", &json!({})).unwrap();
+    let after = pens(&read(&s.doc().unwrap().doc));
+    assert!(near(&before, &after), "{before:?} became {after:?}");
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert!(near(&before, &pens(&read(&back))), "reopened");
+    for on in [true, false] {
+        s.execute("type.fractionalWidths", &json!({"on": on})).unwrap();
+    }
+    assert!(!near(&before, &pens(&read(&s.doc().unwrap().doc))), "whole points of the new size");
+}
+
 /// Paragraph panel menu › Hyphenation…: `text.setFormat` sets each paragraph's hyphenation
 /// options, rounded and clamped, in one undo step; they are saved only when not the defaults,
 /// and paragraph styles carry them.
@@ -3021,6 +3051,37 @@ fn area_options_set_a_gutter_between_rows_of_its_own() {
     s.execute("text.areaOptions", &json!({"rowGutter": 30})).unwrap();
     s.execute("text.areaOptions", &json!({"rowGutter": null})).unwrap();
     assert_eq!(area(&s).row_gutter, None);
+}
+
+/// Lengths past the limit, as scaled type can have, stay when another option is set. One given for
+/// several frames goes to each of them when one has it already; any other is capped on them all.
+#[test]
+fn area_options_keep_lengths_past_the_limit_that_a_frame_has() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let lengths = |s: &Session, id: NodeId| match s.doc().unwrap().doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => [t.area.gutter, t.area.row_gutter.unwrap_or(t.area.gutter), t.area.inset, t.area.first_baseline_min],
+        _ => panic!("not text"),
+    };
+    let sizes = [[12_000.0, 11_000.0, 13_000.0, 14_000.0], [12_500.0, 11_500.0, 13_500.0, 14_500.0]];
+    let ids = [10.0, 200.0].map(|x| {
+        let made = s.execute("text.create", &json!({"x": x, "y": 10, "text": "A", "area": {"width": 100, "height": 100}})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    });
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (id, [gutter, rows, inset, min]) in ids.into_iter().zip(sizes) {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+        (t.area.gutter, t.area.row_gutter, t.area.inset, t.area.first_baseline_min) = (gutter, Some(rows), inset, min);
+    }
+    let both = ids.map(|id| id.0);
+    s.execute("text.areaOptions", &json!({"ids": both, "verticalAlign": "center"})).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), sizes);
+    let [gutter, rows, inset, min] = sizes[0];
+    let first = json!({"ids": both, "gutter": gutter, "rowGutter": rows, "inset": inset, "firstBaselineMin": min});
+    s.execute("text.areaOptions", &first).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), [sizes[0]; 2]);
+    s.execute("text.areaOptions", &json!({"ids": both, "gutter": 10_500, "rowGutter": 10_600, "inset": 10_700, "firstBaselineMin": 10_800})).unwrap();
+    assert_eq!(ids.map(|id| lengths(&s, id)), [[10_000.0; 4]; 2]);
 }
 
 /// #3759: an option given for several area types goes onto each one's own options: the others

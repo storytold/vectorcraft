@@ -20,6 +20,8 @@ const BAD_MULTILINES: &str = "multilines whose points or lines are missing are l
 const MANY_LINES: &str = "multilines are limited to 16 lines each";
 const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all are left out";
 const CUT_FILLS: &str = "the fills of multilines with cuts in them come in uncut";
+const MISSING_STYLES: &str = "multilines whose style is missing come in as plain lines";
+const LONG_STYLES: &str = "multilines whose style has a linetype name longer than 1,024 bytes come in as plain lines";
 
 /// Style flags: the fill, the joints, then the caps of the start (the same ones of the end are 16
 /// times larger).
@@ -60,6 +62,9 @@ impl Converter {
             return vec![];
         }
         self.mline_names = names;
+        if style.is_none() && (m.style_handle.is_some() || !m.style.trim().is_empty()) {
+            self.warn(if refs.has_long_mline(m) { LONG_STYLES } else { MISSING_STYLES });
+        }
         let looks: Vec<Props> = (0..count).map(|i| element_props(style, i, own)).collect();
         // The lines from one side to the other.
         let offset = |i: usize| vertices.first().and_then(|v| v.element_params.get(i)?.first()).copied().unwrap_or(0.0);
@@ -153,8 +158,9 @@ fn outward(vertices: &[MLineVertex]) -> (Vec2, Vec2) {
     (at(vertices.first()) - at(vertices.get(1)), at(vertices.last()) - at(n.checked_sub(2).and_then(|i| vertices.get(i))))
 }
 
-/// Do a line's parameters at a vertex cut the segment that starts there? After the first they are
-/// the distances along the segment where the line starts, stops, starts again and so on.
+/// Do a line's parameters at a vertex cut the segment that starts there? The second is how far along
+/// the segment the line starts. The ones after it are where it stops, starts again and so on, measured
+/// from that start (<https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-590E8AE3-C6D9-4641-8485-D7B3693E432C.htm>).
 fn is_cut(params: &[f64]) -> bool {
     params.len() > 2 || params.get(1).is_some_and(|start| *start > 0.0)
 }
@@ -179,11 +185,10 @@ fn cut_rail(vertices: &[MLineVertex], i: usize, pts: &[Point], closed: bool) -> 
     };
     for k in 0..segments {
         let (Some(&a), Some(&b)) = (pts.get(k), pts.get((k + 1) % n)) else { break };
-        let marks = params(k).get(1..).unwrap_or(&[]);
-        if marks.is_empty() {
+        let [_, start, stops @ ..] = params(k) else {
             piece(a, b);
             continue;
-        }
+        };
         // The cuts are measured along the line in space, which seen from above can be shorter.
         let height = |k: usize| vertices.get(k).map_or(0.0, |v| rail_height(v, i));
         let length = a.distance(b).hypot(height((k + 1) % n) - height(k));
@@ -193,9 +198,11 @@ fn cut_rail(vertices: &[MLineVertex], i: usize, pts: &[Point], closed: bool) -> 
             d if d >= length => b,
             d => a.lerp(b, d / length),
         };
-        for run in marks.chunks(2) {
-            let from = run.first().copied().unwrap_or(0.0).max(0.0);
-            let to = run.get(1).copied().unwrap_or(length).min(length);
+        // Where the line starts and stops, from its start.
+        let mut marks = std::iter::once(0.0).chain(stops.iter().copied());
+        while let Some(from) = marks.next() {
+            let from = (start + from).max(0.0);
+            let to = marks.next().map_or(length, |to| (start + to).min(length));
             if to > from {
                 piece(at(from), at(to));
             }

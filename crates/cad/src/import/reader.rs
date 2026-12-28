@@ -7,6 +7,7 @@ use std::rc::Rc;
 use craft_dxf::model::{self, EntityRecord};
 use craft_geom::Point;
 
+use super::entity::Referenced;
 use super::refs::Refs;
 
 /// The first bytes of a binary DXF file (its format's signature).
@@ -230,6 +231,12 @@ impl<'a> Drawing<'a> {
     /// The upper-case names of the layers that are off or frozen, as [`Self::layer`] finds them.
     pub fn hidden_layers(&self) -> HashSet<String> {
         self.layer_index.keys().filter(|name| self.layer(name).is_some_and(|l| l.hidden)).cloned().collect()
+    }
+
+    /// The blocks read from the drawings this one references, by upper-case name.
+    pub fn referenced_blocks(&self) -> HashMap<String, Referenced> {
+        let referenced = |b: &BlockDef<'_>| Some(Referenced { prefix: format!("{}|", b.prefix.as_ref()?), refs: b.refs.clone() });
+        self.blocks.iter().filter_map(|(name, b)| Some((name.clone(), referenced(b)?))).collect()
     }
 
     /// Make external reference `key` (a block's upper-case name) show `child`, the drawing it

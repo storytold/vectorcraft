@@ -4,6 +4,7 @@ use super::*;
 use serde_json::json;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_jp2read.rs");
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_jp2read_public.rs");
 
 const PPI300: &[u8] = include_bytes!("../../../../engine/tests/fixtures/jpeg2000/checker-300ppi.jp2");
 
