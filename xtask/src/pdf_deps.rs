@@ -1,5 +1,5 @@
-//! Verify that PDF reading and writing use one immutable shared crate and patched backends, and that SVG
-//! import uses the patched usvg.
+//! Verify that PDF reading and writing use one immutable shared crate and patched backends, that SVG import
+//! uses the patched usvg, and that JPEG XL images are read with the patched jxl-oxide.
 
 use std::path::Path;
 use std::process::Command;
@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// The craft-libs repository and commit the workspace pins (Cargo.toml).
 const REPO: &str = "https://github.com/storytold/craft-libs";
-const REV: &str = "079ace2ab8f420c2f1c3939f4d2ad866cee926f5";
+const REV: &str = "20fd4642b0e15e0bec13282802b5d413b2cbfffd";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
@@ -17,6 +17,11 @@ const PACKAGES: &[(&str, &str, &str)] = &[
     ("hayro-jbig2", "0.3.0", REV),
     ("hayro-cmap", "0.1.0", REV),
     ("hayro-postscript", "0.1.0", REV),
+    // The JPEG XL decoder whose memory limit counts every buffer (Cargo.toml).
+    ("jxl-color", "0.11.0", REV),
+    ("jxl-frame", "0.13.3", REV),
+    ("jxl-oxide", "0.12.6", REV),
+    ("jxl-render", "0.12.4", REV),
 ];
 /// The usvg that SVG import reads drawings with. Another dependency resolves an older usvg beside it.
 const USVG: (&str, &str, &str) = ("usvg", "0.48.1", REV);
@@ -28,9 +33,11 @@ fn source(rev: &str) -> String {
     format!("git+{REPO}?rev={rev}#{rev}")
 }
 
+/// `cargo xtask pdf-deps`: an error when a PDF, SVG or JPEG XL package that the workspace at `root` resolves
+/// has another version or source than the pinned one.
 pub fn run(root: &Path) -> Result<(), String> {
     validate(&resolved(root)?)?;
-    println!("PDF and SVG: shared crate, patched backends and patched usvg match their pinned sources");
+    println!("PDF, SVG and JPEG XL: shared crate, patched backends, patched usvg and patched jxl-oxide match their pinned sources");
     Ok(())
 }
 

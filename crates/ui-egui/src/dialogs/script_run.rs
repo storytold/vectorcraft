@@ -1107,18 +1107,15 @@ pub(crate) struct PrintAnswer {
 /// The most width of the print question's list, in control heights.
 const PRINT_LIST: f32 = 22.0;
 
-/// The width of the print question's Pages column, in control heights.
-const PAGES_COLUMN: f32 = 2.5;
+/// Document and Printer share the width that Pages leaves, also when a name in them has a longer word.
+const PRINT_COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.0).giving_way(), ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content];
 
-/// Document and Printer share the space left by the Pages column and the two gaps.
-fn print_columns(ui: &Ui) -> [f32; 3] {
-    let control = Env::of(ui).tokens.size.control.md;
-    let room = ui.available_width().min(PRINT_LIST * control);
-    let gaps = 2.0 * Gap::Row.points(ui);
-    let cells = (room - gaps).max(0.0);
-    let pages = (PAGES_COLUMN * control).min(cells / 3.0);
-    let name = (cells - pages) / 2.0;
-    [name, name, pages]
+/// A grid cell with `name` as [`name_text`] fits it to the cell's width.
+fn name_cell(ui: &mut Ui, name: &str) {
+    Stack::new().fill_width().show(ui, |ui, _| {
+        let (env, ctx) = (Env::of(ui), ui.ctx().clone());
+        name_text(name, ui.available_width(), &StyleCx::of_env(&ctx, &env)).show(ui);
+    });
 }
 
 /// Text fitted to `width` with the original name exposed to assistive technology.
@@ -1218,17 +1215,14 @@ impl StackDialog for ScriptPrint {
                 .answers(buttons)
                 .extras(move |ui| {
                     egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        let widths = print_columns(ui);
-                        Grid::of_columns(widths.map(ColumnWidth::Fixed).to_vec()).gap(Gap::Row).cells(CellAlign::Top).show(ui, |ui, _| {
-                            let env = Env::of(ui);
-                            let ctx = ui.ctx().clone();
-                            let style = StyleCx::of_env(&ctx, &env);
+                        ui.set_max_width(ui.available_width().min(PRINT_LIST * Env::of(ui).tokens.size.control.md));
+                        Grid::new(PRINT_COLUMNS).gap(Gap::Row).cells(CellAlign::Top).fill_width().show(ui, |ui, _| {
                             for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
                                 Text::new(head).show(ui);
                             }
                             for job in jobs {
-                                name_text(&job.document, widths[0], &style).show(ui);
-                                name_text(&job.printer, widths[1], &style).show(ui);
+                                name_cell(ui, &job.document);
+                                name_cell(ui, &job.printer);
                                 Text::new(job.pages.to_string()).show(ui);
                             }
                         });

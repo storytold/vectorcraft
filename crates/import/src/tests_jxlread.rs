@@ -1,6 +1,6 @@
 //! JPEG XL images: alpha, the color conversion, the output profile and the boxes read.
 
-use super::jxlread::{ToSrgb, decode, oriented_resolution, output_profile, pixel_ranges, to_rgba};
+use super::jxlread::{Feed, Part, ToSrgb, decode, oriented_resolution, output_profile, pixel_parts, to_rgba, wide_header};
 use super::load::RasterImage;
 use vectorcraft_doc::source::Source;
 use zune_core::bit_depth::BitDepth;
@@ -14,32 +14,69 @@ fn the_boxes_read_of_a_container_stay_within_the_input_allowance() {
     let f = container(&[0; 128]);
     let len = f.len() as u64;
     let ranges = |f: &[u8], max| {
-        let ranges = pixel_ranges(Source::Borrowed(f), max).map_err(|e| e.to_string())?;
-        Ok::<_, String>(ranges.into_iter().map(|range| (range.start, range.end)).collect::<Vec<_>>())
+        let parts = pixel_parts(Source::Borrowed(f), max).map_err(|e| e.to_string())?;
+        Ok::<_, String>(parts.into_iter().map(|part| (part.bytes.start, part.bytes.end)).collect::<Vec<_>>())
     };
+    // The signature is the first 12 bytes, and the file type ends at 32.
     assert!(ranges(&f, 64).unwrap_err().contains("too large"));
-    assert_eq!(ranges(&f, len).unwrap(), [(0, len)]);
-    // A box of other data between two of them is neither read nor counted.
+    assert_eq!(ranges(&f, len - 20).unwrap(), [(0, 12), (32, len)]);
+    // A box of other data is neither read nor counted.
     let text = [&1008u32.to_be_bytes()[..], b"xml ", &[b' '; 1000]].concat();
     let between = [&f[..32], &text, &f[32..], &text].concat();
-    assert_eq!(ranges(&between, len).unwrap(), [(0, 32), (1040, 1008 + len)]);
+    assert_eq!(ranges(&between, len - 20).unwrap(), [(0, 12), (1040, 1008 + len)]);
     // A box cut short goes on to the end of the file.
-    assert_eq!(ranges(&f[..f.len() - 20], len).unwrap(), [(0, len - 20)]);
+    assert_eq!(ranges(&f[..f.len() - 20], len).unwrap(), [(0, 12), (32, len - 20)]);
     assert_eq!(ranges(&f[32 + 8..], 1).unwrap(), [(0, 128)], "a bare codestream");
 }
 
+/// A box with a 64-bit size gets a 32-bit one for the decoder, or 0 when it is cut short and too large.
 #[test]
-fn a_container_with_too_many_separate_pixel_ranges_is_refused() {
+fn a_box_with_a_64_bit_size_gets_a_header_of_eight_bytes() {
+    let signature = &container(&[])[..12];
+    let of = |size: u64| [signature, b"\0\0\0\x01jxlc", &size.to_be_bytes(), &[7; 20]].concat();
+    for (size, short) in [(36, 28u32), (40, 32), (5 << 32, 0)] {
+        let file = of(size);
+        let header = [&short.to_be_bytes()[..], b"jxlc"].concat();
+        let parts = pixel_parts(Source::Borrowed(&file), file.len() as u64).unwrap();
+        let [first, second] = parts.as_slice() else { panic!("{parts:?}") };
+        assert_eq!((first.header.as_slice(), first.bytes.clone()), (&[][..], 0..12), "{size}");
+        assert_eq!((&second.header, second.bytes.clone()), (&header, 28..48), "{size}");
+    }
+    // A whole box that needs 64 bits keeps them.
+    assert_eq!(wide_header(*b"jxlc", (1 << 32) + 7, false), b"\xff\xff\xff\xffjxlc");
+    assert_eq!(wide_header(*b"jxlc", (1 << 32) + 8, false), b"\0\0\0\x01jxlc\0\0\0\x01\0\0\0\x08");
+}
+
+/// The header of a box that needs 64 bits isn't split where a read ends.
+#[test]
+fn a_header_of_sixteen_bytes_reaches_the_decoder_whole() {
+    let file: Vec<u8> = (0..40).collect();
+    let header = wide_header(*b"jxlp", 1 << 33, false);
+    let parts = [Part { header: vec![], bytes: 0..12 }, Part { header: header.clone(), bytes: 28..40 }];
+    let mut given = vec![];
+    // The read ends 4 bytes after the first part.
+    Feed::new(Source::Borrowed(&file), &parts)
+        .feed(16, |bytes| {
+            given.push(bytes.to_vec());
+            Ok(bytes.len())
+        })
+        .unwrap();
+    assert_eq!(given, [file[..12].to_vec(), [&header[..], &file[28..32]].concat()]);
+}
+
+#[test]
+fn a_container_with_too_many_separate_pixel_parts_is_refused() {
     let mut file = container(&[]);
-    let first_end = file.len() as u64;
+    file.truncate(12);
     let separate = b"\0\0\0\x08xml \0\0\0\x0djxlp\0\0\0\0x";
     let limit = 1 << 16;
     file.extend(separate.repeat(limit - 1));
-    let separate_ranges = (0..limit as u64 - 1).map(|i| first_end + i * 21).map(|at| at + 8..at + 21);
-    let expected: Vec<_> = std::iter::once(0..first_end).chain(separate_ranges).collect();
-    assert_eq!(pixel_ranges(Source::Borrowed(&file), file.len() as u64).unwrap(), expected);
+    let separate_parts = (0..limit as u64 - 1).map(|i| 12 + i * 21).map(|at| at + 8..at + 21);
+    let expected: Vec<_> = std::iter::once(0..12).chain(separate_parts).collect();
+    let parts = pixel_parts(Source::Borrowed(&file), file.len() as u64).unwrap();
+    assert_eq!(parts.into_iter().map(|part| part.bytes).collect::<Vec<_>>(), expected);
     file.extend(separate);
-    let error = pixel_ranges(Source::Borrowed(&file), file.len() as u64).unwrap_err();
+    let error = pixel_parts(Source::Borrowed(&file), file.len() as u64).unwrap_err();
     assert!(error.to_string().contains("too large"), "{error}");
 }
 
@@ -85,13 +122,24 @@ fn a_partial_codestream_header_can_cross_the_first_read_boundary() {
     let want = decode(&bare, 1 << 24).unwrap();
     assert_eq!(want.0.as_raw(), &noise);
 
-    let mut file = container(&[]);
-    file.truncate(32);
-    let (first, last) = bare.split_at(4093 - file.len() - 12);
-    append_partial_codestream(&mut file, 0, first);
-    assert_eq!(file.len(), 4093);
-    append_partial_codestream(&mut file, 0x8000_0001, last);
-    assert_eq!(decode(&file, 1 << 24).unwrap(), want);
+    // The decoder isn't given the 20 bytes of the file type, so its first 4096 bytes end at 4116. The
+    // second box starts 3 bytes before that with a 32-bit size, and 12 bytes before it with a 64-bit one.
+    for (wide, at) in [(false, 4113), (true, 4104)] {
+        let mut file = container(&[]);
+        file.truncate(32);
+        let (first, last) = bare.split_at(at - file.len() - 12);
+        append_partial_codestream(&mut file, 0, first);
+        assert_eq!(file.len(), at);
+        if wide {
+            file.extend(b"\0\0\0\x01jxlp");
+            file.extend((20 + last.len() as u64).to_be_bytes());
+            file.extend(0x8000_0001u32.to_be_bytes());
+            file.extend(last);
+        } else {
+            append_partial_codestream(&mut file, 0x8000_0001, last);
+        }
+        assert_eq!(decode(&file, 1 << 24).unwrap(), want, "a 64-bit size: {wide}");
+    }
 }
 
 #[test]
@@ -146,6 +194,38 @@ fn associated_alpha_is_divided_out_before_the_color_conversion() {
     assert_eq!(out, [188, 188, 188, 128, 255, 255, 255, 255]);
 }
 
+/// The profile of `encoding` with the tag `curve` renamed. jxl-color can't turn it into a JPEG XL color
+/// space, so the decoder leaves the colors in it.
+fn unnamed(encoding: &jxl_oxide::EnumColourEncoding, curve: &[u8; 4]) -> Vec<u8> {
+    let mut icc = jxl_color::icc::colour_encoding_to_icc(encoding);
+    let count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for at in (0..count).map(|i| 132 + 12 * i) {
+        if icc[at..at + 4] == curve[..] {
+            icc[at..at + 4].copy_from_slice(b"xTRC");
+        }
+    }
+    icc
+}
+
+/// The decoder's memory limit counts an embedded profile. One of 9 MiB opens in a large allowance,
+/// and is refused in an allowance that its stored and decoded copies don't fit in.
+#[test]
+fn a_large_icc_profile_takes_its_memory_from_the_allowance() {
+    use craft_jxl::{EncodeOptions, ImageRef, Layout, Metadata, Samples};
+    let mut icc = unnamed(&jxl_oxide::EnumColourEncoding::srgb(jxl_oxide::RenderingIntent::Relative), b"rTRC");
+    icc.resize(9 << 20, 0);
+    let size = (icc.len() as u32).to_be_bytes();
+    icc[..4].copy_from_slice(&size);
+    let image = ImageRef { width: 3, height: 1, layout: Layout::Rgb, samples: Samples::U8(&[180, 40, 20, 10, 140, 60, 20, 80, 180]) };
+    let options = EncodeOptions { lossless: true, ..EncodeOptions::default() };
+    let file = craft_jxl::encode(&image, options, &Metadata { icc: Some(icc.clone()), ..Metadata::default() }).unwrap();
+    let (pixels, profile, _) = decode(&file, 512 << 20).unwrap();
+    assert_eq!(pixels.into_raw(), [180, 40, 20, 255, 10, 140, 60, 255, 20, 80, 180, 255]);
+    assert!(profile == Some(icc), "the profile comes back whole");
+    let refused = decode(&file, 16 << 20).unwrap_err();
+    assert!(refused.contains("can't be read"), "{refused}");
+}
+
 /// Colors left in their embedded RGB profile keep it: the PNG they are stored in carries the
 /// profile. Colors converted to sRGB, and a gray image's colors, which come back as RGB, are stored
 /// without one.
@@ -153,18 +233,6 @@ fn associated_alpha_is_divided_out_before_the_color_conversion() {
 fn colors_left_in_their_icc_profile_keep_it() {
     use image::ImageDecoder as _;
     use jxl_oxide::{EnumColourEncoding, RenderingIntent};
-    // A profile jxl-color can't turn into a JPEG XL color space, so the decoder leaves the colors
-    // in it: the sRGB profile with the tag of its red curve renamed.
-    let unnamed = |encoding: &EnumColourEncoding, curve: &[u8; 4]| {
-        let mut icc = jxl_color::icc::colour_encoding_to_icc(encoding);
-        let count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
-        for at in (0..count).map(|i| 132 + 12 * i) {
-            if icc[at..at + 4] == curve[..] {
-                icc[at..at + 4].copy_from_slice(b"xTRC");
-            }
-        }
-        icc
-    };
     let srgb = EnumColourEncoding::srgb(RenderingIntent::Relative);
     let rgb = unnamed(&srgb, b"rTRC");
     assert_ne!(rgb, jxl_color::icc::colour_encoding_to_icc(&srgb), "a tag renamed");

@@ -339,6 +339,12 @@ fn with_stores(mut h: Headless) -> Headless {
     h
 }
 
+/// The environment variables a CLI built for the release `channel` passes to the app it opens: the one that moves the
+/// settings folder, so the app writes its connection file where the CLI looks for it. A Nightly app does not start with it.
+fn launch_variables(channel: Option<&str>) -> &'static [&'static str] {
+    if channel == Some("nightly-v1") { &[] } else { &["VECTORCRAFT_CONFIG_DIR"] }
+}
+
 /// Plain `mcp`'s window lookup: the agent settings in `dir`, the closed-app choice (`--when-closed`
 /// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
 /// the user's stores, or confined to the agent folders without them.
@@ -346,7 +352,9 @@ fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> L
     let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
     cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
-    cfg.launch = std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher(&cli, vectorcraft_mcp::agents::APP_EXE));
+    let passed = launch_variables(option_env!("VECTORCRAFT_BUILD_CHANNEL"));
+    cfg.launch =
+        std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
     cfg.headless = Box::new(|roots| match roots {
         Some(roots) => Headless::with_document().with_automation_roots(Some(roots)),
         None => with_stores(Headless::with_document()),
@@ -1071,6 +1079,14 @@ fn bench(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod live_config_tests {
     use super::*;
+
+    #[test]
+    fn the_app_gets_the_settings_folder_variable_except_a_nightly() {
+        for channel in [None, Some("stable")] {
+            assert_eq!(launch_variables(channel), ["VECTORCRAFT_CONFIG_DIR"], "{channel:?}");
+        }
+        assert_eq!(launch_variables(Some("nightly-v1")), <[&str; 0]>::default());
+    }
 
     // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets
     // agents in: while the app is closed, plain `mcp` follows the saved closed-app choice instead of
