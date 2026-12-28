@@ -534,7 +534,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver};
+pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
