@@ -201,6 +201,7 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 kept_copy: false,
+                moves_patterns: false,
                 carry_target: None,
                 drag_out: Default::default(),
                 type_places: Default::default(),
