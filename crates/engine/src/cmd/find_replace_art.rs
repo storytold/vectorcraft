@@ -15,6 +15,9 @@
 //!
 //! A color param takes a color, `"none"` or `{swatch, tint?}`, a color swatch of the document. A
 //! global or spot swatch stands for the art linked to it, and a process swatch for its color.
+//!
+//! Type is compared run by run ([`Query::hit`]): it matches when one of its runs does, and
+//! `art.replace` changes the paints and the type of those runs only.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -23,13 +26,17 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling};
+use vectorcraft_doc::{
+    AppearanceItem, BlendSpacing, CharStyle, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextObject,
+};
 
-use super::colorcmds::edit_if_changed;
-use super::select::{note_matches, on_artboard, same_paint, walk_selectable};
-use super::typecmd::local_type_value;
-use super::wand::{color_tolerance_max, fill_of, similar_paint, stroke_of};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, str_param, switch_or, text_param};
+use super::colorcmds::{keeping_series_paint, prepare_edit_if_changed};
+use super::select::{note_matches, on_artboard, same_name, same_paint, select_and_remember, select_whole, walk_selectable};
+use super::stroke::StrokeChange;
+use super::typecmd::{TYPE_SIZES, change_font, local_type_value, refresh_bounds};
+use super::wand::{color_tolerance_max, similar_paint};
+use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, switch_or, text_param};
+use crate::inspect::char_stroke_scale;
 
 /// Tolerance for comparing stored `f32` opacity values expressed as percentages (`0.6f32 * 100.0`).
 const OPACITY_EPS: f64 = 1e-4;
@@ -41,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"; the others select, hidden and locked matches left out), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false} → {count, ids}, and in a mode that selects also {matched, notSelected: {locked, hidden}}, where count and ids are those of the new selection",
             has_doc,
             find
         ),
@@ -50,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default \"both\"), replaceStrokeWidth?: pt (>= 0), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (> 0), replaceBlendSteps?: n (>= 1), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that the color filters name, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
             has_doc,
             replace
         ),
@@ -59,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Used Art Inventory",
             [],
             None,
-            "{hiddenLayers?: false, lockedLayers?: false}",
+            "{hiddenLayers?: false, lockedLayers?: false} → {colors, fonts, styles, symbols, images, names}: each a list of {label, count, ids}",
             has_doc,
             used
         ),
@@ -147,9 +154,71 @@ enum ObjectTypeFilter {
     Envelope,
 }
 
+/// The paints and type of an object, or of one run of type.
+struct Look<'a> {
+    fill: Paint,
+    stroke: Paint,
+    /// The stroke width and the type size are in points as shown, with the scale of the type.
+    width: f64,
+    dashed: bool,
+    cap: LineCap,
+    join: LineJoin,
+    overprint_fill: bool,
+    overprint_stroke: bool,
+    /// Whether a missing fill or stroke makes it unpainted ([`takes_paint`]).
+    own_paint: bool,
+    /// The family, style and size.
+    font: Option<(&'a str, &'a str, f64)>,
+}
+
+impl<'a> Look<'a> {
+    /// The look of an object that is not type.
+    fn object(n: &Node, object_type: Option<ObjectTypeFilter>) -> Self {
+        let (overprint_fill, overprint_stroke) = overprint_flags(n);
+        let stroke = n.appearance.stroke();
+        Look {
+            fill: n.appearance.fill_paint(),
+            stroke: n.appearance.stroke_paint(),
+            width: n.appearance.stroke_width(),
+            dashed: stroke.is_some_and(|s| s.dash.is_some()),
+            cap: stroke.map(|s| s.cap).unwrap_or_default(),
+            join: stroke.map(|s| s.join).unwrap_or_default(),
+            overprint_fill,
+            overprint_stroke,
+            own_paint: takes_paint(n, object_type),
+            font: None,
+        }
+    }
+
+    /// The look of the runs of `t`, the type of `n`, in `style`. The fills and strokes in the appearance of `n` overprint
+    /// for every run.
+    fn run(n: &Node, t: &TextObject, style: &'a CharStyle) -> Self {
+        let (overprint_fill, overprint_stroke) = overprint_flags(n);
+        Look {
+            fill: style.fill.clone(),
+            stroke: style.stroke.clone(),
+            width: style.stroke_width * char_stroke_scale(t),
+            dashed: style.stroke_dash.is_some(),
+            cap: style.stroke_cap,
+            join: style.stroke_join,
+            overprint_fill: overprint_fill || style.overprint_fill,
+            overprint_stroke: overprint_stroke || style.overprint_stroke,
+            own_paint: true,
+            font: Some((&style.font_family, &style.font_style, style.size * t.style_scale().map_or(1.0, |sc| sc.points))),
+        }
+    }
+}
+
+/// The document a search reads.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    doc: &'a Document,
+    /// The file that the paths of its links are followed from.
+    path: Option<&'a str>,
+}
+
 struct Query {
     scope: Scope,
-    mode: SelectMode,
     combinator: MatchCombinator,
     hidden_layers: bool,
     locked_layers: bool,
@@ -186,108 +255,133 @@ struct Query {
 }
 
 impl Query {
-    fn matches(&self, doc: &Document, n: &Node, color_mode: ColorMode) -> bool {
-        if let Some(kind) = self.object_type
-            && !object_type_matches(n, kind)
-        {
-            return false;
+    /// Whether `n` matches: `None` when it does not, else for type whether each of its runs does, and nothing for other
+    /// objects. Under `all` one run has to meet every criterion that a run can meet.
+    fn hit(&self, place: Place, n: &Node) -> Option<Vec<bool>> {
+        if self.object_type.is_some_and(|kind| !object_type_matches(n, kind)) {
+            return None;
         }
-        let mut checks = Vec::new();
-        self.check_paint(n, color_mode, &mut checks);
-        self.check_stroke_and_opacity(n, &mut checks);
-        self.check_text(n, &mut checks);
-        self.check_meta(doc, n, &mut checks);
-        if checks.is_empty() {
-            return true;
+        let mode = place.doc.color_mode;
+        let mut own = Vec::new();
+        self.check_transparency(n, &mut own);
+        self.check_meta(place, n, &mut own);
+        let NodeKind::Text(t) = &n.kind else {
+            if self.reads_look() {
+                self.check_look(&Look::object(n, self.object_type), mode, &mut own);
+            }
+            return self.meets(&own).then(Vec::new);
+        };
+        let run_hits = |style: &CharStyle| {
+            let mut checks = own.clone();
+            if self.reads_look() {
+                self.check_look(&Look::run(n, t, style), mode, &mut checks);
+            }
+            self.meets(&checks)
+        };
+        if t.runs.is_empty() {
+            return run_hits(&CharStyle::default()).then(Vec::new);
         }
+        let runs: Vec<bool> = t.runs.iter().map(|r| run_hits(&r.style)).collect();
+        runs.contains(&true).then_some(runs)
+    }
+
+    /// Whether `checks`, one for each criterion given, make a match.
+    fn meets(&self, checks: &[bool]) -> bool {
         match self.combinator {
-            MatchCombinator::All => checks.into_iter().all(|c| c),
-            MatchCombinator::Any => checks.into_iter().any(|c| c),
+            MatchCombinator::All => !checks.contains(&false),
+            MatchCombinator::Any => checks.is_empty() || checks.contains(&true),
         }
     }
 
-    fn check_paint(&self, n: &Node, color_mode: ColorMode, checks: &mut Vec<bool>) {
+    /// Whether a criterion compares the paints or the type.
+    fn reads_look(&self) -> bool {
+        self.has_color()
+            || self.fill_type.is_some()
+            || self.stroke_type.is_some()
+            || self.stroke_min.is_some()
+            || self.stroke_max.is_some()
+            || self.stroke_cap.is_some()
+            || self.stroke_join.is_some()
+            || self.overprint.is_some()
+            || self.font_family.is_some()
+            || self.font_style.is_some()
+            || self.font_size_min.is_some()
+            || self.font_size_max.is_some()
+    }
+
+    /// Whether a color filter is given.
+    fn has_color(&self) -> bool {
+        self.fill_color.is_some() || self.stroke_color.is_some() || self.any_color.is_some()
+    }
+
+    fn check_look(&self, look: &Look, mode: ColorMode, checks: &mut Vec<bool>) {
+        let says = |paint: &Paint| look.own_paint || !paint.is_none();
+        let is = |paint: &Paint, f: &PaintFilter| says(paint) && self.paint_is(paint, f, mode);
         if let Some(f) = &self.fill_color {
-            checks.push(paint_matches(&fill_of(n), f, self.tolerance, self.include_tints, color_mode));
+            checks.push(is(&look.fill, f));
         }
         if let Some(f) = &self.stroke_color {
-            checks.push(paint_matches(&stroke_of(n).0, f, self.tolerance, self.include_tints, color_mode));
+            checks.push(is(&look.stroke, f));
         }
         if let Some(f) = &self.any_color {
-            let fill_ok = paint_matches(&fill_of(n), f, self.tolerance, self.include_tints, color_mode);
-            let stroke_ok = paint_matches(&stroke_of(n).0, f, self.tolerance, self.include_tints, color_mode);
-            checks.push(fill_ok || stroke_ok);
+            checks.push(is(&look.fill, f) || is(&look.stroke, f));
         }
         if let Some(kind) = self.fill_type {
-            checks.push(paint_kind_matches(&fill_of(n), kind, false));
+            checks.push(says(&look.fill) && paint_kind_matches(&look.fill, kind, false));
         }
         if let Some(kind) = self.stroke_type {
-            checks.push(paint_kind_matches(&stroke_of(n).0, kind, has_dash(n)));
+            checks.push(says(&look.stroke) && paint_kind_matches(&look.stroke, kind, look.dashed));
+        }
+        let stroked = !look.stroke.is_none();
+        if self.stroke_min.is_some() || self.stroke_max.is_some() {
+            checks.push(stroked && within(look.width, self.stroke_min, self.stroke_max, 1e-6));
+        }
+        if let Some(cap) = self.stroke_cap {
+            checks.push(stroked && look.cap == cap);
+        }
+        if let Some(join) = self.stroke_join {
+            checks.push(stroked && look.join == join);
+        }
+        if let Some(op) = self.overprint {
+            let (fill, stroke) = (look.overprint_fill, look.overprint_stroke);
+            checks.push(match op {
+                OverprintFilter::Fill => fill,
+                OverprintFilter::Stroke => stroke,
+                OverprintFilter::Either => fill || stroke,
+                OverprintFilter::None => !fill && !stroke,
+            });
+        }
+        self.check_font(look, checks);
+    }
+
+    /// The family and the style are one criterion, and the size is another.
+    fn check_font(&self, look: &Look, checks: &mut Vec<bool>) {
+        let named = |name: &str, wanted: Option<&str>| wanted.is_none_or(|w| same_name(name.trim(), w));
+        if self.font_family.is_some() || self.font_style.is_some() {
+            checks.push(
+                look.font.is_some_and(|(family, style, _)| named(family, self.font_family.as_deref()) && named(style, self.font_style.as_deref())),
+            );
+        }
+        if self.font_size_min.is_some() || self.font_size_max.is_some() {
+            checks.push(look.font.is_some_and(|(_, _, size)| within(size, self.font_size_min, self.font_size_max, 1e-6)));
         }
     }
 
-    fn check_stroke_and_opacity(&self, n: &Node, checks: &mut Vec<bool>) {
-        if self.stroke_min.is_some() || self.stroke_max.is_some() {
-            let (paint, width) = stroke_of(n);
-            let ok = !paint.is_none() && self.stroke_min.is_none_or(|m| width + 1e-9 >= m) && self.stroke_max.is_none_or(|m| width <= m + 1e-9);
-            checks.push(ok);
-        }
-        if let Some(cap) = self.stroke_cap {
-            checks.push(node_has_stroke_cap(n, cap));
-        }
-        if let Some(join) = self.stroke_join {
-            checks.push(node_has_stroke_join(n, join));
-        }
+    fn paint_is(&self, actual: &Paint, filter: &PaintFilter, mode: ColorMode) -> bool {
+        paint_matches(actual, filter, self.tolerance, self.include_tints, mode)
+    }
+
+    fn check_transparency(&self, n: &Node, checks: &mut Vec<bool>) {
         if self.opacity_min.is_some() || self.opacity_max.is_some() {
             let pct = (n.opacity as f64) * 100.0;
-            let ok = self.opacity_min.is_none_or(|m| pct + OPACITY_EPS >= m) && self.opacity_max.is_none_or(|m| pct <= m + OPACITY_EPS);
-            checks.push(ok);
+            checks.push(within(pct, self.opacity_min, self.opacity_max, OPACITY_EPS));
         }
         if let Some(mode) = self.blend_mode {
             checks.push(n.blend == mode);
         }
     }
 
-    fn check_text(&self, n: &Node, checks: &mut Vec<bool>) {
-        let has_font = self.font_family.is_some() || self.font_style.is_some() || self.font_size_min.is_some() || self.font_size_max.is_some();
-        if !has_font {
-            return;
-        }
-        let NodeKind::Text(t) = &n.kind else {
-            // In `any` mode push one false per configured criterion so non-text still behaves consistently.
-            checks.push(false);
-            return;
-        };
-        let scale = t.style_scale().map_or(1.0, |sc| sc.points);
-        let run_fam = |r: &vectorcraft_doc::TextRun| {
-            self.font_family.as_deref().is_none_or(|q| note_matches(&r.style.font_family, q, self.case_sensitive, false))
-        };
-        let run_sty = |r: &vectorcraft_doc::TextRun| {
-            self.font_style.as_deref().is_none_or(|q| note_matches(&r.style.font_style, q, self.case_sensitive, false))
-        };
-        let run_size = |r: &vectorcraft_doc::TextRun| {
-            let shown = r.style.size * scale;
-            self.font_size_min.is_none_or(|m| shown + 1e-6 >= m) && self.font_size_max.is_none_or(|m| shown <= m + 1e-6)
-        };
-        match self.combinator {
-            MatchCombinator::All => {
-                checks.push(t.runs.iter().any(|r| run_fam(r) && run_sty(r) && run_size(r)));
-            }
-            MatchCombinator::Any => {
-                if self.font_family.is_some() {
-                    checks.push(t.runs.iter().any(run_fam));
-                }
-                if self.font_style.is_some() {
-                    checks.push(t.runs.iter().any(run_sty));
-                }
-                if self.font_size_min.is_some() || self.font_size_max.is_some() {
-                    checks.push(t.runs.iter().any(run_size));
-                }
-            }
-        }
-    }
-
-    fn check_meta(&self, doc: &Document, n: &Node, checks: &mut Vec<bool>) {
+    fn check_meta(&self, place: Place, n: &Node, checks: &mut Vec<bool>) {
         if self.min_points.is_some() || self.max_points.is_some() {
             let ok = n
                 .path_data()
@@ -296,28 +390,17 @@ impl Query {
             checks.push(ok);
         }
         if let Some(style_q) = &self.graphic_style {
-            let actual = graphic_style_name(doc, n).unwrap_or("");
-            checks.push(note_matches(actual, style_q, self.case_sensitive, self.whole_word));
-        }
-        if let Some(op) = self.overprint {
-            let (ov_fill, ov_stroke) = overprint_flags(n);
-            checks.push(match op {
-                OverprintFilter::Fill => ov_fill,
-                OverprintFilter::Stroke => ov_stroke,
-                OverprintFilter::Either => ov_fill || ov_stroke,
-                OverprintFilter::None => !ov_fill && !ov_stroke,
-            });
+            checks.push(graphic_style_name(place.doc, n).is_some_and(|name| same_name(name.trim(), style_q)));
         }
         if let Some(steps) = self.blend_steps {
             checks.push(matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.spacing == BlendSpacing::Steps(steps)));
         }
         if let Some(sym_q) = &self.symbol {
-            checks.push(
-                matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if note_matches(symbol, sym_q, self.case_sensitive, self.whole_word)),
-            );
+            checks.push(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if same_name(symbol.trim(), sym_q)));
         }
         if let Some(img_q) = &self.image {
-            let ok = matches!(&n.kind, NodeKind::Image(img) if note_matches(image_label(img), img_q, self.case_sensitive, self.whole_word));
+            let ok =
+                matches!(&n.kind, NodeKind::Image(img) if note_matches(image_label(img, place.path), img_q, self.case_sensitive, self.whole_word));
             checks.push(ok);
         }
         if let Some(name) = &self.name {
@@ -334,7 +417,8 @@ struct ReplaceSpec {
     fill_color: Option<PaintFilter>,
     stroke_color: Option<PaintFilter>,
     color: Option<PaintFilter>,
-    color_target: ColorTarget,
+    /// The paints that `color` replaces; `None` for those that the color filters name.
+    color_target: Option<ColorTarget>,
     stroke_width: Option<f64>,
     stroke_cap: Option<LineCap>,
     stroke_join: Option<LineJoin>,
@@ -384,18 +468,14 @@ impl ReplaceSpec {
     }
 }
 
-fn node_has_stroke_cap(n: &Node, cap: LineCap) -> bool {
-    match &n.kind {
-        NodeKind::Text(t) => t.runs.iter().any(|r| !r.style.stroke.is_none() && r.style.stroke_cap == cap),
-        _ => n.appearance.stroke().is_some_and(|s| !s.paint.is_none() && s.cap == cap),
-    }
+/// Whether `value` is from `min` to `max`, those given, with `slack` for rounding.
+fn within(value: f64, min: Option<f64>, max: Option<f64>, slack: f64) -> bool {
+    min.is_none_or(|m| value + slack >= m) && max.is_none_or(|m| value <= m + slack)
 }
 
-fn node_has_stroke_join(n: &Node, join: LineJoin) -> bool {
-    match &n.kind {
-        NodeKind::Text(t) => t.runs.iter().any(|r| !r.style.stroke.is_none() && r.style.stroke_join == join),
-        _ => n.appearance.stroke().is_some_and(|s| !s.paint.is_none() && s.join == join),
-    }
+/// Whether a missing fill or stroke can match and take new paint.
+fn takes_paint(n: &Node, object_type: Option<ObjectTypeFilter>) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) || (object_type.is_some() && !n.is_guide())
 }
 
 fn graphic_style_name<'a>(doc: &'a Document, n: &Node) -> Option<&'a str> {
@@ -403,19 +483,21 @@ fn graphic_style_name<'a>(doc: &'a Document, n: &Node) -> Option<&'a str> {
     doc.graphic_styles.iter().find(|s| s.id == id).map(|s| s.name.as_str())
 }
 
-fn image_label(img: &vectorcraft_doc::ImageObject) -> &str {
-    img.link.as_ref().map(|l| l.path.as_str()).filter(|p| !p.is_empty()).unwrap_or(img.key.as_str())
+/// The path of the linked file of `img`, in the document at `path`, or its file name alone when the caller asking now may
+/// not read it; the key of an embedded image.
+fn image_label<'a>(img: &'a vectorcraft_doc::ImageObject, path: Option<&str>) -> &'a str {
+    match img.link.as_ref().filter(|link| !link.path.is_empty()) {
+        Some(link) if super::links::path_shown(&link.path, path) => &link.path,
+        Some(link) => link.name(),
+        None => &img.key,
+    }
 }
 
+/// Whether a fill and a stroke of `n`, an object that is not type, overprint.
 fn overprint_flags(n: &Node) -> (bool, bool) {
-    match &n.kind {
-        NodeKind::Text(t) => (t.runs.iter().any(|r| r.style.overprint_fill), t.runs.iter().any(|r| r.style.overprint_stroke)),
-        _ => {
-            let f = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(l) if l.overprint));
-            let s = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(l) if l.overprint));
-            (f, s)
-        }
-    }
+    let f = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(l) if l.overprint));
+    let s = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(l) if l.overprint));
+    (f, s)
 }
 
 fn node_has_visible_paint_or_effects(n: &Node) -> bool {
@@ -473,11 +555,31 @@ fn is_effectively_invisible(doc: &Document, n: &Node) -> bool {
     }
 }
 
-fn has_protected_descendant(n: &Node, locks: &LockedArtboards<'_>) -> bool {
-    n.children()
-        .into_iter()
-        .flatten()
-        .any(|child| !child.visible || child.locked || child.is_template() || locks.holds_id(child.id) || has_protected_descendant(child, locks))
+/// What locks art besides a lock on what holds it.
+struct Locks<'a> {
+    boards: LockedArtboards<'a>,
+    /// Lock Guides, which locks the paths made into guides too.
+    guides: bool,
+}
+
+impl<'a> Locks<'a> {
+    fn new(doc: &'a Document, guides: bool) -> Self {
+        Locks { boards: doc.locked_artboards(), guides }
+    }
+
+    /// Whether `n` is a guide path that Lock Guides locks.
+    fn guide(&self, n: &Node) -> bool {
+        self.guides && matches!(n.kind, NodeKind::Path { guide: true, .. })
+    }
+
+    /// Whether `n` itself is locked, on a locked artboard or a template layer.
+    fn holds(&self, n: &Node) -> bool {
+        n.locked || n.is_template() || self.guide(n) || self.boards.holds_id(n.id)
+    }
+}
+
+fn has_protected_descendant(n: &Node, locks: &Locks) -> bool {
+    n.children().into_iter().flatten().any(|child| !child.visible || locks.holds(child) || has_protected_descendant(child, locks))
 }
 
 fn parse_paint_filter(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<PaintFilter>> {
@@ -489,7 +591,7 @@ fn parse_paint_filter(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Op
         return parse_swatch_filter(s, v, key, cmd).map(Some);
     }
     super::paint::check_tint(v, cmd)?;
-    let c = color_value(v).ok_or_else(|| bad(cmd, format!("`{key}`: not a colour: {v}")))?;
+    let c = color_value(v).ok_or_else(|| bad(cmd, format!("`{key}`: not a color: {v}")))?;
     Ok(Some(PaintFilter::Color(c)))
 }
 
@@ -520,13 +622,22 @@ fn parse_new_paint(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Optio
     })
 }
 
+/// The text `p` gives for `key`, without the spaces around it. An empty one is an error: a filter that is left out
+/// matches everything.
 fn parse_non_empty_text(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
-    match text_param(p, key, cmd)? {
-        Some(s) => {
-            let trimmed = s.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        None => Ok(None),
+    match text_param(p, key, cmd)?.map(str::trim) {
+        Some("") => Err(bad(cmd, format!("`{key}` is empty"))),
+        text => Ok(text.map(str::to_string)),
+    }
+}
+
+/// The value that `p` names for `key` in `options`; `None` when it is left out or names an option without a value
+/// (`any`, `none`). Any other value is an error.
+fn parse_choice<T: Copy>(p: &Value, key: &str, options: &[(&str, Option<T>)], cmd: &str) -> Result<Option<T>> {
+    let Some(given) = text_param(p, key, cmd)? else { return Ok(None) };
+    match options.iter().find(|(name, _)| *name == given) {
+        Some((_, value)) => Ok(*value),
+        None => Err(bad(cmd, format!("unknown `{key}`: \"{given}\""))),
     }
 }
 
@@ -548,104 +659,103 @@ fn parse_opt_u32(p: &Value, key: &str, cmd: &str) -> Result<Option<u32>> {
     Ok(Some(u32::try_from(n).map_err(|_| bad(cmd, format!("`{key}` is too large")))?))
 }
 
-fn parse_line_cap(v: Option<&str>, key: &str, cmd: &str) -> Result<Option<LineCap>> {
-    let Some(s) = v else { return Ok(None) };
-    match s.to_ascii_lowercase().as_str() {
-        "" | "any" | "keep" => Ok(None),
-        "butt" => Ok(Some(LineCap::Butt)),
-        "round" => Ok(Some(LineCap::Round)),
-        "square" => Ok(Some(LineCap::Square)),
-        _ => Err(bad(cmd, format!("unknown `{key}`: \"{s}\""))),
-    }
+const CAPS: [(&str, Option<LineCap>); 3] = [("butt", Some(LineCap::Butt)), ("round", Some(LineCap::Round)), ("square", Some(LineCap::Square))];
+
+const JOINS: [(&str, Option<LineJoin>); 3] = [("miter", Some(LineJoin::Miter)), ("round", Some(LineJoin::Round)), ("bevel", Some(LineJoin::Bevel))];
+
+const OVERPRINTS: [(&str, Option<OverprintFilter>); 5] = [
+    ("any", None),
+    ("fill", Some(OverprintFilter::Fill)),
+    ("stroke", Some(OverprintFilter::Stroke)),
+    ("either", Some(OverprintFilter::Either)),
+    ("none", Some(OverprintFilter::None)),
+];
+
+/// The last one is for a stroke only.
+const PAINT_KINDS: [(&str, Option<PaintKindFilter>); 6] = [
+    ("any", None),
+    ("none", Some(PaintKindFilter::None)),
+    ("solid", Some(PaintKindFilter::Solid)),
+    ("gradient", Some(PaintKindFilter::Gradient)),
+    ("pattern", Some(PaintKindFilter::Pattern)),
+    ("dashed", Some(PaintKindFilter::Dashed)),
+];
+
+const OBJECT_TYPES: [(&str, Option<ObjectTypeFilter>); 13] = [
+    ("any", None),
+    ("path", Some(ObjectTypeFilter::Path)),
+    ("openPath", Some(ObjectTypeFilter::OpenPath)),
+    ("closedPath", Some(ObjectTypeFilter::ClosedPath)),
+    ("strayPoint", Some(ObjectTypeFilter::StrayPoint)),
+    ("compound", Some(ObjectTypeFilter::Compound)),
+    ("group", Some(ObjectTypeFilter::Group)),
+    ("clippingMask", Some(ObjectTypeFilter::ClippingMask)),
+    ("text", Some(ObjectTypeFilter::Text)),
+    ("image", Some(ObjectTypeFilter::Image)),
+    ("symbol", Some(ObjectTypeFilter::Symbol)),
+    ("blend", Some(ObjectTypeFilter::Blend)),
+    ("envelope", Some(ObjectTypeFilter::Envelope)),
+];
+
+const REMOVALS: [(&str, Option<RemoveAction>); 7] = [
+    ("none", None),
+    ("objects", Some(RemoveAction::Objects)),
+    ("invisible", Some(RemoveAction::Invisible)),
+    ("fill", Some(RemoveAction::Fill)),
+    ("stroke", Some(RemoveAction::Stroke)),
+    ("effects", Some(RemoveAction::Effects)),
+    ("overprint", Some(RemoveAction::Overprint)),
+];
+
+const COLOR_TARGETS: [(&str, Option<ColorTarget>); 3] =
+    [("both", Some(ColorTarget::Both)), ("fill", Some(ColorTarget::Fill)), ("stroke", Some(ColorTarget::Stroke))];
+
+/// The cap or join filter `key`, which also takes `any`.
+fn parse_stroke_filter<T: Copy>(p: &Value, key: &str, options: &[(&str, Option<T>)], cmd: &str) -> Result<Option<T>> {
+    if text_param(p, key, cmd)? == Some("any") { Ok(None) } else { parse_choice(p, key, options, cmd) }
 }
 
-fn parse_line_join(v: Option<&str>, key: &str, cmd: &str) -> Result<Option<LineJoin>> {
-    let Some(s) = v else { return Ok(None) };
-    match s.to_ascii_lowercase().as_str() {
-        "" | "any" | "keep" => Ok(None),
-        "miter" => Ok(Some(LineJoin::Miter)),
-        "round" => Ok(Some(LineJoin::Round)),
-        "bevel" => Ok(Some(LineJoin::Bevel)),
-        _ => Err(bad(cmd, format!("unknown `{key}`: \"{s}\""))),
-    }
+/// The blend mode that `p` names for `key`, by its name in any letter case.
+fn parse_blend_mode(p: &Value, key: &str, cmd: &str) -> Result<Option<BlendMode>> {
+    let Some(given) = text_param(p, key, cmd)? else { return Ok(None) };
+    BlendMode::parse(given).map(Some).ok_or_else(|| bad(cmd, format!("unknown `{key}`: \"{given}\"")))
 }
 
-fn parse_overprint_filter(v: Option<&str>, cmd: &str) -> Result<Option<OverprintFilter>> {
-    let Some(s) = v else { return Ok(None) };
-    match s.to_ascii_lowercase().as_str() {
-        "" | "any" => Ok(None),
-        "fill" => Ok(Some(OverprintFilter::Fill)),
-        "stroke" => Ok(Some(OverprintFilter::Stroke)),
-        "either" => Ok(Some(OverprintFilter::Either)),
-        "none" => Ok(Some(OverprintFilter::None)),
-        _ => Err(bad(cmd, format!("unknown `overprint`: \"{s}\""))),
-    }
+/// What `art.find` does with the matches.
+fn parse_select_mode(p: &Value, cmd: &str) -> Result<SelectMode> {
+    let modes = [
+        ("preview", Some(SelectMode::Preview)),
+        ("replace", Some(SelectMode::Replace)),
+        ("add", Some(SelectMode::Add)),
+        ("remove", Some(SelectMode::Remove)),
+        ("intersect", Some(SelectMode::Intersect)),
+    ];
+    Ok(parse_choice(p, "mode", &modes, cmd)?.unwrap_or(SelectMode::Preview))
 }
 
-fn parse_paint_kind(v: Option<&str>, key: &str, allow_dashed: bool, cmd: &str) -> Result<Option<PaintKindFilter>> {
-    let Some(s) = v else { return Ok(None) };
-    match s {
-        "any" | "" => Ok(None),
-        "none" => Ok(Some(PaintKindFilter::None)),
-        "solid" => Ok(Some(PaintKindFilter::Solid)),
-        "gradient" => Ok(Some(PaintKindFilter::Gradient)),
-        "pattern" => Ok(Some(PaintKindFilter::Pattern)),
-        "dashed" if allow_dashed => Ok(Some(PaintKindFilter::Dashed)),
-        _ => Err(bad(cmd, format!("unknown `{key}`: \"{s}\""))),
+fn parse_scope(p: &Value, cmd: &str) -> Result<Scope> {
+    let board = parse_opt_usize(p, "artboard", cmd)?;
+    let scope = match text_param(p, "scope", cmd)?.unwrap_or("document") {
+        "document" => Scope::Document,
+        "selection" => Scope::Selection,
+        "artboard" => return Ok(Scope::Artboard(board.unwrap_or(0))),
+        other => return Err(bad(cmd, format!("unknown `scope`: \"{other}\""))),
+    };
+    if board.is_some() {
+        return Err(bad(cmd, "`artboard` needs the scope \"artboard\""));
     }
-}
-
-fn parse_object_type(v: Option<&str>, cmd: &str) -> Result<Option<ObjectTypeFilter>> {
-    let Some(s) = v else { return Ok(None) };
-    match s {
-        "any" | "" => Ok(None),
-        "path" => Ok(Some(ObjectTypeFilter::Path)),
-        "openPath" => Ok(Some(ObjectTypeFilter::OpenPath)),
-        "closedPath" => Ok(Some(ObjectTypeFilter::ClosedPath)),
-        "strayPoint" => Ok(Some(ObjectTypeFilter::StrayPoint)),
-        "compound" => Ok(Some(ObjectTypeFilter::Compound)),
-        "group" => Ok(Some(ObjectTypeFilter::Group)),
-        "clippingMask" => Ok(Some(ObjectTypeFilter::ClippingMask)),
-        "text" => Ok(Some(ObjectTypeFilter::Text)),
-        "image" => Ok(Some(ObjectTypeFilter::Image)),
-        "symbol" => Ok(Some(ObjectTypeFilter::Symbol)),
-        "blend" => Ok(Some(ObjectTypeFilter::Blend)),
-        "envelope" => Ok(Some(ObjectTypeFilter::Envelope)),
-        _ => Err(bad(cmd, format!("unknown `objectType`: \"{s}\""))),
-    }
+    Ok(scope)
 }
 
 fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Result<Query> {
-    let scope = match str_param(p, "scope").unwrap_or("document") {
-        "document" => Scope::Document,
-        "selection" => Scope::Selection,
-        "artboard" => Scope::Artboard(parse_opt_usize(p, "artboard", cmd)?.unwrap_or(0)),
-        other => return Err(bad(cmd, format!("unknown `scope`: \"{other}\""))),
-    };
-    let mode = match str_param(p, "mode").unwrap_or("preview") {
-        "replace" => SelectMode::Replace,
-        "add" => SelectMode::Add,
-        "remove" => SelectMode::Remove,
-        "intersect" => SelectMode::Intersect,
-        "preview" => SelectMode::Preview,
-        other => return Err(bad(cmd, format!("unknown `mode`: \"{other}\""))),
-    };
-    let combinator = match str_param(p, "match").unwrap_or("all") {
-        "all" => MatchCombinator::All,
-        "any" => MatchCombinator::Any,
-        other => return Err(bad(cmd, format!("unknown `match`: \"{other}\""))),
-    };
+    let scope = parse_scope(p, cmd)?;
+    let combinators = [("all", Some(MatchCombinator::All)), ("any", Some(MatchCombinator::Any))];
+    let combinator = parse_choice(p, "match", &combinators, cmd)?.unwrap_or(MatchCombinator::All);
     let max_tol = color_tolerance_max(color_mode);
     let tolerance = parse_opt_f64(p, "tolerance", cmd)?.unwrap_or(0.0);
     if tolerance < 0.0 || tolerance > max_tol {
         return Err(bad(cmd, format!("`tolerance` must be from 0 to {max_tol}")));
     }
-    let blend_mode = match text_param(p, "blendMode", cmd)? {
-        Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("any") => {
-            Some(BlendMode::parse(s).ok_or_else(|| bad(cmd, format!("unknown `blendMode`: \"{s}\"")))?)
-        }
-        _ => None,
-    };
     let stroke_min = parse_opt_f64(p, "strokeMin", cmd)?;
     let stroke_max = parse_opt_f64(p, "strokeMax", cmd)?;
     if stroke_min.is_some_and(|v| v < 0.0) || stroke_max.is_some_and(|v| v < 0.0) {
@@ -665,7 +775,6 @@ fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Resu
     }
     Ok(Query {
         scope,
-        mode,
         combinator,
         hidden_layers: switch_or(p, "hiddenLayers", false, cmd)?,
         locked_layers: switch_or(p, "lockedLayers", false, cmd)?,
@@ -674,16 +783,16 @@ fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Resu
         fill_color: parse_paint_filter(s, p, "fillColor", cmd)?,
         stroke_color: parse_paint_filter(s, p, "strokeColor", cmd)?,
         any_color: parse_paint_filter(s, p, "anyColor", cmd)?,
-        fill_type: parse_paint_kind(str_param(p, "fillType"), "fillType", false, cmd)?,
-        stroke_type: parse_paint_kind(str_param(p, "strokeType"), "strokeType", true, cmd)?,
+        fill_type: parse_choice(p, "fillType", &PAINT_KINDS[..5], cmd)?,
+        stroke_type: parse_choice(p, "strokeType", &PAINT_KINDS, cmd)?,
         stroke_min,
         stroke_max,
-        stroke_cap: parse_line_cap(str_param(p, "strokeCap"), "strokeCap", cmd)?,
-        stroke_join: parse_line_join(str_param(p, "strokeJoin"), "strokeJoin", cmd)?,
+        stroke_cap: parse_stroke_filter(p, "strokeCap", &CAPS, cmd)?,
+        stroke_join: parse_stroke_filter(p, "strokeJoin", &JOINS, cmd)?,
         opacity_min,
         opacity_max,
-        blend_mode,
-        object_type: parse_object_type(str_param(p, "objectType"), cmd)?,
+        blend_mode: parse_blend_mode(p, "blendMode", cmd)?,
+        object_type: parse_choice(p, "objectType", &OBJECT_TYPES, cmd)?,
         min_points: parse_opt_usize(p, "minPoints", cmd)?,
         max_points: parse_opt_usize(p, "maxPoints", cmd)?,
         font_family: parse_non_empty_text(p, "fontFamily", cmd)?,
@@ -691,7 +800,7 @@ fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Resu
         font_size_min,
         font_size_max,
         graphic_style: parse_non_empty_text(p, "graphicStyle", cmd)?,
-        overprint: parse_overprint_filter(str_param(p, "overprint"), cmd)?,
+        overprint: parse_choice(p, "overprint", &OVERPRINTS, cmd)?,
         blend_steps: parse_opt_u32(p, "blendSteps", cmd)?,
         symbol: parse_non_empty_text(p, "symbol", cmd)?,
         image: parse_non_empty_text(p, "image", cmd)?,
@@ -703,39 +812,18 @@ fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Resu
 }
 
 fn parse_replace(s: &Session, p: &Value, cmd: &str) -> Result<ReplaceSpec> {
-    let color_target = match str_param(p, "colorTarget").unwrap_or("both") {
-        "both" => ColorTarget::Both,
-        "fill" => ColorTarget::Fill,
-        "stroke" => ColorTarget::Stroke,
-        other => return Err(bad(cmd, format!("unknown `colorTarget`: \"{other}\""))),
-    };
-    let remove = match str_param(p, "remove").unwrap_or("none") {
-        "none" | "" => RemoveAction::None,
-        "objects" => RemoveAction::Objects,
-        "invisible" => RemoveAction::Invisible,
-        "fill" => RemoveAction::Fill,
-        "stroke" => RemoveAction::Stroke,
-        "effects" => RemoveAction::Effects,
-        "overprint" => RemoveAction::Overprint,
-        other => return Err(bad(cmd, format!("unknown `remove`: \"{other}\""))),
-    };
     let stroke_width = parse_opt_f64(p, "replaceStrokeWidth", cmd)?;
-    if stroke_width.is_some_and(|v| v < 0.0) {
-        return Err(bad(cmd, "`replaceStrokeWidth` must be non-negative"));
+    if stroke_width.is_some_and(|v| !(0.0..=1000.0).contains(&v)) {
+        return Err(bad(cmd, "`replaceStrokeWidth` must be from 0 to 1000"));
     }
     let opacity = parse_opt_f64(p, "replaceOpacity", cmd)?;
     if opacity.is_some_and(|v| !(0.0..=100.0).contains(&v)) {
         return Err(bad(cmd, "`replaceOpacity` must be from 0 to 100"));
     }
-    let blend_mode = match text_param(p, "replaceBlendMode", cmd)? {
-        Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("keep") => {
-            Some(BlendMode::parse(s).ok_or_else(|| bad(cmd, format!("unknown `replaceBlendMode`: \"{s}\"")))?)
-        }
-        _ => None,
-    };
     let font_size = parse_opt_f64(p, "replaceFontSize", cmd)?;
-    if font_size.is_some_and(|v| v <= 0.0) {
-        return Err(bad(cmd, "`replaceFontSize` must be positive"));
+    let (smallest, largest) = TYPE_SIZES;
+    if font_size.is_some_and(|v| !(smallest..=largest).contains(&v)) {
+        return Err(bad(cmd, format!("`replaceFontSize` must be from {smallest} to {largest}")));
     }
     let blend_steps = parse_opt_u32(p, "replaceBlendSteps", cmd)?;
     if blend_steps.is_some_and(|v| v == 0 || v > 1000) {
@@ -756,12 +844,12 @@ fn parse_replace(s: &Session, p: &Value, cmd: &str) -> Result<ReplaceSpec> {
         fill_color: parse_new_paint(s, p, "replaceFillColor", cmd)?,
         stroke_color: parse_new_paint(s, p, "replaceStrokeColor", cmd)?,
         color: parse_new_paint(s, p, "replaceColor", cmd)?,
-        color_target,
+        color_target: parse_choice(p, "colorTarget", &COLOR_TARGETS, cmd)?,
         stroke_width,
-        stroke_cap: parse_line_cap(str_param(p, "replaceStrokeCap"), "replaceStrokeCap", cmd)?,
-        stroke_join: parse_line_join(str_param(p, "replaceStrokeJoin"), "replaceStrokeJoin", cmd)?,
+        stroke_cap: parse_choice(p, "replaceStrokeCap", &CAPS, cmd)?,
+        stroke_join: parse_choice(p, "replaceStrokeJoin", &JOINS, cmd)?,
         opacity,
-        blend_mode,
+        blend_mode: parse_blend_mode(p, "replaceBlendMode", cmd)?,
         font_family: parse_non_empty_text(p, "replaceFontFamily", cmd)?,
         font_style: parse_non_empty_text(p, "replaceFontStyle", cmd)?,
         font_size,
@@ -772,12 +860,8 @@ fn parse_replace(s: &Session, p: &Value, cmd: &str) -> Result<ReplaceSpec> {
         scale_y,
         name: text_param(p, "replaceName", cmd)?.map(str::to_string),
         note: text_param(p, "replaceNote", cmd)?.map(str::to_string),
-        remove,
+        remove: parse_choice(p, "remove", &REMOVALS, cmd)?.unwrap_or(RemoveAction::None),
     })
-}
-
-fn has_dash(n: &Node) -> bool {
-    n.appearance.stroke().is_some_and(|s| s.dash.is_some())
 }
 
 fn paint_matches(actual: &Paint, filter: &PaintFilter, tolerance: f64, include_tints: bool, mode: ColorMode) -> bool {
@@ -831,9 +915,48 @@ fn is_art_object(n: &Node) -> bool {
     !matches!(n.kind, NodeKind::Layer { .. }) && !n.is_ruler_guide()
 }
 
+/// An object that a search found.
+struct Hit {
+    id: NodeId,
+    hidden: bool,
+    locked: bool,
+    /// For type, whether each of its runs matches.
+    runs: Vec<bool>,
+}
+
+/// Where a search looks besides what its query says.
+struct Reach<'a> {
+    place: Place<'a>,
+    /// The isolated object.
+    isolation: Option<NodeId>,
+    selection: &'a [NodeId],
+    /// Lock Guides.
+    guides_locked: bool,
+}
+
+/// The objects that `query` finds, in paint order.
+fn hits(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<Hit>> {
+    let doc = reach.place.doc;
+    Ok(collect_candidates(reach, query, cmd)?
+        .into_iter()
+        .filter_map(|(id, hidden, locked)| Some(Hit { id, hidden, locked, runs: query.hit(reach.place, doc.node(id)?)? }))
+        .collect())
+}
+
+/// What a search reads of the document `st` of `s`.
+fn reach_of<'a>(s: &Session, st: &'a crate::DocState) -> Reach<'a> {
+    Reach {
+        place: Place { doc: &st.doc, path: super::links::LinkBase::of(st).doc },
+        isolation: st.isolation,
+        selection: &st.selection.objects,
+        guides_locked: s.menu.guides_locked,
+    }
+}
+
 /// Collect candidate nodes in paint order, along with flags for whether the node is effectively
-/// hidden or locked (including artboard locks and isolation boundaries).
-fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId], query: &Query, cmd: &str) -> Result<Vec<(NodeId, bool, bool)>> {
+/// hidden or locked (including artboard and guide locks and isolation boundaries).
+fn collect_candidates(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<(NodeId, bool, bool)>> {
+    let (doc, iso, selection) = (reach.place.doc, reach.isolation, reach.selection);
     let artboard_rect = match query.scope {
         Scope::Artboard(idx) => {
             let ab = doc.artboards.get(idx).ok_or_else(|| bad(cmd, format!("no artboard at index {idx}")))?;
@@ -842,7 +965,7 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
         Scope::Document | Scope::Selection => None,
     };
     let symbols = doc.symbol_boxes();
-    let locks = doc.locked_artboards();
+    let locks = Locks::new(doc, reach.guides_locked);
     let in_scope = |n: &Node| -> bool {
         match artboard_rect {
             Some(rect) => on_artboard(n, &symbols, rect),
@@ -865,11 +988,11 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
                 locked_anc: bool,
                 under_sel: bool,
                 sel: &HashSet<NodeId>,
-                locks: &LockedArtboards<'_>,
+                locks: &Locks,
                 visit: &mut impl FnMut(&Node, bool, bool, bool),
             ) {
                 let hidden = hidden_anc || !n.visible;
-                let locked = locked_anc || n.locked || locks.holds_id(n.id);
+                let locked = locked_anc || locks.holds(n);
                 let is_sel = under_sel || sel.contains(&n.id);
                 visit(n, hidden, locked, is_sel);
                 if !matches!(n.kind, NodeKind::Compound { .. }) {
@@ -885,7 +1008,7 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
         Scope::Document | Scope::Artboard(_) => {
             if !query.hidden_layers && !query.locked_layers {
                 walk_selectable(doc, iso, |n| {
-                    if is_art_object(n) && in_scope(n) {
+                    if is_art_object(n) && !locks.guide(n) && in_scope(n) {
                         out.push((n.id, false, false));
                     }
                     !matches!(n.kind, NodeKind::Compound { .. })
@@ -896,12 +1019,12 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
                     hidden_anc: bool,
                     locked_anc: bool,
                     query: &Query,
-                    locks: &LockedArtboards<'_>,
+                    locks: &Locks,
                     in_scope: &impl Fn(&Node) -> bool,
                     out: &mut Vec<(NodeId, bool, bool)>,
                 ) {
                     let hidden = hidden_anc || !n.visible;
-                    let locked = locked_anc || n.locked || locks.holds_id(n.id);
+                    let locked = locked_anc || locks.holds(n);
                     if (hidden && !query.hidden_layers) || (locked && !query.locked_layers) {
                         return;
                     }
@@ -928,7 +1051,7 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
                         }
                         if root.is_container() {
                             for c in root.children().into_iter().flatten() {
-                                walk_all(c, hidden_anc || !root.visible, locked_anc || root.locked, query, &locks, &in_scope, &mut out);
+                                walk_all(c, hidden_anc || !root.visible, locked_anc || locks.holds(root), query, &locks, &in_scope, &mut out);
                             }
                         } else {
                             walk_all(root, hidden_anc, locked_anc, query, &locks, &in_scope, &mut out);
@@ -947,42 +1070,70 @@ fn collect_candidates(doc: &Document, iso: Option<NodeId>, selection: &[NodeId],
 
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "art.find";
-    let st = s.doc()?;
-    let color_mode = st.doc.color_mode;
-    let query = parse_query(s, p, color_mode, C)?;
-    let candidates = collect_candidates(&st.doc, st.isolation, &st.selection.objects, &query, C)?;
-    let hits: Vec<NodeId> = candidates
-        .into_iter()
-        .filter(|(id, _, _)| st.doc.node(*id).is_some_and(|n| query.matches(&st.doc, n, color_mode)))
-        .map(|(id, _, _)| id)
-        .collect();
-    let count = hits.len();
-    let ids: Vec<u64> = hits.iter().map(|id| id.0).collect();
-
-    if query.mode == SelectMode::Preview {
+    let mode = parse_select_mode(p, C)?;
+    let found = search(s, p, C)?;
+    let count = found.len();
+    if mode == SelectMode::Preview {
+        let ids: Vec<u64> = found.iter().map(|hit| hit.id.0).collect();
         return Ok(json!({ "count": count, "ids": ids }));
     }
-    let existing = st.selection.objects.clone();
-    let next: Vec<NodeId> = match query.mode {
-        SelectMode::Replace | SelectMode::Preview => hits,
-        SelectMode::Add => {
-            let seen: HashSet<NodeId> = existing.iter().copied().collect();
-            existing.into_iter().chain(hits.into_iter().filter(|id| !seen.contains(id))).collect()
-        }
+    let st = s.doc()?;
+    let existing = &st.selection.objects;
+    let mut left_out = json!({ "locked": 0, "hidden": 0 });
+    let next: Vec<NodeId> = match mode {
         SelectMode::Remove => {
-            let drop: HashSet<NodeId> = hits.into_iter().collect();
-            existing.into_iter().filter(|id| !drop.contains(id)).collect()
+            let drop: HashSet<NodeId> = found.iter().map(|hit| hit.id).collect();
+            existing.iter().copied().filter(|id| !drop.contains(id)).collect()
         }
         SelectMode::Intersect => {
-            let keep: HashSet<NodeId> = hits.into_iter().collect();
-            existing.into_iter().filter(|id| keep.contains(id)).collect()
+            let keep: HashSet<NodeId> = found.iter().map(|hit| hit.id).collect();
+            existing.iter().copied().filter(|id| keep.contains(id)).collect()
+        }
+        SelectMode::Preview | SelectMode::Replace | SelectMode::Add => {
+            let locked = found.iter().filter(|hit| hit.locked).count();
+            let hidden = found.iter().filter(|hit| hit.hidden && !hit.locked).count();
+            left_out = json!({ "locked": locked, "hidden": hidden });
+            let kept: &[NodeId] = if mode == SelectMode::Add { existing } else { &[] };
+            let free = found.iter().filter(|hit| !hit.locked && !hit.hidden).map(|hit| hit.id);
+            outermost(&st.doc, kept.iter().copied().chain(free))
         }
     };
-    s.select(|_, sel| {
-        sel.set(next);
-    })?;
+    if mode == SelectMode::Replace {
+        select_and_remember(s, C, p, next)?;
+    } else {
+        select_whole(s, next)?;
+    }
+    s.journal_query();
     let committed: Vec<u64> = s.doc()?.selection.objects.iter().map(|id| id.0).collect();
-    Ok(json!({ "count": committed.len(), "matched": count, "ids": committed }))
+    Ok(json!({ "count": committed.len(), "matched": count, "ids": committed, "notSelected": left_out }))
+}
+
+/// The stroke width of `n` as [`matching_art`] compares it: of type, the width that the stroke of its first run is drawn
+/// with.
+pub fn stroke_width_shown(n: &Node) -> f64 {
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.first().map_or(0.0, |r| Look::run(n, t, &r.style).width),
+        _ => n.appearance.stroke_width(),
+    }
+}
+
+/// `ids`, each once, without the objects inside another of them.
+fn outermost(doc: &Document, ids: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let ids: Vec<NodeId> = ids.filter(|id| seen.insert(*id)).collect();
+    ids.into_iter().filter(|id| !has_matched_ancestor(doc, *id, &seen)).collect()
+}
+
+/// What the query `p` of the command `cmd` finds in the active document.
+fn search(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Hit>> {
+    let st = s.doc()?;
+    let query = parse_query(s, p, st.doc.color_mode, cmd)?;
+    hits(&reach_of(s, st), &query, cmd)
+}
+
+/// The objects that `art.find` finds with the filters `p`, in paint order, without selecting them.
+pub fn matching_art(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    Ok(search(s, p, "art.find")?.into_iter().map(|hit| hit.id).collect())
 }
 
 fn used(s: &mut Session, p: &Value) -> Result<Value> {
@@ -992,7 +1143,8 @@ fn used(s: &mut Session, p: &Value) -> Result<Value> {
     let locked_layers = switch_or(p, "lockedLayers", false, C)?;
     let query = parse_query(s, &json!({ "hiddenLayers": hidden_layers, "lockedLayers": locked_layers }), st.doc.color_mode, C)?;
     // Document-wide inventory stays independent of isolation mode.
-    let candidates = collect_candidates(&st.doc, None, &[], &query, C)?;
+    let reach = Reach { isolation: None, ..reach_of(s, st) };
+    let candidates = collect_candidates(&reach, &query, C)?;
     let mut colors: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut fonts: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     let mut styles: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -1040,7 +1192,7 @@ fn used(s: &mut Session, p: &Value) -> Result<Value> {
             push_unique(symbols.entry(symbol.clone()).or_default(), raw_id);
         }
         if let NodeKind::Image(img) = &n.kind {
-            push_unique(images.entry(image_label(img).to_string()).or_default(), raw_id);
+            push_unique(images.entry(image_label(img, reach.place.path).to_string()).or_default(), raw_id);
         }
         if let Some(name) = n.name.as_deref().filter(|s| !s.trim().is_empty()) {
             push_unique(names.entry(name.to_string()).or_default(), raw_id);
@@ -1075,103 +1227,151 @@ fn filter_to_paint(f: &PaintFilter) -> Paint {
     }
 }
 
-fn apply_node_changes(n: &mut Node, query: &Query, spec: &ReplaceSpec, color_mode: ColorMode, allow_transform: bool, cmd: &str) -> Result<()> {
-    apply_paint_changes(n, query, spec, color_mode);
-    apply_stroke_and_appearance_changes(n, spec);
-    apply_text_and_path_changes(n, spec, cmd)?;
-    if allow_transform {
-        apply_transform(n, spec);
-    }
-    apply_meta_and_removals(n, spec);
-    Ok(())
+/// The change that `art.replace` makes: the paints that `query` matched take the replacements of `spec`.
+struct Change<'a> {
+    query: &'a Query,
+    spec: &'a ReplaceSpec,
+    mode: ColorMode,
 }
 
-fn apply_paint_changes(n: &mut Node, query: &Query, spec: &ReplaceSpec, color_mode: ColorMode) {
-    if let Some(target) = &spec.color {
-        let new_paint = filter_to_paint(target);
-        let match_fill = spec.fill_color.is_none()
-            && matches!(spec.color_target, ColorTarget::Both | ColorTarget::Fill)
-            && match query.fill_color.as_ref().or(query.any_color.as_ref()) {
-                Some(f) => paint_matches(&fill_of(n), f, query.tolerance, query.include_tints, color_mode),
-                None => !fill_of(n).is_none(),
-            };
-        let match_stroke = spec.stroke_color.is_none()
-            && matches!(spec.color_target, ColorTarget::Both | ColorTarget::Stroke)
-            && match query.stroke_color.as_ref().or(query.any_color.as_ref()) {
-                Some(f) => paint_matches(&stroke_of(n).0, f, query.tolerance, query.include_tints, color_mode),
-                None => !stroke_of(n).0.is_none(),
-            };
-        if match_fill {
-            set_node_fill(n, new_paint.clone());
-        }
-        if match_stroke {
-            set_node_stroke(n, new_paint);
-        }
-    }
-    if let Some(f) = &spec.fill_color {
-        set_node_fill(n, filter_to_paint(f));
-    }
-    if let Some(f) = &spec.stroke_color {
-        set_node_stroke(n, filter_to_paint(f));
-    }
-}
-
-fn apply_stroke_and_appearance_changes(n: &mut Node, spec: &ReplaceSpec) {
-    if let Some(width) = spec.stroke_width {
-        set_node_stroke_width(n, width);
-    }
-    if spec.stroke_cap.is_some() || spec.stroke_join.is_some() {
+impl Change<'_> {
+    /// Change `n`, whose runs `runs` lists as [`Hit::runs`] does.
+    fn apply(&self, n: &mut Node, runs: &[bool], cmd: &str) -> Result<()> {
+        let spec = self.spec;
         if let NodeKind::Text(t) = &mut n.kind {
-            for r in &mut t.runs {
-                if r.style.stroke.is_none() {
-                    continue;
-                }
-                if let Some(cap) = spec.stroke_cap {
-                    r.style.stroke_cap = cap;
-                }
-                if let Some(join) = spec.stroke_join {
-                    r.style.stroke_join = join;
-                }
-            }
-        } else if let Some(st) = n.appearance.stroke_mut()
-            && !st.paint.is_none()
-        {
-            if let Some(cap) = spec.stroke_cap {
-                st.cap = cap;
-            }
-            if let Some(join) = spec.stroke_join {
-                st.join = join;
+            self.restyle_runs(t, runs, cmd)?;
+        } else {
+            self.repaint(n);
+        }
+        // The fills and strokes that type has besides those of its characters paint every run.
+        if !runs.contains(&false) {
+            self.strip_items(n);
+        }
+        if let Some(opacity_pct) = spec.opacity {
+            n.opacity = (opacity_pct / 100.0) as f32;
+        }
+        if let Some(mode) = spec.blend_mode {
+            n.blend = mode;
+        }
+        apply_path_changes(n, spec);
+        apply_meta(n, spec);
+        Ok(())
+    }
+
+    /// The new fill and stroke of what is painted `fill` and `stroke`; `None` for one that stays.
+    fn new_paints(&self, fill: &Paint, stroke: &Paint) -> (Option<Paint>, Option<Paint>) {
+        let (query, spec) = (self.query, self.spec);
+        let target = spec.color_target.unwrap_or(match (query.any_color.is_some(), query.fill_color.is_some(), query.stroke_color.is_some()) {
+            (false, true, false) => ColorTarget::Fill,
+            (false, false, true) => ColorTarget::Stroke,
+            _ => ColorTarget::Both,
+        });
+        // `replaceColor` recolors the paints that match the color filter for them, or that are there when none is given.
+        let recolored = |paint: &Paint, filter: Option<&PaintFilter>, other: ColorTarget| {
+            let color = spec.color.as_ref().filter(|_| target != other)?;
+            let matched = match filter.or(query.any_color.as_ref()) {
+                Some(f) => query.paint_is(paint, f, self.mode),
+                None => !paint.is_none(),
+            };
+            matched.then(|| filter_to_paint(color))
+        };
+        let new_fill = spec.fill_color.as_ref().map(filter_to_paint);
+        let new_stroke = spec.stroke_color.as_ref().map(filter_to_paint);
+        (
+            new_fill.or_else(|| recolored(fill, query.fill_color.as_ref(), ColorTarget::Stroke)),
+            new_stroke.or_else(|| recolored(stroke, query.stroke_color.as_ref(), ColorTarget::Fill)),
+        )
+    }
+
+    /// The new weight, cap and join of a stroke.
+    fn stroke(&self) -> StrokeChange {
+        StrokeChange::weight_cap_join(self.spec.stroke_width, self.spec.stroke_cap, self.spec.stroke_join)
+    }
+
+    /// Change the paints of `n`, which is not type.
+    fn repaint(&self, n: &mut Node) {
+        let takes_paint = takes_paint(n, self.query.object_type);
+        let (fill, stroke) = (n.appearance.fill_paint(), n.appearance.stroke_paint());
+        let (new_fill, new_stroke) = self.new_paints(&fill, &stroke);
+        if let Some(paint) = new_fill.filter(|paint| *paint != fill && (takes_paint || n.appearance.fill().is_some())) {
+            n.appearance.set_fill(paint);
+        }
+        if let Some(paint) = new_stroke.filter(|paint| *paint != stroke && (takes_paint || n.appearance.stroke().is_some())) {
+            n.appearance.set_stroke(paint);
+        }
+        if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| !stroke.paint.is_none()) {
+            self.stroke().apply(stroke);
+        }
+    }
+
+    /// Take the paint or the overprint that `remove` names from the fills and strokes in the appearance of `n`.
+    fn strip_items(&self, n: &mut Node) {
+        for item in &mut n.appearance.items {
+            match (self.spec.remove, item) {
+                (RemoveAction::Fill, AppearanceItem::Fill(f)) => f.paint = Paint::None,
+                (RemoveAction::Stroke, AppearanceItem::Stroke(s)) => s.paint = Paint::None,
+                (RemoveAction::Overprint, AppearanceItem::Fill(f)) => f.overprint = false,
+                (RemoveAction::Overprint, AppearanceItem::Stroke(s)) => s.overprint = false,
+                _ => {}
             }
         }
     }
-    if let Some(opacity_pct) = spec.opacity {
-        n.opacity = (opacity_pct / 100.0).clamp(0.0, 1.0) as f32;
+
+    /// Change the runs of `t` that `runs` marks.
+    fn restyle_runs(&self, t: &mut TextObject, runs: &[bool], cmd: &str) -> Result<()> {
+        let stroke = self.stroke();
+        // The width has to fit the type's own units only where a run gets it.
+        let stroked = |style: &CharStyle| !self.new_paints(&style.fill, &style.stroke).1.as_ref().unwrap_or(&style.stroke).is_none();
+        let writes = !stroke.is_empty() && t.runs.iter().zip(runs).any(|(run, hit)| *hit && stroked(&run.style));
+        let scale = if writes { stroke.char_scale(t, cmd)? } else { 1.0 };
+        let size = self.spec.font_size.map(|size| local_type_value(t, size, TYPE_SIZES, false, cmd)).transpose()?;
+        let mut changed = false;
+        for (run, _) in t.runs.iter_mut().zip(runs).filter(|(_, hit)| **hit) {
+            let mut style = run.style.clone();
+            self.restyle(&mut style, &stroke, scale, size);
+            if style != run.style {
+                run.style = style;
+                changed = true;
+            }
+        }
+        if changed {
+            vectorcraft_text::edit::normalize(&mut t.runs);
+            refresh_bounds(t);
+        }
+        Ok(())
     }
-    if let Some(mode) = spec.blend_mode {
-        n.blend = mode;
+
+    /// Change `style`, of type whose strokes are drawn at `scale`; `size` is in the type's own units.
+    fn restyle(&self, style: &mut CharStyle, stroke: &StrokeChange, scale: f64, size: Option<f64>) {
+        let spec = self.spec;
+        let (new_fill, new_stroke) = self.new_paints(&style.fill, &style.stroke);
+        if let Some(paint) = new_fill {
+            style.fill = paint;
+        }
+        if let Some(paint) = new_stroke {
+            style.stroke = paint;
+        }
+        if !style.stroke.is_none() && !stroke.is_empty() {
+            stroke.apply_char_scaled(style, scale);
+        }
+        // Type already in the font keeps the font's own settings.
+        let (family, face) = (spec.font_family.as_deref(), spec.font_style.as_deref());
+        if family.is_some_and(|f| f != style.font_family) || face.is_some_and(|f| f != style.font_style) {
+            change_font(style, family, face);
+        }
+        if let Some(size) = size {
+            style.size = size;
+        }
+        match spec.remove {
+            RemoveAction::Fill => style.fill = Paint::None,
+            RemoveAction::Stroke => style.stroke = Paint::None,
+            RemoveAction::Overprint => (style.overprint_fill, style.overprint_stroke) = (false, false),
+            RemoveAction::None | RemoveAction::Objects | RemoveAction::Invisible | RemoveAction::Effects => {}
+        }
     }
 }
 
-fn apply_text_and_path_changes(n: &mut Node, spec: &ReplaceSpec, cmd: &str) -> Result<()> {
-    if (spec.font_family.is_some() || spec.font_style.is_some() || spec.font_size.is_some())
-        && let NodeKind::Text(t) = &mut n.kind
-    {
-        let local_size = match spec.font_size {
-            Some(sz) => Some(local_type_value(t, sz, (0.1, 1296.0), false, cmd)?),
-            None => None,
-        };
-        for r in &mut t.runs {
-            if let Some(fam) = &spec.font_family {
-                r.style.font_family = fam.clone();
-            }
-            if let Some(sty) = &spec.font_style {
-                r.style.font_style = sty.clone();
-            }
-            if let Some(sz) = local_size {
-                r.style.size = sz;
-            }
-        }
-    }
+fn apply_path_changes(n: &mut Node, spec: &ReplaceSpec) {
     if let Some(steps) = spec.blend_steps
         && let NodeKind::Blend { spec: blend_spec, .. } = &mut n.kind
     {
@@ -1187,7 +1387,6 @@ fn apply_text_and_path_changes(n: &mut Node, spec: &ReplaceSpec, cmd: &str) -> R
             *live = None;
         }
     }
-    Ok(())
 }
 
 fn apply_transform(n: &mut Node, spec: &ReplaceSpec) {
@@ -1205,7 +1404,7 @@ fn apply_transform(n: &mut Node, spec: &ReplaceSpec) {
     }
 }
 
-fn apply_meta_and_removals(n: &mut Node, spec: &ReplaceSpec) {
+fn apply_meta(n: &mut Node, spec: &ReplaceSpec) {
     if let Some(name) = &spec.name {
         n.name = (!name.is_empty()).then(|| name.clone());
     }
@@ -1217,124 +1416,10 @@ fn apply_meta_and_removals(n: &mut Node, spec: &ReplaceSpec) {
             n.extras_mut().attrs = Some(Box::new(attrs));
         }
     }
-    match spec.remove {
-        RemoveAction::Fill => clear_all_fills(n),
-        RemoveAction::Stroke => clear_all_strokes(n),
-        RemoveAction::Effects => {
-            n.appearance.effects.clear();
-            for item in &mut n.appearance.items {
-                item.effects_mut().clear();
-            }
-        }
-        RemoveAction::Overprint => clear_overprint(n),
-        RemoveAction::None | RemoveAction::Objects | RemoveAction::Invisible => {}
-    }
-}
-
-fn clear_all_fills(n: &mut Node) {
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                r.style.fill = Paint::None;
-            }
-        }
-        _ => {
-            for item in &mut n.appearance.items {
-                if let AppearanceItem::Fill(f) = item {
-                    f.paint = Paint::None;
-                }
-            }
-        }
-    }
-}
-
-fn clear_all_strokes(n: &mut Node) {
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                r.style.stroke = Paint::None;
-            }
-        }
-        _ => {
-            for item in &mut n.appearance.items {
-                if let AppearanceItem::Stroke(s) = item {
-                    s.paint = Paint::None;
-                }
-            }
-        }
-    }
-}
-
-fn clear_overprint(n: &mut Node) {
-    for item in &mut n.appearance.items {
-        match item {
-            AppearanceItem::Fill(l) => l.overprint = false,
-            AppearanceItem::Stroke(l) => l.overprint = false,
-        }
-    }
-    if let NodeKind::Text(t) = &mut n.kind {
-        for r in &mut t.runs {
-            r.style.overprint_fill = false;
-            r.style.overprint_stroke = false;
-        }
-    }
-}
-
-fn set_node_fill(n: &mut Node, paint: Paint) {
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                if r.style.fill != paint {
-                    r.style.fill = paint.clone();
-                }
-            }
-        }
-        _ => {
-            if paint.is_none() && n.appearance.fill_paint().is_none() {
-                return;
-            }
-            if n.appearance.fill_paint() != paint {
-                n.appearance.set_fill(paint);
-            }
-        }
-    }
-}
-
-fn set_node_stroke(n: &mut Node, paint: Paint) {
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                if r.style.stroke != paint {
-                    r.style.stroke = paint.clone();
-                }
-            }
-        }
-        _ => {
-            if paint.is_none() && n.appearance.stroke_paint().is_none() {
-                return;
-            }
-            if n.appearance.stroke_paint() != paint {
-                n.appearance.set_stroke(paint);
-            }
-        }
-    }
-}
-
-fn set_node_stroke_width(n: &mut Node, width: f64) {
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                if !r.style.stroke.is_none() {
-                    r.style.stroke_width = width;
-                }
-            }
-        }
-        _ => {
-            if let Some(st) = n.appearance.stroke_mut()
-                && !st.paint.is_none()
-            {
-                st.width = width;
-            }
+    if spec.remove == RemoveAction::Effects {
+        n.appearance.effects.clear();
+        for item in &mut n.appearance.items {
+            item.effects_mut().clear();
         }
     }
 }
@@ -1346,104 +1431,184 @@ fn has_matched_ancestor(doc: &Document, id: NodeId, matched_set: &HashSet<NodeId
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "art.replace";
-    let (color_mode, iso, sel_objects) = {
-        let st = s.doc()?;
-        (st.doc.color_mode, st.isolation, st.selection.objects.clone())
-    };
-    let query = parse_query(s, p, color_mode, C)?;
+    let st = s.doc()?;
+    let query = parse_query(s, p, st.doc.color_mode, C)?;
     let spec = parse_replace(s, p, C)?;
     if !spec.has_any_change() {
         return Err(bad(C, "specify at least one replacement or removal"));
     }
-    let result = edit_if_changed(s, "Replace Art", |orig, doc| {
-        let candidates = collect_candidates(orig, iso, &sel_objects, &query, C)?;
-        let locks = orig.locked_artboards();
-        let matched_eligible: HashSet<NodeId> = candidates
-            .iter()
-            .filter(|(id, is_hidden, is_locked)| {
-                !*is_hidden
-                    && !*is_locked
-                    && orig.node(*id).is_some_and(|n| !has_protected_descendant(n, &locks) && query.matches(orig, n, color_mode))
-            })
-            .map(|(id, _, _)| *id)
-            .collect();
-
-        let mut matched = 0usize;
-        let mut changed = 0usize;
-        let mut locked = 0usize;
-        let mut hidden = 0usize;
-        let mut to_remove: Vec<NodeId> = Vec::new();
-        let mut not_removed: Vec<Value> = Vec::new();
-
-        for (id, is_hidden, is_locked) in candidates {
-            let Some(orig_node) = orig.node(id) else { continue };
-            if !query.matches(orig, orig_node, color_mode) {
-                continue;
-            }
-            matched += 1;
-            if is_locked {
-                locked += 1;
-                continue;
-            }
-            if is_hidden {
-                hidden += 1;
-                continue;
-            }
-            match spec.remove {
-                RemoveAction::Objects => {
-                    if has_protected_descendant(orig_node, &locks) {
-                        not_removed.push(json!({ "id": id.0, "reason": "contains hidden or locked descendants" }));
-                    } else {
-                        to_remove.push(id);
-                    }
-                    continue;
-                }
-                RemoveAction::Invisible => {
-                    if is_effectively_invisible(orig, orig_node) {
-                        if has_protected_descendant(orig_node, &locks) {
-                            not_removed.push(json!({ "id": id.0, "reason": "contains hidden or locked descendants" }));
-                        } else {
-                            to_remove.push(id);
-                        }
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let allow_transform =
-                spec.has_transform() && !has_matched_ancestor(orig, id, &matched_eligible) && !has_protected_descendant(orig_node, &locks);
-            if let Some(node) = doc.node_mut(id) {
-                apply_node_changes(node, &query, &spec, color_mode, allow_transform, C)?;
-                if node != orig_node {
-                    changed += 1;
-                }
-            }
-        }
+    let Reach { place, isolation, guides_locked, .. } = reach_of(s, st);
+    let (path, selection) = (place.path.map(str::to_string), st.selection.objects.clone());
+    let ((report, changed), doc) = prepare_edit_if_changed(s, |orig, doc| {
+        let place = Place { doc: orig, path: path.as_deref() };
+        let found = hits(&Reach { place, isolation, selection: &selection, guides_locked }, &query, C)?;
+        let locked = found.iter().filter(|hit| hit.locked).count();
+        let hidden = found.iter().filter(|hit| hit.hidden && !hit.locked).count();
+        let mut report = json!({ "count": found.len(), "notChanged": { "locked": locked, "hidden": hidden } });
+        let free: Vec<Hit> = found.into_iter().filter(|hit| !hit.locked && !hit.hidden).collect();
+        let locks = Locks::new(orig, guides_locked);
         if matches!(spec.remove, RemoveAction::Objects | RemoveAction::Invisible) {
-            for id in to_remove.into_iter().rev() {
-                if doc.node(id).is_none() {
-                    continue;
-                }
-                match doc.remove(id) {
-                    Ok(_) => changed += 1,
-                    Err(e) => not_removed.push(json!({ "id": id.0, "reason": e.to_string() })),
+            let (removed, not_removed) = remove_hits(orig, doc, &free, &spec, &locks)?;
+            report["changed"] = json!(removed);
+            if !not_removed.is_empty() {
+                report["notRemoved"] = json!(not_removed);
+            }
+            return Ok(((report, Vec::new()), removed > 0));
+        }
+        let (changed, not_transformed) = change_hits(orig, doc, &free, &Change { query: &query, spec: &spec, mode: orig.color_mode }, &locks, C)?;
+        report["changed"] = json!(changed.len());
+        if !not_transformed.is_empty() {
+            report["notTransformed"] = json!(not_transformed);
+        }
+        let any = !changed.is_empty();
+        Ok(((report, changed), any))
+    })?;
+    if let Some(doc) = doc {
+        s.edit_with_unselected_geometry(
+            "Replace Art",
+            |d, _| {
+                *d = doc;
+                Ok(changed)
+            },
+            |changed| changed.clone(),
+        )?;
+    }
+    Ok(report)
+}
+
+/// Remove the art of `found` that `spec` removes from `doc`, a copy of `orig`. Returns how many objects that was, and a
+/// reason for each that stays.
+fn remove_hits(orig: &Document, doc: &mut Document, found: &[Hit], spec: &ReplaceSpec, locks: &Locks) -> Result<(usize, Vec<Value>)> {
+    let mut gone: Vec<NodeId> = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    for hit in found {
+        let Some(n) = orig.node(hit.id) else { continue };
+        if spec.remove == RemoveAction::Invisible && !is_effectively_invisible(orig, n) {
+            continue;
+        }
+        if has_protected_descendant(n, locks) {
+            kept.push(json!({ "id": hit.id.0, "reason": PROTECTED_DESCENDANTS }));
+        } else {
+            gone.push(hit.id);
+        }
+    }
+    let mut boundaries: HashSet<NodeId> = gone.iter().copied().filter(|&id| is_repeater_boundary(orig, id)).collect();
+    let mut outer = outermost(orig, gone.iter().copied().filter(|id| !boundaries.contains(id)));
+    boundaries.extend(last_boundary_paths(orig, &outer));
+    outer.retain(|id| !boundaries.contains(id));
+    remove_batch(doc, &outer, &mut kept)?;
+    let remaining = doc.index_paths(gone.iter().copied());
+    kept.extend(
+        gone.iter()
+            .copied()
+            .filter(|id| boundaries.contains(id) && remaining.contains_key(id))
+            .map(|id| json!({ "id": id.0, "reason": REPEATER_BOUNDARY_REMOVAL })),
+    );
+    let count = gone.iter().filter(|&&id| !remaining.contains_key(&id)).count();
+    Ok((count, kept))
+}
+
+const PROTECTED_DESCENDANTS: &str = "contains hidden or locked descendants";
+const REPEATER_BOUNDARY_REMOVAL: &str = "release the Repeater before removing its boundary";
+
+fn is_repeater_boundary(doc: &Document, id: NodeId) -> bool {
+    doc.parent_of(id).and_then(|parent| doc.node(parent)).and_then(Node::repeater_boundary) == Some(id)
+}
+
+/// Keep the last matched path when removal would leave a compound boundary without a path.
+fn last_boundary_paths(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let removing: HashSet<NodeId> = ids.iter().copied().collect();
+    let mut checked = HashSet::new();
+    let mut keep = Vec::new();
+    for &id in ids.iter().rev() {
+        let Some(parent) = doc.parent_of(id).and_then(|parent| doc.node(parent)) else { continue };
+        let NodeKind::Compound { children, .. } = &parent.kind else { continue };
+        if doc.node(id).and_then(Node::path_data).is_some()
+            && checked.insert(parent.id)
+            && is_repeater_boundary(doc, parent.id)
+            && children.iter().all(|child| child.path_data().is_none() || removing.contains(&child.id))
+        {
+            keep.push(id);
+        }
+    }
+    keep
+}
+
+/// Split a refused batch to isolate removals that would invalidate a Repeater boundary.
+fn remove_batch(doc: &mut Document, ids: &[NodeId], kept: &mut Vec<Value>) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // Compound cleanup can fail after the initial removals.
+    let mut without = doc.clone();
+    match super::edit::remove_objects(&mut without, ids, false) {
+        Ok(()) => *doc = without,
+        Err(crate::EngineError::Other(reason)) if reason == REPEATER_BOUNDARY_REMOVAL => {
+            if let [id] = ids {
+                kept.push(json!({ "id": id.0, "reason": reason }));
+            } else {
+                let (first, rest) = ids.split_at(ids.len() / 2);
+                remove_batch(doc, first, kept)?;
+                remove_batch(doc, rest, kept)?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+/// Apply replacements and return the changed objects and any skipped transforms.
+fn change_hits(orig: &Document, doc: &mut Document, found: &[Hit], change: &Change, locks: &Locks, cmd: &str) -> Result<(Vec<NodeId>, Vec<Value>)> {
+    let mut moving = HashSet::new();
+    let mut blocked = Vec::new();
+    if change.spec.has_transform() {
+        for hit in found {
+            let Some(node) = orig.node(hit.id) else { continue };
+            if has_protected_descendant(node, locks) {
+                blocked.push(hit.id);
+            } else {
+                moving.insert(hit.id);
+            }
+        }
+    }
+    // A transformed ancestor carries its matches with it.
+    let not_transformed = blocked
+        .into_iter()
+        .filter(|id| !has_matched_ancestor(orig, *id, &moving))
+        .map(|id| json!({ "id": id.0, "reason": PROTECTED_DESCENDANTS }))
+        .collect();
+    let ids: Vec<NodeId> = found.iter().map(|hit| hit.id).collect();
+    let mut changed = Vec::new();
+    keeping_series_paint(doc, &ids, |doc| {
+        // Everything turns and scales first, so new stroke widths and type sizes are those shown afterward.
+        for id in moving.iter().filter(|id| !has_matched_ancestor(orig, **id, &moving)) {
+            if let Some(node) = doc.node_mut(*id) {
+                apply_transform(node, change.spec);
+            }
+        }
+        for hit in found {
+            if let (Some(node), Some(before)) = (doc.node_mut(hit.id), orig.node(hit.id)) {
+                change.apply(node, &hit.runs, cmd)?;
+                if node != before {
+                    changed.push(hit.id);
                 }
             }
         }
-        let mut out = json!({ "count": matched, "changed": changed, "notChanged": { "locked": locked, "hidden": hidden } });
-        if !not_removed.is_empty() {
-            out["notRemoved"] = json!(not_removed);
-        }
-        Ok((out, changed > 0))
+        Ok(changed.len())
     })?;
-    Ok(result)
+    Ok((changed, not_transformed))
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use craft_geom::Affine;
+    use serde_json::{Value, json};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, LineCap, LineJoin, Node, NodeId, NodeKind, TextObject};
 
     use crate::Session;
+    use crate::cmd::typecmd::refresh_bounds;
+    use crate::inspect::char_stroke_scale;
 
     fn rect(s: &mut Session, x: f64, fill: &str, stroke: &str, sw: f64) -> u64 {
         let id = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
@@ -1820,5 +1985,546 @@ mod tests {
         assert_eq!(r1["changed"], json!(0));
         assert_eq!(r2["changed"], json!(0));
         assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
+    }
+
+    fn new_doc() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s
+    }
+
+    /// Run `cmd` with `p` → its reply.
+    fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap()
+    }
+
+    fn node(s: &Session, id: u64) -> &Node {
+        s.doc().unwrap().doc.node(NodeId(id)).unwrap()
+    }
+
+    fn type_of(s: &Session, id: u64) -> &TextObject {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("{id} is not type") };
+        t
+    }
+
+    fn undo_steps(s: &Session) -> usize {
+        s.doc().unwrap().history.undo.len()
+    }
+
+    /// Type "One Two" whose "One " and "Two" are styled by `first` and `second`.
+    fn two_runs(s: &mut Session, first: impl Fn(&mut CharStyle), second: impl Fn(&mut CharStyle)) -> u64 {
+        let id = run(s, "text.create", json!({"x": 50, "y": 100, "text": "One Two"}))["id"].as_u64().unwrap();
+        s.edit("Style", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("not type") };
+            vectorcraft_text::edit::restyle_range(&mut t.runs, 0, 4, &first);
+            vectorcraft_text::edit::restyle_range(&mut t.runs, 4, 7, &second);
+            refresh_bounds(t);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(type_of(s, id).runs.len(), 2);
+        id
+    }
+
+    fn colored(hex: &'static str) -> impl Fn(&mut CharStyle) {
+        move |style| style.fill = Paint::solid(Color::from_hex(hex).unwrap())
+    }
+
+    /// `f` of each run of the type `id`.
+    fn runs<T>(s: &Session, id: u64, f: impl Fn(&CharStyle) -> T) -> Vec<T> {
+        type_of(s, id).runs.iter().map(|r| f(&r.style)).collect()
+    }
+
+    /// `art.replace` always edits, so it takes no `mode`.
+    #[test]
+    fn a_replacement_in_preview_mode_is_an_error() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        for change in [json!({"mode": "preview", "remove": "objects"}), json!({"mode": "preview", "replaceColor": "#00ff00"})] {
+            let error = s.execute("art.replace", &change).unwrap_err().to_string();
+            assert!(error.contains("mode"), "{error}");
+        }
+        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+    }
+
+    /// A filter of the wrong type, an unknown one and an empty one are errors, so no more art is found than was asked for.
+    #[test]
+    fn a_filter_that_is_not_text_is_an_error() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "#000000", 2.0);
+        let steps = undo_steps(&s);
+        let keys = [
+            "scope",
+            "match",
+            "fillType",
+            "strokeType",
+            "strokeCap",
+            "strokeJoin",
+            "blendMode",
+            "objectType",
+            "fontFamily",
+            "fontStyle",
+            "graphicStyle",
+            "overprint",
+            "symbol",
+            "image",
+            "name",
+            "note",
+        ];
+        for key in keys {
+            for value in [json!(5), json!(["path"]), json!("")] {
+                for (cmd, mut p) in [("art.find", json!({"mode": "replace"})), ("art.replace", json!({"remove": "objects"}))] {
+                    p[key] = value.clone();
+                    let error = s.execute(cmd, &p).unwrap_err().to_string();
+                    assert!(error.contains(key), "{cmd} {p}: {error}");
+                }
+            }
+        }
+        for key in ["colorTarget", "remove", "replaceStrokeCap", "replaceStrokeJoin", "replaceBlendMode", "replaceFontFamily", "replaceFontStyle"] {
+            for value in [json!(5), json!("")] {
+                let error = s.execute("art.replace", &json!({"replaceOpacity": 50, key: value})).unwrap_err().to_string();
+                assert!(error.contains(key), "{key}: {error}");
+            }
+        }
+        for p in [json!({"artboard": 0}), json!({"fillType": "dashed"}), json!({"strokeCap": "keep"}), json!({"objectType": "circle"})] {
+            assert!(s.execute("art.find", &p).is_err(), "{p}");
+        }
+        for p in [json!({"replaceStrokeWidth": 1001}), json!({"replaceFontSize": 0.05}), json!({"replaceFontSize": 1297})] {
+            assert!(s.execute("art.replace", &p).is_err(), "{p}");
+        }
+        assert!(s.doc().unwrap().doc.node(NodeId(art)).is_some());
+        assert_eq!(undo_steps(&s), steps);
+    }
+
+    /// Only the runs of type that match take the new color, wherever they are.
+    #[test]
+    fn a_new_color_goes_to_the_runs_that_match() {
+        let green = "#00ff00";
+        for (color, after) in [("#ff0000", [green, "#0000ff"]), ("#0000ff", ["#ff0000", green])] {
+            for change in [json!({"fillColor": color, "replaceFillColor": green}), json!({"anyColor": color, "replaceColor": green})] {
+                let mut s = new_doc();
+                let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
+                assert_eq!(run(&mut s, "art.replace", change.clone())["changed"], json!(1));
+                assert_eq!(runs(&s, id, |style| style.fill.color().unwrap().to_hex()), after, "{change}");
+            }
+        }
+    }
+
+    /// The font, size, stroke and removals of a replacement go to the matching runs only too.
+    #[test]
+    fn a_new_font_size_and_stroke_go_to_the_runs_that_match() {
+        let styled = |family: &'static str| {
+            move |style: &mut CharStyle| {
+                style.font_family = family.into();
+                style.font_style = "Regular".into();
+                style.size = 12.0;
+                style.stroke = Paint::solid(Color::BLACK);
+                style.stroke_width = 1.0;
+                style.overprint_fill = true;
+            }
+        };
+        let families = ["Inter", "Source Sans 3"];
+        for (at, family) in families.into_iter().enumerate() {
+            let mut s = new_doc();
+            let id = two_runs(&mut s, styled(families[0]), styled(families[1]));
+            let change = json!({
+                "fontFamily": family, "replaceFontFamily": "JetBrains Mono", "replaceFontSize": 20, "replaceStrokeWidth": 3,
+                "replaceStrokeCap": "round", "replaceStrokeJoin": "bevel", "remove": "overprint"
+            });
+            run(&mut s, "art.replace", change);
+            let mut expected = families.map(|family| (family.to_string(), 12.0, 1.0, LineCap::Butt, LineJoin::Miter, true));
+            expected[at] = ("JetBrains Mono".to_string(), 20.0, 3.0, LineCap::Round, LineJoin::Bevel, false);
+            let after = runs(&s, id, |style| {
+                (style.font_family.clone(), style.size, style.stroke_width, style.stroke_cap, style.stroke_join, style.overprint_fill)
+            });
+            assert_eq!(after, expected, "{family}");
+
+            run(&mut s, "art.replace", json!({"fontFamily": "JetBrains Mono", "remove": "stroke"}));
+            let unstroked = runs(&s, id, |style| style.stroke.is_none());
+            assert!(unstroked[at] && !unstroked[1 - at], "{family}");
+        }
+    }
+
+    /// The overprint of a fill in the appearance of type is found, and `remove` clears it when every run matches.
+    #[test]
+    fn the_overprint_of_a_fill_added_to_type_is_found_and_removed() {
+        let mut s = new_doc();
+        let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
+        run(&mut s, "appearance.addFill", json!({"ids": [id]}));
+        s.edit("Overprint", |d, _| {
+            for item in &mut d.node_mut(NodeId(id)).unwrap().appearance.items {
+                *item.overprint_mut() = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let filled = |s: &Session| super::overprint_flags(node(s, id)).0;
+        assert!(filled(&s));
+        assert_eq!(run(&mut s, "art.find", json!({"overprint": "fill"}))["ids"], json!([id]));
+        run(&mut s, "art.replace", json!({"fillColor": "#ff0000", "remove": "overprint"}));
+        assert!(filled(&s), "it paints the run that does not match too");
+        assert_eq!(run(&mut s, "art.replace", json!({"overprint": "fill", "remove": "overprint"}))["changed"], json!(1));
+        assert!(!filled(&s));
+    }
+
+    /// Under `all` one run has to meet every criterion, and under `any` one of them.
+    #[test]
+    fn criteria_hold_for_one_run_together() {
+        let mut s = new_doc();
+        let of = |family: &'static str, hex: &'static str| {
+            move |style: &mut CharStyle| {
+                style.font_family = family.into();
+                colored(hex)(style);
+            }
+        };
+        let id = two_runs(&mut s, of("Inter", "#ff0000"), of("Source Sans 3", "#0000ff"));
+        let mut find = |family: &str, hex: &str, how: &str| {
+            run(&mut s, "art.find", json!({"fontFamily": family, "fillColor": hex, "match": how}))["ids"].clone()
+        };
+        assert_eq!(find("Source Sans 3", "#0000ff", "all"), json!([id]));
+        assert_eq!(find("Source Sans 3", "#ff0000", "all"), json!([]));
+        assert_eq!(find("Source Sans 3", "#ff0000", "any"), json!([id]));
+    }
+
+    /// A new font drops the settings of the old one and the type is measured again. Type already in the font keeps them.
+    #[test]
+    fn a_new_font_has_no_settings_of_the_old_one() {
+        let mut s = new_doc();
+        let set = |style: &mut CharStyle| {
+            style.font_family = "Inter".into();
+            style.font_style = "Regular".into();
+            style.font_version = Some("4.0".into());
+            style.font_postscript = Some("Inter-Regular".into());
+            style.font_axes.insert("wght".into(), 450.0);
+        };
+        let id = two_runs(&mut s, set, |style| {
+            set(style);
+            style.size = 30.0;
+        });
+        let steps = undo_steps(&s);
+        assert_eq!(run(&mut s, "art.replace", json!({"replaceFontFamily": "Inter"}))["changed"], json!(0));
+        assert_eq!(undo_steps(&s), steps);
+
+        let before = type_of(&s, id).clone();
+        run(&mut s, "art.replace", json!({"fontFamily": "inter", "replaceFontFamily": "JetBrains Mono"}));
+        assert_eq!(
+            runs(&s, id, |style| (style.font_version.clone(), style.font_postscript.clone(), style.font_axes.len())),
+            vec![(None, None, 0); 2]
+        );
+        let after = type_of(&s, id);
+        let mut measured = after.clone();
+        refresh_bounds(&mut measured);
+        assert_eq!(after.cached_bounds, measured.cached_bounds);
+        assert_ne!(after.cached_bounds, before.cached_bounds);
+    }
+
+    /// Selecting what is found is recorded for actions, and a preview is not.
+    #[test]
+    fn a_find_that_selects_is_journaled() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        rect(&mut s, 60.0, "#0000ff", "none", 0.0);
+        run(&mut s, "select.none", json!({}));
+        let start = s.journal.len();
+        run(&mut s, "art.find", json!({"fillColor": "#ff0000"}));
+        assert_eq!(s.journal.len(), start);
+        for mode in ["replace", "add", "remove", "intersect"] {
+            let start = s.journal.len();
+            let p = json!({"fillColor": "#ff0000", "mode": mode});
+            run(&mut s, "art.find", p.clone());
+            assert_eq!(s.journal_for_action(start), [("art.find".to_string(), p)]);
+        }
+        run(&mut s, "art.find", json!({"fillColor": "#ff0000", "mode": "replace"}));
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "select.reselect", json!({}));
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(art)], "Reselect finds the art again");
+    }
+
+    /// Art that is not selected is checked as selected art is: a scale that no document can hold is an error.
+    #[test]
+    fn a_huge_scale_of_art_that_is_not_selected_is_an_error() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        run(&mut s, "select.none", json!({}));
+        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        assert!(s.execute("art.replace", &json!({"scaleX": 1e100})).is_err());
+        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+    }
+
+    /// Locked and hidden matches count, but are not selected.
+    #[test]
+    fn a_find_leaves_locked_and_hidden_art_unselected() {
+        let mut s = new_doc();
+        let [free, locked, hidden] = [10.0, 60.0, 110.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        run(&mut s, "object.setProps", json!({"ids": [locked], "locked": true}));
+        run(&mut s, "object.setProps", json!({"ids": [hidden], "visible": false}));
+        for mode in ["replace", "add"] {
+            run(&mut s, "select.none", json!({}));
+            let r = run(&mut s, "art.find", json!({"mode": mode, "lockedLayers": true, "hiddenLayers": true}));
+            assert_eq!((&r["matched"], &r["ids"], &r["notSelected"]), (&json!(3), &json!([free]), &json!({"locked": 1, "hidden": 1})));
+            assert_eq!(s.doc().unwrap().selection.objects, [NodeId(free)]);
+        }
+    }
+
+    /// A group and its members that all match select as the group, whether it was selected before or not.
+    #[test]
+    fn a_find_selects_a_matching_group_whole() {
+        let mut s = new_doc();
+        let ids = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        let group = run(&mut s, "object.group", json!({"ids": ids}))["id"].clone();
+        let r = run(&mut s, "art.find", json!({"mode": "replace"}));
+        assert_eq!((&r["matched"], &r["ids"]), (&json!(3), &json!([group])));
+        let r = run(&mut s, "art.find", json!({"fillColor": "#ff0000", "mode": "add"}));
+        assert_eq!(r["ids"], json!([group]));
+    }
+
+    /// The names of fonts, graphic styles and symbols are compared whole, in any letter case.
+    #[test]
+    fn a_name_does_not_find_a_longer_one() {
+        let mut s = new_doc();
+        let font = |family: &'static str, face: &'static str| {
+            move |style: &mut CharStyle| {
+                style.font_family = family.into();
+                style.font_style = face.into();
+            }
+        };
+        let plain = two_runs(&mut s, font("Inter", "Bold"), font("Inter", "bold"));
+        let longer = two_runs(&mut s, font("Inter Display", "Bold Italic"), font("Inter Display", "Semibold"));
+        let mut art = Vec::new();
+        for (x, name) in [(10.0, "Dot"), (60.0, "Dotted")] {
+            let id = rect(&mut s, x, "#ff0000", "none", 0.0);
+            run(&mut s, "graphicStyle.new", json!({"name": name, "id": id}));
+            run(&mut s, "graphicStyle.apply", json!({"name": name, "ids": [id]}));
+            let copy = rect(&mut s, x, "#00ff00", "none", 0.0);
+            let instance = run(&mut s, "symbol.new", json!({"name": name, "ids": [copy]}))["id"].clone();
+            art.push((json!([id]), json!([instance])));
+        }
+        let mut find = |key: &str, name: &str| run(&mut s, "art.find", json!({key: name}))["ids"].clone();
+        assert_eq!(find("fontFamily", "INTER"), json!([plain]));
+        assert_eq!(find("fontFamily", "inter display"), json!([longer]));
+        assert_eq!(find("fontStyle", "bold"), json!([plain]));
+        assert_eq!((find("graphicStyle", "dot"), find("symbol", "DOT")), art[0]);
+        assert_eq!((find("graphicStyle", "dotted"), find("symbol", "Dotted")), art[1]);
+        for key in ["fontFamily", "fontStyle", "graphicStyle", "symbol"] {
+            assert_eq!(find(key, "in"), json!([]), "{key}");
+        }
+    }
+
+    /// The stroke of scaled type is found and replaced at the width it is drawn with, and its size as shown.
+    #[test]
+    fn scaled_type_has_the_stroke_width_it_shows() {
+        let mut s = new_doc();
+        let stroked = |style: &mut CharStyle| {
+            style.size = 12.0;
+            style.stroke = Paint::solid(Color::BLACK);
+            style.stroke_width = 1.0;
+        };
+        let id = two_runs(&mut s, stroked, |style| {
+            stroked(style);
+            style.stroke_width = 5.0;
+        });
+        run(&mut s, "object.scale", json!({"ids": [id], "sx": 200, "sy": 200, "strokes": true}));
+        let shown = |s: &Session| {
+            let (t, points) = (type_of(s, id), type_of(s, id).style_scale().unwrap().points);
+            t.runs.iter().map(|r| (r.style.stroke_width * char_stroke_scale(t), r.style.size * points)).collect::<Vec<_>>()
+        };
+        let first = shown(&s)[0];
+        assert!(first.0 > 1.5, "the scale widens the stroke: {first:?}");
+        let found = |s: &mut Session, width: f64| run(s, "art.find", json!({"strokeMin": width, "strokeMax": width}))["count"].clone();
+        assert_eq!((found(&mut s, first.0), found(&mut s, 1.0)), (json!(1), json!(0)));
+
+        run(&mut s, "art.replace", json!({"strokeMax": first.0, "replaceStrokeWidth": 6, "replaceFontSize": 30}));
+        let [(width, size), (other, _)] = shown(&s)[..] else { panic!("two runs") };
+        assert!((width - 6.0).abs() < 1e-6 && (size - 30.0).abs() < 1e-6, "{width} {size}");
+        assert!((other - first.0 * 5.0).abs() < 1e-6, "{other}");
+    }
+
+    /// While guides are locked, a path made into a guide counts as locked.
+    #[test]
+    fn a_locked_guide_path_does_not_change() {
+        let mut s = new_doc();
+        let guide = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        run(&mut s, "object.setProps", json!({"ids": [guide], "name": "Edge"}));
+        run(&mut s, "select.set", json!({"ids": [guide]}));
+        run(&mut s, "view.guides.make", json!({}));
+        run(&mut s, "view.guides.lock", json!({"locked": true}));
+        let steps = undo_steps(&s);
+        assert_eq!(run(&mut s, "art.find", json!({"name": "Edge"}))["count"], json!(0));
+        for change in
+            [json!({"name": "Edge", "lockedLayers": true, "scaleX": 200}), json!({"name": "Edge", "lockedLayers": true, "remove": "objects"})]
+        {
+            let r = run(&mut s, "art.replace", change);
+            assert_eq!((&r["changed"], &r["notChanged"]["locked"]), (&json!(0), &json!(1)));
+        }
+        assert_eq!(undo_steps(&s), steps);
+        run(&mut s, "view.guides.lock", json!({"locked": false}));
+        assert_eq!(run(&mut s, "art.replace", json!({"name": "Edge", "scaleX": 200}))["changed"], json!(1));
+    }
+
+    /// A group with a locked guide path stays in place and can change opacity.
+    #[test]
+    fn a_group_with_a_locked_guide_path_stays() {
+        let mut s = new_doc();
+        let ids = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        run(&mut s, "view.guides.make", json!({}));
+        let group = run(&mut s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap();
+        run(&mut s, "view.guides.lock", json!({"locked": true}));
+        let r = run(&mut s, "art.replace", json!({"objectType": "group", "remove": "objects"}));
+        assert_eq!((&r["changed"], &r["notRemoved"][0]["id"]), (&json!(0), &json!(group)));
+        assert_eq!(run(&mut s, "art.replace", json!({"objectType": "group", "scaleX": 200}))["changed"], json!(0));
+        let bounds = ids.map(|id| node(&s, id).geometric_bounds().unwrap());
+        let changed = run(&mut s, "art.replace", json!({"objectType": "group", "rotateDeg": 30, "replaceOpacity": 50}));
+        assert_eq!(changed["changed"], json!(1));
+        assert_eq!(node(&s, group).opacity, 0.5);
+        assert_eq!(ids.map(|id| node(&s, id).geometric_bounds().unwrap()), bounds);
+        assert_eq!(changed["notTransformed"], r["notRemoved"]);
+    }
+
+    /// Without `colorTarget`, `replaceColor` recolors the paint that the color filter names and leaves the other.
+    #[test]
+    fn a_new_color_replaces_the_paint_that_was_searched() {
+        let paints = |s: &Session, id| {
+            let look = &node(s, id).appearance;
+            (look.fill_paint().color().unwrap().to_hex(), look.stroke_paint().color().unwrap().to_hex())
+        };
+        let (red, black, green) = ("#ff0000", "#000000", "#00ff00");
+        for (query, after) in [
+            (json!({"fillColor": red, "replaceColor": green}), (green, black)),
+            (json!({"strokeColor": black, "replaceColor": green}), (red, green)),
+            (json!({"fillColor": red, "replaceColor": green, "colorTarget": "both"}), (green, green)),
+            (json!({"replaceColor": green}), (green, green)),
+        ] {
+            let mut s = new_doc();
+            let art = rect(&mut s, 10.0, red, black, 2.0);
+            run(&mut s, "art.replace", query.clone());
+            assert_eq!(paints(&s, art), (after.0.to_string(), after.1.to_string()), "{query}");
+        }
+    }
+
+    /// A group without paints of its own is not unpainted art, and a new fill goes to its members only.
+    #[test]
+    fn a_group_takes_no_paint_of_its_own() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let group = run(&mut s, "object.group", json!({"ids": [art]}))["id"].as_u64().unwrap();
+        assert_eq!(run(&mut s, "art.find", json!({"fillType": "none"}))["ids"], json!([]));
+        assert_eq!(run(&mut s, "art.find", json!({"strokeColor": "none"}))["ids"], json!([art]));
+        run(&mut s, "art.replace", json!({"replaceFillColor": "#00ff00", "replaceStrokeColor": "#0000ff"}));
+        assert!(node(&s, group).appearance.items.is_empty());
+        assert_eq!(node(&s, art).appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
+    }
+
+    #[test]
+    fn an_explicit_group_type_adds_a_missing_fill() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let group = run(&mut s, "object.group", json!({"ids": [art]}))["id"].as_u64().unwrap();
+        let mut replacement = json!({"replaceFillColor": "#00ff00"});
+        run(&mut s, "art.replace", replacement.clone());
+        assert!(node(&s, group).appearance.items.is_empty());
+
+        assert_eq!(run(&mut s, "art.find", json!({"objectType": "group", "fillColor": "none"}))["ids"], json!([group]));
+        replacement["objectType"] = json!("group");
+        assert_eq!(run(&mut s, "art.replace", replacement)["changed"], json!(1));
+        assert_eq!(node(&s, group).appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
+    }
+
+    /// Removing the art of a clipping mask releases the mask, as Clear does.
+    #[test]
+    fn removing_clipped_art_releases_the_mask() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let mask = rect(&mut s, 10.0, "#0000ff", "none", 0.0);
+        run(&mut s, "object.setProps", json!({"ids": [mask], "name": "Edge"}));
+        run(&mut s, "select.set", json!({"ids": [art, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let group = s.doc().unwrap().doc.parent_of(NodeId(art)).unwrap();
+        assert!(node(&s, group.0).clips());
+        run(&mut s, "art.replace", json!({"name": "Edge", "remove": "objects"}));
+        assert!(!node(&s, group.0).clips());
+    }
+
+    /// A new stroke width is the one shown after the scale, for type alone, type in a group that scales, and paths.
+    #[test]
+    fn a_new_stroke_width_is_not_scaled() {
+        let mut s = new_doc();
+        let stroked = |hex: &'static str| {
+            move |style: &mut CharStyle| {
+                colored(hex)(style);
+                style.stroke = Paint::solid(Color::BLACK);
+            }
+        };
+        let alone = two_runs(&mut s, stroked("#ff0000"), stroked("#0000ff"));
+        let inside = two_runs(&mut s, stroked("#ff0000"), stroked("#0000ff"));
+        let path = rect(&mut s, 10.0, "#ff0000", "#000000", 1.0);
+        run(&mut s, "object.group", json!({"ids": [inside, path]}));
+        run(&mut s, "art.replace", json!({"replaceStrokeWidth": 6, "scaleX": 200, "scaleY": 200}));
+        for id in [alone, inside, path] {
+            let width = super::stroke_width_shown(node(&s, id));
+            assert!((width - 6.0).abs() < 1e-6, "{width}");
+        }
+    }
+
+    /// The boundary of a Repeater stays with a reason, and the other matches are removed.
+    #[test]
+    fn the_boundary_of_a_repeater_stays_while_other_art_goes() {
+        let mut s = new_doc();
+        let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let siblings = [50.0, 90.0, 130.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        let frame = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 200, "height": 200}))["id"].clone();
+        let other = rect(&mut s, 300.0, "#ff0000", "none", 0.0);
+        let [a, b, c] = siblings;
+        run(&mut s, "object.repeater.make", json!({"ids": [shape, a, b, c, frame], "boundary": frame}));
+        run(&mut s, "object.setProps", json!({"ids": [a, b, c, frame, other], "name": "Edge"}));
+        let steps = undo_steps(&s);
+        let r = run(&mut s, "art.replace", json!({"name": "Edge", "remove": "objects"}));
+        assert_eq!((&r["count"], &r["changed"]), (&json!(5), &json!(4)));
+        assert_eq!(r["notRemoved"], json!([{"id": frame, "reason": "release the Repeater before removing its boundary"}]));
+        let doc = &s.doc().unwrap().doc;
+        for id in [a, b, c, other] {
+            assert!(doc.node(NodeId(id)).is_none());
+        }
+        assert!(doc.node(NodeId(frame.as_u64().unwrap())).is_some());
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+
+    /// A stroke width too large for the units of scaled type is an error only when the type has a stroke that takes it.
+    #[test]
+    fn a_stroke_width_for_other_art_passes_type_without_a_stroke() {
+        let mut s = new_doc();
+        let stroked = rect(&mut s, 10.0, "#ff0000", "#000000", 1.0);
+        let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
+        s.edit("Shrink", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("not type") };
+            t.xf = Affine::scale(1e-9);
+            refresh_bounds(t);
+            Ok(())
+        })
+        .unwrap();
+        let wide = json!({"replaceStrokeWidth": 900});
+        assert_eq!(run(&mut s, "art.replace", wide.clone())["changed"], json!(1));
+        assert_eq!(node(&s, stroked).appearance.stroke_width(), 900.0);
+        run(&mut s, "text.setRangeStyle", json!({"id": id, "stroke": "#000000"}));
+        assert!(s.execute("art.replace", &wide).is_err());
+    }
+
+    /// With read access limited to a folder, the path of a linked image outside it is neither listed nor found by.
+    #[test]
+    fn the_path_of_an_image_the_caller_may_not_read_is_left_out() {
+        let link = vectorcraft_doc::LinkInfo { path: "/private/art/photo.png".into(), ..Default::default() };
+        let img = vectorcraft_doc::ImageObject {
+            key: "photo".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::IDENTITY,
+            link: Some(link),
+            placement: Default::default(),
+            pixels: None,
+        };
+        assert_eq!(super::image_label(&img, None), "/private/art/photo.png");
+        let roots = crate::file_access::AutomationRoots::new(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR"))], &[]).unwrap().unwrap();
+        assert_eq!(crate::file_access::confine(Some(&roots), || super::image_label(&img, None)), "photo.png");
     }
 }

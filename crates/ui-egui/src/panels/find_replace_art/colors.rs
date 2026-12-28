@@ -14,6 +14,7 @@ use craft::ui::layout::{CellAlign, RowAlign};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::focus;
 use craft::ui::style::{StyleCx, TypeRole};
 use craft::ui::text::TextField;
 use egui::{Rect, Ui};
@@ -64,8 +65,8 @@ pub(super) enum ColorAction {
     Activate(ColorField),
     /// The field's eyedropper was turned on or off.
     Sample(ColorField, bool),
-    /// The Color Picker was asked for, to open on the color.
-    OpenPicker(ColorField, Color),
+    /// The Color Picker was asked for, to open on the color of the field, `None` for a field without one.
+    OpenPicker(ColorField, Option<Color>),
 }
 
 impl ConditionRow {
@@ -210,7 +211,7 @@ fn chip(ui: &mut Ui, row: &ConditionRow, field: ColorField, live: Live, actions:
     // A click's own focus comes with its press, before the click says what it does.
     let by_pointer = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     if chip.clicked && active {
-        actions.push(ColorAction::OpenPicker(field, paint.color().unwrap_or(Color::BLACK)));
+        actions.push(ColorAction::OpenPicker(field, paint.color()));
     } else if chip.clicked || chip.response.gained_focus() && !by_pointer {
         actions.push(ColorAction::Activate(field));
     }
@@ -230,7 +231,12 @@ fn text(ui: &mut Ui, row: &mut ConditionRow, field: ColorField, replace: bool, a
     if *value != before && pick.as_ref().is_some_and(|pick| !pick.is_linked()) {
         *pick = None;
     }
-    if edit.response.gained_focus() || edit.response.clicked() {
+    // The field is activated as it takes the keyboard, and by a press in it later: Escape and a press elsewhere can end it
+    // while the text has the keyboard.
+    let focused = focus::is_focused(ui.ctx(), edit.response.id);
+    let had_focus = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or(edit.response.id.with("fra-focused"), false), focused));
+    let pressed = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| edit.response.rect.contains(at)));
+    if focused && (!had_focus || pressed) {
         actions.push(ColorAction::Activate(field));
     }
 }

@@ -1749,6 +1749,11 @@ fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
 }
 
+/// Whether `a` and `b` are the same name, apart from letter case ([`fold_case`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(fold_case).eq(b.chars().flat_map(fold_case))
+}
+
 /// Does `document.inspect` report a fill and stroke for `n`, held by `parent`? A compound path's
 /// are its own, though it holds its members, and its members report none.
 fn paint_reported(n: &Node, parent: Option<&Node>) -> bool {

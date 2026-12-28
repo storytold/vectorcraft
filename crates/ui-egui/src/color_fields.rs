@@ -7,9 +7,11 @@
 //! its active areas. Escape turns off an armed eyedropper first, then ends the field. Picking a color records no undo step.
 
 use craft::color_ui::ui::ScreenPickGesture;
+use craft::keymap::{Chord, Key};
 use craft::theme::Srgba;
+use craft::ui::runtime::keys;
 use craft_geom::Point;
-use egui::{Context, Event, Key, LayerId, Modifiers, Pos2, Rect, Ui, ViewportId};
+use egui::{Context, Event, LayerId, Pos2, Rect, Ui, ViewportId};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
@@ -247,7 +249,9 @@ pub(crate) fn note_area(app: &mut VectorcraftApp, ui: &Ui, of: AreaOf, rect: Rec
         && active.field == field
     {
         active.shown = fields.frame;
+        hold_escape(app, ctx);
     }
+    let fields = &mut app.ui.color_fields;
     let (viewport, frame) = (ctx.viewport_id(), ctx.cumulative_frame_nr());
     fields.areas.retain(|area| area.viewport != viewport || area.of != of && area.frame + 1 >= frame);
     fields.areas.push(Area { of, viewport, layer: ui.layer_id(), rect, frame });
@@ -282,35 +286,48 @@ fn follow_input(app: &mut VectorcraftApp, ctx: &Context) {
     if std::mem::replace(&mut app.ui.color_fields.followed, now) == now {
         return;
     }
-    let dialog = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| !host.stack().is_empty()));
-    if app.ui.color_fields.active.is_none() || app.screen_pick.busy() || dialog {
+    // A press or a text field that had the key ([`hold_escape`]) leaves it among the Escapes of the frame.
+    let escape = keys::take_claimed_press(ctx, escape_owner(), ESCAPE) || !keys::escape_places(ctx).is_empty();
+    if !follows_input(app) {
         return;
     }
-    let (escape, held, presses) = ctx.input(|i| {
+    let (held, presses) = ctx.input(|i| {
         let pressed = |event: &Event| match event {
             Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
             _ => None,
         };
-        (i.key_pressed(Key::Escape), i.pointer.any_down(), i.events.iter().filter_map(pressed).collect::<Vec<_>>())
+        (i.pointer.any_down(), i.events.iter().filter_map(pressed).collect::<Vec<_>>())
     });
     let elsewhere = presses.into_iter().any(|at| !keeps_active(app, ctx, at));
-    // A text field takes the key too: it restores the text.
-    let text_has_keys = crate::shortcuts::text_has_keys(app, ctx);
     let fields = &mut app.ui.color_fields;
-    let used = match &mut fields.active {
+    match &mut fields.active {
         // During a press the canvas gives the key to the eyedropper, whose cancel turns it off.
-        Some(active) if escape && active.sampling && !elsewhere => {
-            active.sampling = held;
-            !held
-        }
-        _ if escape || elsewhere => {
-            fields.active = None;
-            escape && !held && !text_has_keys
-        }
-        _ => false,
-    };
-    if used {
-        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        Some(active) if escape && active.sampling && !elsewhere => active.sampling = held,
+        _ if escape || elsewhere => fields.active = None,
+        _ => {}
+    }
+    hold_escape(app, ctx);
+}
+
+/// Whether a field is active and no dialog or screen pick has the input.
+fn follows_input(app: &VectorcraftApp) -> bool {
+    let dialog = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| !host.stack().is_empty()));
+    app.ui.color_fields.active.is_some() && !app.screen_pick.busy() && !dialog
+}
+
+/// The key that ends the active field.
+const ESCAPE: Chord = Chord::plain(Key::Escape);
+
+/// The name the key is held under.
+fn escape_owner() -> egui::Id {
+    egui::Id::unique("vectorcraft.color-fields.escape")
+}
+
+/// Takes the next frame's Escape for the active field, ahead of the control with the focus and the window. A text field
+/// keeps the key, which restores its text, and so does a press.
+fn hold_escape(app: &VectorcraftApp, ctx: &Context) {
+    if follows_input(app) && !ctx.input(|i| i.pointer.any_down()) && !crate::shortcuts::text_has_keys(app, ctx) {
+        keys::capture(ctx, escape_owner(), ESCAPE);
     }
 }
 

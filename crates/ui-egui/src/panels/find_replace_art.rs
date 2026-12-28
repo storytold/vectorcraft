@@ -2,7 +2,10 @@
 //! highlighting, selecting, and replacing art attributes across the Document, Active Artboard, or
 //! Selection.
 //!
-//! Powered by the engine commands `art.find` (query/select) and `art.replace` (single-undo edit).
+//! Powered by the engine commands `art.find` (query/select) and `art.replace` (single-undo edit). The panel shows what
+//! the filters find as they change, and keeps the last search ([`Search`]) until something it reads changes.
+
+use std::sync::Arc;
 
 use craft::behavior::{IconId, NavShape};
 use craft::theme::variant::Tone;
@@ -23,12 +26,14 @@ use craft::ui::text::{NumberField, TextField};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_engine::cmd::find_replace_art::{matching_art, stroke_width_shown};
 use vectorcraft_engine::cmd::wand::color_tolerance_max;
 
 use crate::VectorcraftApp;
 use crate::canvas::stroke_lengths;
 use crate::color_fields::ColorPick;
+use crate::i18n::{fmt, msg_n, tn};
 
 mod colors;
 
@@ -341,6 +346,13 @@ impl ConditionRow {
         }
     }
 
+    /// Whether the condition filters: its fields are not all empty, and a color is for fills or strokes.
+    fn has_filter(&self) -> bool {
+        let mut map = Map::new();
+        self.apply_filter(&mut map);
+        !map.is_empty()
+    }
+
     fn apply_filter(&self, map: &mut Map<String, Value>) {
         match self.kind {
             ConditionKind::Color => {
@@ -518,8 +530,23 @@ pub struct FindReplaceArtUi {
     pub highlight_active: bool,
     pub highlighted_doc: Option<u64>,
     pub highlighted_revision: u64,
-    pub highlighted_ids: Vec<u64>,
+    pub highlighted_ids: Arc<[u64]>,
+    /// The notice under the buttons, in English; [`crate::i18n::msg`] shows it.
     pub status: Option<(Tone, String)>,
+    search: Option<Search>,
+}
+
+/// What the panel finds: the ids of the objects, or why the search failed.
+type Found = Result<Arc<[u64]>, String>;
+
+/// The last search of the panel, and what its result depends on.
+#[derive(Clone, Debug)]
+struct Search {
+    document: u64,
+    /// The state of that document: its revision, which the selection changes too, the isolated object and Lock Guides.
+    state: (u64, Option<NodeId>, bool),
+    params: Value,
+    found: Found,
 }
 
 impl Default for FindReplaceArtUi {
@@ -541,8 +568,9 @@ impl Default for FindReplaceArtUi {
             highlight_active: false,
             highlighted_doc: None,
             highlighted_revision: 0,
-            highlighted_ids: Vec::new(),
+            highlighted_ids: Arc::default(),
             status: None,
+            search: None,
         }
     }
 }
@@ -585,9 +613,12 @@ impl FindReplaceArtUi {
         ConditionKind::allowed_for(self.object_type).iter().any(|k| !self.conditions.iter().any(|c| c.kind == *k))
     }
 
-    /// Returns `true` when `Object Type` is `Path` and neither `Open` nor `Closed` is checked.
+    /// Returns `true` when `Object Type` is `Path` and neither `Open` nor `Closed` is checked, or a Color condition has
+    /// neither `Fills` nor `Strokes` checked and no other condition can make a match.
     pub fn matches_nothing(&self) -> bool {
-        self.object_type == "path" && !self.path_open && !self.path_closed
+        let no_path = self.object_type == "path" && !self.path_open && !self.path_closed;
+        let no_paint = self.conditions.iter().any(|row| row.kind == ConditionKind::Color && !row.match_fills && !row.match_strokes);
+        no_path || (no_paint && (self.combinator == MatchChoice::All || !self.conditions.iter().any(ConditionRow::has_filter)))
     }
 
     /// Builds the `art.find` / `art.replace` filter object from scope, object type, and conditions.
@@ -654,10 +685,7 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     let Some(first_id) = st.selection.objects.first().copied() else { return };
     let Some(node) = st.doc.node(first_id) else { return };
     let (fill, stroke) = crate::color_fields::paints(node);
-    let width = match &node.kind {
-        NodeKind::Text(t) => t.runs.first().map_or(0.0, |r| r.style.stroke_width),
-        _ => node.appearance.stroke_width(),
-    };
+    let width = stroke_width_shown(node);
     let panel = &mut app.ui.find_replace_art_panel;
     panel.conditions.clear();
     match &node.kind {
@@ -1190,12 +1218,11 @@ fn show_footer(
     let mut clicks = FooterClicks::default();
     Divider::horizontal().show(ui);
     if let Some(err) = preview_err {
-        Notice::new(Tone::Bad, err.to_string()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        Notice::new(Tone::Bad, crate::i18n::msg(err)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     } else {
         let label = match match_count {
             0 => tl!("No matching objects").to_string(),
-            1 => tl!("1 object matches").to_string(),
-            n => format!("{n} objects match"),
+            n => tn(n, "{n} object matches", "{n} objects match"),
         };
         Text::new(label).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
     }
@@ -1215,20 +1242,26 @@ fn show_footer(
     });
 
     if let Some((tone, msg)) = status {
-        Notice::new(*tone, msg.clone()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        Notice::new(*tone, crate::i18n::msg(msg)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
     clicks
 }
 
-fn preview_matches(app: &mut VectorcraftApp, active_artboard: usize) -> Result<Value, String> {
-    if app.ui.find_replace_art_panel.matches_nothing() {
-        return Ok(json!({"count": 0, "ids": []}));
+/// What the filters of the panel find in the active document. While art is dragged or typed, the last result for the same
+/// filters stands until that ends.
+fn search(app: &mut VectorcraftApp, active_artboard: usize) -> Found {
+    let panel = &app.ui.find_replace_art_panel;
+    let Some(st) = app.session.active().filter(|_| !panel.matches_nothing()) else { return Ok(Arc::default()) };
+    let params = panel.filter_params(active_artboard);
+    let (document, state) = (st.uid, (st.revision, st.isolation, app.session.guides_locked()));
+    if let Some(last) = panel.search.as_ref().filter(|last| last.document == document && last.params == params)
+        && (last.state == state || app.session.in_interaction())
+    {
+        return last.found.clone();
     }
-    let mut preview_params = app.ui.find_replace_art_panel.filter_params(active_artboard);
-    if let Some(m) = preview_params.as_object_mut() {
-        m.insert("mode".into(), json!("preview"));
-    }
-    app.session.execute("art.find", &preview_params).map_err(|err| err.to_string())
+    let found = matching_art(&app.session, &params).map(|ids| ids.into_iter().map(|id| id.0).collect()).map_err(|err| err.to_string());
+    app.ui.find_replace_art_panel.search = Some(Search { document, state, params, found: found.clone() });
+    found
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1248,16 +1281,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let graphic_styles: Vec<String> =
         app.session.active().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).unwrap_or_default();
 
-    let preview = preview_matches(app, active_artboard);
+    let preview = search(app, active_artboard);
     let matches_nothing = app.ui.find_replace_art_panel.matches_nothing();
-    let match_count = preview.as_ref().ok().and_then(|v| v["count"].as_u64()).unwrap_or(0);
+    let match_count = preview.as_ref().map_or(0, |ids| ids.len()) as u64;
     let preview_err = preview.as_ref().err().map(String::as_str);
-    let has_matches = preview.is_ok() && match_count > 0;
+    let has_matches = match_count > 0;
     let can_replace = preview.is_ok() && !matches_nothing && app.ui.find_replace_art_panel.has_replace_action();
     let highlight_active = app.ui.find_replace_art_panel.highlight_active;
     let status = app.ui.find_replace_art_panel.status.clone();
-    let mut matched_ids: Vec<u64> =
-        preview.as_ref().ok().and_then(|v| v["ids"].as_array()).map(|arr| arr.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
 
     let mut body_clicks = BodyClicks::default();
     let mut footer_clicks = FooterClicks::default();
@@ -1295,14 +1326,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         query_changed = true;
     }
 
-    if query_changed || footer_clicks.highlight || app.ui.find_replace_art_panel.highlight_active {
-        let updated = preview_matches(app, active_artboard);
-        matched_ids =
-            updated.as_ref().ok().and_then(|v| v["ids"].as_array()).map(|arr| arr.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-        if query_changed {
-            ui.ctx().request_repaint();
-        }
+    if query_changed {
+        ui.ctx().request_repaint();
     }
+    // The body may have changed a filter in this pass.
+    let matched_ids = if footer_clicks.highlight || app.ui.find_replace_art_panel.highlight_active {
+        search(app, active_artboard).unwrap_or_default()
+    } else {
+        Arc::default()
+    };
     if app.ui.find_replace_art_panel.highlight_active {
         app.ui.find_replace_art_panel.highlighted_doc = Some(doc_uid);
         app.ui.find_replace_art_panel.highlighted_revision = doc_revision;
@@ -1335,15 +1367,25 @@ struct PanelAction {
     replace: bool,
 }
 
-fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u64>) {
+/// `one` for a count of 1, else `other`, with `{n}`; with `locked` or `hidden` art left out, `one_less` or `other_less`,
+/// which name those counts too.
+fn count_message(n: u64, [one, other]: [&str; 2], [one_less, other_less]: [&str; 2], left_out: &Value) -> String {
+    let [locked, hidden] = ["locked", "hidden"].map(|key| left_out[key].as_u64().unwrap_or(0));
+    if locked == 0 && hidden == 0 {
+        return msg_n(n, one, other, &[]);
+    }
+    msg_n(n, one_less, other_less, &[("locked", &locked.to_string()), ("hidden", &hidden.to_string())])
+}
+
+fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Arc<[u64]>) {
     if act.highlight {
         let panel = &mut app.ui.find_replace_art_panel;
         if panel.highlight_active {
             panel.highlight_active = false;
             panel.highlighted_doc = None;
             panel.highlighted_revision = 0;
-            panel.highlighted_ids.clear();
-            panel.status = Some((Tone::Neutral, tl!("Highlight cleared.").to_string()));
+            panel.highlighted_ids = Arc::default();
+            panel.status = Some((Tone::Neutral, "Highlight cleared.".to_string()));
         } else {
             let n = matched_ids.len();
             panel.highlight_active = true;
@@ -1351,9 +1393,10 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u6
             panel.highlighted_revision = act.doc_revision;
             panel.highlighted_ids = matched_ids;
             let msg = if n > HIGHLIGHT_LIMIT {
-                format!("Highlighted first {HIGHLIGHT_LIMIT} of {n} object(s).")
+                let (shown, all) = (HIGHLIGHT_LIMIT.to_string(), n.to_string());
+                fmt("Highlighted the first {shown} of {n} objects.", &[("shown", &shown), ("n", &all)])
             } else {
-                format!("Highlighted {n} object(s).")
+                msg_n(n as u64, "{n} object highlighted", "{n} objects highlighted", &[])
             };
             panel.status = Some((Tone::Neutral, msg));
         }
@@ -1361,7 +1404,7 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u6
 
     if act.select {
         if act.matches_nothing {
-            app.ui.find_replace_art_panel.status = Some((Tone::Neutral, tl!("Selected 0 object(s).").to_string()));
+            app.ui.find_replace_art_panel.status = Some((Tone::Neutral, "No matching objects".to_string()));
         } else {
             let mut params = app.ui.find_replace_art_panel.filter_params(act.active_artboard);
             if let Some(m) = params.as_object_mut() {
@@ -1369,8 +1412,16 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u6
             }
             match app.run("art.find", params) {
                 Ok(v) => {
-                    let n = v["count"].as_u64().unwrap_or(0);
-                    app.ui.find_replace_art_panel.status = Some((Tone::Neutral, format!("Selected {n} object(s).")));
+                    let msg = count_message(
+                        v["count"].as_u64().unwrap_or(0),
+                        ["Selected {n} object.", "Selected {n} objects."],
+                        [
+                            "Selected {n} object. Not selected: {locked} locked, {hidden} hidden.",
+                            "Selected {n} objects. Not selected: {locked} locked, {hidden} hidden.",
+                        ],
+                        &v["notSelected"],
+                    );
+                    app.ui.find_replace_art_panel.status = Some((Tone::Neutral, msg));
                 }
                 Err(err) => {
                     app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
@@ -1383,14 +1434,15 @@ fn apply_actions(app: &mut VectorcraftApp, act: PanelAction, matched_ids: Vec<u6
         let params = app.ui.find_replace_art_panel.replace_params(act.active_artboard);
         match app.run("art.replace", params) {
             Ok(v) => {
-                let changed = v["changed"].as_u64().unwrap_or(0);
-                let locked = v["notChanged"]["locked"].as_u64().unwrap_or(0);
-                let hidden = v["notChanged"]["hidden"].as_u64().unwrap_or(0);
-                let msg = if locked > 0 || hidden > 0 {
-                    format!("Updated {changed} object(s); skipped {locked} locked, {hidden} hidden.")
-                } else {
-                    format!("Updated {changed} object(s).")
-                };
+                let msg = count_message(
+                    v["changed"].as_u64().unwrap_or(0),
+                    ["Updated {n} object.", "Updated {n} objects."],
+                    [
+                        "Updated {n} object. Not changed: {locked} locked, {hidden} hidden.",
+                        "Updated {n} objects. Not changed: {locked} locked, {hidden} hidden.",
+                    ],
+                    &v["notChanged"],
+                );
                 app.ui.find_replace_art_panel.status = Some((Tone::Neutral, msg));
             }
             Err(err) => {
@@ -1568,6 +1620,113 @@ mod tests {
         assert!(panel.shows_role("Select", Role::BUTTON));
         assert!(panel.shows_role("Highlight", Role::BUTTON));
         assert!(panel.shows_role("Replace", Role::BUTTON));
+    }
+
+    /// The panel searches again when the filters, the document, the selection or Lock Guides change, and not otherwise.
+    #[test]
+    fn the_last_search_stands_until_something_it_reads_changes() {
+        let mut app = sample_app();
+        let ids = |app: &mut VectorcraftApp| search(app, 0).unwrap();
+        let first = ids(&mut app);
+        assert_eq!(first.len(), 3);
+        assert!(Arc::ptr_eq(&first, &ids(&mut app)), "nothing changed");
+
+        app.ui.find_replace_art_panel.conditions[0].find_color = "#ff0000".into();
+        let red = ids(&mut app);
+        assert_eq!(*red, first[..2]);
+        app.run("paint.setFill", json!({"ids": [first[2]], "color": "#ff0000"})).unwrap();
+        let painted = ids(&mut app);
+        assert_eq!(painted, first);
+        app.ui.find_replace_art_panel.scope = ScopeChoice::Selection;
+        for id in first.iter() {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            assert_eq!(*ids(&mut app), [*id]);
+        }
+
+        app.ui.find_replace_art_panel.scope = ScopeChoice::Document;
+        app.run("view.guides.make", json!({})).unwrap();
+        app.ui.find_replace_art_panel.conditions[0].find_color.clear();
+        app.run("view.guides.lock", json!({"locked": false})).unwrap();
+        assert_eq!(ids(&mut app).len(), 3);
+        app.run("view.guides.lock", json!({"locked": true})).unwrap();
+        assert_eq!(*ids(&mut app), first[..2]);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        assert!(ids(&mut app).is_empty(), "another document");
+    }
+
+    /// While art is dragged the last result stands, and the end of the drag searches again.
+    #[test]
+    fn a_drag_does_not_search() {
+        let mut app = sample_app();
+        app.ui.find_replace_art_panel.conditions[0].find_color = "#0000ff".into();
+        let before = search(&mut app, 0).unwrap();
+        app.session.begin_interaction("Recolor").unwrap();
+        app.session.preview("paint.setFill", &json!({"ids": [before[0]], "color": "#00ff00"})).unwrap();
+        assert!(Arc::ptr_eq(&before, &search(&mut app, 0).unwrap()));
+        app.session.commit_interaction().unwrap();
+        assert!(search(&mut app, 0).unwrap().is_empty());
+    }
+
+    /// A Color condition for neither fills nor strokes finds nothing, so Replace is off too.
+    #[test]
+    fn a_color_for_no_paint_matches_nothing() {
+        let mut app = sample_app();
+        let row = &mut app.ui.find_replace_art_panel.conditions[0];
+        (row.match_fills, row.match_strokes) = (false, false);
+        row.find_color = "#ff0000".into();
+        app.ui.find_replace_art_panel.push_condition(ConditionKind::Opacity);
+        app.ui.find_replace_art_panel.conditions[1].replace_opacity = Some(50.0);
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.count_named("No matching objects"), 1);
+        assert!(!panel.enabled("Select") && !panel.enabled("Replace"));
+        // With Any, another condition that filters finds its art.
+        panel.app().ui.find_replace_art_panel.combinator = MatchChoice::Any;
+        panel.frame();
+        assert_eq!(panel.count_named("No matching objects"), 1, "no other condition filters");
+        panel.app().ui.find_replace_art_panel.conditions[1].opacity_min = Some(50.0);
+        panel.frame();
+        assert_eq!(panel.count_named("3 objects match"), 1);
+    }
+
+    /// The notice after Select names the locked and hidden art that was left out, and the one after Replace what stayed.
+    #[test]
+    fn the_notices_count_the_art_left_out() {
+        let mut app = sample_app();
+        let ids = search(&mut app, 0).unwrap();
+        app.run("object.setProps", json!({"ids": [ids[0]], "locked": true})).unwrap();
+        app.run("object.setProps", json!({"ids": [ids[1]], "visible": false})).unwrap();
+        let state = &mut app.ui.find_replace_art_panel;
+        (state.hidden_layers, state.locked_layers) = (true, true);
+        state.push_condition(ConditionKind::Opacity);
+        state.conditions[1].replace_opacity = Some(50.0);
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.count_named("3 objects match"), 1);
+        for (button, notice) in [
+            ("Select", "Selected 1 object. Not selected: 1 locked, 1 hidden."),
+            ("Highlight", "3 objects highlighted"),
+            ("Replace", "Updated 1 object. Not changed: 1 locked, 1 hidden."),
+        ] {
+            panel.click_role(button, craft::ui::contract::Role::BUTTON);
+            panel.frame();
+            assert_eq!(panel.app().ui.find_replace_art_panel.status, Some((Tone::Neutral, notice.to_string())));
+            assert!(panel.shows(notice), "{notice}");
+        }
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, [NodeId(ids[2])]);
+    }
+
+    /// From Selection takes the stroke width that scaled type is drawn with, so the search finds the type.
+    #[test]
+    fn from_selection_reads_the_stroke_of_scaled_type_as_it_shows() {
+        let mut app = sample_app();
+        let text = app.run("text.create", json!({"x": 50, "y": 150, "text": "Hi"})).unwrap()["id"].clone();
+        app.run("text.setRangeStyle", json!({"id": text, "stroke": "#000000", "strokeWidth": 1})).unwrap();
+        app.run("object.scale", json!({"ids": [text], "sx": 300, "sy": 300, "strokes": true})).unwrap();
+        app.run("select.set", json!({"ids": [text]})).unwrap();
+        load_from_selection(&mut app);
+        let state = &app.ui.find_replace_art_panel;
+        let width = state.conditions.iter().find(|row| row.kind == ConditionKind::StrokeWidth).and_then(|row| row.stroke_min).unwrap();
+        assert!(width > 2.0, "{width}");
+        assert_eq!(json!(*search(&mut app, 0).unwrap()), json!([text]));
     }
 
     #[test]

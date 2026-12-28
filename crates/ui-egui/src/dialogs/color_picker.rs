@@ -839,11 +839,13 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     Ok(Value::Null)
 }
 
-/// Opens the Color Picker to set a Find or Replace color in the Advanced Find & Replace Art panel.
-pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Color) -> Result<Value, String> {
+/// Opens the Color Picker to set a Find or Replace color in the Advanced Find & Replace Art panel. It opens on `color`, or
+/// on black for a field that has none, where OK writes the color also when it is still black.
+pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Option<Color>) -> Result<Value, String> {
     let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
     let target = Target::FindReplaceArt { document, reverts, row_id, is_replace };
-    let unchanged = Unchanged::Keep(color);
+    let unchanged = color.map_or(Unchanged::Write, Unchanged::Keep);
+    let color = color.unwrap_or(Color::BLACK);
     let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
     let dialogs = app.dialogs().ok_or("no window")?;
     let profiles = OwnerProfiles::of_active(app);

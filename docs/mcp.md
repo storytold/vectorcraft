@@ -9653,6 +9653,35 @@ returns an error and changes no setting, `reset` included, when a given toleranc
 range (the color tolerances by the active document, 0 to 255 with no document open; `weightTolerance` 0 to 1000 pt;
 `opacityTolerance` 0 to 100 %). An omitted value keeps its setting.
 
+`art.find` finds objects by their paints, stroke, transparency, type, points, names and other attributes, in the
+document, on one artboard or in the selection. `match` sets whether an object has to meet all the filters or any of
+them, and `objectType` always applies. `art.find {fillColor: "#ff0000", strokeMin: 4}` returns `{count, ids}` and
+changes nothing. With `mode` `replace`, `add`, `remove` or `intersect` it changes the selection, is recorded in actions,
+and returns the selected `ids` with their `count`, `matched` (the number found) and `notSelected: {locked, hidden}`.
+Locked and hidden objects are searched only with `lockedLayers` and `hiddenLayers`, and `replace` and `add` leave them
+unselected. A match inside another match is selected with it. Select > Reselect repeats `mode: "replace"`.
+
+`art.replace` takes the same filters without `mode` and changes the objects they find, in one undo step. It returns
+`{count, changed, notChanged: {locked, hidden}}` and adds `notRemoved` when removal leaves matched objects in place.
+When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
+replacement changes the same match. Both lists contain `{id, reason}` entries. When nothing changes it records no undo
+step. `replaceColor` recolors the paint that the color filters name (both paints with `anyColor` or without a color
+filter), and `colorTarget` chooses the paints instead.
+A specific `objectType` lets a replacement add a missing fill or stroke to an object that can carry an appearance.
+While guides are locked, a path made into a guide counts as locked in both commands.
+
+Both commands compare type run by run. With `match: "all"`, one run has to meet all the filters for paint, stroke and
+type, and `art.replace` changes the paints, strokes and type of the matching runs only. Stroke widths and type sizes
+are those shown after the type was scaled. `fontFamily` and `fontStyle` are one filter, as are the two ends of a range,
+so with `match: "any"` one run has to have both. `remove` clears the fills, strokes or overprint in the appearance of a
+type object only when all its runs match. `fontFamily`, `fontStyle`, `graphicStyle` and `symbol` compare the whole
+name, in any letter case. `name`, `note` and `image` find a part of the text, as `caseSensitive` and `wholeWord` set. A
+filter of the wrong type, an empty text or an unknown name is an error.
+
+`art.used` lists the colors, fonts, graphic styles, symbols, images and object names in the document, each with its
+`count` and the `ids` of the objects that use it. It leaves out hidden and locked art unless `hiddenLayers` or
+`lockedLayers` is true.
+
 `select.same.textFillAndStrokeColor` (Select › Same › Text Fill & Stroke Color) selects the type objects that have
 characters whose fill and stroke both match the first character of the first selected type, and returns `{count}`.
 `select.same.textFillColor` and `select.same.textStrokeColor` compare the fill or the stroke alone. In type with

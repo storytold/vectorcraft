@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use craft::behavior::PointerButton;
+use craft::behavior::{Mixed, PointerButton};
 use craft::keymap::Mods;
 use craft::ui::contract::Role;
 use craft::ui::runtime::windows::{Released, WindowHost};
-use egui::{UiBuilder, pos2, vec2};
+use egui::{Key, Modifiers, UiBuilder, pos2, vec2};
 use vectorcraft_doc::{CharStyle, FillLayer, NodeId, StrokeLayer, TextRun};
 use vectorcraft_engine::Session;
 
@@ -61,9 +61,13 @@ fn window(app: VectorcraftApp) -> Panel {
     panel
 }
 
-/// The middle of the swatch named `name` in `part`.
+/// The middle of the swatch named `name` in `part`. The Swatches panel names a swatch with its values or kind after it.
 fn swatch_at(panel: &Panel, part: Rect, name: &str) -> Pos2 {
-    panel.rects(name).into_iter().map(|rect| rect.center()).find(|at| part.contains(*at)).unwrap_or_else(|| panic!("{name} shows"))
+    let valued = format!("{name}, ");
+    let mut names = panel.names();
+    names.retain(|shown| shown == name || shown.starts_with(&valued));
+    let at = names.iter().flat_map(|shown| panel.rects(shown)).map(|rect| rect.center()).find(|at| part.contains(*at));
+    at.unwrap_or_else(|| panic!("{name} shows in {:?}", panel.names()))
 }
 
 fn click_swatch(panel: &mut Panel, part: Rect, name: &str) {
@@ -97,7 +101,7 @@ fn swatches_go_to_the_active_field_and_not_to_the_art() {
     let before = art(&panel);
     panel.click("Pick Find Color");
     assert_eq!(active(&panel.app()), Some(FIND));
-    assert!(panel.selected("Pick Find Color"));
+    assert_eq!(panel.toggled("Pick Find Color"), Some(Mixed::Same(true)));
     click_swatch(&mut panel, STRIP, "Warm");
     assert_eq!(texts(&panel).0, "cmyk 0 40 80 0");
     assert_eq!(params(&panel)["anyColor"], json!({"swatch": "Warm"}));
@@ -139,6 +143,46 @@ fn the_active_chip_opens_a_color_picker_that_sets_the_field() {
     panel.frame();
     assert_eq!(texts(&panel).0, hex);
     assert_eq!(art(&panel), before);
+}
+
+/// OK in the Color Picker of a field without a color gives it the black that the picker opens on, and OK on the color of
+/// a field leaves that as it is.
+#[test]
+fn ok_gives_an_empty_field_the_color_that_the_picker_opened_on() {
+    use crate::dialogs::color_picker;
+
+    for (typed, after) in [("", "#000000"), ("none", "#000000"), ("#336699", "#336699")] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+        app.ui.find_replace_art_panel.conditions[0].find_color = typed.into();
+        let mut panel = window(app);
+        (0..2).for_each(|_| panel.click("Pick Find Color"));
+        let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+        let dialogs = panel.app().dialogs().unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+        panel.frame();
+        assert_eq!(texts(&panel).0, after, "{typed:?}");
+    }
+}
+
+/// Ink values typed in the Color Picker stay ink values in the field.
+#[test]
+fn a_cmyk_color_from_the_picker_keeps_its_model() {
+    use crate::dialogs::color_picker;
+
+    let mut panel = window(app());
+    (0..2).for_each(|_| panel.click("Pick Replace Color"));
+    let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.set_json_field(panel.ctx(), id, "swatches", json!(false))).unwrap();
+    (0..2).for_each(|_| panel.frame());
+    for (ink, value) in [("Cyan", "50"), ("Magenta", "20"), ("Yellow", "10"), ("Black", "0")] {
+        panel.set_text(ink, value);
+        panel.key(Key::Tab, Modifiers::NONE);
+    }
+    assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+    panel.frame();
+    assert_eq!(params(&panel)["replaceColor"], color_json(&Color::cmyk(0.5, 0.2, 0.1, 0.0)));
 }
 
 #[test]
@@ -275,16 +319,17 @@ fn the_escape_that_ends_the_field_does_nothing_else() {
     let count = passed_on.clone();
     let mut panel = Panel::showing(app(), move |app, ui| {
         begin_frame(app, ui.ctx());
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        find_replace_art::show(app, ui);
+        if keys::with_window_intents(ui.ctx(), false, |window| window.take(keys::Intent::Cancel)) {
             count.set(count.get() + 1);
         }
-        find_replace_art::show(app, ui);
     });
     panel.click("Pick Find Color");
-    let escape = || vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
-    panel.frame_with(escape());
+    let escape = |pressed| vec![Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }];
+    panel.frame_with(escape(true));
     assert_eq!((active(&panel.app()), passed_on.get()), (None, 0));
-    panel.frame_with(escape());
+    panel.frame_with(escape(false));
+    panel.frame_with(escape(true));
     assert_ne!(passed_on.get(), 0);
 }
 
@@ -327,7 +372,7 @@ fn from_selection_keeps_a_swatch_link_and_tint() {
         assert_eq!(paints(app.session.doc().unwrap().doc.node(NodeId(plain)).unwrap()).0, Paint::solid(color));
         (plain, linked, direct)
     };
-    for (selected, filter, found) in [(linked, json!({"swatch": "Ink", "tint": 50}), json!([linked])), (plain, color, json!([plain, linked]))] {
+    for (selected, filter, found) in [(linked, json!({"swatch": "Ink", "tint": 50.0}), json!([linked])), (plain, color, json!([plain, linked]))] {
         panel.app().run("select.set", json!({"ids": [selected]})).unwrap();
         panel.click("From Selection");
         let mut app = panel.app();

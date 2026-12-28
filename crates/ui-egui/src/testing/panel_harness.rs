@@ -277,7 +277,7 @@ impl Panel {
     }
 
     /// The names the latest frame shows.
-    fn names(&self) -> Vec<String> {
+    pub fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
