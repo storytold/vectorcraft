@@ -3827,9 +3827,10 @@ fn the_merged_image_is_not_read_for_the_layers() {
         let r = vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), Some(sink), run);
         (r, seen.take())
     };
-    // Every MiB read is reported, and the end of the read as the whole file.
+    // Every MiB read is reported, and the end of the read as the whole file. The file is checked once more
+    // after its profile is told, which reports the end again.
     let (_, opened) = steps("document.open");
-    assert_eq!(opened, [(len, len)]);
+    assert_eq!(opened, [(len, len); 2]);
     let (info, told) = steps("document.psdInfo");
     assert_eq!((&info["layers"], &info["layerComps"][0]["name"], told), (&json!(2), &json!("Move"), vec![(len, len)]));
     // A file cut short in its resources, and one whose last resource is cut short, read the same from disk.
@@ -3839,8 +3840,7 @@ fn the_merged_image_is_not_read_for_the_layers() {
     }
 }
 
-/// The options for layers and slices leave the file on disk. One that its reader doesn't follow
-/// takes the whole file.
+/// The options for layers and slices leave the file on disk, and so do those for its colors.
 #[test]
 fn the_layer_options_leave_the_file_on_disk() {
     let (_dir, path) = on_disk(&comps_file());
@@ -3855,7 +3855,7 @@ fn the_layer_options_leave_the_file_on_disk() {
         assert_eq!(read_whole("document.open", p.clone()), [""; 0], "{p}");
     }
     assert_eq!(read_whole("document.psdInfo", json!({})), [""; 0]);
-    assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [path.as_str()]);
+    assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [""; 0]);
 }
 
 /// A layer comp reads its settings and the shape's vector mask at their offsets on disk.

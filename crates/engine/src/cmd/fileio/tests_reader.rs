@@ -742,9 +742,11 @@ fn images_open_from_disk_without_the_data_after_them() {
         let mut s = Session::new();
         let files = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "document.open", json!({"path": path})));
         assert_eq!(files, [""; 0], "{name}");
-        // The end of the read is reported, and before it no more than the first part of the file.
+        // The end of the read is reported, again when its profile is told, and before it no more than the
+        // first part of the file.
         let mut reported = reported.take();
-        assert_eq!(reported.pop(), Some(bytes.len() as u64), "{name}");
+        let end = Some(bytes.len() as u64);
+        assert_eq!((reported.pop(), reported.pop()), (end, end), "{name}");
         assert!(reported.iter().max() < Some(&(OTHER_DATA as u64 / 2)), "{name}: {reported:?}");
 
         let memory = load_with(&path, &bytes, &LoadOptions::default()).unwrap();
