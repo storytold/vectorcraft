@@ -143,14 +143,43 @@ fn pen_pose(pointer: &ToolPointer, view: &CanvasView) -> Option<PenPose> {
     (pose != PenPose::default()).then(|| pose_on_page(pose, view).sanitized())
 }
 
+/// Whether a tool reads the physical Control key that egui folds into Cmd off macOS. Only Rotate's axis lock does;
+/// other tools (notably Selection's Ctrl+Shift pattern transform) keep `Mods::from_egui`'s contract.
+pub(crate) fn uses_physical_ctrl(tool_id: &str) -> bool {
+    tool_id == "rotate"
+}
+
+/// The physical Control key held on the pass's button release, matching the release snapshot `frame.pick_mods` uses
+/// for the other modifiers. `ctx.input(|i| i.modifiers)` is the end-of-pass state and can include a Ctrl pressed
+/// after pointer-up in the same pass.
+pub(crate) fn release_ctrl(ctx: &egui::Context, button: craft::behavior::PointerButton) -> bool {
+    use craft::behavior::PointerButton as CraftButton;
+    let Some(egui_button) = (match button {
+        CraftButton::Primary => Some(egui::PointerButton::Primary),
+        CraftButton::Secondary => Some(egui::PointerButton::Secondary),
+        CraftButton::Middle => Some(egui::PointerButton::Middle),
+        CraftButton::Extra1 => Some(egui::PointerButton::Extra1),
+        CraftButton::Extra2 => Some(egui::PointerButton::Extra2),
+        _ => None,
+    }) else {
+        return false;
+    };
+    ctx.input(|i| {
+        i.raw.events.iter().rev().any(|event| {
+            matches!(event, egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == egui_button && modifiers.ctrl)
+        })
+    })
+}
+
 /// The engine's event of `kind` for `pointer`: the document point under it, the modifiers (Space and Backquote from
-/// the keys held, and `raw_ctrl` for the physical Control key), the pressure and the pen's pose.
-pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>, raw_ctrl: bool) -> PointerEvent {
+/// the keys held, and `rotate_ctrl` for Rotate's physical Control key), the pressure and the pen's pose.
+pub(crate) fn pointer_event(kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>, rotate_ctrl: bool) -> PointerEvent {
     let Some(space) = cx.space() else { return PointerEvent::new(kind, 0.0, 0.0) };
     let mut mods = tool_mods(pointer.mods, cx.held(Key::Space));
-    // Off macOS egui reports Ctrl as Cmd, which the normalised modifiers fold into `cmd` and leave `ctrl` false:
-    // the tools read `ctrl` for the physical Control key, as [`held_tool_mods`] keeps it for key events.
-    mods.ctrl |= raw_ctrl;
+    // Off macOS egui reports Ctrl as Cmd, which the normalised modifiers fold into `cmd` and leave `ctrl` false.
+    // Only Rotate reads `ctrl` for the physical Control key (as [`held_tool_mods`] keeps it for key events); other
+    // tools keep the normalised modifier contract, e.g. Selection's Ctrl+Shift pattern transform stays preference-led.
+    mods.ctrl |= rotate_ctrl;
     PointerEvent {
         kind,
         pos: space.view.to_doc(pointer.pos),
@@ -215,6 +244,9 @@ struct SessionTool<'a> {
     view: ViewInfo,
     /// The art of this gesture goes to a drag session (another tab or a panel): the view stays.
     carrying: Cell<bool>,
+    /// Whether the active tool is Rotate: only Rotate reads the physical Control key that the normalised
+    /// modifiers fold into Cmd off macOS.
+    rotate_active: Cell<bool>,
     /// The canvas's context and layer: a window over the canvas (a floating document's) hides it from the pointer.
     ctx: egui::Context,
     layer: egui::LayerId,
@@ -236,10 +268,12 @@ impl<'a> SessionTool<'a> {
     fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &'a Ui, canvas: egui::Id) -> Self {
         let has_keys = canvas_has_keys(app, canvas);
         let typed = super::value_box::feed(app, ui, canvas, has_keys, view);
+        let rotate_active = uses_physical_ctrl(app.session.tool_id());
         Self {
             app: RefCell::new(app),
             view,
             carrying: Cell::new(false),
+            rotate_active: Cell::new(rotate_active),
             ctx: ui.ctx().clone(),
             layer: ui.layer_id(),
             canvas,
@@ -307,17 +341,20 @@ impl<'a> SessionTool<'a> {
     fn at_release(&self, pointer: &ToolPointer, mut ev: PointerEvent) -> PointerEvent {
         let frame = craft::ui::runtime::pointer::frame(&self.ctx);
         if frame.release == Some(pointer.button) {
-            // Keep the physical Control flag the pointer event carries: off macOS the normalised `pick_mods` folds
-            // Ctrl into Cmd and leaves `ctrl` false.
-            ev.mods = Mods { ctrl: ev.mods.ctrl, ..tool_mods(frame.pick_mods, ev.mods.space) };
+            let mut mods = tool_mods(frame.pick_mods, ev.mods.space);
+            // Rotate alone reads physical Ctrl; take it from the release event, the same boundary as `pick_mods`,
+            // so a Ctrl pressed after pointer-up in this pass cannot lock the final drag or release.
+            mods.ctrl |= self.rotate_active.get() && release_ctrl(&self.ctx, pointer.button);
+            ev.mods = mods;
         }
         ev
     }
 
-    /// Whether the physical Control key is down now: off macOS egui folds it into Cmd in the normalised modifiers,
-    /// so the tools' `ctrl` reads it from egui's own modifiers, as [`held_tool_mods`] does for keys.
-    fn raw_ctrl(&self) -> bool {
-        self.ctx.input(|i| i.modifiers.ctrl)
+    /// Whether the physical Control key is down now for Rotate: off macOS egui folds it into Cmd in the normalised
+    /// modifiers, so Rotate reads it from egui's own modifiers, as [`held_tool_mods`] does for keys. Other tools
+    /// keep the normalised modifier contract.
+    fn rotate_ctrl(&self) -> bool {
+        self.rotate_active.get() && self.ctx.input(|i| i.modifiers.ctrl)
     }
 
     /// `ev` with Alt held where art this gesture carried off the canvas keeps the copy it has shown
@@ -338,7 +375,7 @@ impl<'a> SessionTool<'a> {
     }
 
     fn send(&self, kind: PointerKind, pointer: &ToolPointer, cx: &ToolContext<'_>) {
-        dispatch(&mut self.app(), &pointer_event(kind, pointer, cx, self.raw_ctrl()), self.view);
+        dispatch(&mut self.app(), &pointer_event(kind, pointer, cx, self.rotate_ctrl()), self.view);
     }
 
     /// Takes `key` for the tool when it claims it; whether it did.
@@ -499,8 +536,9 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 
 impl CanvasTool for SessionTool<'_> {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
+        self.rotate_active.set(uses_physical_ctrl(self.app().session.tool_id()));
         // The host supplies its latest pointer sample here, including the pen pose while the pen is still.
-        self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx, self.raw_ctrl()));
+        self.rehover = cx.pointer.filter(|_| cx.space().is_some()).map(|pointer| pointer_event(PointerKind::Move, &pointer, cx, self.rotate_ctrl()));
     }
 
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
@@ -514,7 +552,7 @@ impl CanvasTool for SessionTool<'_> {
         // Rearrange waiting for its click takes the press whole: the grid's top-left goes where it was pressed, and the
         // tool gets no press, drag or release.
         if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
-            let at = pointer_event(PointerKind::Down, pointer, cx, self.raw_ctrl()).pos;
+            let at = pointer_event(PointerKind::Down, pointer, cx, self.rotate_ctrl()).pos;
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
             return ToolAction::Done;
         }
@@ -544,7 +582,7 @@ impl CanvasTool for SessionTool<'_> {
         // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
         // that length yet, so the press still picks from the art it was aimed at.
         let shown = crate::panels::path_length::commit_draft(&mut app);
-        let mut ev = pointer_event(PointerKind::Down, pointer, cx, self.raw_ctrl());
+        let mut ev = pointer_event(PointerKind::Down, pointer, cx, self.rotate_ctrl());
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
         if key_pick {
@@ -594,7 +632,7 @@ impl CanvasTool for SessionTool<'_> {
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         if self.app().ui.screen_mode == 3 {
             // A drag in Presentation Mode is no click.
-            self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx, self.raw_ctrl())));
+            self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx, self.rotate_ctrl())));
             return;
         }
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
@@ -609,7 +647,7 @@ impl CanvasTool for SessionTool<'_> {
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
-            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx, self.raw_ctrl())));
+            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx, self.rotate_ctrl())));
             self.send_sample(ev);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
@@ -628,7 +666,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx, self.raw_ctrl())));
+        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx, self.rotate_ctrl())));
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {
@@ -688,7 +726,7 @@ impl CanvasTool for SessionTool<'_> {
             self.app().session.set_tool_option("editAtPress", &json!(true));
             for kind in [PointerKind::Down, PointerKind::Up] {
                 // Without Cmd, so the Type tool takes the click instead of lending a selection tool.
-                let mut ev = pointer_event(kind, pointer, cx, self.raw_ctrl());
+                let mut ev = pointer_event(kind, pointer, cx, self.rotate_ctrl());
                 ev.mods.cmd = false;
                 dispatch(&mut self.app(), &ev, self.view);
             }

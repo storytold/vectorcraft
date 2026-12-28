@@ -47,6 +47,43 @@ fn a_pointer_event_keeps_the_physical_control_key() {
     assert!(ev.mods.cmd && !ev.mods.ctrl, "{:?}", ev.mods);
 }
 
+/// The physical Control key is only propagated for Rotate; other tools keep the normalised modifier contract,
+/// so Selection's Ctrl+Shift pattern transform stays governed by its own preference.
+#[test]
+fn physical_control_is_scoped_to_rotate() {
+    assert!(uses_physical_ctrl("rotate"));
+    for tool in ["selection", "directSelection", "groupSelection", "rectangle", "scale"] {
+        assert!(!uses_physical_ctrl(tool), "{tool} keeps the normalised modifiers");
+    }
+}
+
+/// Physical Ctrl at a release is taken from the release event, the same boundary as `frame.pick_mods`, not from
+/// the pass's final modifier state: a Ctrl pressed after pointer-up does not count for that release.
+#[test]
+fn release_ctrl_uses_the_release_event_not_the_end_of_pass_modifiers() {
+    let ctx = crate::testing::ui_context();
+    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+    let up = |modifiers| egui::Event::PointerButton {
+        pos: egui::pos2(100.0, 100.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    };
+    let run = |events: Vec<egui::Event>| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |_| {});
+        out.textures_delta.clear();
+    };
+    run(vec![up(egui::Modifiers::NONE), egui::Event::ModifiersChanged(ctrl)]);
+    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl down");
+    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-up");
+
+    run(vec![egui::Event::ModifiersChanged(ctrl), up(ctrl)]);
+    assert!(release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-up");
+    assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Secondary), "another button's release is not this one");
+}
+
 /// A pick that consumed a press is not a click of the run: pick, then a single, then a double.
 #[test]
 fn a_consumed_pick_does_not_count_toward_the_click_run() {
