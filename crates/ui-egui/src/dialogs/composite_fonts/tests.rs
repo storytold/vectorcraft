@@ -730,6 +730,36 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     assert!(tall.ascender.unwrap() > plain.ascender.unwrap() * 1.5, "{plain:?} {tall:?}");
 }
 
+/// The marks and the Zoom menu stand beside the sample, and under it where the window is too narrow for both. There a
+/// click on the caption Zoom moves the focus to its menu, and a click on a mark shows it.
+#[test]
+fn the_zoom_menu_stays_in_a_narrow_window_and_its_caption_focuses_it() {
+    use craft::ui::contract::Role;
+
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.exact_window(egui::vec2(1300.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| d.sample.insert("sample".into(), json!(true)));
+    p.frame();
+    let places = |p: &crate::tests::panel_harness::Panel| (p.rect_role("Sample", Role::IMAGE), p.rect_role("Zoom", Role::COMBO_BOX));
+    let (sample, zoom) = places(&p);
+    assert!(sample.right() <= zoom.left(), "{sample} {zoom}");
+    p.exact_window(egui::vec2(360.0, 1100.0)).frame();
+    p.frame();
+    let (sample, zoom) = places(&p);
+    assert!(sample.bottom() <= zoom.top() && zoom.right() <= 360.0, "{sample} {zoom}");
+
+    assert!(!p.focused_role("Zoom", Role::COMBO_BOX));
+    let at = p.painted("Zoom")[0].center();
+    p.click_at(at);
+    assert!(p.focused_role("Zoom", Role::COMBO_BOX));
+    let shown = |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| d.sample["lineCapHeight"].clone());
+    assert_eq!(shown(&p), json!(false));
+    p.click_role("Cap Height", Role::BUTTON);
+    assert_eq!(shown(&p), json!(true));
+}
+
 /// The menu of a font in the open Composite Font list renames and deletes that font. The font picked stays picked, a
 /// name another font has is refused with its reason, and OK sets the fonts left as one undo step.
 #[test]

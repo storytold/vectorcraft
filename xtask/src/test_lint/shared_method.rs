@@ -156,12 +156,8 @@ const ROWS: &[Row] = &[
 
 /// The captions that were placed by hand before their row.
 const OLDER_CAPTIONS: &[Older] = &[
-    Older { file: "crates/ui-dialogs/src/composite_fonts/sample.rs", function: "show", places: 1 },
     Older { file: "crates/ui-dialogs/src/three_d_materials.rs", function: "library", places: 1 },
     Older { file: "crates/ui-egui/src/dialogs/brush_art_options.rs", function: "tiles_cells", places: 1 },
-    Older { file: "crates/ui-egui/src/dialogs/bullets_numbering.rs", function: "BulletsDialog::bullet_tab", places: 1 },
-    Older { file: "crates/ui-egui/src/dialogs/bullets_numbering.rs", function: "BulletsDialog::number_tab", places: 1 },
-    Older { file: "crates/ui-egui/src/dialogs/kinsoku_sets.rs", function: "KinsokuDialog::body", places: 2 },
     Older { file: "crates/ui-egui/src/dialogs/tracing_presets.rs", function: "Manager::show", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_number", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio.rs", function: "captioned_slider", places: 1 },
