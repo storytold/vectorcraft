@@ -32,9 +32,9 @@ pub struct PathParam {
 /// Generic path keys that name folders in specific commands.
 const FOLDER_PATHS: &[(&str, &str)] = &[("file.list", "path"), ("plugin.reload", "path")];
 
-/// The params of the commands `commands` (`(id, params description)`) that hold a path: every key
-/// that names a file or a folder in the command and that its description names, those of the
-/// commands it refers to and those of nested objects included.
+/// The params of the commands `commands` (`(id, params description)`) that hold a path, found by
+/// key wherever a description writes one. Only the key itself is kept: a path nested in params
+/// that a description only refers to is in `NESTED`.
 pub fn path_params(commands: impl IntoIterator<Item = (&'static str, &'static str)>) -> Vec<PathParam> {
     let known: BTreeSet<&'static str> = command_specs().iter().flat_map(location_keys).map(|(key, _)| key).collect();
     let mut found = vec![];
@@ -53,7 +53,7 @@ pub fn path_params(commands: impl IntoIterator<Item = (&'static str, &'static st
 }
 
 /// The params of the engine's commands that hold a path: [`path_params`] of them all, the folder
-/// preferences, each as a param of `prefs.set`, and [`NESTED`].
+/// preferences, each as a param of `prefs.set`, and `NESTED`.
 pub fn engine_params() -> Vec<PathParam> {
     let mut params = path_params(command_specs().iter().map(|c| (c.id, c.params)));
     params.extend(FOLDER_PREFS.map(|key| PathParam { id: "prefs.set", key, folder: true }));
@@ -61,10 +61,14 @@ pub fn engine_params() -> Vec<PathParam> {
     params
 }
 
-/// Params of engine commands whose path the command opens nothing by, with what it does with it.
-/// Such a path is not refused.
-pub const OPENS_NOTHING: &[(&str, &str, &str)] = &[
-    ("document.open", "xrefPaths", "is taken for a missing file and named in a warning, as `a_reference_outside_the_read_root_is_left_out` checks"),
+/// Engine params the sweep expects to give no direct refusal, with a reason for each. Most open
+/// no file. `xrefPaths` reads a file inside the read root and treats one outside as missing.
+pub const NOT_REFUSED: &[(&str, &str, &str)] = &[
+    (
+        "document.open",
+        "xrefPaths",
+        "reads a file inside the read root and warns that one outside is missing, as `a_reference_outside_the_read_root_is_left_out` checks",
+    ),
     ("document.exportPresets.save", "folder", "is kept in the preset; an export that uses the preset checks it"),
     ("file.place.queue", "files", "holds the files' names and bytes, not paths"),
     ("file.recovery.discard", "file", "names a copy in the Data Recovery store"),
@@ -429,9 +433,9 @@ fn wants_absolute(reply: &str, path: &str) -> bool {
 pub struct Sweep<'a, T> {
     /// The params to check.
     pub params: Vec<PathParam>,
-    /// Params to leave out, with the reason, besides [`OPENS_NOTHING`]. The sweep reports one whose
-    /// command refuses the path, and one that no command takes.
-    pub opens_nothing: &'a [(&'a str, &'a str, &'a str)],
+    /// Additional params the sweep expects to give no direct refusal, with a reason for each.
+    /// The sweep reports a direct refusal or an entry that matches no path param.
+    pub not_refused: &'a [(&'a str, &'a str, &'a str)],
     /// A `T` for a session, with the roots of the folders.
     pub start: &'a dyn Fn(Session, &Folders) -> T,
     /// The result or the error of a call of a command, run under the roots of the folders.
@@ -465,7 +469,7 @@ impl<T> Sweep<'_, T> {
             let state = &mut states[usize::from(exports_a_font(param.id))];
             problems.extend(self.check(param, &folders, state).into_iter().map(|why| format!("{} `{}` {why}", param.id, param.key)));
         }
-        let listed = OPENS_NOTHING.iter().chain(self.opens_nothing);
+        let listed = NOT_REFUSED.iter().chain(self.not_refused);
         let unknown = listed.filter(|(id, key, _)| !self.params.iter().any(|p| (p.id, p.key) == (*id, *key)));
         problems.extend(unknown.map(|(id, key, _)| format!("{id} `{key}` is left out and is no param that holds a path")));
         if folders.outside() != before {
@@ -512,7 +516,7 @@ impl<T> Sweep<'_, T> {
             }
         }
         let taken: Vec<usize> = (0..replies.len()).filter(|i| refuses(&replies[*i])).collect();
-        if OPENS_NOTHING.iter().chain(self.opens_nothing).any(|(id, key, _)| (param.id, param.key) == (*id, *key)) {
+        if NOT_REFUSED.iter().chain(self.not_refused).any(|(id, key, _)| (param.id, param.key) == (*id, *key)) {
             return taken.iter().map(|i| format!("is left out of the check, and refuses a path: {}", short(&replies[*i]))).collect();
         }
         let mut problems = vec![];
@@ -534,7 +538,9 @@ impl<T> Sweep<'_, T> {
             forms.extend([("the read root", folders.at("in")), ("the write root", folders.at("out"))]);
         }
         for (form, path) in forms.into_iter().skip(1) {
-            let calls = given(&path).unwrap_or_else(|| alone(param.key, &path));
+            let calls = given(&path);
+            assert_eq!(calls.is_some(), every, "{} `{}` must provide calls for every path or none", param.id, param.key);
+            let calls = calls.unwrap_or_else(|| alone(param.key, &path));
             assert_eq!(calls.len(), count, "{} `{}` must have the same number of calls for every path", param.id, param.key);
             for &i in &taken {
                 let reply = self.reply(folders, state, param.id, &calls[i]);

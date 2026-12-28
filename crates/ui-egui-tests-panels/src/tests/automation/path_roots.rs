@@ -85,6 +85,6 @@ fn every_path_param_keeps_to_the_automation_roots() {
     assert!(of_app.len() > 30, "only {} params of the app's commands", of_app.len());
     let mut params = engine_params();
     params.extend(of_app);
-    let problems = Sweep { params, opens_nothing: LEFT_OUT, start: &host, run: &run, calls: &calls }.problems();
+    let problems = Sweep { params, not_refused: LEFT_OUT, start: &host, run: &run, calls: &calls }.problems();
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
 }

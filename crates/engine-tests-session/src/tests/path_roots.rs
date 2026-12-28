@@ -26,7 +26,7 @@ fn every_path_param_keeps_to_the_automation_roots() {
     };
     let params = engine_params();
     assert!(params.len() > 100, "only {} params", params.len());
-    let sweep = Sweep { params, opens_nothing: &[], start: &|session, _| session, run: &run, calls: &|_, _| None };
+    let sweep = Sweep { params, not_refused: &[], start: &|session, _| session, run: &run, calls: &|_, _| None };
     let problems = sweep.problems();
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
 }
@@ -62,6 +62,19 @@ fn relinking_from_a_folder_keeps_to_the_read_root() {
     assert_eq!(st.doc, doc);
     assert_eq!(format!("{:?}", st.history), history);
     assert_eq!(links(&mut s), before);
+
+    #[cfg(unix)]
+    {
+        let folder = root.join("symlink");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(outside.join("photo.png"), folder.join("photo.png")).unwrap();
+        let r = confine(roots.as_ref(), || s.execute("links.relink", &json!({"folder": folder}))).unwrap();
+        assert_eq!(r, json!({"relinked": [], "notFound": ["photo.png"]}));
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, doc);
+        assert_eq!(format!("{:?}", st.history), history);
+        assert_eq!(links(&mut s), before);
+    }
 
     let r = confine(roots.as_ref(), || s.execute("links.relink", &json!({"folder": inside}))).unwrap();
     assert_eq!(r["relinked"], placed["ids"]);
