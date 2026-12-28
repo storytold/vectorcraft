@@ -3548,6 +3548,18 @@ fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
     assert!(!row(false));
 }
 
+/// The log has the keys of the saved preferences that can't be read and how many entries each left out, without the
+/// names the user gave them.
+#[test]
+fn the_log_of_unread_preferences_has_no_names_of_entries() {
+    let unread = |key: &str, entries: &[&str]| vectorcraft_engine::UnreadPreference {
+        key: key.into(),
+        entries: entries.iter().map(|e| (*e).to_string()).collect(),
+    };
+    let log = runtime::unread_preferences_log(&[unread("printPresets", &["Client", "Proof"]), unread("lockGuidesByDefault", &[])]);
+    assert_eq!(log, "printPresets (2 left out), lockGuidesByDefault");
+}
+
 /// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.
 fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
     let mut panel = opened_for(key, increment);

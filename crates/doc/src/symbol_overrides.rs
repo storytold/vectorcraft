@@ -1714,6 +1714,36 @@ mod tests {
         assert!(wide.union(kept) == wide && wide.width() > kept.width() + 4.0, "{kept:?} {wide:?}");
     }
 
+    /// The box round what an instance draws in outline stays the same with a tint, a tint of 0 or an
+    /// opacity on a stroked object, and grows with a stroke the instance gives an object without one,
+    /// also beside a tint.
+    #[test]
+    fn only_paint_of_its_own_widens_the_outline_box_of_an_instance() {
+        let width = |d: &crate::Document, inst: &Node, overrides: &[SymbolOverride]| {
+            let mut inst = inst.clone();
+            inst.extras_mut().symbol_overrides = overrides.to_vec();
+            d.symbol_boxes().unclipped_placement(&inst).unwrap().width()
+        };
+        let red = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let tint = SymbolOverride { path: vec![0], fill: red.clone(), tint: Some(1.0), ..Default::default() };
+        let kept_out = SymbolOverride { path: vec![0], fill: Some(Paint::None), tint: Some(0.0), tint_inherited: true, ..Default::default() };
+        let faded = SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() };
+        let (mut d, inst) = stroked_symbol();
+        let own = width(&d, &inst, &[]);
+        for change in [tint.clone(), kept_out, faded] {
+            let found = width(&d, &inst, std::slice::from_ref(&change));
+            assert!((found - own).abs() < 1e-9, "{change:?}: {found}, {own} without it");
+        }
+
+        let square = part_mut(Arc::make_mut(&mut d.symbols[0].art), &[0]).unwrap();
+        square.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let stroke = SymbolOverride { path: vec![0], stroke: red, ..Default::default() };
+        let (own, stroked) = (width(&d, &inst, &[]), width(&d, &inst, std::slice::from_ref(&stroke)));
+        assert!(stroked > own + 0.5, "{stroked} with a stroke, {own} without");
+        let both = width(&d, &inst, &[tint, stroke]);
+        assert!((both - stroked).abs() < 1e-9, "{both} with a tint too, {stroked} without");
+    }
+
     /// A tint colors every solid paint of its object and of the objects in it, leaves out those with a
     /// tint of their own, and goes on before the other overrides, whatever their order. A file keeps it.
     #[test]

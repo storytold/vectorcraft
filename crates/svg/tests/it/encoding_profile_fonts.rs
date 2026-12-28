@@ -282,6 +282,71 @@ fn embedded_fonts_hold_only_the_glyphs_used() {
     assert!(!export_full(&d, &ExportOptions { embed_fonts: true, outline_text: true, ..Default::default() }, None).svg.contains("@font-face"));
 }
 
+/// Type in a font whose only character table is a Mac Roman one is written in that font, and the
+/// copy the file carries has a Unicode table, which browsers need, also when it is a whole one.
+#[test]
+fn a_mac_roman_font_embedded_whole_has_a_unicode_table() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_text::test_fonts::{MacTables, mac_family, mac_font, with_fs_type};
+    let family = mac_family(MacTables::RomanFormat6);
+    let db = vectorcraft_text::FontDb::global();
+    // It may be embedded, and not as a subset.
+    assert_eq!(db.add_font(with_fs_type(mac_font(MacTables::RomanFormat6).unwrap(), 0x0100).unwrap()), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("HORSE é", style(family, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("\"{family}\"")], "{:?}", o.warnings);
+    let charmap = skrifa::FontRef::new(&fonts[0].2).unwrap().charmap();
+    let face = db.face(family, "Regular").unwrap();
+    for c in ['H', 'O', 'R', 'S', 'E', ' ', 'é', 'z'] {
+        assert_eq!(charmap.map(c).map(|g| g.to_u32()), Some(face.glyph_for(c)), "{c:?}");
+    }
+}
+
+/// Embedded fonts keep the parts of decomposed letters and each letter formed during composition.
+#[test]
+fn an_embedded_font_has_the_composed_letters_it_draws() {
+    use skrifa::MetadataProvider;
+    const FAMILY: &str = "Composed Embedding Test";
+    const DECOMPOSED_FAMILY: &str = "Decomposed Embedding Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedEmbeddingTest-Regular", "eéêẹệx").unwrap();
+    let decomposed = vectorcraft_text::test_fonts::limited_font(DECOMPOSED_FAMILY, "DecomposedEmbeddingTest-Regular", "eéêẹệ\u{301}\u{302}").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(decomposed), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("xe\u{301}e\u{302}\u{323}", style(FAMILY, "Regular"))]));
+    add(&mut d, text(Point::new(20.0, 90.0), &[("ê\u{323}e\u{301}", style(DECOMPOSED_FAMILY, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(
+        fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(),
+        [format!("\"{FAMILY}\""), format!("\"{DECOMPOSED_FAMILY}\"")],
+        "{:?}",
+        o.warnings
+    );
+    let charmap = skrifa::FontRef::new(&fonts[0].2).unwrap().charmap();
+    let mapped: String = "eéêẹệx".chars().filter(|c| charmap.map(*c).is_some()).collect();
+    assert_eq!(mapped, "eéẹệx", "the characters used, the composed letters and ẹ, which ệ is composed from");
+    let charmap = skrifa::FontRef::new(&fonts[1].2).unwrap().charmap();
+    let mapped: String = "eéêẹệ\u{301}\u{302}\u{323}".chars().filter(|c| charmap.map(*c).is_some()).collect();
+    assert_eq!(mapped, "eéêẹệ\u{301}\u{302}", "the typed characters, their parts, and the composed letters");
+}
+
+/// The fallback face for e with two accents composes é on the way. Its rule leaves é to the face that
+/// the typed é is written in.
+#[test]
+fn a_composed_letter_does_not_take_a_character_from_another_face() {
+    const FAMILY: &str = "Composed Range Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedRangeTest-Regular", "é").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("ée\u{301}\u{304}", style(FAMILY, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let ranges: Vec<&str> = o.svg.split("unicode-range:").skip(1).filter_map(|rule| rule.split('}').next()).collect();
+    assert_eq!(ranges, ["U+E9", "U+65,U+301,U+304"], "{:?}", o.warnings);
+}
+
 /// A named instance of a variable font embeds as a static font of that instance: the variable
 /// file would show its default instance in browsers (#296).
 #[test]

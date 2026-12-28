@@ -87,6 +87,9 @@ pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked ar
 /// The warning when paths in a compound path with type that doesn't clip lose the opacity mask of a group they were in: they
 /// become one compound path, which has no mask for some of its paths.
 pub(super) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
+/// The warning when a painted compound path in another one loses its opacity mask: its paths go into the outer compound
+/// path, which has no mask for some of its paths.
+pub(crate) const NESTED_MASK_LEFT_OUT: &str = "some opacity masks of compound paths in other compound paths were left out";
 /// Longest horizontal block, in half-width characters, that a text object with vertical characters
 /// opens as Tate-chu-yoko ([`settle_direction`]): the layout squeezes a block into one em of the
 /// column, which suits numbers, dates and short words. VectorCraft's own limit.

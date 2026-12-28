@@ -477,6 +477,7 @@ impl Importer {
         self.symbols.clear();
         self.symbol_names.clear();
         self.symbol_suffixes.clear();
+        self.pattern_names.clear();
         self.pattern_suffixes.clear();
         self.image_keys.clear();
         self.hidden_images.clear();
@@ -1184,8 +1185,9 @@ impl Importer {
         // A pattern of another file is under an id made up for it, with its own as its label.
         let id = if made_up(pt.id()) { self.name_of(pt.id()) } else { pt.id() };
         let base = if id.is_empty() || made_up(id) { "Pattern" } else { id }.to_string();
-        let doc = &self.doc;
-        let name = unique_name(&base, &mut self.pattern_suffixes, |n| doc.pattern(n).is_some());
+        let names = &self.pattern_names;
+        let name = unique_name(&base, &mut self.pattern_suffixes, |n| names.contains(n));
+        self.pattern_names.insert(name.clone());
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
@@ -1504,6 +1506,7 @@ mod tests {
             symbols: HashMap::new(),
             symbol_names: HashMap::new(),
             symbol_suffixes: HashMap::new(),
+            pattern_names: HashSet::new(),
             pattern_suffixes: HashMap::new(),
             blends: HashMap::new(),
             filter_sources: HashMap::new(),
@@ -1632,6 +1635,25 @@ mod tests {
         assert_eq!(im.error.unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
     }
 
+    /// A pattern gets its name from the names kept for the patterns made so far. The document's list
+    /// is emptied after each one here, so a search of that list finds none of them.
+    #[test]
+    fn a_pattern_is_named_without_a_search_of_the_patterns_made() {
+        let svg = svg_of(
+            r##"<pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2"/></pattern>
+            <rect width="9" height="9" fill="url(#p)"/>"##,
+        );
+        // Each tree has a pattern of its own with the id "p".
+        let trees: [usvg::Tree; 3] = std::array::from_fn(|_| usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap());
+        let mut im = importer();
+        let names = trees.each_ref().map(|tree| {
+            let Paint::Pattern { pattern, .. } = im.pattern(&tree.patterns()[0], Affine::IDENTITY) else { panic!("not a pattern") };
+            assert_eq!(im.doc.patterns.pop().map(|p| p.name), Some(pattern.clone()));
+            pattern
+        });
+        assert_eq!(names, ["p", "p 2", "p 3"]);
+    }
+
     thread_local! {
         /// How many times this thread's imports hashed an image's bytes for its key.
         pub(super) static IMAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1747,6 +1769,11 @@ mod tests {
 
     /// An SVG of the image `href` in a guide's layer in a filtered group, which the import goes through twice.
     fn in_filtered_guide_layer(href: &str) -> String {
+        art_in_filtered_guide_layer(&format!(r#"<image href="{href}" width="20" height="20"/>"#))
+    }
+
+    /// An SVG of `art` in the layer [`in_filtered_guide_layer`] has.
+    fn art_in_filtered_guide_layer(art: &str) -> String {
         svg_of(&format!(
             r#"<defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
   <feGaussianBlur stdDeviation="2"/>
@@ -1755,9 +1782,27 @@ mod tests {
   <vc:guide orientation="vertical" position="12" layer="Destination"/>
 </vc:settings></metadata>
 <g id="Parent"><g filter="url(#Blur)"><g id="Destination" data-vc-layer="sublayer">
-  <image href="{href}" width="20" height="20"/>
+  {art}
 </g></g></g>"#
         ))
+    }
+
+    /// A pattern converted twice there keeps its id as its name, without a number.
+    #[test]
+    fn filter_clip_discovery_takes_no_pattern_names() {
+        let svg = art_in_filtered_guide_layer(
+            r##"<pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2"/></pattern>
+            <rect width="20" height="20" fill="url(#p)"/>"##,
+        );
+        let (doc, _) = crate::import::import(&svg, &Default::default(), crate::MAX_NODES).unwrap();
+        let mut fills = vec![];
+        doc.walk(|n| {
+            if let Paint::Pattern { pattern, .. } = n.appearance.fill_paint() {
+                fills.push(pattern);
+            }
+        });
+        assert_eq!(fills, ["p"]);
+        assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["p"]);
     }
 
     /// An image converted twice, as a guide's layer in a filtered group is, has its pixels checked
