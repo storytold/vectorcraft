@@ -21748,16 +21748,18 @@ margin.
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/notes.txt","text":{"removeLineReturns":true,"removeParagraphReturns":true}}}}
 ```
 
-A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. The limits on
-its text, paragraphs, runs of one formatting, list markers and automatic numbers given below are for each 4 MB of the
-file, begun or whole, and so are those of a `.doc` file's streams and records. For a `.docx` document they are for each
-4 MB of its XML parts unpacked, its files and pictures are counted for each 4 MB of the package, and what its parts can
-unpack to is for each 64 KB of the package. A file that needs more memory than is free is refused with an error that
-says so, and a picture that does is left out with a warning. In the web app the limits are for the whole file, and a
-text or RTF file can be 4 MB at most.
+A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. A `.docx`
+package that requires ZIP64 records, such as one over 4 GiB, is refused. The limits on text, paragraphs, runs of one
+formatting, list markers and automatic numbers given below are for each 4 MiB of the file, begun or whole, and so are
+those of a `.doc` file's streams and records. For a `.docx` document, the text limits are for each 4 MiB of its XML
+parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
+each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
+picture that does is left out with a warning. In the web app the limits are for the whole file, and a text or RTF
+file can be 4 MiB at most.
 
-An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same way, without `text` options, and keeps
-its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
+An RTF file (any file but a `.txt` that starts with `{\rtf` after any leading white space) is placed the same way,
+without `text` options, and keeps its formatting: each run's font, size, bold and italic, underline, strikethrough,
+all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
 are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
@@ -21847,19 +21849,20 @@ after the cell, and one that begins in a deleted row or cell hides no text after
 instructions there hides that text until its own result or end. A field nested more than 64 fields deep hides text until
 its end, as its result is left out too. A field that its story (the main text, a text box, a
 note, a header or a footer) doesn't end is none: its text is placed, without its instructions.
-A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
-deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
-100,000 paragraphs or stretches of text in one formatting (those of its text boxes, notes, headers and footers and blank
-ones that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too
-large, nested too deep or damaged is placed without its lists, with a warning, one whose notes, headers or footers can't
+The package can have up to 10,000 files per 4 MiB of the package. An XML part can unpack to up to 16 MiB per 64 KiB
+of the package and nest elements up to 256 deep. For each 4 MiB of unpacked XML, the document can have up to 4 MiB
+of text (including markers placed as text), 100,000 paragraphs or stretches of text in one formatting (including
+those of text boxes, notes, headers and footers and blank ones that are left out), or 10,000 text boxes. A document
+past these limits is refused, except that a document whose numbering part is too large, nested too deep or damaged is
+placed without its lists, with a warning, one whose notes, headers or footers can't
 be read is placed without them, and one whose font table can't be read has its symbols and list numbers placed without
 it, as below. One whose settings part can't be read is placed too, with a warning when it has notes with automatic
 numbers, which are then those of a document without settings (one whose package doesn't have the part has them without
 this warning), one when a section has a header or footer for even pages, which then have none of their own, and one when
 the document has a page background other than plain white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
-each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
-answers `format: "docx"`.
+each. List definitions past 16 MiB per 4 MiB of unpacked XML are ignored, with a warning, and a marker is cut to
+256 bytes. `file.place` answers `format: "docx"`.
 
 A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
 names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
@@ -21928,12 +21931,13 @@ and is not counted. The place of the notes is VectorCraft's own rule. A note is 
 repeats its number. A note that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
 the text of a note, a header or a footer, was left out, and when the footnotes or the endnotes were left out because
-their part is missing, damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB
-unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
-it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
-endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
-of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
-count here, nor does one in a form of `mc:AlternateContent` that isn't taken. In a document with picture bullets, or whose
+their part is missing, damaged or too large. The main text's part, the footnotes part and the endnotes part share an
+unpacked budget of 16 MiB per 64 KiB of the package, in that order, each notes part with its relationships. A notes
+part that doesn't fit in what the parts before it leave is left out. With a budget of 16 MiB, a main text's part of
+4 MiB and notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text
+doesn't refer to, or that is itself left out for its size, takes none of the budget. References in hidden or deleted
+text, in a field's instructions and in a cell merged into another don't count here, nor does one in a form of
+`mc:AlternateContent` that isn't taken. In a document with picture bullets, or whose
 theme has pictures, one in a form that a picture in an earlier form takes the place of does count. In such a document,
 when a picture in a form decides which references are read, every reference counts if a form of what is in a run holds
 a field character. When the footnotes or the endnotes that the text refers to can be read, the document's settings take
@@ -21954,16 +21958,16 @@ its own, and the others are left out with a warning. Where the headers and foote
 `warnings` says that they were placed after the text. It also says when some or all of them were left out, and why the
 first one was: its part is missing, damaged, holds something else or doesn't fit, with its relationships, in what the
 parts before it (the main text's, the notes', the document's settings and the other headers and footers) leave of the
-16 MiB. When the settings can't be read, even pages have none of their own.
+shared unpacked budget. When the settings can't be read, even pages have none of their own.
 
 The page background of a Word document (`w:background`), a color, a picture or another fill, is left out, since placed
 type has no pages. A plain white background, or one without a color or another fill, has no warning, and the document's
 settings aren't read for it. A theme color goes before the color written beside it: one other than `light1` and
 `background1`, or a darker shade of these (`w:themeShade`), isn't plain white. For any background that has a warning,
 `warnings` says that it was left out when the settings show it on the pages (`w:displayBackgroundShape`), and also when
-the settings can't be read, such as when they don't fit in what the other parts leave of the 16 MiB. Unless the
-text refers to footnotes or endnotes that can be read or a section has a header or footer for even pages, the settings
-come after the headers and footers in that.
+the settings can't be read, such as when they don't fit in what the other parts leave of the shared unpacked budget.
+Unless the text refers to footnotes or endnotes that can be read or a section has a header or footer for even pages,
+the settings come after the headers and footers in that.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
@@ -21982,11 +21986,12 @@ pictures of one file share its image, also when their sizes or opacities differ.
 PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
 whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are
 left out, each kind with a warning: one linked to a file outside the document, which is never read; one in another
-format; and one that is missing or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
-(the files, their decoded pixels and the objects of vector art) 2 GB on the desktop and 512 MB on the web. Hidden and
-deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height, are left out without
-a warning. A photo's camera orientation is not applied: the size, crop and turn in the document are those of its pixels
-as they are stored.
+format; and one that is missing or damaged. Pictures past the limits are also left out. Every 4 MiB of the package
+allows 1,000 pictures, 64 MiB in a picture's file, and 2 GiB for all of them together (the files, their decoded pixels
+and the objects of vector art). On the web, the limits apply to the whole package, with 512 MiB for all pictures
+together. Hidden and deleted pictures, and ones whose crop leaves less than a thousandth of the image's width or height,
+are left out without a warning. A photo's camera orientation is not applied: the size, crop and turn in the document
+are those of its pixels as they are stored.
 
 A picture that is stretched to fill a shape or a drawing canvas in a Word document places in the same way, with the
 shape's size, turn and flip, at the place in the text where the shape is anchored; the shape's own text follows with that
@@ -22000,10 +22005,10 @@ the picture's width or height, and in VML one with a size, a position or proport
 the two-color pattern of a VML image (`type="pattern"`) included, are left out with it without a warning.
 
 A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
-towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is
-left out unpacked to, are given back for the pictures after it, until that comes to as much as the total; the size of
-the files themselves still counts. Once a compressed file unpacks past what is left of the total, no compressed file
-after it is read. Compressed data that holds
+towards the total and can be up to 64 MiB per 4 MiB of the package, or 64 MiB for the whole package on the web.
+The decoded pixels of a damaged picture, and what a compressed file that is left out unpacked to, are given back for
+the pictures after it, up to the total. The size of the files themselves still counts. Once a compressed file unpacks
+past what is left of the total, no compressed file after it is read. Compressed data that holds
 anything else, a second compressed layer included, is left out as another format, and data that holds two files is left
 out as damaged. An embedded or linked object (`w:object`) places as its preview: the pictures and text boxes of all its
 VML shapes, or of its drawing when no shape has one that can be read and none is hidden. The object itself is never read,

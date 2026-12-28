@@ -177,7 +177,7 @@ const NAMESPACES: [(&str, &str); 13] = [
 ];
 
 /// Is `file`, named `name`, a Word document: a ZIP archive named `.docx`, or one that holds
-/// `word/document.xml`? An error when the list of its files can't be read from the disk.
+/// `word/document.xml`? An error when listing its files fails for lack of memory or a read error.
 pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
     if !zip::is_zip(file.head()) {
         return Ok(false);
@@ -186,7 +186,7 @@ pub fn is_docx(name: &str, file: FileSource<'_>) -> std::result::Result<bool, So
         return Ok(true);
     }
     let failed = Failed::default();
-    let found = files::archive(file, max_files(file), &failed).is_ok_and(|z| z.contains("word/document.xml"));
+    let found = files::archive(file, MAX_FILES..=max_files(file), &failed).is_ok_and(|z| z.contains("word/document.xml"));
     failed.check()?;
     Ok(found)
 }
@@ -208,8 +208,8 @@ fn import_within(file: FileSource<'_>, allowed: pictures::Limits, readers: Reade
     let failed = Failed::default();
     let most = max_files(file);
     let read = limits::reading_package(file.len(), || {
-        let zip = files::archive(file, most, &failed).map_err(|e| match e {
-            ReadError::TooManyFiles => bad(cmd, format!("the Word document's package has more than {most} files")),
+        let zip = files::archive(file, MAX_FILES..=most, &failed).map_err(|e| match e {
+            ReadError::TooManyFiles => too_many_files(cmd, most),
             e => package_error(cmd, e),
         })?;
         import_package(zip, allowed, readers, cmd)
@@ -307,6 +307,11 @@ fn import_package(zip: Archive<'_>, allowed: pictures::Limits, readers: Readers,
 /// Why a part can't be read.
 fn reason(e: EngineError) -> String {
     if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() }
+}
+
+/// The error for a package with more than `most` files.
+fn too_many_files(cmd: &str, most: usize) -> EngineError {
+    bad(cmd, format!("the Word document's package has more than {most} files"))
 }
 
 /// The error for a package (or a part of it) the ZIP reader can't read.
@@ -1823,8 +1828,59 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_longer_package_may_hold_more_files() {
-        let files = |len: usize| max_files(FileSource::Borrowed(&vec![0; len]));
-        assert_eq!([files(text::MAX_TEXT), files(text::MAX_TEXT + 1)], [MAX_FILES, 2 * MAX_FILES]);
+        let short = many_files(&[]);
+        assert!(short.len() <= text::MAX_TEXT);
+        assert_eq!(placed(&short, 1 << 40), Err(too_many_files("test", MAX_FILES).to_string()));
+        let long = many_files(&vec![0; text::MAX_TEXT]);
+        assert!(long.len() > text::MAX_TEXT);
+        assert_eq!(placed(&long, 1 << 40), Ok(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_package_needs_memory_for_its_index() {
+        use vectorcraft_doc::source::OpenFile;
+
+        let bytes = many_files(&vec![0; text::MAX_TEXT]);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("document.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        for source in [FileSource::Borrowed(&bytes), FileSource::File(&file)] {
+            with_free(Some(1 << 40), None, || assert!(is_docx("document.bin", source).unwrap()));
+            with_free(Some(0), None, || {
+                assert!(matches!(is_docx("document.bin", source), Err(SourceError::Memory)));
+                let error = import(source, READERS, "test").err().unwrap();
+                assert_eq!(error.to_string(), SourceError::Memory.to_string());
+            });
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn many_files(padding: &[u8]) -> Vec<u8> {
+        let xml = format!(r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"#, W[0]);
+        let types = concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="bin" ContentType="application/octet-stream"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            "</Types>",
+        );
+        let rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            "</Relationships>",
+        );
+        let mut files = [
+            ("[Content_Types].xml", types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/document.xml", xml.as_bytes()),
+            ("padding.bin", padding),
+        ]
+        .map(|(name, bytes)| (name.to_string(), bytes))
+        .to_vec();
+        files.extend((0..=MAX_FILES - files.len()).map(|i| (format!("part{i}.bin"), &[][..])));
+        zip::store(&files).unwrap()
     }
 
     /// The paragraph break before a blank text box is written again for the next one, so it is one

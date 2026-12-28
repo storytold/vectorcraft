@@ -5,6 +5,7 @@
 //! keeps the reason, which a reader gives instead of what it made of the parts it got.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_cfb::CompoundFile;
@@ -60,15 +61,21 @@ fn held(file: Source<'_>) -> std::result::Result<Source<'_>, SourceError> {
     file.whole()
 }
 
-/// The ZIP archive `file`, with at most `max_files` files. A file on disk is read in parts, whose
-/// first error goes to `failed`.
-pub(super) fn archive<'a>(file: Source<'a>, max_files: usize, failed: &Failed) -> std::result::Result<Archive<'a>, ReadError> {
+/// The ZIP archive `file`. The index needs free memory past the first chunk's file count.
+/// A file on disk is read in parts, whose first error goes to `failed`.
+pub(super) fn archive<'a>(file: Source<'a>, counts: RangeInclusive<usize>, failed: &Failed) -> std::result::Result<Archive<'a>, ReadError> {
+    let check = |count, bytes| {
+        if count > *counts.start() && failed.keep(|| need_memory(bytes)).is_none() {
+            return Err(ReadError::TooManyFiles);
+        }
+        Ok(())
+    };
     if let Source::File(_) = file {
         let failed = failed.clone();
         let read = move |at: u64, len: usize| failed.keep(|| file.read_at(at, len as u64)).flatten();
-        return Archive::open_parts(file.len(), read, max_files);
+        return Archive::open_parts_checked(file.len(), read, *counts.end(), check);
     }
-    Archive::open(file.head(), max_files)
+    Archive::open_checked(file.head(), *counts.end(), check)
 }
 
 /// The compound file `file`. A file on disk is read in parts, whose first error goes to `failed`; one
@@ -160,7 +167,7 @@ mod tests {
     fn a_read_failure_after_listing_a_word_document_is_kept() {
         let (dir, file) = on_disk(&document("Minutes"));
         let failed = Failed::default();
-        let archive = archive(Source::File(&file), 8, &failed).unwrap();
+        let archive = archive(Source::File(&file), 8..=8, &failed).unwrap();
         std::fs::OpenOptions::new().write(true).open(dir.path().join("file.bin")).unwrap().set_len(0).unwrap();
         assert!(archive.read("word/document.xml", 1024).is_err());
         assert!(matches!(failed.check(), Err(SourceError::Changed)));
@@ -208,6 +215,16 @@ mod tests {
             assert!(matches!(doc::is_doc("memo.bin", Source::File(&compound)), Err(SourceError::Cancelled)));
             assert!(matches!(doc::import(Source::File(&compound), READERS, "test"), Err(EngineError::Cancelled)));
         });
+    }
+
+    #[test]
+    fn rtf_detection_skips_whitespace_past_the_first_chunk() {
+        let mut bytes = vec![b' '; MAX_TEXT + 1];
+        bytes.extend_from_slice(br"{\rtf1 words}");
+        let (_dir, file) = on_disk(&bytes);
+        assert!(rtf::is_rtf(Source::Borrowed(&bytes)).unwrap());
+        assert!(rtf::is_rtf(Source::File(&file)).unwrap());
+        assert!(!file.is_held_whole());
     }
 
     /// A text or RTF file longer than one chunk opens as it does from memory, and isn't read when there

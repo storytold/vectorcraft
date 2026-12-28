@@ -49,7 +49,7 @@
 //! while the text is placed.
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::Read;
 
 use craft_geom::Anchor;
 use flate2::bufread::GzDecoder;
@@ -930,11 +930,16 @@ impl<'a> Drawings<'a> {
 
     /// Takes `bytes` of the limit on all pictures. They need free memory past the limit of one chunk.
     pub(crate) fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
+        self.spend_bytes(bytes, false)
+    }
+
+    /// Takes `bytes` of the total, checking memory once if either first chunk is exceeded.
+    fn spend_bytes(&mut self, bytes: u64, large_file: bool) -> std::result::Result<(), LeftOut> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
             return Err(LeftOut::Limit);
         }
-        if spent > MAX_RASTER_ALLOC {
+        if large_file || spent > MAX_RASTER_ALLOC {
             need_memory(bytes).map_err(|_| LeftOut::Memory)?;
         }
         self.spent = spent;
@@ -946,10 +951,7 @@ impl<'a> Drawings<'a> {
         if bytes > self.limits.picture {
             return Err(LeftOut::Limit);
         }
-        if bytes > MAX_PICTURE {
-            need_memory(bytes as u64).map_err(|_| LeftOut::Memory)?;
-        }
-        self.spend(bytes as u64)
+        self.spend_bytes(bytes as u64, bytes > MAX_PICTURE)
     }
 
     /// Gives back `bytes` taken for the pixels of an image that proved damaged, or for compressed
@@ -1028,14 +1030,15 @@ impl<'a> Drawings<'a> {
             return Err(LeftOut::Limit);
         }
         let left = self.limits.bytes.saturating_sub(self.spent);
-        let (bytes, why) = unpack(packed, left.min(self.limits.picture as u64));
+        let unchecked = MAX_RASTER_ALLOC.saturating_sub(self.spent).min(MAX_PICTURE as u64);
+        let (bytes, why) = unpack(packed, left.min(self.limits.picture as u64) as usize, unchecked as usize);
         let size = bytes.len() as u64;
-        if size > left {
+        if why == Some(LeftOut::Limit) && size == left {
             // What gzip data unpacks to is known only once it is unpacked, so none is after this.
             self.no_gzip = true;
             return Err(LeftOut::Limit);
         }
-        self.spend(size)?;
+        self.spent += size;
         if let Some(why) = why {
             self.give_back(size);
             return Err(why);
@@ -1199,53 +1202,56 @@ pub(super) fn has_fill(props: &El) -> bool {
 
 /// The bytes unpacked of the EMF or WMF file in the gzip data `packed`, and why the file can't be
 /// used, if it can't. It is unpacked no further than its first [`HEAD`] bytes when they are not a
-/// metafile's, and no further than the first byte past `most` when it is larger. Growing the buffer
-/// past the first chunk of [`MAX_PICTURE`] bytes needs free memory.
+/// metafile's. A byte past `most` is read only to tell whether the file is too large. The buffer
+/// needs free memory to grow past `unchecked` bytes.
 ///
 /// Gzip data can hold several files, one after the other (RFC 1952 §2.2): data with a second one is
 /// refused, since the first would be part of a picture. Other bytes after the file are ignored.
-fn unpack(packed: &[u8], most: u64) -> (Vec<u8>, Option<LeftOut>) {
+fn unpack(packed: &[u8], most: usize, unchecked: usize) -> (Vec<u8>, Option<LeftOut>) {
     let mut gzip = GzDecoder::new(packed);
     let mut bytes = vec![];
-    let most_read = most.saturating_add(1);
-    let mut intact = gzip.by_ref().take(HEAD.min(most_read)).read_to_end(&mut bytes).is_ok();
-    if intact && vectorcraft_metafile::sniff(&bytes).is_none() {
-        return (bytes, Some(LeftOut::Format));
+    if let Err(why) = inflate_to(&mut gzip, &mut bytes, (HEAD as usize).min(most), unchecked) {
+        return (bytes, Some(why));
     }
-    if intact {
-        let more = most_read.saturating_sub(bytes.len() as u64);
-        let mut read = more.min(MAX_PICTURE as u64);
-        intact = gzip.by_ref().take(read).read_to_end(&mut bytes).is_ok();
-        // How much it unpacks to isn't known, so each further chunk is checked once it has a byte.
-        while intact && more > read {
-            let mut probe = [0];
-            match gzip.read(&mut probe) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    intact = false;
-                    break;
-                }
-            }
-            let next = (more - read).min(MAX_PICTURE as u64) as usize;
-            let capacity = bytes.len().saturating_add(next);
-            let memory = (bytes.capacity() as u64).saturating_add(capacity as u64);
-            if capacity > bytes.capacity() && (need_memory(memory).is_err() || bytes.try_reserve_exact(next).is_err()) {
-                return (bytes, Some(LeftOut::Memory));
-            }
-            bytes.push(probe[0]);
-            intact = std::io::copy(&mut gzip.by_ref().take(next as u64 - 1), &mut bytes).is_ok();
-            read += next as u64;
-        }
+    if vectorcraft_metafile::sniff(&bytes).is_none() {
+        let why = if bytes.len() == most && matches!(gzip.read(&mut [0]), Ok(1)) { LeftOut::Limit } else { LeftOut::Format };
+        return (bytes, Some(why));
     }
-    let why = if bytes.len() as u64 > most {
-        Some(LeftOut::Limit)
-    } else if !intact || vectorcraft_svg::is_svgz(gzip.get_ref()) {
-        Some(LeftOut::Unreadable)
-    } else {
-        None
+    if let Err(why) = inflate_to(&mut gzip, &mut bytes, most, unchecked) {
+        return (bytes, Some(why));
+    }
+    let why = match gzip.read(&mut [0]) {
+        Ok(0) if !vectorcraft_svg::is_svgz(gzip.get_ref()) => None,
+        Ok(1) => Some(LeftOut::Limit),
+        _ => Some(LeftOut::Unreadable),
     };
     (bytes, why)
+}
+
+/// Appends up to `end` bytes of gzip output, checking before the buffer grows past `unchecked`.
+fn inflate_to(gzip: &mut impl Read, bytes: &mut Vec<u8>, end: usize, unchecked: usize) -> std::result::Result<(), LeftOut> {
+    let mut chunk = [0; 8 << 10];
+    while bytes.len() < end {
+        let stop = if bytes.len() < unchecked { end.min(unchecked) } else { end };
+        let count = (stop - bytes.len()).min(chunk.len());
+        let read = gzip.read(&mut chunk[..count]).map_err(|_| LeftOut::Unreadable)?;
+        if read == 0 {
+            break;
+        }
+        let needed = bytes.len() + read;
+        if needed > bytes.capacity() {
+            let capacity = bytes.capacity().saturating_mul(2).max(needed).min(stop);
+            let capacity = if capacity > unchecked && need_memory(capacity as u64).is_err() {
+                need_memory(needed as u64).map_err(|_| LeftOut::Memory)?;
+                needed
+            } else {
+                capacity
+            };
+            bytes.try_reserve_exact(capacity - bytes.len()).map_err(|_| LeftOut::Memory)?;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(())
 }
 
 /// The art of the file `name`, whose natural box is `natural`.
@@ -1949,19 +1955,33 @@ mod tests {
             assert_eq!(d.spend_file(2 * MAX_PICTURE + 1), Err(LeftOut::Limit));
         });
         with_free(free(MAX_PICTURE as u64 + 1), None, || assert_eq!(d.spend_file(MAX_PICTURE + 1), Ok(())));
+    }
 
-        // What gzip data unpacks to isn't known before it is unpacked.
-        let mut large = wmf();
-        large.resize(MAX_PICTURE + HEAD as usize + 1, 0);
-        let packed = gzip(&large);
-        let unpacked = |free: u64| with_free(Some(free), None, || unpack(&packed, limits.picture as u64));
-        let (bytes, why) = unpacked(SPARE_MEMORY + MAX_PICTURE as u64);
-        assert_eq!((bytes.len(), why), (large.len() - 1, Some(LeftOut::Memory)));
-        drop(bytes);
-        assert!(unpacked(1 << 40) == (large.clone(), None));
-        large.pop();
-        let whole = with_free(Some(0), None, || unpack(&gzip(&large), limits.picture as u64));
-        assert!(whole == (large, None), "it ends where the first chunk does");
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn gzip_checks_memory_before_crossing_the_total_picture_chunk() {
+        let mut file = wmf();
+        let unchecked = file.len();
+        with_free(Some(0), None, || {
+            assert_eq!(unpack(&gzip(&file), MAX_PICTURE, unchecked), (file.clone(), None));
+        });
+        file.push(0);
+        let packed = gzip(&file);
+        let limits = Limits::of(Chunks::of(2, 1));
+        let mut d = Drawings::within(limits, READERS);
+        d.spent = MAX_RASTER_ALLOC - unchecked as u64;
+        let before = d.spent;
+
+        with_free(Some(0), None, || {
+            let (bytes, why) = unpack(&packed, limits.picture, unchecked);
+            assert_eq!((bytes.len(), why), (unchecked, Some(LeftOut::Memory)));
+            assert_eq!(d.unpacked(&packed), Err(LeftOut::Memory));
+            assert_eq!(d.spent, before);
+        });
+        with_free(Some(SPARE_MEMORY + file.len() as u64), None, || {
+            assert_eq!(d.unpacked(&packed).unwrap(), file);
+        });
+        assert_eq!(d.spent, MAX_RASTER_ALLOC + 1);
     }
 
     /// `bytes` as gzip data.
@@ -1982,14 +2002,14 @@ mod tests {
         let mut large = wmf();
         large.resize(1 << 20, 0);
         let packed = gzip(&large);
-        assert_eq!(unpack(&packed, 1 << 20), (large.clone(), None), "exactly the limit");
+        assert_eq!(unpack(&packed, 1 << 20, MAX_PICTURE), (large.clone(), None), "exactly the limit");
         for most in [(1 << 20) - 1, 1000, 10] {
-            let (bytes, why) = unpack(&packed, most);
-            assert_eq!((bytes.len() as u64, why), (most + 1, Some(LeftOut::Limit)));
+            let (bytes, why) = unpack(&packed, most, MAX_PICTURE);
+            assert_eq!((bytes.len(), why), (most, Some(LeftOut::Limit)));
         }
         // The first bytes show that this is no metafile.
         for other in [vec![b' '; 1 << 20], png(300, 200, [1, 2, 3]), gzip(&wmf()), b"<svg/>".to_vec()] {
-            let (bytes, why) = unpack(&gzip(&other), 1 << 20);
+            let (bytes, why) = unpack(&gzip(&other), 1 << 20, MAX_PICTURE);
             assert_eq!((bytes.len(), why), (other.len().min(HEAD as usize), Some(LeftOut::Format)));
         }
     }
@@ -1997,7 +2017,7 @@ mod tests {
     #[test]
     fn damaged_gzip_data_is_refused() {
         let (file, packed) = (wmf(), gzip(&wmf()));
-        let refused = |packed: &[u8]| unpack(packed, 1 << 20).1;
+        let refused = |packed: &[u8]| unpack(packed, 1 << 20, MAX_PICTURE).1;
         assert_eq!(refused(&packed), None);
         for end in [3, 12, packed.len() - 8, packed.len() - 1] {
             assert_eq!(refused(&packed[..end]), Some(LeftOut::Unreadable), "cut at {end}");
@@ -2009,7 +2029,7 @@ mod tests {
             assert_eq!(refused(&bad), Some(LeftOut::Unreadable), "changed at {at}");
         }
         assert_eq!(refused(&[&packed[..], &packed].concat()), Some(LeftOut::Unreadable), "a second file");
-        assert_eq!(unpack(&[&packed[..], &[0; 9]].concat(), 1 << 20), (file, None), "bytes after the file");
+        assert_eq!(unpack(&[&packed[..], &[0; 9]].concat(), 1 << 20, MAX_PICTURE), (file, None), "bytes after the file");
     }
 
     #[test]
@@ -2079,7 +2099,7 @@ mod tests {
         let zip = zip::store(&files(&[("a.wmz", &packed), ("b.wmz", &gzip(&wmf()))], &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
         let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), READERS, "file.place").unwrap();
-        assert_eq!((d.art("a.wmz"), d.spent, d.given_back), (Err(LeftOut::Limit), packed.len() as u64, MAX_PICTURE as u64 + 1));
+        assert_eq!((d.art("a.wmz"), d.spent, d.given_back), (Err(LeftOut::Limit), packed.len() as u64, MAX_PICTURE as u64));
         assert_eq!(d.art("b.wmz"), Ok(0), "the next one is within the limits");
     }
 

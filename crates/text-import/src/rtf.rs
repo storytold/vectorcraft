@@ -123,29 +123,21 @@ pub fn may_be_rtf(head: &[u8]) -> bool {
     start.starts_with(START) || START.starts_with(start)
 }
 
-/// Does `{\rtf` follow any leading white space within the first [`text::MAX_TEXT`] bytes?
+/// Does `{\rtf` follow any leading white space?
 pub fn is_rtf(file: Source<'_>) -> std::result::Result<bool, SourceError> {
     let head = file.head();
-    let head = head.get(..text::MAX_TEXT).unwrap_or(head);
     let start = head.trim_ascii_start();
-    if start.len() >= START.len() || head.len() == text::MAX_TEXT || head.len() as u64 == file.len() {
+    if start.len() >= START.len() || !START.starts_with(start) || head.len() as u64 == file.len() {
         return Ok(start.starts_with(START));
     }
-    // The white space goes on past the first bytes of a file on disk.
-    let mut first = Vec::with_capacity(START.len());
-    let at = head.len() - start.len();
-    let reader = file.reader(at as u64).take((text::MAX_TEXT - at) as u64);
-    for byte in BufReader::new(reader).bytes() {
-        let byte = byte?;
-        if first.is_empty() && byte.is_ascii_whitespace() {
-            continue;
-        }
-        first.push(byte);
-        if first.len() == START.len() {
-            break;
+    let reader = BufReader::new(file.reader((head.len() - start.len()) as u64));
+    let mut bytes = reader.bytes().skip_while(|byte| matches!(byte, Ok(b) if b.is_ascii_whitespace()));
+    for &expected in START {
+        if bytes.next().transpose()? != Some(expected) {
+            return Ok(false);
         }
     }
-    Ok(first == START)
+    Ok(true)
 }
 
 /// All the bytes of the RTF file `file`. A file of more than [`text::MAX_TEXT`] bytes that doesn't fit in

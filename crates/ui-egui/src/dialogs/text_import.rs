@@ -136,7 +136,11 @@ pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, file: FileBytes<'
         return false;
     }
     let (name, bytes) = (name.to_string(), file.to_shared());
-    ask_to_open(app, p, move |app, p| crate::io::open_document(app, &name, &bytes, path.clone(), p))
+    ask_to_open(app, p, move |app, mut p| {
+        crate::io::open_document(app, &name, &bytes, path.clone(), &p)?;
+        app.ui.text_import = p["text"].take();
+        Ok(())
+    })
 }
 
 /// [`offer_open`] of `file`, opened at `path` and left on disk until OK, which reads it off the UI thread
@@ -146,12 +150,17 @@ pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Ar
         return false;
     }
     let (path, file) = (path.to_string(), Arc::clone(file));
-    ask_to_open(app, p, move |app, p| {
+    ask_to_open(app, p, move |app, mut p| {
         if !crate::opening::available() {
-            return crate::io::open_document_on_disk(app, &path, &file, p);
+            crate::io::open_document_on_disk(app, &path, &file, &p)?;
+            app.ui.text_import = p["text"].take();
+            return Ok(());
         }
         let file = file.again().map_err(|e| e.to_string())?;
-        Ok(crate::opening::start_with(app, &path, file, p.clone()))
+        let options = p["text"].clone();
+        let then = Box::new(move |app: &mut VectorcraftApp| app.ui.text_import = options);
+        crate::opening::start_with_then(app, &path, file.into(), p, false, Some(then));
+        Ok(())
     })
 }
 
@@ -161,18 +170,15 @@ pub(crate) fn stays_on_disk(file: &OpenFile) -> bool {
     file.len() > dxf_import::MAX_HELD
 }
 
-/// Asks how to read a text file, whose OK calls `open` with the params `p` and the options, and remembers
-/// them.
-fn ask_to_open(app: &mut VectorcraftApp, p: &Value, open: impl Fn(&mut VectorcraftApp, &Value) -> Result<Value, String> + 'static) -> bool {
+/// Asks how to read a text file. OK calls `open` with the params `p` and the chosen options.
+fn ask_to_open(app: &mut VectorcraftApp, p: &Value, open: impl Fn(&mut VectorcraftApp, Value) -> Result<(), String> + 'static) -> bool {
     let params = p.clone();
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
     open_held(app, dialog, move |app, result| {
         let mut p = params.clone();
         p["text"] = options(&result.fields);
-        open(app, &p)?;
-        app.ui.text_import = p["text"].clone();
-        Ok(())
+        open(app, p)
     })
     .is_some()
 }
@@ -275,13 +281,41 @@ mod tests {
         std::fs::write(&other, &words).unwrap();
         crate::opening::tests::with_threads(|| {
             crate::io::open_file(&mut app, &other.to_string_lossy(), false).unwrap();
+            host::set(&app, KIND, "removeLineReturns", json!(true));
             host::confirm(&mut app, KIND).unwrap();
             assert_eq!(app.opening.pending.len(), 1);
+            assert_eq!(app.ui.text_import["removeLineReturns"], false);
             crate::opening::wait_read(&mut app);
             crate::opening::poll(&mut app);
         });
         assert_eq!(app.session.documents().len(), 2);
         assert_eq!(placed_text(&app).as_deref(), Some("words\tend"));
+        assert_eq!(app.ui.text_import["removeLineReturns"], true);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_failed_background_open_does_not_remember_text_options() {
+        let folder = vectorcraft_testkit::TempDir::new("text-import-blank");
+        let file = folder.join("blank.txt");
+        std::fs::write(&file, vec![b' '; dxf_import::MAX_HELD as usize + 1]).unwrap();
+        let mut app = host::app();
+        app.services.read = Some(Box::new(|_| panic!("the text file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+        let last = json!({ "removeLineReturns": false });
+        app.ui.text_import = last.clone();
+        crate::opening::tests::with_threads(|| {
+            crate::io::open_file(&mut app, &file.to_string_lossy(), false).unwrap();
+            host::set(&app, KIND, "removeLineReturns", json!(true));
+            host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.opening.pending.len(), 1);
+            assert_eq!(app.ui.text_import, last);
+            crate::opening::wait_read(&mut app);
+            crate::opening::poll(&mut app);
+        });
+        assert!(app.opening.pending.is_empty());
+        assert!(app.session.documents().is_empty());
+        assert_eq!(app.ui.text_import, last);
     }
 
     /// A text file opened while another dialog is open waits for that dialog to close before
