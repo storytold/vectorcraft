@@ -905,10 +905,12 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
     let failed = crate::decode_failures();
-    let before = ContourCounts::on_thread();
+    // The renderer's own counts: this thread's also count each tile and raster made for the art, so
+    // they would depend on which of those were kept from before.
+    let before = r.stats.contours();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
     let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
-    let contours = ContourCounts::on_thread().since(before);
+    let contours = r.stats.contours_since(before);
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();

@@ -69,6 +69,7 @@ pub mod pdf;
 mod pdfimport;
 pub mod progress;
 mod psdinfo;
+mod reader;
 mod save;
 mod screens;
 mod svg;
@@ -124,8 +125,8 @@ pub(crate) use load::wait_for_native_type_fonts;
 pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
     check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_shared_for_open, read_shared_for_template,
-    read_stamped_for_open, share_file, texture_image,
+    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
+    read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
@@ -153,6 +154,7 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
+pub use reader::{FileInput, OpenFile, Read, ReadSource, Reader, Reading, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
 pub use save::{
@@ -258,7 +260,7 @@ pub use formats::{
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, readable_format,
     readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
-pub(crate) use formats::{is_own_title, reads};
+pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads};
 
 #[cfg(test)]
 mod tests;
@@ -285,6 +287,9 @@ mod tests_svgedit;
 
 #[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_reader;
 
 #[cfg(test)]
 mod tests_exportas;

@@ -5,7 +5,8 @@
 //! merges with Keep Shared Points Together ([`shared_edge`]), Divide into Dashes, Expand Dashes
 //! into Paths, Trim at Crossings ([`trim`]), Smooth Bridge ([`bridge`]), Common Tangents
 //! ([`tangents`]), Tangent Circle ([`tangent_circle`]), Add Bounding Rectangle and Add
-//! Bounding Circle ([`bounding`]) and Add Inscribed Circle ([`inscribed`]).
+//! Bounding Circle ([`bounding`]), Add Inscribed Circle ([`inscribed`]) and Measure Closest
+//! Distance ([`gap`]).
 //! Its tools, panels and submenu (Object › Plug-ins › Path Precision Tools) are the tools crate's
 //! and the UI's.
 
@@ -15,6 +16,7 @@ mod centerline;
 mod corners;
 #[cfg(test)]
 mod effect_tests;
+mod gap;
 mod inscribed;
 mod shape;
 mod shared_edge;
@@ -197,6 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(tangents::specs());
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
+    v.extend(gap::specs());
     v.extend(centerline::specs());
     v
 }

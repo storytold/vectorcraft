@@ -140,6 +140,9 @@ pub(crate) struct CanvasDrops<'a> {
     /// it still previewed, and the source has the content the move started from ([`CarriedArt::before`]), and the
     /// document a tab rest showed is still the current one.
     given_up: bool,
+    /// The move that carried the art shifts only its patterns now ([`crate::caches::CanvasCache::moves_patterns`]): the
+    /// art is refused, and the shift goes on in its own document.
+    moves_patterns: bool,
     /// The preference Alt-Drag Keeps the Copy When Alt Is Released First.
     keeps_copies: bool,
     /// The art being carried has shown a copy which that preference keeps ([`crate::caches::CanvasCache::kept_copy`]).
@@ -186,8 +189,8 @@ impl Component for CanvasDrops<'_> {
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         let rect = cx.rect;
         let (sources, given_up, view, covered) = (&self.sources, self.given_up, &self.view, self.covered);
-        let unchanged = |a: &CarriedArt| given_up || sources.contains(&(a.document, a.revision));
-        let art = Target::new(rect, view, covered, |a: &CarriedArt| unchanged(a).then(|| Payload::Art(a.clone())));
+        let taken = |a: &CarriedArt| !self.moves_patterns && (given_up || sources.contains(&(a.document, a.revision)));
+        let art = Target::new(rect, view, covered, |a: &CarriedArt| taken(a).then(|| Payload::Art(a.clone())));
         let mut dropped = cx.drop_target::<CarriedArt, _>(&art);
         if let (Some(op), Some((carried, _))) = (art.seen.get(), cx.dragging::<CarriedArt>()) {
             // Into another view of its document the art moves, unless Alt copies it or the copy is kept; another document
@@ -293,6 +296,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
         contents,
         sources,
         given_up,
+        moves_patterns: app.canvas.moves_patterns,
         keeps_copies: app.session.prefs.alt_drag_keeps_copy,
         kept_copy: &kept_copy,
         covered: &covered,
@@ -380,7 +384,8 @@ fn follow_carry_cursor(app: &mut VectorcraftApp, ctx: &egui::Context, icon: Opti
 }
 
 /// Starts carrying the art of a Selection, Direct Selection, Group Selection or Shared Points move that left the
-/// canvas, handing it to the drag session. Moves of anchors or segments stay reshapes. `covered`: another window is
+/// canvas, handing it to the drag session. Moves of anchors or segments stay reshapes, and moves of patterns alone go
+/// on where they are. `covered`: another window is
 /// over the canvas at the pointer. → whether a carry runs.
 pub(crate) fn carry_out(app: &mut VectorcraftApp, cx: &mut ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> bool {
     let Some(reverts) = app.session.active().map(|st| st.reverts) else { return false };
@@ -399,7 +404,8 @@ pub(crate) fn carry_out(app: &mut VectorcraftApp, cx: &mut ToolContext<'_>, poin
 /// `pointer`, off the canvas or where another window (`covered`) is over it; `None` on the canvas or for any other gesture.
 pub(crate) fn carried(app: &VectorcraftApp, cx: &ToolContext<'_>, pointer: &ToolPointer, covered: bool) -> Option<CarriedArt> {
     let tool = app.session.tool_id();
-    if !vectorcraft_tools::catalog::is_selection_tool(tool) || (cx.rect.contains(pointer.pos) && !covered) {
+    let on_canvas = cx.rect.contains(pointer.pos) && !covered;
+    if !vectorcraft_tools::catalog::is_selection_tool(tool) || on_canvas || app.canvas.moves_patterns {
         return None;
     }
     let st = app.session.active()?;
