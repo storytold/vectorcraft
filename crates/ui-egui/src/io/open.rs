@@ -225,6 +225,13 @@ pub(crate) fn open_document_then(
     })
 }
 
+/// [`open_document`] of `file`, opened at `path` and left on disk for a reader that takes parts of it.
+pub(crate) fn open_document_on_disk(app: &mut VectorcraftApp, path: &str, file: &OpenFile, p: &Value) -> Result<Value, String> {
+    open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
+        fileio::read_open_file_for_open(path, file, from, p, update_links, low_res_proxy_eps, true)
+    })
+}
+
 /// [`open_document_then`] of the document that `read` gives, called with where the file was read from
 /// ([`crate::opening::read_from`]), the params `p` completed by the preferences, whether modified links
 /// are read again and whether EPS files show their previews.
@@ -1221,15 +1228,14 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     crate::opening::note_read(app, path);
-    // Such a file has no options to ask for first.
     if let Some(file) = open_in_parts(app, path, p)? {
+        // A PSD file with several layers or with slices asks for its import options first.
+        let Some(file) = dialogs::import_opens::offer_on_disk(app, path, file, p) else { return Ok(Value::Null) };
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
             return Ok(crate::opening::start_with(app, path, file, params));
         }
-        let r = open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
-            fileio::read_input_for_open(path, file.into(), from, p, update_links, low_res_proxy_eps, true)
-        })?;
+        let r = open_document_on_disk(app, path, &file, p)?;
         if caller_notes_recent(path) {
             note_recent(app, path);
         }

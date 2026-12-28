@@ -435,8 +435,7 @@ fn load_psd_art(
         }
         embed = true;
         let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
-        let ppi = fileio::ppi::resolution(&src.bytes);
-        let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, ppi, &cms::active()) };
+        let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, &cms::active()) };
         match spots {
             Ok(Some(mut img)) => {
                 let (sx, sy) = pt_per_px(img.ppi);
@@ -455,8 +454,7 @@ fn load_psd_art(
                 unread.push(error.note());
                 if matches!(error, fileio::SpotError::Damaged(_)) {
                     let has_layers = fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0);
-                    merged_psd =
-                        Some(if has_layers { fileio::psd_composite_before_layers(&src.bytes, ppi) } else { fileio::psd_composite(&src.bytes, ppi) });
+                    merged_psd = Some(if has_layers { fileio::psd_composite_before_layers(&src.bytes) } else { fileio::psd_composite(&src.bytes) });
                     if has_layers && matches!(&merged_psd, Some(Ok(_))) {
                         unread.push(fileio::PSD_MERGED_AFTER_SPOT_DAMAGE.into());
                     }
@@ -500,7 +498,7 @@ fn load_psd_art(
     let img = match merged_psd {
         Some(Ok(img)) => img,
         // `unread` has the note about the spot channels already.
-        _ if spots_left_out => fileio::psd_composite(&src.bytes, fileio::ppi::resolution(&src.bytes))?,
+        _ if spots_left_out => fileio::psd_composite(&src.bytes)?,
         _ => fileio::raster_image(&src.bytes)?,
     };
     let (sx, sy) = pt_per_px(img.ppi);

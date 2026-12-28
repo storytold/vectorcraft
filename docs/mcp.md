@@ -24467,6 +24467,12 @@ slices, or whose slices can't be read, has `slices: 0`; a file without comps, or
 resource with a missing or invalid list, a list item that isn't an object, or a comp without a numeric ID.
 A file that is not a PSD or PSB file is an error.
 
+`document.open` and `document.psdInfo` read a PSD or PSB file given by `path` in parts: its header, image
+resources and layer records, then the image data in use. The merged image of a file that opens with its layers
+stays on disk, and `document.psdInfo` reads no image data. A file that changes while it is read is an error, and
+nothing opens. `document.open` with import options other than `layers`, `hiddenLayers`, `layerComp` and
+`importSlices` reads the whole file first, and so does `file.place`.
+
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)
 keep the slices a file holds, and offer it only for a file that is opened or embedded. The slices are read from

@@ -27,10 +27,11 @@ use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{self, FileBytes, PsdLayerComp};
+use vectorcraft_doc::source::Source as FileSource;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile, PsdLayerComp, PsdSource};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, with_file};
+use super::import_pdf::{DialogFile, PlaceSource, next_token, other_place_params, place_source, with_file};
 use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, io};
 
@@ -41,12 +42,20 @@ const MIN_LAYERS: usize = 2;
 
 /// What the dialog's OK needs besides its values.
 struct Source {
-    /// Whether the file is placed (the `file.place` params in `place`) rather than opened.
-    place: Option<Value>,
     name: String,
     path: Option<String>,
-    file: Arc<DialogFile>,
+    target: Target,
     has_slices: bool,
+}
+
+/// What the dialog's OK does with its file.
+enum Target {
+    /// Opens the bytes of the file.
+    Open(Arc<DialogFile>),
+    /// Opens the file that was left on disk.
+    OpenOnDisk(Arc<OpenFile>),
+    /// Places the file with these `file.place` params.
+    Place(Value, Arc<DialogFile>),
 }
 
 /// The rows of the dialog, over the `summary` line of the file's size and layer count, with Layer
@@ -119,10 +128,13 @@ struct Question {
     comps_error: bool,
 }
 
-/// The question [`offer`] asks about `bytes`; `None` when there is none.
-fn question(bytes: &[u8]) -> Option<Question> {
-    let info = fileio::psd_info(bytes).ok()?;
-    let (comps, comps_error) = match fileio::psd_layer_comps(bytes) {
+/// The question [`offer`] asks about `file`; `None` when there is none, or the file can't be read any
+/// further, which opening it reports.
+fn question(file: &PsdSource<'_>) -> Option<Question> {
+    let info = fileio::psd_info(file).ok()?;
+    let comps = fileio::psd_layer_comps(file);
+    file.check().ok()?;
+    let (comps, comps_error) = match comps {
         Ok(comps) if info.layers > 0 => (comps, false),
         Err(_) if info.layers > 0 => (vec![], true),
         // A file without layers opens as its merged image, which no comp changes.
@@ -132,9 +144,15 @@ fn question(bytes: &[u8]) -> Option<Question> {
     asks.then_some(Question { info, comps, comps_error })
 }
 
-/// Whether [`offer`] asks about `bytes`.
-pub(super) fn asks(bytes: &[u8]) -> bool {
-    question(bytes).is_some()
+/// Whether [`offer`] or [`offer_on_disk`] asks about `file`.
+pub(super) fn asks<'a>(file: impl Into<PsdSource<'a>>) -> bool {
+    question(&file.into()).is_some()
+}
+
+/// [`offer`] of `file`, opened at `path` and left on disk, to open it. The dialog's OK reads it.
+pub(super) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>) -> bool {
+    let Some(question) = question(&FileSource::File(file).into()) else { return false };
+    ask(app, path, Some(path.to_string()), question, Target::OpenOnDisk(Arc::clone(file)))
 }
 
 /// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
@@ -153,7 +171,18 @@ fn offer_read(
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
 ) -> bool {
-    let Some(Question { info, comps, comps_error }) = question(file.bytes()) else { return false };
+    let Some(question) = question(&file.bytes().into()) else { return false };
+    let file = DialogFile::new(file.to_shared(), origin);
+    let target = match place {
+        Some(params) => Target::Place(params.clone(), file),
+        None => Target::Open(file),
+    };
+    ask(app, name, path, question, target)
+}
+
+/// Opens the dialog with `question` about the file `name` at `path`; its OK does `target`.
+fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Question, mut target: Target) -> bool {
+    let Question { info, comps, comps_error } = question;
     let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
@@ -164,16 +193,16 @@ fn offer_read(
     fields.set("hasSlices", FieldValue::Bool(has_slices));
     fields.set("layerComp", FieldValue::Text(String::new()));
     let summary = format!("{} × {} px · {} {}", info.width, info.height, crate::i18n::colon(tl!("Layers")), info.layers);
-    let placing = place.is_some();
-    let drawing = place.and_then(|params| crate::place::import_options_drawing(app, params));
-    let source = Source {
-        place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "layerComp", "importSlices"])),
-        name: name.to_string(),
-        path,
-        file: DialogFile::new(file.to_shared(), origin),
-        has_slices,
+    let (placing, drawing, token) = match &mut target {
+        Target::Place(params, file) => {
+            let drawing = crate::place::import_options_drawing(app, params);
+            *params = other_place_params(params, &["layers", "hiddenLayers", "layerComp", "importSlices"]);
+            (true, drawing, file.token)
+        }
+        Target::Open(file) => (false, None, file.token),
+        Target::OpenOnDisk(_) => (false, None, next_token()),
     };
-    let token = source.file.token;
+    let source = Source { name: name.to_string(), path, target, has_slices };
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
     open_held(app, dialog, move |app, result| {
@@ -248,9 +277,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
     let has_slices = source.has_slices;
     let slices = if has_slices { fields.bool("importSlices").unwrap_or(true) } else { last_choices(app).2 };
     app.ui.psd_import = json!({ "layers": layers, "hiddenLayers": import_hidden, "importSlices": slices });
-    match &source.place {
-        Some(place) => {
-            let mut p = with_file(place, source.path.as_deref(), &source.name, &source.file);
+    match &source.target {
+        Target::Place(place, file) => {
+            let mut p = with_file(place, source.path.as_deref(), &source.name, file);
             p["layers"] = json!(layers);
             if layers || has_slices {
                 // Layers and slices are always embedded; a file from bytes may carry the Place dialog's
@@ -266,9 +295,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_from_dialog(app, &p, source.path.as_deref(), &source.file)
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file)
         }
-        None => {
+        target @ (Target::Open(_) | Target::OpenOnDisk(_)) => {
             let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
             if let Some(comp) = comp {
                 p["layerComp"] = json!(comp);
@@ -276,7 +305,11 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            io::open_document(app, &source.name, &source.file.bytes, source.path.clone(), &p).map(|_| ())
+            match target {
+                Target::OpenOnDisk(file) => io::open_document_on_disk(app, &source.name, file, &p),
+                Target::Open(file) | Target::Place(_, file) => io::open_document(app, &source.name, &file.bytes, source.path.clone(), &p),
+            }
+            .map(|_| ())
         }
     }
 }

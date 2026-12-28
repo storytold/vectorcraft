@@ -2,6 +2,7 @@
 //! one image, layer comps, vector masks, and damaged files read without a panic.
 
 use super::psdcomps::LayerComp as PsdLayerComp;
+use super::psdsource::{Part, PsdSource};
 use super::*;
 use craft_psd::path::{PsdKnot, PsdSubpath, VectorMaskBlock};
 use vectorcraft_color::BlendMode;
@@ -870,7 +871,7 @@ fn zipped_layer_planes_stay_within_the_sample_budget() {
     for depth in [8, 16] {
         for zip in [None, Some(false), Some(true)] {
             let data = channel(191, 1200 * 1000, 1200, depth, false, false, zip);
-            let plane = super::psdread::layer_channel(&data, 1000, 1200 * usize::from(depth / 8), false, depth).unwrap();
+            let plane = super::psdread::layer_channel(&Part::from(&data[..]), 1000, 1200 * usize::from(depth / 8), false, depth).unwrap();
             let raw = channel(191, 1200 * 1000, 1200, depth, false, false, None);
             assert_eq!(plane, raw[2..], "{depth}: {zip:?}");
             assert!(plane.capacity() <= raw.len() - 2, "the admitted sample bytes cover the retained plane: {depth} {zip:?}");
@@ -884,14 +885,14 @@ fn zipped_layer_planes_stay_within_the_sample_budget() {
 fn zipped_layer_planes_bound_output_and_reject_damaged_data() {
     for zip in [Some(false), Some(true)] {
         let data = channel(191, 4, 4, 8, false, false, zip);
-        let plane = super::psdread::layer_channel(&data, 1, 2, false, 8).unwrap();
+        let plane = super::psdread::layer_channel(&Part::from(&data[..]), 1, 2, false, 8).unwrap();
         assert_eq!(plane, [191, 191]);
         assert!(plane.capacity() <= 2);
-        let short = super::psdread::layer_channel(&data, 1, 5, false, 8).unwrap_err();
+        let short = super::psdread::layer_channel(&Part::from(&data[..]), 1, 5, false, 8).unwrap_err();
         assert!(short.contains("cut short"), "{short}");
         let mut corrupt = data;
         corrupt[2] = 0;
-        let error = super::psdread::layer_channel(&corrupt, 1, 4, false, 8).unwrap_err();
+        let error = super::psdread::layer_channel(&Part::from(&corrupt[..]), 1, 4, false, 8).unwrap_err();
         assert!(error.contains("can't be read"), "{error}");
     }
 }
@@ -1051,7 +1052,7 @@ fn damaged_layer_comps_never_panic() {
     let read = |f: &[u8]| {
         let _ = super::psdcomps::comps(f);
         for id in [1, 2, 3] {
-            let _ = psdlayers::import_comp(f, true, Some(&comp(id)), 1 << 30, cms);
+            let _ = psdlayers::import_comp(&PsdSource::from(f), true, Some(&comp(id)), 1 << 30, cms);
         }
     };
     assert_eq!(super::psdcomps::comps(&good).unwrap().len(), 3);

@@ -151,6 +151,19 @@ impl OpenFile {
         self.whole.get().is_some()
     }
 
+    /// The same version of the file, to keep for another read. A change made since this one was opened
+    /// is an error of that read.
+    pub fn again(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            path: self.path.clone(),
+            version: self.version,
+            head: self.head.clone(),
+            whole: OnceLock::new(),
+            read: AtomicU64::new(0),
+        })
+    }
+
     /// Fills `out` with the bytes at `at`, all of which were there when the file was opened.
     fn fill(&self, mut at: u64, out: &mut [u8]) -> Result<(), SourceError> {
         for part in out.chunks_mut(STEP) {
@@ -373,6 +386,10 @@ mod tests {
         assert!(!open.is_held_whole(), "read in parts only");
         assert_eq!(file.whole().unwrap().head(), bytes);
         assert!(open.is_held_whole());
+        let again = open.again().unwrap();
+        assert!(!again.is_held_whole(), "the file to read again holds its first bytes only");
+        assert_eq!(Source::File(&again).read_at(0, end).unwrap().as_deref(), Some(bytes.as_slice()));
+        Source::File(&again).finish().unwrap();
     }
 
     /// Reading goes on from the open file, whose bytes are those of the version it was opened as or
@@ -396,6 +413,7 @@ mod tests {
             Source::File(&open).finish().unwrap();
             change(&path);
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
+            assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
         }
         // Bytes that are gone are never made up.

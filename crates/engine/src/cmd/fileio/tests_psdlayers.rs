@@ -2549,6 +2549,41 @@ fn a_layered_file_keeps_its_layers_when_only_its_merged_image_reads_again() {
     });
 }
 
+/// A file on disk whose inks became RGB is read from there again for other color settings. One that
+/// was changed in the meantime keeps the colors it was read in, with a note.
+#[test]
+fn a_file_on_disk_is_read_again_from_there_for_other_colors() {
+    use vectorcraft_color::cms;
+    let faded = L { inks: Some([255, 127, 255, 55]), ..layer("Faded", [0, 0, 2, 2], [0, 0, 0, 128]) };
+    let f = cmyk_file(2, 2, &[faded, layer("Empty", [0; 4], [0; 4])], 8, &[]);
+    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let pixels =
+        |d: &vectorcraft_doc::Document| cmyk_blob(d, &d.layers.iter().find(|l| name(l) == "Faded").unwrap().children().unwrap()[0]).bytes.clone();
+    let expected =
+        cms::with_active(under(cms::DEVICE_CMYK), || pixels(read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap().document()));
+    for changed in [false, true] {
+        let (_dir, path) = on_disk(&f);
+        let file = OpenFile::open(&path).unwrap();
+        let from = ReadFrom { path: None, stamp: None };
+        let read = || read_open_file_for_open("layers.psd", &file, from, &json!({}), false, false, false);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), read).unwrap();
+        assert!(!file.is_held_whole(), "nor for the second read");
+        let first = pixels(read.document());
+        assert!(first != expected);
+        if changed {
+            std::fs::write(&path, b"another file").unwrap();
+        }
+        cms::with_active(under(cms::DEVICE_CMYK), || {
+            assert!(read.read_left(), "to decode again");
+            read.finish_read().unwrap();
+            assert!(pixels(read.document()) == if changed { first } else { expected.clone() }, "changed: {changed}");
+            let r = open_read(&mut Session::new(), read).unwrap();
+            let notes = r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count();
+            assert_eq!(notes, usize::from(changed), "{r}");
+        });
+    }
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {
@@ -3677,4 +3712,149 @@ fn an_unreadable_vector_mask_beside_a_disabled_layer_mask_is_said() {
     let (s, r) = open(&file(4, 4, &[off(pixels), off(solid_shape("Shape", 0, &unreadable))], 8, false, false), json!({}));
     assert_eq!(s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Pixels"]);
     assert!(r["warnings"].to_string().contains("the vector masks of 2 layers weren't applied"), "{r}");
+}
+
+/// What `loaded` gave: the document with the bytes of its images and the warnings, or the error.
+fn outcome(loaded: Result<Loaded>) -> std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String> {
+    let loaded = loaded.map_err(|e| e.to_string())?;
+    let images = loaded.doc.images.values().map(|blob| blob.bytes.to_vec()).collect();
+    Ok((serde_json::to_value(&loaded.doc).unwrap(), images, loaded.warnings))
+}
+
+/// A folder with the file `f`, and its path.
+fn on_disk(f: &[u8]) -> (vectorcraft_testkit::TempDir, std::path::PathBuf) {
+    let dir = vectorcraft_testkit::TempDir::new("psd-parts");
+    let path = dir.join("layers.psd");
+    std::fs::write(&path, f).unwrap();
+    (dir, path)
+}
+
+/// The file `f` read from disk in parts, as [`outcome`] says.
+fn read_in_parts(f: &[u8], layers: bool) -> std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String> {
+    let (_dir, path) = on_disk(f);
+    let file = OpenFile::open(&path).unwrap();
+    let opts = LoadOptions { layers, ..LoadOptions::default() };
+    let read = outcome(super::load::load_source_with("layers.psd", reader::Source::File(&file), &opts));
+    assert!(!file.is_held_whole());
+    read
+}
+
+/// A PSD or PSB file on disk opens as the same bytes in memory do, whatever its channels are packed
+/// with, with its layers or as its merged image, also when it is cut short.
+#[test]
+fn a_file_on_disk_opens_as_one_in_memory() {
+    let in_memory = |f: &[u8], layers| outcome(load_with("layers.psd", f, &LoadOptions { layers, ..LoadOptions::default() }));
+    let zipped = |zip| {
+        let mut layers = stack();
+        for l in &mut layers {
+            l.zip = zip;
+        }
+        layers
+    };
+    let files = [
+        ("raw", file(8, 8, &zipped(None), 8, false, false)),
+        ("PackBits", file(8, 8, &zipped(None), 8, true, true)),
+        ("ZIP", file(8, 8, &zipped(Some(false)), 16, false, false)),
+        ("ZIP with prediction", file(8, 8, &zipped(Some(true)), 32, false, true)),
+    ];
+    for (what, f) in &files {
+        for layers in [true, false] {
+            let read = read_in_parts(f, layers);
+            assert_eq!(read.as_ref().unwrap().0["layers"].as_array().unwrap().len(), if layers { 4 } else { 1 }, "{what}");
+            assert_eq!(read, in_memory(f, layers), "{what}, layers {layers}");
+        }
+    }
+    let (_, whole) = &files[0];
+    // The first bytes tell the format.
+    for len in (6..whole.len()).step_by(7) {
+        let cut = &whole[..len];
+        assert_eq!(read_in_parts(cut, true), in_memory(cut, true), "cut to {len} bytes");
+    }
+}
+
+/// Opening the layers of a file leaves its merged image and its large metadata on disk, and so does
+/// `document.psdInfo`.
+#[test]
+fn the_merged_image_is_not_read_for_the_layers() {
+    // Metadata of 3 MiB and a byte, padded, before the resource that is read.
+    let mut resources = b"8BIM\x04\x24\0\0\0\x30\0\x01".to_vec();
+    resources.resize(resources.len() + (3 << 20) + 2, 7);
+    resources.extend(comps_resource(&[(1, "Move", "", 2)]));
+    let layers = [layer("One", [0, 0, 4, 4], [255, 0, 0, 255]), layer("Two", [4, 4, 8, 8], [0, 255, 0, 255])];
+    let f = file_in(1024, 1024, &layers, 8, (false, false), 3, &resources);
+    let len = f.len() as u64;
+    let (_dir, path) = on_disk(&f);
+    let path = path.to_string_lossy();
+    let steps = |id: &str| {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let reports = seen.clone();
+        let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |done, total, what| {
+            if what == vectorcraft_doc::source::READ_STEP {
+                reports.borrow_mut().push((done, total));
+            }
+        });
+        let mut s = Session::new();
+        let run = || s.execute(id, &json!({"path": path})).unwrap();
+        let r = vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), Some(sink), run);
+        (r, seen.take())
+    };
+    // Every MiB read is reported, and the end of the read as the whole file.
+    let (_, opened) = steps("document.open");
+    assert_eq!(opened, [(len, len)]);
+    let (info, told) = steps("document.psdInfo");
+    assert_eq!((&info["layers"], &info["layerComps"][0]["name"], told), (&json!(2), &json!("Move"), vec![(len, len)]));
+    // A file cut short in its resources, and one whose last resource is cut short, read the same from disk.
+    let cut_resource = file_in(8, 8, &layers, 8, (false, false), 3, &resources[..2 << 20]);
+    for f in [&f[..2 << 20], &cut_resource] {
+        assert_eq!(read_in_parts(f, true), outcome(load_with("layers.psd", f, &LoadOptions::default())));
+    }
+}
+
+/// The options for layers and slices leave the file on disk. One that its reader doesn't follow
+/// takes the whole file.
+#[test]
+fn the_layer_options_leave_the_file_on_disk() {
+    let (_dir, path) = on_disk(&comps_file());
+    let path = path.to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let mut read_whole = |id: &str, p: Value| {
+        super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+        s.execute(id, &merge(json!({"path": path}), p)).unwrap();
+        super::access::FILES_READ.with(|r| r.take())
+    };
+    for p in [json!({}), json!({"layers": false}), json!({"hiddenLayers": true, "importSlices": false}), json!({"layerComp": 1})] {
+        assert_eq!(read_whole("document.open", p.clone()), [""; 0], "{p}");
+    }
+    assert_eq!(read_whole("document.psdInfo", json!({})), [""; 0]);
+    assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [path.as_str()]);
+}
+
+/// A file that is canceled or changes while its layers are read opens nothing, not its merged image.
+#[test]
+fn a_layered_file_that_stops_being_readable_opens_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::SourceError;
+
+    let f = file(1024, 1024, &[layer("One", [0, 0, 1024, 1024], [255, 0, 0, 255])], 8, false, false);
+    for cancels in [true, false] {
+        let (_dir, path) = on_disk(&f);
+        let token = CancelToken::new();
+        let (stop, at) = (token.clone(), path.clone());
+        let stopped = std::cell::Cell::new(false);
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what != vectorcraft_doc::source::READ_STEP || stopped.replace(true) {
+                return;
+            }
+            if cancels {
+                stop.cancel();
+            } else {
+                std::fs::File::options().write(true).open(&at).unwrap().set_len(1 << 20).unwrap();
+            }
+        });
+        let mut s = Session::new();
+        let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+        let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
+        assert_eq!(opened.unwrap_err().to_string(), expected.to_string());
+        assert_eq!(s.documents().len(), 0);
+    }
 }

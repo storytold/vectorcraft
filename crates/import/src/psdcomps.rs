@@ -17,8 +17,9 @@
 //! reports an error if the comp list is unreadable. It warns and keeps the layer as stored when the
 //! selected comp's settings are unreadable or its recorded move exceeds the coordinate range.
 
-use super::psdread::{Reader, header, resource};
+use super::psdread::{Reader, resource};
 use super::psdslices::{Value, descriptor, field, number};
+use super::psdsource::PsdSource;
 
 /// The image resource that holds the layer comps.
 const COMPS: u16 = 1065;
@@ -75,12 +76,11 @@ pub(super) struct Settings {
     pub(super) placed_layer_comp: bool,
 }
 
-/// The layer comps PSD or PSB file `bytes` lists, in its order: none when it stores no resource
-/// 1065. An error when the file isn't a PSD or PSB file or its comps can't be read.
-pub fn comps(bytes: &[u8]) -> Result<Vec<LayerComp>, String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    let Some(data) = resource(h.resources, COMPS)? else { return Ok(vec![]) };
+/// The layer comps a PSD or PSB file lists, in its order: none when it stores no resource 1065. An
+/// error when the file isn't a PSD or PSB file or its comps can't be read.
+pub fn comps<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<LayerComp>, String> {
+    let file = file.into();
+    let Some(data) = resource(&file.header()?.resources, COMPS)? else { return Ok(vec![]) };
     let unread = "the layer comps can't be read";
     let d = versioned(data).ok_or(unread)?;
     let Some(Value::List(list)) = field(&d, "list") else { return Err(unread.into()) };
@@ -108,11 +108,11 @@ pub fn comps(bytes: &[u8]) -> Result<Vec<LayerComp>, String> {
     Ok(out)
 }
 
-/// The comp of PSD or PSB file `bytes` that `choice` names (by id, or the first by name); `None`
-/// when no comp is asked for. An error when the file lists no such comp.
-pub fn chosen(bytes: &[u8], choice: Option<&CompChoice>) -> Result<Option<LayerComp>, String> {
+/// The comp of a PSD or PSB file that `choice` names (by id, or the first by name); `None` when no
+/// comp is asked for. An error when the file lists no such comp.
+pub fn chosen<'a>(file: impl Into<PsdSource<'a>>, choice: Option<&CompChoice>) -> Result<Option<LayerComp>, String> {
     let Some(choice) = choice else { return Ok(None) };
-    let list = comps(bytes)?;
+    let list = comps(file)?;
     let found = list.into_iter().find(|c| match choice {
         CompChoice::Id(id) => c.id == *id,
         CompChoice::Name(name) => c.name == *name,

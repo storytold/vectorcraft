@@ -13,6 +13,7 @@ use vectorcraft_render::effects::pixel::LoadedTexture;
 
 use super::pcraftread::is_pcraft;
 use super::ppi::pt_per_px;
+use super::psdsource::PsdSource;
 use super::{EngineError, Result, jxlread, psdread};
 
 /// Can [`raster_image`] read the pixels of `kind`, an image format craft-image-codecs tells?
@@ -175,22 +176,14 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
+    if psdread::is_psd(bytes) {
+        return psd_image_within(&bytes.into(), most);
+    }
     let ppi = super::ppi::resolution(bytes);
     if let Some((w, h)) = vectorcraft_doc::cmyk::oversized_tiff(bytes) {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     let allowance = raster_allowance(bytes).min(most);
-    if psdread::is_psd(bytes) {
-        return match psd_spot_image_within(bytes, ppi, &cms::active(), allowance) {
-            Ok(Some(img)) => Ok(img),
-            Ok(None) => psd_composite_within(bytes, ppi, allowance),
-            Err(error) => psd_composite_within(bytes, ppi, allowance).map(|mut img| {
-                // The composite can have a note about its profile.
-                img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
-                img
-            }),
-        };
-    }
     if jxlread::is_jxl(bytes) {
         let (img, icc, orientation) = jxlread::decode(bytes, allowance).map_err(err)?;
         return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
@@ -577,9 +570,28 @@ pub fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
 const PSD_COMP_LEFT_OUT_SPOTS: &str = "PSD spot channels were left out: the selected layer comp was imported as editable layers";
 pub const PSD_CLIP_LEFT_OUT: &str = "the PSD clipping path was left out because it is too large to store";
 
+/// [`raster_image`] of a PSD or PSB file.
+pub fn psd_image(file: &PsdSource<'_>) -> Result<RasterImage> {
+    psd_image_within(file, u64::MAX)
+}
+
+/// [`psd_image`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
+fn psd_image_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
+    let allowance = file.raster_allowance().min(most);
+    match psd_spot_image_within(file, &cms::active(), allowance) {
+        Ok(Some(img)) => Ok(img),
+        Ok(None) => psd_composite_within(file, allowance),
+        Err(error) => psd_composite_within(file, allowance).map(|mut img| {
+            // The composite can have a note about its profile.
+            img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
+            img
+        }),
+    }
+}
+
 /// Report the printing channels that a layer comp's editable layers leave out.
-pub fn psd_comp_spot_note(bytes: &[u8]) -> Option<String> {
-    match psdread::has_spots(bytes) {
+pub fn psd_comp_spot_note<'a>(file: impl Into<PsdSource<'a>>) -> Option<String> {
+    match psdread::has_spots(&file.into()) {
         Ok(true) => Some(PSD_COMP_LEFT_OUT_SPOTS.into()),
         Ok(false) => None,
         Err(e) => Some(SpotError::Unavailable(e).note()),
@@ -587,21 +599,18 @@ pub fn psd_comp_spot_note(bytes: &[u8]) -> Option<String> {
 }
 
 /// A PSD's merged image with its named printing channels.
-pub fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, SpotError> {
-    psd_spot_image_within(bytes, ppi, cms, raster_allowance(bytes))
+pub fn psd_spot_image<'a>(file: impl Into<PsdSource<'a>>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, SpotError> {
+    let file = file.into();
+    psd_spot_image_within(&file, cms, file.raster_allowance())
 }
 
 /// [`psd_spot_image`] within `allowance` bytes.
-fn psd_spot_image_within(
-    bytes: &[u8],
-    ppi: Option<(f64, f64)>,
-    cms: &cms::Cms,
-    allowance: u64,
-) -> std::result::Result<Option<RasterImage>, SpotError> {
-    let Some(psdread::SpotImage { plates, icc, profile_note }) = psdread::decode_spots(bytes, allowance, cms)? else {
+fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -> std::result::Result<Option<RasterImage>, SpotError> {
+    let Some(psdread::SpotImage { plates, icc, profile_note }) = psdread::decode_spots(file, allowance, cms)? else {
         return Ok(None);
     };
-    let path = psdread::clipping_path(bytes);
+    let ppi = super::ppi::psd_resolution(file);
+    let path = psdread::clipping_path(file);
     let blob = ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref(), icc)
         .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
     let had_clip = path.is_some();
@@ -622,17 +631,18 @@ fn psd_spot_image_within(
 }
 
 /// A PSD's merged process or RGB image without extra channels.
-pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    psd_composite_within(bytes, ppi, u64::MAX)
+pub fn psd_composite<'a>(file: impl Into<PsdSource<'a>>) -> Result<RasterImage> {
+    psd_composite_within(&file.into(), u64::MAX)
 }
 
-/// [`psd_composite`] within `most` bytes when [`raster_allowance`] is more. Opaque CMYK whose inks
-/// don't fit is read in RGB within [`MAX_RASTER_ALLOC`] at most.
-fn psd_composite_within(bytes: &[u8], ppi: Option<(f64, f64)>, most: u64) -> Result<RasterImage> {
-    let allowance = raster_allowance(bytes).min(most);
-    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, allowance).map_err(err)? {
+/// [`psd_composite`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
+/// Opaque CMYK whose inks don't fit is read in RGB within [`MAX_RASTER_ALLOC`] at most.
+fn psd_composite_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
+    let allowance = file.raster_allowance().min(most);
+    let ppi = super::ppi::psd_resolution(file);
+    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(file, allowance).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
-        let clip = psdread::clipping_path(bytes).and_then(|path| {
+        let clip = psdread::clipping_path(file).and_then(|path| {
             let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
             native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
             Some((path, craft_geom::FillRule::EvenOdd))
@@ -644,17 +654,18 @@ fn psd_composite_within(bytes: &[u8], ppi: Option<(f64, f64)>, most: u64) -> Res
         img.note = note;
         return Ok(img);
     }
-    let allowance = if psdread::opaque_cmyk(bytes) { allowance.min(MAX_RASTER_ALLOC) } else { allowance };
-    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, allowance).map_err(err)?;
+    let allowance = if psdread::opaque_cmyk(file) { allowance.min(MAX_RASTER_ALLOC) } else { allowance };
+    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(file, allowance).map_err(err)?;
     let mut img = samples_png(img, icc, ppi)?;
-    img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
-    Ok(png_with_clip(img, psdread::clipping_path(bytes)))
+    img.note = if psdread::is_multichannel(file) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
+    Ok(png_with_clip(img, psdread::clipping_path(file)))
 }
 
 /// A fallback after damaged spots must be intact when it would replace the file's layers.
-pub fn psd_composite_before_layers(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    psdread::check_merged_packbits(bytes, raster_allowance(bytes)).map_err(err)?;
-    psd_composite(bytes, ppi)
+pub fn psd_composite_before_layers<'a>(file: impl Into<PsdSource<'a>>) -> Result<RasterImage> {
+    let file = file.into();
+    psdread::check_merged_packbits(&file, file.raster_allowance()).map_err(err)?;
+    psd_composite(&file)
 }
 
 /// Record the file clipping path and plate timestamps when creating a preview.
