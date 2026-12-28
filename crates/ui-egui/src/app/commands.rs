@@ -32,7 +32,8 @@ fn pastes(id: &str, params: &Value) -> bool {
 /// list the image files whose embedded CMYK profile can't be used. Link updates list image warnings, and paste
 /// commands list those of the import that loaded the art, its images and its swatches. `prefs.import` warns when the
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
-/// any omitted draft. `library.use` lists placement warnings, including when saved wrap shapes are kept.
+/// any omitted draft. `file.place` lists import and placement warnings. `library.use` lists placement
+/// warnings, including when saved wrap shapes are kept.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -46,6 +47,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "document.save"
             | "file.newFromTemplate"
             | "file.newProfiles.applyDefaults"
+            | "file.place"
             | "file.revert"
             | "library.editGraphic"
             | "library.editText"
@@ -129,6 +131,7 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
         "dataset.prev",
         "dataset.select",
         "file.newProfiles.applyDefaults",
+        "file.place",
         "library.use",
         "links.embed",
         "links.relink",
@@ -153,7 +156,7 @@ fn command_status_warning_reads_preferences_import_warnings() {
     assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
 }
 
-/// A batch keeps the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
+/// A batch keeps warnings from completed commands and skips the list from `cut.preview`.
 #[cfg(test)]
 #[test]
 fn command_status_warning_reads_listed_warnings_in_a_batch() {
@@ -173,6 +176,12 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
             json!({}),
             json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
             ["Cut warning", "Encoding warning"],
+        ),
+        (
+            "file.place",
+            json!({"path": "placed.eps"}),
+            json!({"ids": [1], "warnings": ["Import warning", "Placement warning"]}),
+            ["Import warning", "Placement warning"],
         ),
     ];
     for (id, step_params, result, expected) in cases {
