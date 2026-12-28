@@ -1514,15 +1514,12 @@ fn metadata_copies(bytes: &[u8], bands: &craft_image_codecs::TiffBands<'_>) -> u
 fn descriptive_bytes(bytes: &[u8]) -> u64 {
     /// The most bytes of values the codec copies for an EXIF block.
     const MAX_EXIF_VALUES: u64 = 4 << 20;
-    let le = bytes.starts_with(b"II");
-    let read_u16 = |b| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
-    let read_u32 = |b| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
-    let entries = shown_tiff_entries(bytes).map_or(&[][..], |(_, entries)| entries);
-    let declared = entries.iter().filter_map(|&[t0, t1, ty0, ty1, c0, c1, c2, c3, ..]| {
-        let described = matches!(read_u16([t0, t1]), 270 | 271 | 272 | 305 | 306 | 315 | 33432);
+    let Some(entries) = ShownEntries::new(bytes) else { return 0 };
+    let declared = entries.iter().filter_map(|entry| {
+        let described = matches!(entry.tag, 270 | 271 | 272 | 305 | 306 | 315 | 33432);
         // Text takes a byte a value, and no other type more than 8.
-        let width = if matches!(read_u16([ty0, ty1]), 1 | 2 | 6 | 7) { 1 } else { 8 };
-        described.then_some(u64::from(read_u32([c0, c1, c2, c3])) * width)
+        let width = if matches!(entry.ty, 1 | 2 | 6 | 7) { 1 } else { 8 };
+        described.then_some(entry.count.saturating_mul(width))
     });
     let most = MAX_EXIF_VALUES.min(bytes.len() as u64);
     declared.fold(0, |copied, len| if len <= most - copied { copied + len } else { copied })
