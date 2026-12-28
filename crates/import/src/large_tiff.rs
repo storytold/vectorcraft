@@ -4,21 +4,20 @@
 
 use craft_image_codecs::{ChannelLayout, CodecError, DecodeWarning, Limits, SampleType, TiffBands};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::png_rows::{Rows, png_from_bands};
+use vectorcraft_doc::png_rows::{Rows, band_writer_buffer_bytes, png_from_bands};
 use vectorcraft_doc::source::{SourceError, free_memory, need_memory};
 
 use super::Result;
 use super::load::{RasterImage, err, stored, tiff_channels_note, tiff_profile};
 
-/// The memory that writing a group of rows takes beside the group, in groups: the copy in the PNG's
-/// layout, the rows that wait to be compressed, and the compressed rows.
+/// Extra copies of a group for layout conversion, pending rows, and compression.
 const COPIES: u64 = 3;
 
 /// The [`RasterImage::note`] of an image whose last strips or tiles aren't in the file.
 pub(super) const CUT_SHORT: &str = "part of this TIFF image is missing: its file is cut short";
 
-/// The [`RasterImage::note`] of an image whose file has Photoshop layers beside its flat pixels.
-pub(super) const LAYERS_LEFT_OUT: &str = "this TIFF image is too large to read transparency from its Photoshop layers";
+/// The [`RasterImage::note`] of an image with unread layer transparency.
+pub(super) const LAYERS_LEFT_OUT: &str = "this TIFF image is too large to read transparency from its layers";
 
 /// Why reading stopped.
 enum Stop {
@@ -49,6 +48,10 @@ pub(super) fn image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Re
     if free_memory().is_none() {
         return Ok(None);
     }
+    let Some(metadata_bytes) = vectorcraft_doc::cmyk::tiff_band_metadata_bytes(bytes) else { return Ok(None) };
+    if metadata_bytes != 0 {
+        need_memory(metadata_bytes)?;
+    }
     let limits = Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance };
     let Ok(mut bands) = TiffBands::open(bytes, None, &limits) else { return Ok(None) };
     let (layout, sample) = (bands.layout(), bands.sample_type());
@@ -59,7 +62,7 @@ pub(super) fn image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Re
     // The layers an image read whole gets its transparency from, when they have it. Their copy is let go of.
     let layers = bands.meta.photoshop_layers.take().is_some() && layout == ChannelLayout::Rgb && sample == SampleType::U8;
     let group = bands.group_bytes().map_err(err)? as u64;
-    let room = group.saturating_mul(1 + COPIES).saturating_add(bands.decode_scratch_bytes());
+    let room = group.saturating_mul(1 + COPIES).saturating_add(bands.decode_scratch_bytes()).saturating_add(band_writer_buffer_bytes());
     need_memory(room)?;
     let (width, height) = bands.dimensions();
     let icc = tiff_profile(bytes, bands.icc.take()).filter(|icc| !icc.is_empty());

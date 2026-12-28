@@ -1156,6 +1156,7 @@ fn file_tiles(
     let keep = !f.opts.kept_images_only;
     // Where there is room for it, beside the table of a tint; the tiles are drawn without it too.
     let previews = keep && f.opts.image_mips && size.is_none() && copy_bytes.saturating_add(256 * 3 * 4) <= crate::paint::decode_room();
+    let preview_failures = previews.then(crate::paint::DecodeMark::now);
     if previews && preview_blocks_tiles(&key.content, || keep_preview(f, im, blob, embedded, tint, threads)) {
         return Some(None);
     }
@@ -1191,6 +1192,9 @@ fn file_tiles(
     let mut out = window.pixmap();
     for (tile, shown) in tiles {
         window.paste(&mut out, &*shown?, tile);
+    }
+    if let Some(failures) = preview_failures {
+        failures.restore();
     }
     let pm = Arc::new(out);
     images::store().note_window(&pm);

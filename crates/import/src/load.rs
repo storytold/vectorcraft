@@ -238,7 +238,7 @@ fn box_image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Result<Ra
 
 /// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy,
 /// read within `most` bytes when [`raster_allowance`] is more.
-fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
+pub(super) fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     let mut img = decode_raster(bytes, shared, most)?;
     if img.note.is_none() {
         img.note = tiff_channels_note(bytes);

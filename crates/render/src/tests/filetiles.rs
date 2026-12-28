@@ -138,7 +138,8 @@ fn a_clipped_tinted_tile_needs_room_for_the_converted_tile() {
     let small_copy = draw(5_000_000);
     let whole_tile = draw(10_000_000);
     let at = 20 * 100 + 20;
-    assert!(whole_tile[at..at + 10].iter().all(|p| p[0] > p[1] && p[1] == p[2]));
+    let red = whole_tile[at..at + 10].iter().filter(|p| p[0] > p[1] && p[1] == p[2]).count();
+    assert_eq!(red, 10);
     assert!(!near(&small_copy[at..at + 10], &whole_tile[at..at + 10]));
 }
 
@@ -188,9 +189,31 @@ fn tiles_are_drawn_when_the_preview_decode_is_refused_for_room() {
         assert!(paint::tiled_sizes(file).unwrap().copy_bytes + 3072 < room);
         paint::with_decode_room(room, || {
             assert_eq!(paint::decode_pixmap_or_why(file).err(), Some(paint::Undecoded::NoRoom));
+            let failures = crate::decode_failures();
             let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &hard_pixels());
             assert!((0..100).all(|y| shown.pixel(0, y)[0].abs_diff(gray(y)) <= 1));
+            assert_eq!(crate::decode_failures(), failures);
         });
+    });
+}
+
+#[test]
+fn tiles_need_room_for_accumulators_and_tint_tables() {
+    let file = pattern(9);
+    with_allowance(ALLOWANCE, || {
+        let sizes = paint::tiled_sizes(&file).unwrap();
+        let scratch = sizes.copy_bytes - u64::from(sizes.reduced.0) * u64::from(sizes.reduced.1) * 4;
+        let side = u64::from(images::TILE);
+        let edge = u64::from(SIDE) - side;
+        let pixels = scratch + (side + edge) * edge * 4;
+        let accumulators = (side + edge) * 40;
+        let tables = 2 * 256 * 3 * 4;
+        let read = |room, tint| paint::with_decode_room(room, || paint::decode_tiles(&file, 0, &[(0, 1), (1, 1)], tint));
+        assert!(read(pixels + accumulators - 1, None).is_none());
+        assert!(read(pixels + accumulators, None).is_some());
+        let tint = images::Tint::OPAQUE;
+        assert!(read(pixels + accumulators + tables - 1, Some(&tint)).is_none());
+        assert!(read(pixels + accumulators + tables, Some(&tint)).is_some());
     });
 }
 
@@ -223,7 +246,7 @@ fn tiles_end_with_the_image() {
 fn an_image_decoded_whole_past_the_limit_needs_free_memory() {
     let gif = gif([30, 120, 200, 255]);
     let read = |free: Option<u64>| with_free(free, None, || with_allowance(16_000, || paint::decode_pixmap_or_why(&gif)));
-    let pm = read(Some(1 << 40)).ok().expect("decoded at reduced size");
+    let pm = read(Some(1 << 40)).expect("decoded at reduced size");
     let c = pm.sample(36, 27);
     assert_eq!((pm.width(), pm.height(), [c.r, c.g, c.b]), (73, 54, [30, 120, 200]));
     assert_eq!(read(Some(SPARE_MEMORY + 16_000)).err(), Some(paint::Undecoded::NoRoom), "tried again later");
@@ -266,7 +289,7 @@ fn an_animated_webp_past_the_limit_needs_its_frame_and_canvas() {
     let read = |free| with_free(Some(SPARE_MEMORY + free), None, || with_allowance(16_000, || paint::decode_pixmap_or_why(&file)));
     assert_eq!(read(50_000).err(), Some(paint::Undecoded::NoRoom));
     assert_eq!(read(70_000).err(), Some(paint::Undecoded::NoRoom));
-    let pm = read(90_000).ok().expect("the frame and canvas fit");
+    let pm = read(90_000).expect("the frame and canvas fit");
     assert!(u32::from(pm.width()) < w);
     assert_eq!(pm.sample(0, 0).a, 160);
 }
@@ -304,7 +327,7 @@ fn check_whole_reduction(file: &[u8], allowance: u64) {
     let (w, h, sample_bytes) = vectorcraft_doc::decode::decoded_layout(file, format).unwrap();
     assert!(u64::from(w) * u64::from(h) * sample_bytes > allowance);
     let read = |free| with_free(Some(SPARE_MEMORY + free), None, || with_allowance(allowance, || paint::decode_pixmap_or_why(file)));
-    let pm = read(1 << 20).ok().expect("decoded at reduced size");
+    let pm = read(1 << 20).expect("decoded at reduced size");
     assert!(u32::from(pm.width()) < w && u32::from(pm.height()) < h);
     let c = pm.sample(0, 0);
     assert!([c.r, c.g, c.b].into_iter().zip([30, 120, 200]).all(|(got, want)| got.abs_diff(want) <= 2));

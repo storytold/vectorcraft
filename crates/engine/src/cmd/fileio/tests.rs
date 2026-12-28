@@ -59,7 +59,7 @@ fn a_large_tiff_reports_omitted_photoshop_layers_from_disk_and_bytes() {
         vectorcraft_doc::with_max_raster_alloc(8_000, || {
             for source in [Source::File(&file), Source::Borrowed(&bytes)] {
                 let opened = load::load_source("layers.tiff", source).unwrap();
-                assert!(opened.warnings.iter().any(|note| note == "this TIFF image is too large to read transparency from its Photoshop layers"));
+                assert!(opened.warnings.iter().any(|note| note == "this TIFF image is too large to read transparency from its layers"));
             }
         });
     });

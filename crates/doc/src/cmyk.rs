@@ -1204,6 +1204,20 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
 }
 
+/// Bytes of ICC, layer and resource payloads copied when the default TIFF page opens in bands.
+/// Reads the tag entries without copying their values.
+pub fn tiff_band_metadata_bytes(bytes: &[u8]) -> Option<u64> {
+    let page = craft_image_codecs::tiff_default_page(bytes).ok()?;
+    let entries = ShownEntries::at(bytes, usize::try_from(page.ifd_offset).ok()?)?;
+    let size = |tag| entries.byte_tag_len(bytes, tag);
+    let icc = size(34675);
+    if page.index == 0 {
+        let (resources, layers) = craft_image_codecs::tiff_photoshop_tags(bytes);
+        return Some(icc.saturating_add(resources.map_or(0, |b| b.len() as u64)).saturating_add(layers.map_or(0, |b| b.len() as u64)));
+    }
+    Some(icc.saturating_add(size(34377)).saturating_add(size(37724)))
+}
+
 /// The entries of the directory of the image a TIFF or BigTIFF is shown as ([`shown_page`]).
 struct ShownEntries<'a> {
     /// The offset of the first entry.
@@ -1232,7 +1246,10 @@ impl<'a> ShownEntries<'a> {
     /// `None` for bytes that aren't a TIFF or a BigTIFF, and for a directory cut off by the end of
     /// the file.
     fn new(bytes: &'a [u8]) -> Option<Self> {
-        let ifd = shown_page(bytes)?.ifd;
+        Self::at(bytes, shown_page(bytes)?.ifd)
+    }
+
+    fn at(bytes: &'a [u8], ifd: usize) -> Option<Self> {
         // A BigTIFF counts and points with 8 bytes where a TIFF uses 2 and 4.
         let (count_len, len) = if crate::ppi::is_big_tiff(bytes) { (8, 20) } else { (2, 12) };
         let first = ifd.checked_add(count_len)?;
@@ -1240,6 +1257,13 @@ impl<'a> ShownEntries<'a> {
         let count = usize::try_from(uint(bytes.get(ifd..first)?, le)).ok()?;
         let raw = bytes.get(first..first.checked_add(count.checked_mul(len)?)?)?;
         Some(Self { first, raw, len, le })
+    }
+
+    /// Length of the first recognized entry for a byte tag, when its payload fits in the file.
+    fn byte_tag_len(&self, bytes: &[u8], tag: u16) -> u64 {
+        let Some(entry) = self.iter().find(|e| e.tag == tag && matches!(e.ty, 1..=13 | 16..=18)) else { return 0 };
+        let at = if entry.count <= self.word() as u64 { entry.value_at as u64 } else { entry.points_to };
+        if matches!(entry.ty, 1 | 2 | 6 | 7) && at.checked_add(entry.count).is_some_and(|end| end <= bytes.len() as u64) { entry.count } else { 0 }
     }
 
     /// How many bytes an entry's word has: 4 in a TIFF, 8 in a BigTIFF.

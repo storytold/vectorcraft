@@ -376,8 +376,11 @@ pub fn drawn_in_tiles(bytes: &[u8]) -> bool {
 /// The size of an image that is [`drawn_in_tiles`], its [`reduced_size`], and the bytes that the copy
 /// of that size and reading it take.
 pub(crate) struct Tiled {
+    /// The image's original size in pixels.
     pub size: (u32, u32),
+    /// The smaller copy's size in pixels.
     pub reduced: (u32, u32),
+    /// The bytes of the smaller copy and the buffers used to read it.
     pub copy_bytes: u64,
 }
 
@@ -393,7 +396,7 @@ pub(crate) fn tiled_sizes(bytes: &[u8]) -> Option<Tiled> {
 pub(crate) fn rows_bilevel(bytes: &[u8], stencil: bool) -> Option<bool> {
     use craft_image_codecs::{CodecError, PngDecodeRows};
     let r = tiled(bytes)?;
-    let per_pixel = std::mem::size_of::<[u64; 4]>() + std::mem::size_of::<u64>() + std::mem::size_of::<vello_cpu::color::PremulRgba8>();
+    let per_pixel = Shrink::ACCUMULATOR_BYTES + std::mem::size_of::<vello_cpu::color::PremulRgba8>();
     let row_bytes = u64::from(r.size.0) * per_pixel as u64;
     if r.scratch.saturating_add(row_bytes) > decode_room() {
         return None;
@@ -731,14 +734,17 @@ pub(crate) fn decode_tiles(bytes: &[u8], mip: u8, tiles: &[(u32, u32)], tint: Op
     let mut room = r.scratch;
     for &(col, row) in tiles {
         let ((x, tw), (rows, th)) = (along(col, w)?, along(row, h)?);
-        room = room.saturating_add(u64::from(tw) * u64::from(th) * 4);
+        let table = tint.and_then(|t| t.table());
+        let tile_bytes = u64::from(tw) * (u64::from(th) * 4 + Shrink::ACCUMULATOR_BYTES as u64);
+        let table_bytes = table.as_ref().map_or(0, std::mem::size_of_val);
+        room = room.saturating_add(tile_bytes + table_bytes as u64);
         if room > decode_room() {
             return None;
         }
         let mut shrink = Shrink::new((tw.checked_mul(side)?, th.checked_mul(side)?), (tw, th));
         shrink.source = source.clone();
         shrink.tint = tint.cloned();
-        shrink.table = tint.and_then(|t| t.table()).map(Box::new);
+        shrink.table = table.map(Box::new);
         reads.push(TileRead { part: x.start as usize * per_pixel..x.end as usize * per_pixel, rows, shrink });
     }
     #[cfg(test)]
@@ -785,6 +791,9 @@ struct Shrink {
 }
 
 impl Shrink {
+    /// Bytes of sums and counts per pixel in the row being made.
+    const ACCUMULATOR_BYTES: usize = std::mem::size_of::<[u64; 4]>() + std::mem::size_of::<u64>();
+
     fn new(size: (u32, u32), to: (u32, u32)) -> Self {
         let n = to.0 as usize;
         Self {
