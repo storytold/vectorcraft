@@ -775,6 +775,34 @@ pub fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
+/// East Asian letters by Unicode script, plus CJK punctuation, width forms and compatibility symbols.
+pub fn is_east_asian_character(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    let east_asian_letter = |script| east_asian_script(script) || matches!(script, Script::Tangut | Script::Nushu | Script::Khitan_Small_Script);
+    let east_asian = |c: char| {
+        is_cjk(c)
+            || matches!(c as u32, 0x203B | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F | 0x16FE0..=0x16FFF | 0x1D372..=0x1D376 | 0x1F200..=0x1F265)
+            || east_asian_letter(c.script())
+            || {
+                // Shared punctuation can also belong to scripts used in ordinary Latin text.
+                let mut scripts = c.script_extension().iter();
+                scripts.next().is_some_and(|first| east_asian_letter(first) && scripts.all(east_asian_letter))
+            }
+    };
+    if east_asian(c) {
+        return true;
+    }
+    let mut found = false;
+    unicode_normalization::char::decompose_compatible(c, |part| found |= east_asian(part));
+    found
+}
+
+fn east_asian_script(script: Script) -> bool {
+    matches!(script, Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo | Script::Yi)
+}
+
 /// The faces of a text's runs ([`FontDb::style_face`] of each run's style), each looked up the first
 /// time layout asks for it and kept for the rest of that layout.
 pub(crate) type RunFaces = [std::cell::OnceCell<Option<Arc<FontFace>>>];
@@ -1258,7 +1286,7 @@ fn profile_correction(
 /// Does `c` take part in Optical spacing? Ideographs, kana, hangul and the fullwidth and CJK
 /// punctuation forms sit on the em grid and dashes join end to end: they keep the font's spacing.
 fn optical_spaces(c: char) -> bool {
-    !matches!(c.script(), Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo | Script::Yi)
+    !east_asian_script(c.script())
         && !matches!(c, '\u{3000}'..='\u{303F}' | '\u{3200}'..='\u{33FF}' | '\u{FE30}'..='\u{FE4F}' | '\u{FF00}'..='\u{FFEF}')
         && !matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}')
 }
