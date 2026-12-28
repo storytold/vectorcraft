@@ -557,7 +557,8 @@ fn the_controls_of_the_options_pane_start_at_one_edge() {
 /// The options stand beside the items in a wide window and under them, inside the window, in a narrow one.
 #[test]
 fn the_options_go_under_the_items_in_a_narrow_window() {
-    for (extended, width, beside) in [(true, 1100.0, true), (true, 480.0, false), (false, 1100.0, true), (false, 480.0, false)] {
+    let widths = [(1100.0, true), (480.0, false), (420.0, false)];
+    for (extended, (width, beside)) in [true, false].into_iter().flat_map(|extended| widths.map(|at| (extended, at))) {
         let mut panel = panel(extended);
         panel.exact_window(egui::vec2(width, 1000.0));
         for _ in 0..10 {
@@ -569,5 +570,35 @@ fn the_options_go_under_the_items_in_a_narrow_window() {
         assert!(options.left() >= 0.0 && options.right() <= width, "{options:?} is inside the {width} pt window");
         assert_eq!(options.left() >= items.right(), beside, "{options:?} beside {items:?} at {width} pt");
         assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
+        let clear = panel.painted_runs("Clear Selection");
+        assert!(clear.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "Clear Selection is whole at {width} pt: {clear:?}");
+        assert!(is_whole(&panel, "Prefix:", Role::TEXT_INPUT), "the Prefix field is whole at {width} pt");
+        let [bleed, fill] = ["Include Bleed", "Include Artboard Fill"].map(|caption| panel.painted(caption)[0].height());
+        assert!((fill - bleed).abs() < 1.0, "Include Artboard Fill is on one line at {width} pt: {fill} and {bleed}");
+    }
+}
+
+/// Whether the control of `role` named `name` shows with no part cut.
+fn is_whole(panel: &Panel, name: &str, role: Role) -> bool {
+    let whole = panel.rect_role(name, role);
+    panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+}
+
+/// In a small window the dialog scrolls down to the last of the options, the Save button of a new preset.
+#[test]
+fn a_small_window_scrolls_to_the_last_option() {
+    for extended in [true, false] {
+        let mut panel = panel(extended);
+        set(&panel, "__savePreset", json!("Digital"));
+        panel.exact_window(egui::vec2(420.0, 360.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(!is_whole(&panel, "Save", Role::BUTTON), "Save is below the window, more options {extended}");
+        panel.reveal("Save");
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(is_whole(&panel, "Save", Role::BUTTON), "the dialog scrolls to Save, more options {extended}");
     }
 }

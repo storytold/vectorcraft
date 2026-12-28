@@ -117,8 +117,9 @@ pub(crate) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer",
 /// context's memory because the host drops a dialog that closes in the pass of the press before the pump runs.
 const EXTENDED_PICKED: &str = "vectorcraft.export-for-screens.extended-picked";
 
-/// The items pane and the options pane, which stands under the items where the two do not fit beside each other.
-const PANES: &[ColumnWidth] = &[ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
+/// The items pane and the options pane, which stands under the items where the two do not fit beside each other. Each is
+/// as wide as its content: a column that shares the room squeezes a pane too wide for its share and does not stack.
+const PANES: &[ColumnWidth] = &[ColumnWidth::Content; 2];
 
 /// The check column of the list view, its name column and, with 3D assets, their mesh formats.
 const CHECK: ColumnKey = ColumnKey::new("check");
@@ -1051,7 +1052,7 @@ impl ExportForScreensDialog {
             self.artboard_items(ui, fields);
         }
         let names_off = self.only_3d(fields).then(asset_export::only_3d_names_reason);
-        Row::new().show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
             let views = [
                 Entry::new("grid".to_string(), tl!("Grid View")).icon(IconId::new("layout-grid")),
                 Entry::new("list".to_string(), tl!("List View")).icon(IconId::new("dc-list-view")),
@@ -1064,12 +1065,15 @@ impl ExportForScreensDialog {
             if Button::new(tl!("Clear Selection")).show(ui).clicked() {
                 clear_selection(self.doc.as_ref().map_or(0, |s| s.doc.artboards.len()), fields);
             }
-            Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
-            let prefix = text(fields, "prefix").to_string();
-            let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
-            if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
-                fields.insert("prefix".into(), json!(p));
-            }
+            // The caption goes to the next line with its field.
+            Row::new().show(ui, |ui, _| {
+                Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
+                let prefix = text(fields, "prefix").to_string();
+                let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
+                if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
+                    fields.insert("prefix".into(), json!(p));
+                }
+            });
         });
         Row::new().show(ui, |ui, _| {
             let label = tl!("Filename Pattern");
