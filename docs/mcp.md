@@ -1432,7 +1432,7 @@ the suite) keep the agent to the folders you give it:
   leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
   its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
-  Home screen's Recent Files list.
+  Home screen, which lists the recent files in the last view the user chose.
 - `file.reopenClosed {position?}` (File › Reopen Closed Document › Last Closed) opens the document closed last again, in
   its old tab place with its view, its undo steps and the changes it had when it closed, saved or not, and takes it off
   the list. `position` (1 to 5, 1 the newest) picks another document of the list, as `file.reopenClosed1` to
@@ -19394,7 +19394,7 @@ their own Anti-aliasing option),
 control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK and Gray percent fields show and take
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
-off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
+off, an empty window, and the Home button or `app.home` still shows the screen; its Recent Files show as List or Grid, and the desktop app keeps the choice), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus),
