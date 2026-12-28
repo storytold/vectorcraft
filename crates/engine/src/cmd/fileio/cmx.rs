@@ -111,6 +111,7 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
         guides: Vec::new(),
         warnings: Vec::new(),
         left_out: Default::default(),
+        open_curves_filled: None,
     };
     // The limits `document.open` reads `.cmx` files with, so the file opens whole again.
     let written = craft_cdr::write_cmx(&drawing, Limits::default()).map_err(|e| bad(C, e.to_string()))?;
