@@ -1656,6 +1656,41 @@ fn stacked_transform_offsets_check_reach_without_making_copies() {
     assert_eq!(COPIES_MADE.get(), 0);
 }
 
+/// A limit on copies stops a Transform effect before the path has more subpaths than the limit has
+/// objects. Copies that are only placed stop there too.
+#[test]
+fn a_limit_on_copies_stops_an_effect_before_it_makes_them() {
+    use crate::distort::{COPIES_MADE, transform};
+    use vectorcraft_doc::live::with_placement_work_limiting_copies;
+
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = shapes::rectangle(bounds);
+    for (copies, fits) in [(3, true), (4, false)] {
+        let params = json!({"moveH": 20, "copies": copies});
+        COPIES_MADE.set(0);
+        let made = with_placement_work_limiting_copies(&mut 4, || (transform(&square, bounds, &params, 0).subpaths.len(), 0));
+        assert_eq!((made, COPIES_MADE.get()), (fits.then_some((4, 0)), 3), "{copies} copies");
+        let placed = with_placement_work_limiting_copies(&mut 4, || (transform_offsets(std::slice::from_ref(&params), &square).is_some(), 0));
+        assert_eq!(placed, fits.then_some((true, 0)), "{copies} copies placed");
+    }
+}
+
+/// The size with copies counts the points and the object of a square once for each time that its effects
+/// and those of its group draw it.
+#[test]
+fn a_size_with_copies_multiplies_what_the_effects_draw() {
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let copying = |copies: usize| fx("distort.transform", json!({"moveH": 20, "copies": copies}));
+    square.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects: vec![copying(2)], ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    assert_eq!(copied_size(&square), 3 * 5);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    assert_eq!(copied_size(&group), 1 + 15);
+    group.appearance.effects = vec![copying(9), copying(1)];
+    assert_eq!(copied_size(&group), 20 * 16);
+    group.appearance.effects[0].visible = false;
+    assert_eq!(copied_size(&group), 2 * 16);
+}
+
 /// A 10 pt square painted with a red to blue gradient and a Transform effect with 2 copies.
 fn gradient_copies(id: u64) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};

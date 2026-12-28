@@ -15557,8 +15557,9 @@ and the art of a recolored symbol instance also count. Images of raster effects 
 separate limits above and do not count toward this limit. An object whose effects would go past that stays as it is,
 as one with a geometry effect that can't be applied in full does, with the same warning or error.
 `object.expand` keeps to this limit too when it expands effects. The blend steps it makes have a limit of 4,000,000
-objects of their own. The effects of a path whose gradient or pattern fill it expands afterward take from what the other
-effects left, and a path that the first step left as it is because of this limit keeps those fills and its strokes too.
+objects of their own. The effects of a path whose strokes it outlines, or whose gradient or pattern fill it expands,
+afterward take from what the other effects left. A path that the first step left as it is because of this limit, or whose
+stroke effects go past it, keeps those fills and its strokes too.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
 Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart

@@ -726,8 +726,8 @@ mod view_items;
 
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
-    brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each, drawn_outline,
-    drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each,
+    bounds_within_limit, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each,
+    drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each,
     export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with, painted_extent,
     painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
