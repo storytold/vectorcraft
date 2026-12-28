@@ -987,10 +987,11 @@ impl InkSum {
         }
     }
 
-    /// The mean color of the samples of `ink`, preferring the solid ones to exclude the blended edges.
-    /// Black, or white for light ink, when there are none.
+    /// The mean color of the samples of `ink`. Use solid samples alone when they make up at least
+    /// half of the ink. A few isolated highlights or dark pixels should not set the whole color.
+    /// Black, or white for light ink, when there are no samples.
     fn color(&self, ink: Ink, space: ImageSampleSpace) -> Color {
-        let [r, g, b, count] = if self.solid[3] > 0 { self.solid } else { self.all };
+        let [r, g, b, count] = if self.solid[3] >= self.all[3].div_ceil(2) { self.solid } else { self.all };
         if count == 0 {
             return if ink.light { Color::rgb8(255, 255, 255) } else { Color::rgb8(0, 0, 0) };
         }

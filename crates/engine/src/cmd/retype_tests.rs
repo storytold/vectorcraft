@@ -934,6 +934,8 @@ fn light_ink_takes_the_mean_color_of_its_solid_pixels() {
         _ => [240, 230, 200, 255],
     });
     assert_eq!(color(&mixed, &letter), Color::rgb8(240, 230, 200));
+    let midtone = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| if (x, y) == (5, 5) { [255; 4] } else { [255, 165, 0, 255] });
+    assert_eq!(color(&midtone, &letter), Color::rgb8(255, 166, 3));
     let edges = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [150, 150, 150, 255]);
     assert_eq!(color(&edges, &letter), Color::rgb8(150, 150, 150));
     assert_eq!(color(&edges, &[]), Color::rgb8(255, 255, 255));
@@ -1927,7 +1929,8 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
         }
     });
     assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
-    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    // The two shades each cover 32 of the ring's 64 retained pixels.
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 5 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
     assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
     assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
     assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
