@@ -499,8 +499,9 @@ impl Writer<'_> {
         // The canvas draws the tile as an image, which can be larger or smaller than the tile is on the
         // page: the images of gradients in the def follow that size.
         let placed_on_page = self.outer_xf * m;
-        let page = self.canvas_space.place.page * placed_on_page;
-        let drawn = def.drawn_space(page, self.canvas_space.place.drawn);
+        let place = self.canvas_space.place;
+        let page = place.page * placed_on_page;
+        let drawn = def.drawn_space(page, place.drawn);
         let sizes = ImageSizes::of(drawn * page, page);
         let in_mask = self.canvas_space.in_mask;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
@@ -549,7 +550,8 @@ impl Writer<'_> {
         let clips = self.fine_clips;
         let saved_outer_xf = self.outer_xf;
         self.outer_xf = placed_on_page;
-        let saved_drawn = std::mem::replace(&mut self.canvas_space.place.drawn, drawn);
+        self.canvas_space.place.drawn = drawn;
+        self.canvas_space.place.shown_drawn = def.drawn_space(place.shown * placed_on_page, place.shown_drawn);
         let images = self.canvas_space.images;
         let mask_images = self.canvas_space.mask_images;
         let saved_decimals = self.decimals;
@@ -601,7 +603,7 @@ impl Writer<'_> {
         self.around_stretch = around;
         self.group_xf = saved_group_xf;
         self.outer_xf = saved_outer_xf;
-        self.canvas_space.place.drawn = saved_drawn;
+        self.canvas_space.place = place;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -924,7 +926,8 @@ impl Writer<'_> {
     /// caps and arrowheads can reach past the box), clipped to `clip` (outlines in user space
     /// filled by `rule`), in a group with `props` and the `side` attribute. A freeform gradient's PNG
     /// uses a grid based on its drawn size ([`Self::canvas_placement`]), at least as fine as at the
-    /// gradient's own size. The canvas's sampling grid sets the colors that extend past the box
+    /// gradient's own size and at the size the art around it, such as enlarged type, gives it
+    /// ([`Self::drawn_axis_scales`]). The canvas's sampling grid sets the colors that extend past the box
     /// ([`freeform_pixels`]). A linear, radial, conic or diamond gradient is sampled at the
     /// document's raster effects resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's
     /// noise on a fill and two spot inks side by side printed over each other
@@ -978,7 +981,8 @@ impl Writer<'_> {
                 let points = g.freeform_on(b);
                 let mask_dependent = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && points.shared_model() == Some(Model::Lab);
                 let in_inks = mask_dependent && !self.canvas_space.in_mask;
-                let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), in_inks);
+                let least = self.drawn_axis_scales();
+                let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), least, in_inks);
                 cover = covered;
                 (rgba, cols, rows, mask_dependent)
             } else {
@@ -1579,19 +1583,18 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// Returns straight RGBA pixels for a freeform gradient on the painted box `b`, with their grid
 /// dimensions and bounds. Each PNG pixel comes from a cell of the grid sized for `b` as `placed`
 /// draws it at two device pixels per point, with at least as many cells along each axis as at the
-/// gradient's own size. Whole cells extend this grid to reach `cover`. If an axis would exceed
+/// gradient's own size and at `least` times its lengths along x and y. Whole cells extend this grid to
+/// reach `cover`. If an axis would exceed
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
 /// canvas can sample Lab points in larger cells ([`Freeform::page_grid`]).
-fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
+fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{PAGE_PX, grid_size, spread_scale};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
-    let scales = axis_scales(placed);
-    // The drawn size has the most cells along its longer side only: the other keeps its own.
-    let own = grid(b.width(), b.height());
-    let drawn = grid(b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
-    let (cols, rows) = (own.0.max(drawn.0), own.1.max(drawn.1));
+    // An enlarged size has the most cells along its longer side only: the other keeps its own.
+    let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
+    let (cols, rows) = sizes.into_iter().fold((1, 1), |most, size| (size.0.max(most.0), size.1.max(most.1)));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The pixels along a side and where they start and end: `cells` of `cell` from `lo` to `hi`,
     // and those that reach `from` before and `to` after them. A whole number of cells stays that
@@ -1966,12 +1969,12 @@ mod freeform_pixel_tests {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
         let points = g.freeform_on(b);
-        let (own, cols, rows, covered) = freeform_pixels(&points, b, b, Affine::IDENTITY, false);
+        let (own, cols, rows, covered) = freeform_pixels(&points, b, b, Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((cols, rows, covered), (64, 32, b));
         assert_eq!((cols, rows), vectorcraft_color::freeform::grid_size(b, 200.0));
         // Twice as wide, to the right: each row is the box's row, then its last pixel repeated.
         let double = Rect::new(0.0, 0.0, 200.0, 50.0);
-        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&points, b, double, Affine::IDENTITY, false);
+        let (wide, wide_cols, wide_rows, covered) = freeform_pixels(&points, b, double, Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((wide_cols, wide_rows, covered), (128, 32, double));
         let row = 64 * 4;
         assert_eq!((own.len(), wide.len()), (32 * row, 32 * row * 2));
@@ -1980,7 +1983,7 @@ mod freeform_pixel_tests {
             assert_eq!(inside, own);
             assert_eq!(past, own[row - 4..].repeat(64));
         }
-        let (_, capped, _, covered) = freeform_pixels(&points, b, Rect::new(0.0, 0.0, 1e6, 50.0), Affine::IDENTITY, false);
+        let (_, capped, _, covered) = freeform_pixels(&points, b, Rect::new(0.0, 0.0, 1e6, 50.0), Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
     }
 
@@ -1989,11 +1992,12 @@ mod freeform_pixel_tests {
     fn a_stretched_gradient_takes_the_cells_of_its_drawn_size() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 1.0);
-        let cells = |b, [x, y]: [f64; 2]| {
-            let (_, cols, rows, covered) = freeform_pixels(&g.freeform_on(b), b, b, Affine::scale_non_uniform(x, y), false);
+        let cells_at_least = |b, [x, y]: [f64; 2], least| {
+            let (_, cols, rows, covered) = freeform_pixels(&g.freeform_on(b), b, b, Affine::scale_non_uniform(x, y), least, false);
             assert_eq!(covered, b);
             (cols, rows)
         };
+        let cells = |b, scales| cells_at_least(b, scales, [1.0; 2]);
         assert_eq!(cells(b, [1.0, 1.0]), (64, 2));
         assert_eq!(cells(b, [1.0, 100.0]), (64, 64));
         assert_eq!(cells(b, [4.0, 100.0]), (256, 64));
@@ -2001,6 +2005,9 @@ mod freeform_pixel_tests {
         let square = Rect::new(0.0, 0.0, 100.0, 100.0);
         assert_eq!(cells(square, [1.0, 1.0]), (64, 64));
         assert_eq!(cells(square, [100.0, 1.0]), (256, 64));
+        // Art that is enlarged inside a reduced tile keeps the cells of its enlarged size.
+        assert_eq!(cells_at_least(square, [1.0, 1.0], [2.0, 2.0]), (128, 128));
+        assert_eq!(cells_at_least(square, [2.0, 2.0], [0.5, 0.5]), (128, 128));
     }
 
     /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the
@@ -2011,9 +2018,9 @@ mod freeform_pixel_tests {
         // 64 × 32 cells of 1.5625 points.
         let b = Rect::new(0.0, 0.0, 100.0, 50.0);
         let points = g.freeform_on(b);
-        let (own, ..) = freeform_pixels(&points, b, b, Affine::IDENTITY, false);
+        let (own, ..) = freeform_pixels(&points, b, b, Affine::IDENTITY, [1.0; 2], false);
         // 1.28 cells to the left, 0.64 above and 0.32 to the right.
-        let (rgba, cols, rows, covered) = freeform_pixels(&points, b, Rect::new(-2.0, -1.0, 100.5, 50.0), Affine::IDENTITY, false);
+        let (rgba, cols, rows, covered) = freeform_pixels(&points, b, Rect::new(-2.0, -1.0, 100.5, 50.0), Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((cols, rows), (2 + 64 + 1, 1 + 32));
         assert_eq!(covered, Rect::new(-3.125, -1.5625, 101.5625, 50.0));
         let (row, wide_row) = (64 * 4, 67 * 4);

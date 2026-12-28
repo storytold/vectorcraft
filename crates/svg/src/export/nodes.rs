@@ -4040,7 +4040,7 @@ impl Writer<'_> {
         if self.opts.editor_markers {
             return ArtPlace::default();
         }
-        let ArtPlace { page, shown, drawn } = self.canvas_space.place;
+        let ArtPlace { page, shown, drawn, shown_drawn } = self.canvas_space.place;
         let (page, shown, canvas) = (page * placed, shown * placed, drawn * page * placed);
         // Rounding up a tile's pixel dimensions can make a turned symbol lean slightly.
         let leans = |a| DrawnSize::of(a).lean.abs() > 0.05;
@@ -4052,11 +4052,11 @@ impl Writer<'_> {
                 Affine::scale_non_uniform(x.min(across * 2.0), y.min(down * 2.0))
             };
             // A freeform gradient uses the edge colors of its size on the canvas, including at smaller sizes.
-            let (sampled, canvas) = (step(page, shown, least_page_scale, 1e-6), step(canvas, drawn * shown, 0.0, 0.05));
-            return ArtPlace { page: sampled, shown, drawn: canvas * sampled.inverse() };
+            let (sampled, canvas) = (step(page, shown, least_page_scale, 1e-6), step(canvas, shown_drawn * shown, 0.0, 0.05));
+            return ArtPlace { page: sampled, shown, drawn: canvas * sampled.inverse(), shown_drawn };
         }
         let back = Some(def_xf.inverse()).filter(|back| back.is_finite()).unwrap_or_default();
-        ArtPlace { page: page * back, shown: shown * back, drawn }
+        ArtPlace { page: page * back, shown: shown * back, drawn, shown_drawn }
     }
 
     /// The size and turn that the definition of symbol `key` for the instance being written is written
