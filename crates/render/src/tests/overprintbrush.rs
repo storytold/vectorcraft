@@ -140,6 +140,17 @@ fn an_isolated_group_in_overprinting_brush_art_darkens_as_one_picture() {
     assert_eq!(inks(&mut Renderer::new(), &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 0.0, 0.0], [0.0, 100.0, 0.0, 100.0]]);
 }
 
+/// An object of the brush in Multiply blends in that mode, over the brush's own black too.
+#[test]
+fn an_object_in_multiply_in_overprinting_brush_art_multiplies() {
+    let multiplied = |mut n: Node| {
+        Arc::make_mut(&mut n.children_mut().unwrap()[1]).blend = BlendMode::Multiply;
+        art(n)
+    };
+    let d = under_brush(multiplied, cmyk(0.0, 0.0, 1.0, 0.0));
+    assert_eq!(inks(&mut Renderer::new(), &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]);
+}
+
 /// A stroke with a blend mode of its own blends its art as a whole.
 #[test]
 fn brush_art_of_a_stroke_in_multiply_blends_as_a_whole() {

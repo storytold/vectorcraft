@@ -2552,12 +2552,14 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
 /// overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
 /// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. An
 /// isolated or knockout group without such a white darkens as one picture, as in the separations to PDF:
-/// what its members darken is not the art below the group.
+/// what its members darken is not the art below the group. An object with a blend mode of its own blends
+/// as one picture in that mode.
 pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    if n.blend != BlendMode::Normal {
+        return;
+    }
     if (n.isolate || n.knockout == Knockout::On) && !brush_has_knockout(n, discards_white) {
-        if n.blend == BlendMode::Normal {
-            n.blend = BlendMode::Darken;
-        }
+        n.blend = BlendMode::Darken;
         return;
     }
     match &mut n.kind {
