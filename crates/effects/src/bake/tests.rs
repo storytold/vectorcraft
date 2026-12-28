@@ -7585,8 +7585,13 @@ fn fresh_ids_keep_grouped_clipping_paint_excluded() {
 /// A 10 pt square with a black fill whose Transform effect makes `copies` copies: once it is baked, a
 /// group of a compound path with that many members and one.
 fn copied_square(id: u64, copies: usize) -> Node {
+    copied_square_by(id, copies, 1.0)
+}
+
+/// [`copied_square`] with each copy `step` pt to the right of the one before.
+fn copied_square_by(id: u64, copies: usize, step: f64) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
-    let effects = vec![fx("distort.transform", json!({"moveH": 1, "copies": copies}))];
+    let effects = vec![fx("distort.transform", json!({"moveH": step, "copies": copies}))];
     n.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) })];
     n
 }
@@ -7613,7 +7618,7 @@ fn copies_made_by_effects_in_live_objects_stop_at_the_allowance() {
     let mut plain = repeater.clone();
     let NodeKind::Repeat(spec) = &mut plain.kind else { panic!("a Repeater") };
     let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-    grid.distorted = false;
+    (grid.distorted, grid.boundary_distortion) = (false, None);
     // A writer that finds a distorted Repeater live warns of it. Another live object is counted as left
     // out, and a blend and the two in it as blends that lost their steps.
     for (what, n, counted) in
@@ -7651,7 +7656,7 @@ fn copies_in_the_steps_of_a_live_object_stop_at_the_limit() {
     let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
     spec.source[0] = Arc::new(copied_square(901, 50));
     let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-    grid.distorted = false;
+    (grid.distorted, grid.boundary_distortion) = (false, None);
     assert!(spec.instances(None) > 1);
     // The Repeater is counted for its own art that did not fit as well.
     for (what, n, refused) in [("a blend", blend(900, copied_square(901, 50), copied_square(902, 50)), 0), ("a Repeater", repeater, 1)] {
@@ -7693,7 +7698,7 @@ fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
         let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
         spec.source[0] = Arc::new(source);
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        grid.distorted = false;
+        (grid.distorted, grid.boundary_distortion) = (false, None);
         n
     };
     let plain = repeater(square(901));
@@ -7852,7 +7857,8 @@ fn copies_made_by_effects_in_nested_symbols_stop_at_the_limit() {
 fn copies_in_an_instance_with_its_own_effect_stop_at_the_limit() {
     for nested in [false, true] {
         let mut d = doc_with(if nested { instance(900, "Outer", Affine::IDENTITY) } else { offset_instance(900, "Inner") });
-        add_symbol(&mut d, "Inner", copied_square(800, 50));
+        // Copies that overlap become one path when they are offset, and add nothing to the art.
+        add_symbol(&mut d, "Inner", copied_square_by(800, 50, 20.0));
         add_symbol(&mut d, "Outer", Node::group(NodeId(819), vec![Arc::new(offset_instance(810, "Inner"))]));
         for (limit, left) in [(1_000, 0), (10, 1)] {
             let (before, lost) = (made::LIMIT.replace(limit), art_left_out());

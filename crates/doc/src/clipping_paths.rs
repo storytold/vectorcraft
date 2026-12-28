@@ -218,7 +218,7 @@ impl Node {
     /// stored art: for art kept elsewhere, as a brush keeps its art (first, as files keep it) and
     /// the art it draws into a document (on top, marked).
     pub fn put_clipping_paths(&mut self, at: ClippingPathAt) {
-        if let Some(n) = placed(&Arc::new(self.clone()), at, &mut vec![], &mut Moves::new()) {
+        if let Some(n) = placed(self, at, &mut vec![], &mut Moves::new()) {
             *self = n;
         }
     }
@@ -227,7 +227,7 @@ impl Node {
     /// path of a file, as [`Document::tidy_clipping_marks`] does in a document. This object is the
     /// root of its art, so its own mark comes off too.
     pub fn tidy_clipping_marks(&mut self) {
-        if let Some(n) = tidied(&Arc::new(self.clone()), false) {
+        if let Some(n) = tidied(self, false) {
             *self = n;
         }
     }
@@ -244,7 +244,7 @@ fn put_tree(root: &mut Arc<Node>, at: ClippingPathAt, moves: &mut Moves) {
 /// each) put at `at`, or None when none changes. Each clip whose clipping path moved is added to
 /// `moves` with its place (`path` is `n`'s), except those in opacity-mask art, which no override
 /// names.
-fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves) -> Option<Node> {
+fn placed(n: &Node, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Moves) -> Option<Node> {
     let mut out = own(n, at).map(|(m, from, to)| {
         if from != to {
             moves.insert(path.clone(), (from, to));
@@ -252,7 +252,7 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
         m
     });
     if let Some(art) = n.extras().mask.as_deref().and_then(|m| placed(&m.art, at, &mut vec![], &mut Moves::new())) {
-        let m = out.get_or_insert_with(|| (**n).clone());
+        let m = out.get_or_insert_with(|| n.clone());
         if let Some(mask) = m.extras_mut().mask.as_mut() {
             mask.art = Arc::new(art);
         }
@@ -289,7 +289,7 @@ fn placed(n: &Arc<Node>, at: ClippingPathAt, path: &mut Vec<u32>, moves: &mut Mo
         path.pop();
     }
     if !changed.is_empty() {
-        let m = out.get_or_insert_with(|| (**n).clone());
+        let m = out.get_or_insert_with(|| n.clone());
         if let Some(children) = m.children_mut() {
             for (i, c) in changed {
                 if let Some(slot) = children.get_mut(i) {
@@ -352,14 +352,14 @@ fn tidy_tree(root: &mut Arc<Node>) {
 /// `n` is one, or a member of a group or compound path that is), or None when none is. The members
 /// of a compound clipping path keep the marks an imported file gave them. The root of opacity-mask
 /// art is in no clip.
-fn tidied(n: &Arc<Node>, first: bool) -> Option<Node> {
+fn tidied(n: &Node, first: bool) -> Option<Node> {
     let mut out = (!first && n.is_clipping_path()).then(|| {
-        let mut m = (**n).clone();
+        let mut m = n.clone();
         m.set_clipping_path(false);
         m
     });
     if let Some(art) = n.extras().mask.as_deref().and_then(|m| tidied(&m.art, false)) {
-        let m = out.get_or_insert_with(|| (**n).clone());
+        let m = out.get_or_insert_with(|| n.clone());
         if let Some(mask) = m.extras_mut().mask.as_mut() {
             mask.art = Arc::new(art);
         }
@@ -368,7 +368,7 @@ fn tidied(n: &Arc<Node>, first: bool) -> Option<Node> {
     let changed: Vec<(usize, Node)> =
         n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| tidied(c, if clips { i == 0 } else { first }).map(|c| (i, c))).collect();
     if !changed.is_empty() {
-        let m = out.get_or_insert_with(|| (**n).clone());
+        let m = out.get_or_insert_with(|| n.clone());
         if let Some(children) = m.children_mut() {
             for (i, c) in changed {
                 if let Some(slot) = children.get_mut(i) {
