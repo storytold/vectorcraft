@@ -236,6 +236,19 @@ fn set_taskbar_icon(w: &winit::window::Window) {
     }
 }
 
+/// Tells that the app started again on the OpenGL renderer `gl`, and names it for Help › About.
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+fn tell_opengl_start(app: &mut VectorcraftApp, gl: &eframe::glow::Context) {
+    use eframe::glow::HasContext as _;
+    let version = gl.version();
+    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
+    log::info!("rendering with {summary}");
+    app.status(format!(
+        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
+    ));
+    app.graphics_adapter = Some(summary);
+}
+
 /// "name (backend, kind)" of the adapter the window renders with, for Help › About and bug reports.
 #[cfg(feature = "wgpu")]
 fn adapter_summary(info: &eframe::wgpu::AdapterInfo) -> String {
@@ -1265,15 +1278,8 @@ fn main() -> std::process::ExitCode {
                 // the OpenGL renderer (#11042).
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 if let Some(gl) = &cc.gl {
-                    use eframe::glow::HasContext as _;
-                    let version = gl.version();
-                    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
-                    log::info!("rendering with {summary}");
                     created.created(&cc.egui_ctx);
-                    app.status(format!(
-                        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
-                    ));
-                    app.graphics_adapter = Some(summary);
+                    tell_opengl_start(&mut app, gl);
                 }
                 // The hang report and Help › Copy Troubleshooting Info (`hang_watch`).
                 // The surface settings the options asked for; the driver resolves the present mode.
