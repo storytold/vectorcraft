@@ -1284,6 +1284,12 @@ fn an_unwritable_visible_glyph_leaves_the_replacement_in_invisible_type() {
     assert_eq!(lines(&report), ["A", "W"], "{:?}", report.warnings);
     assert!(texts(&report)[1].first_style().fill.is_none());
     assert!(path_ink(&report).is_some(), "the visible W is an outline");
+    // Without the invisible W the line has no type that could draw another glyph.
+    let content = format!("/F 4 Tf <{a:04X}> Tj /Span << /ActualText (W) >> BDC {show} EMC");
+    let bytes = kept_cid_pdf_with_program(&content, "", "Identity-H", 2, &mappings, &program);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A"], "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the only W is an outline");
 }
 
 /// Visible glyphs in a kept font take the whole replacement, even when they appear on separate lines.
