@@ -1825,7 +1825,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -1837,7 +1837,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2017,7 +2017,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2033,7 +2033,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2434,24 +2434,26 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     report.clear_prepared_masks();
     // Staging keeps shared source IDs while geometry is pending. Repair those duplicates
     // only after baking and raster rendering have consumed the original seeds.
-    let mut masks = HashMap::new();
-    let mut layers = std::mem::take(&mut out.layers);
-    for layer in &mut layers {
-        finish_raster_ids(&mut out, Arc::make_mut(layer), &mut masks, false);
-    }
-    out.layers = layers;
-    let mut symbols = std::mem::take(&mut out.symbols);
-    for symbol in &mut symbols {
-        finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art), &mut masks, false);
-    }
-    out.symbols = symbols;
-    let mut patterns = std::mem::take(&mut out.patterns);
-    for pattern in &mut patterns {
-        for art in &mut pattern.art {
-            finish_raster_ids(&mut out, Arc::make_mut(art), &mut masks, false);
+    effects::preserving_shared_mask_ids(|| {
+        let mut masks = HashMap::new();
+        let mut layers = std::mem::take(&mut out.layers);
+        for layer in &mut layers {
+            finish_raster_ids(&mut out, Arc::make_mut(layer), &mut masks, false);
         }
-    }
-    out.patterns = patterns;
+        out.layers = layers;
+        let mut symbols = std::mem::take(&mut out.symbols);
+        for symbol in &mut symbols {
+            finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art), &mut masks, false);
+        }
+        out.symbols = symbols;
+        let mut patterns = std::mem::take(&mut out.patterns);
+        for pattern in &mut patterns {
+            for art in &mut pattern.art {
+                finish_raster_ids(&mut out, Arc::make_mut(art), &mut masks, false);
+            }
+        }
+        out.patterns = patterns;
+    });
     Some(out)
 }
 
@@ -2534,7 +2536,9 @@ mod tests {
             };
             Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)])
         };
-        let inner = Arc::new(make_pair(20, Arc::new(Node::group(NodeId(30), vec![]))));
+        let mut marked = Node::group(NodeId(30), vec![Arc::new(Node::group(NodeId(30), vec![]))]);
+        marked.extras_mut().drawn_object = true;
+        let inner = Arc::new(make_pair(20, Arc::new(marked)));
         let mut parts: Vec<_> = (0..257)
             .map(|i| {
                 let id = 100 + i * 4;
@@ -2544,7 +2548,7 @@ mod tests {
         parts.push(Arc::new(make_pair(10, inner)));
         let mut layer = Node::group(NodeId(1), parts);
         let mut doc = Document::new(100.0, 100.0);
-        super::finish_raster_ids(&mut doc, &mut layer, &mut Default::default(), false);
+        super::effects::preserving_shared_mask_ids(|| super::finish_raster_ids(&mut doc, &mut layer, &mut Default::default(), false));
 
         fn shared_children(node: &Node) -> &Arc<Node> {
             let [a, b] = node.children().expect("two painted parts").as_slice() else { panic!("fixture must have two parts") };
@@ -2555,7 +2559,9 @@ mod tests {
         }
         let last_pair = layer.children().unwrap().last().unwrap();
         let inner = shared_children(last_pair);
-        assert_eq!(shared_children(inner).id, NodeId(30));
+        let marked = shared_children(inner);
+        assert_eq!(marked.id, NodeId(30));
+        assert_ne!(marked.children().unwrap()[0].id, marked.id);
     }
 
     use serde_json::json;

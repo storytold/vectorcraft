@@ -48,12 +48,13 @@ pub(super) struct FlattenReport {
     mask_order: VecDeque<MaskContext>,
 }
 
-type MaskContext = (MaskId, bool, bool);
+type MaskContext = (MaskId, bool, bool, usize, super::effects::RasterStagingWork);
 
 struct PreparedMask {
     // Keep the original allocation alive for as long as its address is a cache key.
     _source: Weak<Node>,
     art: Option<Arc<Node>>,
+    losses: (u64, u64, u64),
 }
 
 #[derive(Default)]
@@ -178,19 +179,24 @@ impl FlattenReport {
     /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
     /// fixed definitions. A result with new warnings or changed generation budget stays per use.
     pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
-        let key = (mask.id(), self.groups_live, self.keeps_live);
+        let work = super::effects::raster_staging_work();
+        let key = (mask.id(), self.groups_live, self.keeps_live, self.repeaters_left, work);
         if let Some(prepared) = self.prepared_masks.get(&key) {
+            super::effects::replay_raster_staging_losses(prepared.losses);
             return prepared.art.clone();
         }
-        let before = (self.checkpoint(), self.repeaters_left);
+        let before = (self.checkpoint(), self.repeaters_left, work);
+        let losses = super::effects::raster_staging_losses();
         let art = self.in_mask(make).map(|art| Arc::new(Node { visible: mask.art.visible, ..art }));
-        if before == (self.checkpoint(), self.repeaters_left) && !vectorcraft_doc::cancel::is_cancelled() {
+        if before == (self.checkpoint(), self.repeaters_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
             if self.mask_order.len() == 256
                 && let Some(oldest) = self.mask_order.pop_front()
             {
                 self.prepared_masks.remove(&oldest);
             }
-            self.prepared_masks.insert(key, PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone() });
+            let after = super::effects::raster_staging_losses();
+            let losses = (after.0.saturating_sub(losses.0), after.1.saturating_sub(losses.1), after.2.saturating_sub(losses.2));
+            self.prepared_masks.insert(key, PreparedMask { _source: Arc::downgrade(&mask.art), art: art.clone(), losses });
             self.mask_order.push_back(key);
         }
         art
@@ -373,6 +379,22 @@ mod tests {
         let retry = report.prepare_mask(&mask, prepare).unwrap();
         assert_eq!(retry.id, NodeId(3));
         assert!(!Arc::ptr_eq(&retry, &first));
+    }
+
+    #[test]
+    fn a_shared_mask_reports_the_same_staging_loss_for_each_use() {
+        let mask = OpacityMask::new(Node::group(NodeId(2), vec![]), true);
+        let doc = Document::new(10.0, 10.0);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        let (group_losses, _, refusals) = super::super::effects::raster_staging_losses();
+        let first = report.prepare_mask(&mask, |_| {
+            super::super::effects::replay_raster_staging_losses((1, 0, 2));
+            None
+        });
+        let second = report.prepare_mask(&mask, |_| panic!("unchanged staging allowance must reuse the mask"));
+        assert!(first.is_none() && second.is_none());
+        assert_eq!(super::super::effects::raster_staging_losses().0, group_losses + 2);
+        assert_eq!(super::super::effects::raster_staging_losses().2, refusals + 4);
     }
 
     fn image(ppi: f64) -> Node {
