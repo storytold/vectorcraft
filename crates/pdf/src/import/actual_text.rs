@@ -13,7 +13,7 @@ use super::{
     Affine, AppearanceItem, BezPath, BlendMode, ClipPath, HashMap, HashSet, Look, MaskSpec, Node, Paint, Placement, Rect, StrokeProps, TextLine,
     Upright,
 };
-use crate::import_fonts::FileProgram;
+use crate::import_fonts::{FileProgram, NewGlyphs};
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use crate::unpainted::has_open_subpath;
 use std::collections::VecDeque;
@@ -21,6 +21,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 use vectorcraft_doc::stroke_geometry::stretched::LINE_OUTLINE;
+use vectorcraft_text::FileGlyph;
 
 /// The most glyphs of a span that wait for its end, for bounded memory on hostile input: the span
 /// is placed with those it has then, and its later glyphs up to as many at a time, with no text.
@@ -1509,7 +1510,7 @@ impl Builder<'_> {
         let mut inked_space = false;
         let mut unfit = false;
         let mut fonts = HashMap::new();
-        let mut glyphs = HashMap::new();
+        let mut new = NewGlyphs::default();
         for g in waiting {
             if g.paint().is_none() {
                 continue;
@@ -1544,14 +1545,8 @@ impl Builder<'_> {
                 unfit = inked;
                 continue;
             };
-            let advance = o.file_advance();
-            if let Some(font) = font.filter(|&font| !self.file_glyphs.wants(font, ch)) {
-                unfit = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                continue;
-            }
-            // Programs of the same family and style share one kept font.
-            let first = glyphs.entry((g.look.family.as_str(), g.look.style.as_str(), ch)).or_insert_with(|| (outline.clone(), advance));
-            unfit = (inked && !vectorcraft_text::can_write_file_glyph(&outline)) || *first != (outline, advance);
+            let glyph = FileGlyph { ch, outline, advance: o.file_advance() };
+            unfit = !self.file_glyphs.fits_with(font, (&g.look.family, &g.look.style), glyph, &mut new);
         }
         (kept, unfit || (seen_kept && seen_other), inked_space)
     }

@@ -1292,6 +1292,34 @@ fn an_unwritable_visible_glyph_leaves_the_replacement_in_invisible_type() {
     assert!(path_ink(&report).is_some(), "the only W is an outline");
 }
 
+/// The visible glyphs of a span take the replacement only when the kept fonts have room for all their
+/// new characters together. Otherwise the invisible type keeps it and they come in as outlines.
+#[test]
+fn visible_glyphs_past_the_glyph_limit_leave_the_replacement_in_invisible_type() {
+    use crate::import_fonts::TEST_MAX_GLYPHS;
+
+    let most = TEST_MAX_GLYPHS.get();
+    // The text drawn before the span, the replacement, the most glyphs, and whether the visible glyphs take it.
+    for (before, replacement, max, taken) in
+        [("", "AB", 1, false), ("", "ABA", 2, true), ("C", "AB", 2, false), ("C", "AB", 3, true), ("AB", "AB", 2, true)]
+    {
+        let content = format!(
+            "({before}) Tj /Span << /ActualText ({replacement}) >> BDC 3 Tr 1 0 0 1 20 600 Tm ({replacement}) Tj 0 Tr 1 0 0 1 20 500 Tm ({replacement}) Tj EMC"
+        );
+        TEST_MAX_GLYPHS.set(max);
+        // On this thread, which has the lowered limit.
+        let report = crate::import::read(&kept_pdf(&content), &ImportOptions::default());
+        TEST_MAX_GLYPHS.set(most);
+        let report = report.unwrap();
+        let case = format!("{before} {replacement} {max}: {:?}", report.warnings);
+        let texts = texts(&report);
+        let span = texts.last().unwrap();
+        assert_eq!(span.plain_text(), replacement, "{case}");
+        assert_eq!(!span.first_style().fill.is_none(), taken, "{case}: the type is visible");
+        assert_eq!(path_ink(&report).is_none(), taken, "{case}: outlines of the visible glyphs");
+    }
+}
+
 /// Visible glyphs in a kept font take the whole replacement, even when they appear on separate lines.
 #[test]
 fn visible_lines_take_the_replacement_from_one_invisible_line_in_a_kept_font() {
