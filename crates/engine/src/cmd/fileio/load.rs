@@ -6,6 +6,7 @@ use std::sync::Arc;
 use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
@@ -32,7 +33,7 @@ use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
 use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
-use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
+use super::{Format, ImagePolicies, SAVE_FORMATS, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
@@ -248,7 +249,7 @@ const VARIABLE_DATA_UNREAD: &str = "the file's variable data wasn't read";
 /// file around it is unchanged (`editing`: whether it is, and how to get the document's bytes) and
 /// it reads, else `import()`'s document with a first warning saying why the editing data wasn't
 /// used → (document, warnings, restored).
-fn restore_or_import(
+pub(super) fn restore_or_import(
     editing: Option<(bool, impl FnOnce() -> Option<Vec<u8>>)>,
     import: impl FnOnce() -> Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
@@ -1426,7 +1427,7 @@ fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorc
 /// Runs `import`, which reads a drawing, as [`noting_inks`] does when the drawing opens as a document
 /// of its own, through the color settings `through`. The inks of one read into another document
 /// (`None`) go through that document's settings, the active ones.
-fn importing_drawing<R>(
+pub(super) fn importing_drawing<R>(
     inks: &mut Option<InkSource>,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
     import: impl FnOnce() -> R,
@@ -1618,30 +1619,30 @@ impl<'a> FileBytes<'a> {
 /// The reader of FreeHand drawings ([`super::Format::reader`]).
 pub(super) fn read_freehand(file: FileSource<'_>, _: &Reading<'_>) -> Result<reader::Read> {
     let (doc, warnings) = super::freehand::import_source(file)?;
-    Ok(reader::Read { doc, warnings, native: None })
+    Ok(reader::Read::of(doc, warnings))
 }
 
-/// What `read`, the reader of `format`, makes of `file`, with the format when it is another one.
+/// What `read`, the reader of `format`, makes of `file`, with the format when it is another one. The
+/// inks of a raster image file go through `raster_inks`, and those of a FreeHand drawing through
+/// [`Reading::through`]. The readers of the other formats note the inks they turn into RGB.
 fn read_source(
     format: &Format,
     read: reader::ReadSource,
     file: FileSource<'_>,
     reading: &Reading<'_>,
-    inks: &mut Option<InkSource>,
-    through: Option<&std::sync::Arc<Cms>>,
+    raster_inks: &std::sync::Arc<Cms>,
 ) -> Result<(Option<&'static Format>, reader::Read)> {
-    if format.id != "freehand" {
-        return Ok((None, importing_drawing(inks, through.filter(|_| format.raster), || read(file, reading))?));
-    }
-    match importing_drawing(inks, through, || read(file, reading)) {
-        Ok(drawing) => Ok((None, drawing)),
-        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-        Err(error) => {
-            let (pict, picture) = picture_in(file).ok_or(error)?;
-            // Any settings noted were for the drawing that couldn't be read.
-            *inks = None;
-            Ok((Some(pict), picture))
-        }
+    let mut noted = None;
+    let through = match format.id {
+        "freehand" => reading.through,
+        _ if format.raster => Some(raster_inks),
+        _ => return Ok((None, read(file, reading)?)),
+    };
+    match importing_drawing(&mut noted, through, || read(file, reading)) {
+        Ok(read) => Ok((None, reader::Read { inks: noted, ..read })),
+        Err(error) if format.id != "freehand" || matches!(error, EngineError::Cancelled) => Err(error),
+        // Any settings noted were for the drawing that couldn't be read.
+        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), picture)).ok_or(error),
     }
 }
 
@@ -1654,7 +1655,7 @@ fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
     let pict = super::format("pict")?;
     let whole = file.whole().ok()?;
     let (doc, warnings) = FontWait::current().waiting().run(|| super::metafile::import_pict(whole.head())).ok()?;
-    Some((pict, reader::Read { doc, warnings, native: None }))
+    Some((pict, reader::Read::of(doc, warnings)))
 }
 
 /// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]
@@ -1709,7 +1710,7 @@ pub(super) fn read_image_file(file: FileSource<'_>, reading: &Reading<'_>) -> Re
     let mut img = FileBytes::whole(file)?.raster_image()?;
     let warnings = img.note.take().into_iter().collect();
     reading.icc_left_out.set(img.icc_left_out);
-    Ok(reader::Read { doc: image_doc(&file_name(reading.name), img)?, warnings, native: None })
+    Ok(reader::Read::of(image_doc(&file_name(reading.name), img)?, warnings))
 }
 
 /// What the raster image file `file` of `format`, read into `doc`, says about the profile of its
@@ -1776,18 +1777,18 @@ fn load_through(
         // except the raster images that [`Reader::Image`] reads.
         _ if let Reader::Source(read) = format.reader => {
             let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
-            let reading = Reading { name, options: opts, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
-            // The inks of a raster image file go through the same settings whichever way it is read.
-            let through = if format.raster { Some(&raster_inks) } else { through };
-            let result = read_source(format, read, source, &reading, &mut inks, through);
+            let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
+            let result = read_source(format, read, source, &reading, &raster_inks);
             source.finish()?;
             (icc_left_out, layers_unread) = (left_out.get(), unread.get());
-            let (other, reader::Read { doc, warnings, native }) = result?;
+            let (other, reader::Read { doc, warnings, native, restored, inks: noted, svg }) = result?;
             format = other.unwrap_or(format);
+            inks = noted;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
-            (doc, warnings, false)
+            (svg_physical_size, svg_placeholders) = (svg.physical_size, svg.placeholders);
+            (doc, warnings, restored)
         }
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -1804,31 +1805,6 @@ fn load_through(
                 eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
-        }
-        "svg" | "svgz" => {
-            let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text);
-            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
-            let editing = editing.map(|e| {
-                svg_physical_size = e.physical_size;
-                (e.intact, move || vectorcraft_format::base64_decode(&e.data))
-            });
-            // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
-            let file = opts.path.as_deref().map(absolute_path);
-            let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
-                .parent()
-                .map(|f| f.to_string_lossy())
-                .filter(|f| !f.is_empty())
-                .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || {
-                let read = importing_drawing(&mut inks, through, || open_svg(&text, folder.as_deref(), file.as_deref(), opts.svg_sizing))?;
-                svg_placeholders = read.placeholders;
-                Ok((read.document, read.warnings))
-            })?;
-            // A point-sized root also establishes provenance for older embedded documents.
-            // Responsive roots have no size, so retain the provenance the document carries.
-            doc.svg_size_in_points |= size_in_points;
-            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -2207,7 +2183,12 @@ pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, 
 /// [`import_svg`] for a document opened from an SVG, at `file` when it has a path: with the variable data
 /// the file carries (SVG Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`]
 /// says. Variable data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, file: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
+pub(super) fn open_svg(
+    text: &str,
+    folder: Option<&str>,
+    file: Option<&str>,
+    sizing: vectorcraft_svg::ImportSizing,
+) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
     let mut read = import_svg_finding(text, folder, file, &ids, sizing)?;
@@ -2483,13 +2464,17 @@ struct InkFile {
 }
 
 impl InkFile {
-    /// The file `name` (`file`) that `loaded` was decoded from, left on disk when it was read in
-    /// parts. `None` when no inks became RGB.
+    /// The file `name` (`file`) that `loaded` was decoded from. A raster image file that was read in
+    /// parts is left on disk, and any other file is kept in memory. `None` when no inks became RGB.
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let file = match file {
-            FileSource::File(on_disk) if !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
-            _ => FileBytes::whole(file)?.kept().map(FileInput::Bytes),
+            FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            _ => match file.whole() {
+                Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),
+                Err(SourceError::Memory) => None,
+                Err(e) => return Err(e.into()),
+            },
         };
         Ok(Some(Self { name: name.to_owned(), file, rest, inks }))
     }
@@ -4157,7 +4142,7 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
         warnings.extend(notes);
     }
     reading.stores_rgb.set(Some(psdread::untagged_rgb(&file)));
-    Ok(reader::Read { doc, warnings, native: None })
+    Ok(reader::Read::of(doc, warnings))
 }
 
 /// The layers of a PSD or PSB file as layers (`layers` on in the options), or its merged image when it

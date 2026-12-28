@@ -8,8 +8,10 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::Document;
 pub use vectorcraft_doc::source::{OpenFile, Source};
+use vectorcraft_doc::source_icc::InkSource;
 
 use super::super::Result;
 use super::{LoadOptions, RasterImage, load, trimmed};
@@ -56,6 +58,9 @@ pub struct Reading<'a> {
     pub name: &'a str,
     /// The options of `document.open`.
     pub options: &'a LoadOptions,
+    /// The color settings for the inks that become RGB in a file that opens as a document of its own.
+    /// `None` for one read into another document, whose settings are the active ones.
+    pub through: Option<&'a Arc<Cms>>,
     /// Set by the reader of a raster image whose file embeds an ICC profile that the image leaves out
     /// ([`super::RasterImage::icc_left_out`]).
     pub icc_left_out: &'a Cell<bool>,
@@ -76,6 +81,28 @@ pub struct Read {
     pub warnings: Vec<String>,
     /// What a native file says about itself.
     pub native: Option<Native>,
+    /// The document is the native one that a file of another format carries.
+    pub restored: bool,
+    /// The settings of [`Reading::through`], when inks of the file became RGB with them.
+    pub(crate) inks: Option<InkSource>,
+    /// What an SVG says about itself. The default for a file of another format.
+    pub(crate) svg: Svg,
+}
+
+impl Read {
+    /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
+    pub(super) fn of(doc: Document, warnings: Vec<String>) -> Self {
+        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default() }
+    }
+}
+
+/// What an SVG says about itself.
+#[derive(Debug, Default)]
+pub(crate) struct Svg {
+    /// Its root declares a physical size beside the native document it carries.
+    pub(super) physical_size: bool,
+    /// The placeholders for linked images that weren't read.
+    pub(super) placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
 }
 
 /// What a native file says about itself.

@@ -37,7 +37,7 @@ const VARIANT: &str = "WholeFile";
 /// source; add none.
 const WHOLE: &[&str] = &[
     "affinity", "ai", "ait", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "hpgl", "pcraft", "pdf", "pict", "ps",
-    "rtf", "svg", "svgz", "txt", "wmf",
+    "rtf", "txt", "wmf",
 ];
 
 /// The code that opens and places files: its files, and those whose paths start so.
@@ -273,7 +273,9 @@ pub static FORMATS: &[Format] = &[
         assert!(root.join(LISTS).is_file(), "the check does nothing when {LISTS} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         let found = check(&root, &[LISTS.to_owned()]);
-        assert!(found.is_err_and(|told| told.contains("no row for `svg`")), "the rows of the formats are not among the files");
+        let told = found.unwrap_err();
+        let unseen: Vec<_> = WHOLE.iter().filter(|id| !told.contains(&format!("no row for `{id}`"))).collect();
+        assert_eq!(unseen, [&""; 0], "the rows of the formats are not among the files");
     }
 
     #[test]

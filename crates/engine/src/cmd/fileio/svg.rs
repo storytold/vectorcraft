@@ -1,6 +1,6 @@
 //! SVG Options: the SVG settings of `document.export`, `serialize` and `save`, read from the
 //! params' top level or from an `svg` object (which wins), and the files an SVG export writes
-//! (one per artboard, plus the images it links to).
+//! (one per artboard, plus the images it links to). [`read`] reads SVG and SVGZ files.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -12,9 +12,46 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_svg::ExportOptions;
 
 use super::encode::{ARTBOARD_PARAMS, ArtboardPick, Encoded};
-use super::{ARTBOARD, ARTBOARDS, FormatOption, RANGE};
+use super::load::{err, importing_drawing, open_svg, restore_or_import};
+use super::reader::{Read, Reading, Source, Svg};
+use super::{ARTBOARD, ARTBOARDS, FormatOption, RANGE, absolute_path};
 use crate::cmd::links::LinkBase;
 use crate::cmd::rasterfx::LostImages;
+
+/// Reads an SVG or SVGZ file: its text in order, an SVGZ file unpacked as it is read, then the native
+/// document it carries, or the art it draws.
+pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> crate::Result<Read> {
+    let opts = reading.options;
+    let text = vectorcraft_svg::read_text(source).map_err(|e| match e {
+        vectorcraft_svg::ReadError::Source(e) => e.into(),
+        vectorcraft_svg::ReadError::Svg(e) => err(e),
+    })?;
+    // Nothing is read of the file after this, and a native document installs its color profiles.
+    source.finish()?;
+    let editing = vectorcraft_svg::editing(&text);
+    let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
+    let physical_size = editing.as_ref().is_some_and(|e| e.physical_size);
+    let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+    // Relative links are found in the SVG's folder (when it has a path, or its name is one).
+    let file = opts.path.as_deref().map(absolute_path);
+    let folder = std::path::Path::new(file.as_deref().unwrap_or(reading.name))
+        .parent()
+        .map(|f| f.to_string_lossy())
+        .filter(|f| !f.is_empty())
+        .map(|f| absolute_path(&f));
+    let mut inks = None;
+    let mut placeholders = vec![];
+    let (mut doc, warnings, restored) = restore_or_import(editing, || {
+        let open = || open_svg(&text, folder.as_deref(), file.as_deref(), opts.svg_sizing);
+        let read = importing_drawing(&mut inks, reading.through, open)?;
+        placeholders = read.placeholders;
+        Ok((read.document, read.warnings))
+    })?;
+    // A point-sized root also establishes provenance for older embedded documents.
+    // Responsive roots have no size, so retain the provenance the document carries.
+    doc.svg_size_in_points |= size_in_points;
+    Ok(Read { restored, inks, svg: Svg { physical_size, placeholders }, ..Read::of(doc, warnings) })
+}
 
 /// The options `document.formats` lists for SVG (the defaults are [`ExportOptions::default`]'s).
 pub const OPTIONS: &[FormatOption] = &[

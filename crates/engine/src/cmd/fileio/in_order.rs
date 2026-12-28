@@ -11,5 +11,5 @@ use super::reader::{Read, Reading, Source};
 pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let mut img = vectorcraft_import::in_order::image(file)?;
     let note = img.note.take();
-    Ok(Read { doc: image_doc(&file_name(reading.name), img)?, warnings: note.into_iter().collect(), native: None })
+    Ok(Read::of(image_doc(&file_name(reading.name), img)?, note.into_iter().collect()))
 }

@@ -18,7 +18,7 @@ pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
         None => decoded(FileBytes::whole(file)?, reading)?,
     };
     let warnings = img.note.take().into_iter().collect();
-    Ok(Read { doc: image_doc(&file_name(reading.name), img)?, warnings, native: None })
+    Ok(Read::of(image_doc(&file_name(reading.name), img)?, warnings))
 }
 
 fn decoded(file: FileBytes<'_>, reading: &Reading<'_>) -> Result<RasterImage> {
