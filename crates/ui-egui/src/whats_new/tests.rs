@@ -172,7 +172,9 @@ fn preferences_stays_at_its_setting_when_the_list_closes() {
 fn show_me_for_a_tool_leaves_the_home_screen() {
     let mut app = app();
     app.run("app.home", json!({})).expect("the Home screen shows");
-    assert!(app.ui.home.is_some());
+    app.fail_next_tool_choice = Some("no switch".into());
+    assert!(show_me(&mut app, Shows::Tool("eyedropper")).is_err());
+    assert!(app.ui.home.is_some(), "a tool that was not chosen leaves the Home screen up");
     assert!(show_me(&mut app, Shows::Tool("eyedropper")).is_ok());
     assert!(app.ui.home.is_none());
     assert_eq!(app.session.tool_id(), "eyedropper");

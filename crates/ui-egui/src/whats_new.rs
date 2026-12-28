@@ -120,9 +120,9 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
         Shows::Panel(id) => panel_docking::reveal_tool_panel(app, id),
         Shows::Setting(key) => prefs_dialog::open_at(app, key).map(|()| Value::Null),
         Shows::Tool(id) => {
+            app.run("tool.select", json!({"tool": id}))?;
             // The tool works in the drawing, which the Home screen covers.
             app.ui.home = None;
-            app.run("tool.select", json!({"tool": id}))?;
             let located = app.run("learn.locateTool", json!({"tool": id}))?;
             panels::learn::locate::show_status_reason(app, &located);
             Ok(located)

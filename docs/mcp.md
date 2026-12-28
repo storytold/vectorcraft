@@ -10140,7 +10140,7 @@ An entry can be about several features. Its line says where they are, and Show M
 
 Show Me ends Presentation Mode first, and opens a panel that is minimized to its title bar. An entry with a
 setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
-On mark.
+On mark. The switch for Push Together also ends Hide Options in the Align panel.
 
 The bell has a dot while there are entries the list has not shown. Opening the list removes it. The
 list's "Show a dot when there is something new" check box turns the dot off for later versions. The

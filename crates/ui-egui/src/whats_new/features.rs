@@ -222,7 +222,7 @@ const DRAWING: &[Feature] = &[
         id: "0.28.smarterGuides",
         name: tl_later!("Smarter Guides"),
         line: tl_later!(
-            "Turn on Level Guides While Rotating to see when an edge is level or upright. Points also snap to the middle of a segment, and curves snap to where they touch."
+            "Level Guides While Rotating, a part of View › Smart Guides, shows when an edge is level or upright. Points also snap to the middle of a segment, and curves snap to where they touch."
         ),
         pictures: pictures!("level-guides"),
         shows: Shows::Setting("rotationLevelGuides"),
@@ -390,7 +390,7 @@ const FILES: &[Feature] = &[
         id: "0.28.modelExport",
         name: tl_later!("3D Models for Other Apps"),
         line: tl_later!(
-            "Export 3D Object puts the objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files with your materials."
+            "Export 3D Object puts the 3D objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files with your materials."
         ),
         pictures: pictures!("model-export"),
         shows: Shows::Panel(panels::three_d::ID),

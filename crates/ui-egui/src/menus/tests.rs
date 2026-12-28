@@ -664,6 +664,19 @@ fn searching_help_expands_the_minimized_panel() {
     assert!(found["results"].as_array().unwrap().iter().any(|hit| hit["id"] == "rectangle"));
 }
 
+#[test]
+fn choosing_a_help_result_and_going_back_expand_the_minimized_panel() {
+    let mut app = app_with_minimized_help();
+    let panel = crate::panels::discover::ID;
+    app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
+    for (command, params, selected) in [("help.discover.choose", json!({"index": 0}), Some(0)), ("help.discover.back", json!({}), None)] {
+        app.run("window.panel.minimize", json!({"panel": panel, "minimized": true})).unwrap();
+        app.run(command, params).unwrap();
+        assert!(crate::panel_docking::panel_body_shown(&app, panel), "{command}");
+        assert_eq!(app.ui.discover.selected, selected, "{command}");
+    }
+}
+
 /// The Document Bar is on in Touch and off elsewhere until its command sets it, and each workspace keeps its setting.
 /// Touch layouts saved without the field show the bar.
 #[test]

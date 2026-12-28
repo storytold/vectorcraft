@@ -299,11 +299,11 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 Ok(json!({"result": hit, "location": outcome}))
             })
         }
-        "help.discover.back" => {
+        "help.discover.back" => crate::panel_docking::reveal_tool_panel(app, ID).map(|_| {
             app.ui.discover.selected = None;
             app.ui.discover.focus = true;
-            Ok(results(app))
-        }
+            results(app)
+        }),
         _ => return None,
     })
 }
