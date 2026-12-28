@@ -485,25 +485,27 @@ fn warp_pieces_past_the_limit_leave_no_hole() {
             let page = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), green);
             children.insert(0, Arc::new(page));
         });
+        let render = |d: &Document, made_art| {
+            let mut r = Renderer::new();
+            let before = made_art_left_out();
+            let image = r.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, made_art, ..Default::default() });
+            (image, r.made_drawn, made_art_left_out() - before)
+        };
+        let least = |image: &Rendered| (1..99).flat_map(|y| (1..99).map(move |x| (x, y))).map(|(x, y)| image.pixel(x, y)[3]).min();
+        // The image is half transparent, and shows nothing of the page that it knocks out. With only the
+        // first key drawn, no other key or step fills that in.
+        let floor = least(&render(&d, None).0).unwrap_or(0);
+        assert!((120..=136).contains(&floor), "{blend:?}: {floor}");
         // The keys and the step of a blend are made art.
         let layer = d.layers[0].id;
         let key = d.layers[0].children().unwrap()[0].clone();
         let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
         let art = Node::new(NodeId(901), NodeKind::Blend { children: vec![key.clone(), key], spec });
         *d.children_mut(Some(layer)).unwrap() = vec![Arc::new(art)];
-        let render = |made_art| {
-            let mut r = Renderer::new();
-            let before = made_art_left_out();
-            let image = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, made_art, ..Default::default() });
-            (image, r.made_drawn, made_art_left_out() - before)
-        };
-        let least = |image: &Rendered| (1..99).flat_map(|y| (1..99).map(move |x| (x, y))).map(|(x, y)| image.pixel(x, y)[3]).min();
-        let (whole, made, _) = render(None);
-        let floor = least(&whole).unwrap_or(0);
-        assert!(floor > 60, "{blend:?}: {floor}");
+        let (_, made, _) = render(&d, None);
         let mut limited = 0;
         for limit in (0..40).map(|part| 1 + made * part / 40) {
-            let (image, _, left_out) = render(Some(limit));
+            let (image, _, left_out) = render(&d, Some(limit));
             // The page below the image is drawn first, and shows beside the image.
             if left_out == 0 || image.pixel(5, 5)[3] < 255 {
                 continue;
