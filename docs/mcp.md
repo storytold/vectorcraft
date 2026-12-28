@@ -22757,7 +22757,7 @@ native document or the native document a linked PDF, `.ai` or EPS file carries l
 string, is an error naming the key, and nothing is written; null is the same as leaving the key out. Without `folder` (the web, or an agent that wants the bytes) the
 result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entries under `<name>/`).
 
-`file.package` makes up to 10000 copies of linked files, including placed documents and their linked files. Links to one file share a copy. Files listed in `missingLinks`, fonts and the packaged document do not count. The command refuses packages over this limit before writing anything.
+`file.package` makes up to 10000 copies of linked files, including placed documents and their linked files. Links to one file share a copy, but of a file that is missing or can't be read, each different version the documents hold is a copy of its own and counts as one. Files listed in `missingLinks`, fonts and the packaged document do not count. The command refuses packages over this limit before writing anything.
 
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
