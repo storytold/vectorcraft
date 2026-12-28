@@ -82,6 +82,7 @@ fn two_lab_spot_inks_mix_in_lab_when_the_whole_gradient_prints_lab_inks() {
         ("a process color", third(Color::cmyk(0.0, 0.0, 0.5, 0.0), None), true),
         ("paper white", third(Color::WHITE, None), true),
         ("a third Lab ink", third(sage, Some("Third")), true),
+        ("a third Lab ink on a process plate", GradientStop { plates: Some([0.0, 0.0, 0.5, 0.0]), ..third(sage, Some("Third")) }, false),
         ("no tint of an RGB ink", none(Color::WHITE), true),
         ("no tint of an RGB ink on empty plates", GradientStop { plates: Some([0.0; 4]), ..none(Color::WHITE) }, true),
         ("no tint of an RGB ink on an infinite plate", GradientStop { plates: Some([f32::INFINITY, 0.0, 0.0, 0.0]), ..none(Color::WHITE) }, true),
@@ -107,6 +108,29 @@ fn two_lab_spot_inks_mix_in_lab_when_the_whole_gradient_prints_lab_inks() {
     g.stops.push(GradientStop { opacity: 0.0, ..third(green, Some("Green")) });
     let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
     assert!(matches!(mixed.sample_keep_model(0.25).0, Color::Lab { .. }), "{:?}", mixed.stops);
+}
+
+/// Two tints of one Lab ink beside a second Lab ink run straight in Lab, as the DeviceN space of the
+/// two prints them. With a process plate in the gradient they keep the straight line in display RGB.
+#[test]
+fn tints_of_one_lab_ink_beside_another_run_straight_in_lab() {
+    let (coral, sage) = (Color::lab(55.0, 60.0, 40.0), Color::lab(70.0, -30.0, 25.0));
+    let ink = |name: &str| Some(if name == "First" { coral } else { sage });
+    for (plates, in_lab) in [(None, true), (Some([0.0, 0.0, 0.5, 0.0]), false)] {
+        let mut g = two_swatches(coral, sage);
+        g.stops[0].offset = 0.5;
+        g.stops[1].plates = plates;
+        g.stops.insert(0, GradientStop { tint: 0.0, offset: 0.0, color: coral.tinted(0.0), ..g.stops[0].clone() });
+        let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+        let tints: Vec<&GradientStop> = mixed.stops.iter().filter(|s| s.offset > 0.0 && s.offset < 0.5).collect();
+        assert_eq!(!tints.is_empty(), in_lab, "plates {plates:?}: {:?}", mixed.stops);
+        for s in tints {
+            let (Color::Lab { l, a, b }, Color::Lab { l: l2, a: a2, b: b2 }) = (s.color, coral.tinted(s.offset * 2.0)) else {
+                panic!("at {}: {:?}", s.offset, s.color)
+            };
+            assert!(apart([l, a, b], [l2, a2, b2]) < 0.01, "at {}: {:?}", s.offset, s.color);
+        }
+    }
 }
 
 #[test]

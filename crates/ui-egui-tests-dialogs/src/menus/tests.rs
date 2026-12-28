@@ -465,7 +465,8 @@ fn help_bar_toggle_is_independent_and_saved_in_workspaces() {
     let restored: crate::state::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
     assert!(restored.help_bar);
     let window = menu_nodes("Window");
-    assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
+    let toolbars = submenu_nodes(&window, "Toolbars").unwrap();
+    assert!(command_rows(toolbars).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
 }
 
 /// Help starts with Search Commands…, the command search's own command, showing its shortcut,
@@ -1532,12 +1533,13 @@ fn precise_cursors_command_toggles_the_preference() {
 #[test]
 fn the_preference_toggles_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically"] {
+    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically", "window.panelsInOneList"] {
         assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
     }
     assert!(!app.session.prefs.use_precise_cursors);
     assert!(!app.session.prefs.bounding_box_stays_square);
     assert!(!app.session.prefs.save_to_file_automatically);
+    assert!(!app.session.prefs.window_panels_in_one_list);
 }
 
 /// The commands of the Pen, Curvature and Scissors switches turn the switch the other way, return whether it is on and
@@ -1577,6 +1579,7 @@ fn preference_commands_update_an_open_preferences_window() {
         ("view.preciseCursors", "usePreciseCursors"),
         ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
         ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("window.panelsInOneList", "windowPanelsInOneList"),
         ("penOptions.rubberBand", "penRubberBand"),
         ("penOptions.autoAddDelete", "disableAutoAddDelete"),
         ("curvatureOptions.rubberBand", "curvatureRubberBand"),
@@ -2177,9 +2180,12 @@ fn window_menu_panels_are_sorted_alphabetically_in_active_language() {
     let type_labels: Vec<String> = type_sub.iter().map(|it| item_display(it, fr)).collect();
     let type_keys: Vec<String> = type_labels.iter().map(|l| name_sort_key(l)).collect();
     assert!(type_keys.windows(2).all(|w| w[0] <= w[1]), "Type submenu must be alphabetical: {type_labels:?}");
-    assert_eq!(type_labels, vec!["Caractère", "Glyphes", "OpenType", "Paragraphe", "Styles de caractère", "Styles de paragraphe", "Tabulations",]);
+    assert_eq!(
+        type_labels,
+        vec!["Caractère", "Glyphes", "OpenType", "Paragraphe", "Polices", "Retaper", "Styles de caractère", "Styles de paragraphe", "Tabulations",]
+    );
 
-    // 4. In Polish: Łącza (Links) folds to L and sorts before Warstwy and Zmienne.
+    // 4. In Polish: Łącza (Links) folds to L and sorts before Warstwy (Layers).
     let pl = Lang::from_code("pl").unwrap();
     set_current(pl);
     let window_pl = menu_nodes("Window");
@@ -2190,7 +2196,6 @@ fn window_menu_panels_are_sorted_alphabetically_in_active_language() {
     assert!(pl_keys.windows(2).all(|w| w[0] <= w[1]), "Polish panels must be alphabetical: {pl_labels:?}");
     let pos_pl = |name: &str| pl_labels.iter().position(|l| l == name).unwrap_or_else(|| panic!("missing {name} in {pl_labels:?}"));
     assert!(pos_pl("Łącza") < pos_pl("Warstwy"), "Łącza before Warstwy");
-    assert!(pos_pl("Warstwy") < pos_pl("Zmienne"), "Warstwy before Zmienne");
 
     set_current(prev);
 }

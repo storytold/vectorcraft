@@ -660,7 +660,10 @@ fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_
     // Each member's distance from the left edge, its side and whether it is shown, the clipping path first.
     let add = [(0.0, 100.0, true), (0.0, 100.0, true), (150.0, 10.0, false)];
     let intersect = [(0.0, 10.0, false), (0.0, 100.0, true), (0.0, 100.0, true)];
-    for (effect, members) in [("pathfinder.add", add), ("pathfinder.intersect", intersect)] {
+    // Without the hidden clipping path, the small member would clip in its place.
+    let hidden_mask = [(0.0, 10.0, false), (0.0, 50.0, true), (0.0, 100.0, true)];
+    let cases = [("pathfinder.add", add), ("pathfinder.intersect", intersect), ("pathfinder.add", hidden_mask)];
+    for ((effect, members), on_top) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
         let mut s = Session::new();
         let mut doc = Document::new(200.0, 200.0);
         let at = doc.artboards[0].rect.origin();
@@ -672,6 +675,9 @@ fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_
             n
         });
         squares[0].set_clipping_path(true);
+        if on_top {
+            squares.rotate_left(1);
+        }
         let layer = Arc::make_mut(&mut doc.layers[0]);
         let NodeKind::Layer { clip, children, .. } = &mut layer.kind else { panic!("expected a layer") };
         *clip = true;
@@ -683,7 +689,7 @@ fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_
             let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": true})).unwrap();
             let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
             let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
-            assert!(square, "{effect}, layer shown {layer_shown}: {w} × {h}");
+            assert!(square, "{effect}, clipping path on top {on_top}, layer shown {layer_shown}: {w} × {h}");
         }
     }
 }

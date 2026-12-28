@@ -121,7 +121,7 @@ impl WantedFonts {
     /// Whether `face` alone provides one of the fonts, as [`Self::provided_by`] tells of a file. A
     /// face that has no outlines or bitmaps to draw provides none.
     pub fn wants_face(&self, face: &FontFace) -> bool {
-        let drawable = face.skrifa().is_some_and(|font| {
+        let drawable = face.metadata().is_some_and(|font| {
             [b"glyf", b"CFF ", b"CFF2", b"VARC"].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
                 || crate::bitmap::has_colour_bitmaps(&font)
         });

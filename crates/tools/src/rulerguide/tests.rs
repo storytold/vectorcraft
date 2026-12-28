@@ -2,7 +2,7 @@ use super::*;
 use crate::testutil::*;
 use crate::{Mods, ScreenFrame};
 use craft_geom::Vec2;
-use vectorcraft_doc::{Guide, Selection};
+use vectorcraft_doc::{Guide, Selection, Unit};
 
 fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -798,6 +798,30 @@ fn ruler_guide_readouts_count_from_the_active_artboard_with_artboard_rulers() {
             assert_eq!(at, from + c.unit.snap_to_ruler_tick(if vertical { 222.0 } else { 238.0 } - from, c.zoom), "{rulers:?} {active}");
         }
     }
+}
+
+/// Rulers that count from another zero point, with another spacing on each axis (video rulers), take the guide dragged
+/// with Shift, new or moved, onto their ticks. Without Shift it stays where the pointer is.
+#[test]
+fn shift_puts_a_guide_on_the_ticks_the_rulers_show() {
+    let d = guides_doc();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    let ticks = crate::RulerTicks { zero: Point::new(37.0, 53.0), spacing: Vec2::new(9.0, 10.0) };
+    let c = ToolContext { ruler_ticks: Some(ticks), unit: Unit::Millimeters, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    for (vertical, want) in [(true, 37.0 + 21.0 * 9.0), (false, 53.0 + 18.0 * 10.0)] {
+        let mut new = NewGuide::new(&c, vertical, None);
+        let at =
+            |new: &mut NewGuide, mods| guide_preview_position(&new.pointer(&c, &ev(PointerKind::Drag, 224.0, 236.0, mods), true), vertical, None);
+        assert_eq!(at(&mut new, Mods::default()), if vertical { 224.0 } else { 236.0 });
+        assert_eq!(at(&mut new, shift), want, "vertical {vertical}");
+    }
+    let mut moved = GuideEdit::default();
+    moved.press(&c, &ev(PointerKind::Down, 300.0, 50.0, Mods::default()));
+    let a = moved.pointer(&c, &ev(PointerKind::Drag, 224.0, 50.0, shift)).unwrap();
+    assert_eq!(guide_preview_position(&a, true, Some(300.0)), 37.0 + 21.0 * 9.0);
 }
 
 /// A ruler guide at 45° through (300, 300) is picked along its whole line, far past the artboard

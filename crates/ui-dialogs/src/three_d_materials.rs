@@ -12,8 +12,11 @@ use std::sync::{Arc, RwLock};
 
 use craft::behavior::{Selection, keyed};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{
+    ActivateOn, Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
+};
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem};
@@ -100,7 +103,7 @@ pub fn row(data: Arc<RwLock<Data>>) -> Param {
 }
 
 fn draw(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext, data: &RwLock<Data>) -> Response {
-    let out = Stack::new().show(ui, |ui, _| {
+    let out = Stack::new().fill_width().show(ui, |ui, _| {
         if let Ok(data) = data.read() {
             body(ui, fields, cx, &data);
         }
@@ -228,13 +231,15 @@ fn properties(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext) {
 }
 
 /// The document's graphics as thumbnails, with Add as Single Graphic and Delete Graphic below them.
-/// A thumbnail clicked while `apply` (a 3D object is selected) maps that graphic; art dropped on them
-/// is added. `picked` is the thumbnail Delete Graphic acts on: a click, a right click or an arrow key
+/// A thumbnail clicked while `apply` (a 3D object is selected) maps that graphic; art dropped on them,
+/// beside them or on the hint of an empty list is added. `picked` is the thumbnail Delete Graphic acts on: a click, a right click or an arrow key
 /// changes it. Returns the action asked for.
 fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -> Option<Action> {
-    Text::new(tl!("Graphics")).show(ui);
     let mut action = None;
-    let Some(doc) = data.doc.clone() else { return action };
+    let Some(doc) = data.doc.clone() else {
+        Text::new(tl!("Graphics")).show(ui);
+        return action;
+    };
     let source_drawing = data.document;
     // Keyed by the document too: a context menu open on a graphic closes when another document, or
     // the contents File › Revert brings back, has a graphic of the same name.
@@ -243,31 +248,37 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
     let graphics: Vec<SymbolKey> = doc.listed_symbols().map(|s| key(&s.name)).collect();
     let keys = crate::panels::symbols::document_symbols(&doc, data.revision);
     let source = keyed(&graphics[..], SymbolKey::clone).with_text(|graphic| Cow::Borrowed(graphic.name.as_str()));
-    let drop_art = DropAction::<PanelDrag>::new(move |drag| source_drawing.is_some_and(|(uid, reverts)| drag.artwork_for(uid, reverts).is_some()));
     let held = picked.as_deref().map(key);
-    let mut dropped = drop_art.show(ui, |ui, _| {
-        let mut selection = held.clone().map_or_else(Selection::default, Selection::single);
-        let grid = TileGrid::new(tl!("Graphics"))
-            .select(SelectMode::Single)
-            .activate(ActivateOn::Click)
-            .deletable(true)
-            .selection(Bind::bound(&mut selection));
-        let grid = grid.show_items(ui, &source, &mut |graphic, _| {
-            let name = &graphic.name;
-            let tip = if apply { name.clone() } else { format!("{name}: {}", tl!("Select a 3D object to map the graphic onto it.")) };
-            let (doc, keys, name) = (doc.clone(), keys.clone(), name.clone());
-            Tile::new(name.clone()).tooltip(tip).thumb(ThumbAspect::new(1, 1), move |painter, rect| {
-                crate::panels::symbols::paint_symbol(painter, rect, &doc, &keys, &name);
-            })
-        });
-        (grid, selection.lead)
+    let captioned = Field::new(tl!("Graphics")).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let drop_art =
+            DropAction::<PanelDrag>::new(move |drag| source_drawing.is_some_and(|(uid, reverts)| drag.artwork_for(uid, reverts).is_some()));
+        drop_art.sizing(Sizing::FillWidth).show(ui, |ui, _| {
+            let mut selection = held.clone().map_or_else(Selection::default, Selection::single);
+            let grid = TileGrid::new(tl!("Graphics"))
+                .select(SelectMode::Single)
+                .activate(ActivateOn::Click)
+                .deletable(true)
+                .selection(Bind::bound(&mut selection));
+            let grid = grid.show_items(ui, &source, &mut |graphic, _| {
+                let name = &graphic.name;
+                let tip = if apply { name.clone() } else { format!("{name}: {}", tl!("Select a 3D object to map the graphic onto it.")) };
+                let (doc, keys, name) = (doc.clone(), keys.clone(), name.clone());
+                Tile::new(name.clone()).tooltip(tip).thumb(ThumbAspect::new(1, 1), move |painter, rect| {
+                    crate::panels::symbols::paint_symbol(painter, rect, &doc, &keys, &name);
+                })
+            });
+            if graphics.is_empty() {
+                Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
+            }
+            (grid, selection.lead)
+        })
     });
-    if graphics.is_empty() {
-        Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
-    }
-    let shown = dropped.settle(|_, (grid, lead)| {
-        let grid = &mut grid.response;
-        (std::mem::take(&mut grid.events), grid.menu.take(), grid.response.clone(), lead.take())
+    let mut dropped = captioned.inner;
+    let shown = dropped.as_mut().and_then(|dropped| {
+        dropped.settle(|_, (grid, lead)| {
+            let grid = &mut grid.response;
+            (std::mem::take(&mut grid.events), grid.menu.take(), grid.response.clone(), lead.take())
+        })
     });
     if let Some((events, menu, tiles, lead)) = shown {
         *picked = lead.map(|graphic| graphic.name);
@@ -290,7 +301,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
         }
     }
     if let Some((uid, reverts)) = source_drawing
-        && let Some(ids) = dropped.output.dropped.as_ref().and_then(|drag| drag.artwork_for(uid, reverts))
+        && let Some(ids) = dropped.as_ref().and_then(|shown| shown.output.dropped.as_ref()).and_then(|drag| drag.artwork_for(uid, reverts))
     {
         action = Some(Action::Add(Some(ids.iter().map(|id| id.0).collect())));
     }

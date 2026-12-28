@@ -128,12 +128,14 @@ mod export;
 mod glyph;
 mod import;
 mod path_data;
+mod read;
 pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
+pub use read::{ReadError, read_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -664,15 +666,15 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
         return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
     }
     let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
-    match craft_svg::svgz::inflate(bytes, most) {
+    // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
         Ok(raw) => {
             unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
-            craft_svg::svgz::decode(&raw).map(|t| std::borrow::Cow::Owned(t.into_owned())).map_err(|_| not_utf8())
+            read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
-        Err(craft_svg::svgz::Error::TooLarge(_)) => Err(SvgError::TooBig(format!("the SVGZ file unpacks to more than {} MB", most >> 20))),
-        Err(craft_svg::svgz::Error::Corrupt(e)) => Err(SvgError::Parse(format!("not a valid SVGZ file: {e}"))),
-        Err(craft_svg::svgz::Error::Encoding) => Err(not_utf8()),
-        Err(e) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Svg(e)) => Err(e),
+        // There isn't the memory for it: bytes in memory give no other error.
+        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
     }
 }
 

@@ -1549,9 +1549,12 @@ fn shift_actions_that_only_take_away_select_no_more() {
     let anchor = |ai: usize| Action::Exec("select.anchors".into(), json!({"id": a.0, "anchors": [[0, ai]], "mode": "toggle"}));
     let edge = |seg: usize| Action::Exec("select.segments".into(), json!({"id": a.0, "segments": [[0, seg]], "mode": "toggle"}));
     let ruler = || Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true}));
+    let added = |ids: &[NodeId]| Action::Exec("select.add".into(), json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
     for (what, selection, action, more) in [
         ("an object", &none, object(), true),
         ("a selected object", &whole, object(), false),
+        ("an added object", &whole, added(&[a, b]), true),
+        ("an added object that is selected", &whole, added(&[a]), false),
         ("a partly selected object", &part, object(), false),
         ("anchors of a path", &none, anchors(json!([[0, 0]]), "toggle"), true),
         ("anchors of a whole path", &whole, anchors(json!([[0, 0], [0, 1]]), "toggle"), false),

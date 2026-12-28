@@ -970,9 +970,9 @@ impl<'a> Walk<'a> {
             NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
             NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1, steps)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
-            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                let ClipPaint { background, stroke, .. } =
-                    shown(children.get(..1).unwrap_or_default()).next().map(|c| c.clip_paint()).unwrap_or_default();
+            NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => {
+                let clip = n.clipping_path().map_or(&[][..], std::slice::from_ref);
+                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| c.clip_paint()).unwrap_or_default();
                 [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
             }
             _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),

@@ -130,8 +130,7 @@ impl Renderer {
             ctx.push_layer(Some(clip), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
         }
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
-        ctx.set_fill_rule(fill_rule(*rule));
-        Self::fill_effect_path(&mut ctx, f, path);
+        self.fill_effect_path(&mut ctx, f, path, *rule);
         for _ in outer {
             ctx.pop_layer();
         }

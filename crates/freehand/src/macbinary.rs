@@ -1,13 +1,21 @@
 //! MacBinary, the wrapper that keeps a Macintosh file's two forks in one file: a 128-byte header,
 //! then the data fork, which is the drawing, then the resource fork, which is not read.
 
+use std::ops::Range;
+
 /// The size of the header, and so the offset of the data fork.
 const HEADER: usize = 128;
 
 /// The data fork of a MacBinary file, as far as `bytes` reach. `None` when `bytes` do not start
 /// with a whole, valid MacBinary header.
 pub(crate) fn data_fork(bytes: &[u8]) -> Option<&[u8]> {
-    let (header, rest) = bytes.split_first_chunk::<HEADER>()?;
+    bytes.get(data_fork_range(bytes, bytes.len())?)
+}
+
+/// Where the data fork is in a MacBinary file of `len` bytes that starts with `head`, as far as the
+/// file reaches. `None` when `head` does not start with a whole, valid MacBinary header.
+pub(crate) fn data_fork_range(head: &[u8], len: usize) -> Option<Range<usize>> {
+    let header = head.first_chunk::<HEADER>()?;
     if !names_a_file(header) {
         return None;
     }
@@ -16,8 +24,8 @@ pub(crate) fn data_fork(bytes: &[u8]) -> Option<&[u8]> {
     if crc16(&header[..124]) != checksum && header[99..].iter().any(|&b| b != 0) {
         return None;
     }
-    let len = u32::from_be_bytes([header[83], header[84], header[85], header[86]]) as usize;
-    (len > 0).then(|| rest.get(..len).unwrap_or(rest))
+    let fork = u32::from_be_bytes([header[83], header[84], header[85], header[86]]) as usize;
+    (fork > 0).then(|| HEADER..HEADER.saturating_add(fork).min(len))
 }
 
 /// Whether `bytes` start with the fixed fields of a MacBinary header, so that a file name follows

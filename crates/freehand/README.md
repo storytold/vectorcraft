@@ -140,10 +140,16 @@ While acquiring a file, the engine stops at the first excess byte if a supported
 FreeHand block, dictionary or type list is still incomplete. A PICT frame alone
 cannot justify reading the remaining bytes in that case.
 
+`read` takes a whole file in memory. `read_parts` takes the first bytes of a file and a function that
+reads the file from an offset on, and decompresses the record stream as it reads it, so the compressed
+file is not held beside the records. When the `AGD` header is not in the first bytes, `read_parts` reads
+the whole file. Both have the same limits and give the same drawing. A file on disk that cannot be read
+any further ends `read_parts` with the text of the reader's error.
+
 ## Errors
 
-A file that cannot be opened returns one of these sentences, with no record index and no
-decompressor diagnostic:
+A file that is damaged, unsupported or past a limit returns one of these sentences, with no record
+index and no decompressor diagnostic:
 
 * `the FreeHand file is empty`
 * `the FreeHand file is cut off in the header`

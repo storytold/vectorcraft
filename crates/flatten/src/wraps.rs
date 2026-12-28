@@ -124,7 +124,7 @@ fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
     }
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     if n.clips() {
-        return children.first().is_some_and(|c| wraps_clip_part(c, overlap));
+        return n.clipping_path().is_some_and(|c| wraps_clip_part(c, overlap));
     }
     let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
     if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
