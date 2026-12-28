@@ -6152,8 +6152,65 @@ fn blends_of_several_spot_colors_are_kept_live() {
     }
 }
 
-/// The Repeats that stay live in the keys of a kept blend count with the copies that effects make in them,
-/// in each cell and step.
+/// In the keys of a kept blend, and in their opacity masks, the copies of a Repeat are where the canvas
+/// draws them, and the Repeat in a key stays a live object, which the blend does not pair.
+#[test]
+fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
+    use vectorcraft_doc::{OpacityMask, RepeatSpec};
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let square = |id: u64, swatch: Option<String>, effect: Option<Effect>| {
+        let paint = Paint::Solid { color: black, swatch, tint: 1.0 };
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+        n.appearance.effects.extend(effect);
+        n
+    };
+    let centers = |d: &Document, n: &Node| {
+        let mut out = vec![];
+        crate::expand_live_deep(Some(d), n).walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
+                out.extend(c.geometric_bounds().map(|b| (b.center().x.round() as i64, b.center().y.round() as i64)));
+            }
+        });
+        out
+    };
+    let offset = || fx("path.offsetPath", json!({"offset": 2}));
+    for (effect, moved) in [(offset(), false), (fx("distort.transform", json!({"moveH": 7, "scaleV": 150})), true)] {
+        let source = || vec![Arc::new(square(832, None, Some(effect.clone())))];
+        for (what, spec) in [
+            ("grid", RepeatSpec::grid(source(), 5.0, 5.0)),
+            ("radial", RepeatSpec::radial(source(), 5, Some(60.0))),
+            ("mirror", RepeatSpec::mirror(source(), 90.0, 10.0)),
+        ] {
+            let repeat = || Node::new(NodeId(831), NodeKind::Repeat(spec.clone()));
+            let alone = doc_with(repeat());
+            let canvas = centers(&alone, &bake_document(&alone).unwrap().layers[0]);
+            if what == "grid" && !moved {
+                assert_eq!(canvas.iter().map(|(x, _)| *x).collect::<HashSet<_>>(), HashSet::from([10, 35, 60]));
+            }
+            let mut d = Document::new(400.0, 400.0);
+            d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+            let mut masked = square(835, Some("Ink A".into()), None);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(836), ..repeat() }, true)));
+            let first = Node::group(NodeId(830), vec![Arc::new(masked), Arc::new(repeat())]);
+            let mut n = blend(first.clone());
+            *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(square(840, None, None))];
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            d.fix_next_id();
+            let all = WrittenLayers { masks: true, ..ALL };
+            let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, all)))).unwrap();
+            let key = out.node(NodeId(810)).unwrap().children().unwrap()[0].clone();
+            let [masked, repeat] = key.children().unwrap().as_slice() else { panic!("two members") };
+            assert!(vectorcraft_doc::live::is_live(repeat), "{what}");
+            let NodeKind::Repeat(once) = &repeat.kind else { panic!("{what}") };
+            assert_eq!((once.instances(None), repeat.id), (1, NodeId(831)), "{what}");
+            assert_eq!(centers(&out, repeat), canvas, "{what}, moved {moved}");
+            assert_eq!(centers(&out, &masked.extras().mask.as_ref().unwrap().art), canvas, "{what} in a mask, moved {moved}");
+        }
+    }
+}
+
+/// The copies of the Repeats in the keys of a kept blend count with those that effects make of them, in each
+/// step.
 #[test]
 fn the_repeats_in_a_kept_spot_blend_count_with_their_copies() {
     let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);

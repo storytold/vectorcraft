@@ -29833,8 +29833,9 @@ where the reply's `warnings` reports it. Flatten Transparency does so only for o
 as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
 4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the contents apply first, and
 the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
-whose contents have geometry effects is written as the region that the canvas clips to. Separations also print a blend that way when its keys have a spot color and any other
-paint, with the repeats in its keys and a live object that holds it, and the steps blend on the plate of each ink. Each pass that flattens transparency for a print job, a
+whose contents have geometry effects is written as the region that the canvas clips to. Separations keep a blend live when its keys have a spot color and any other
+paint, and so a live object that holds it, and the steps blend on the plate of each ink. The art of an envelope, blend
+or repeat in such a key is written as a repeat of one copy, which the blend does not take apart. Each pass that flattens transparency for a print job, a
 PDF or an EPS counts its own objects toward the limit. So does each pass that makes the editing data for other apps in
 an `.ai`, PDF or EPS file: one for the layers, one for the art of symbols and patterns, one for each level of nested
 opacity masks, and the same again for template sublayers and for each page of an EPS. Flatten Transparency also applies
