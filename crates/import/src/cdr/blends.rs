@@ -11,6 +11,7 @@ use vectorcraft_doc::geom::{PathData, SubPath};
 use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
 
+use super::room::Room;
 use super::shapes::{Builder, affine, in_range, outline_of, with_flags};
 
 /// The budget for key copies, searches along blend paths, and flattened spine points.
@@ -95,23 +96,33 @@ impl Builder {
         out
     }
 
-    /// A hidden copy of the mapped key, charged to the blend copy budget.
+    /// A hidden copy of the mapped key, charged to the blend copy budget and to what the document may
+    /// still get.
     fn shared_copy(&mut self, node: &Node) -> Option<Arc<Node>> {
         self.blend_copies_left = self.blend_copies_left.checked_sub(vectorcraft_doc::pattern::art_size(node))?;
+        let Room { anchors, objects } = Room::of(node);
+        if !self.take_room(anchors, objects) {
+            return None;
+        }
         let mut copy = self.doc.reid(node);
         copy.visible = false;
         Some(Arc::new(copy))
     }
 
     /// One live blend of `keys` (bottom to top) with the settings of `steps`; the objects alone,
-    /// without a copy, when there is only one, or when the steps are hidden and an object is not.
+    /// without a copy, when there is only one, when the steps are hidden and an object is not, or
+    /// when the document has no room for the blend.
     fn finish_run(&mut self, mut keys: Vec<Key>, steps: Option<&BlendSteps>, to_doc: Affine) -> Vec<Arc<Node>> {
         let shows = keys.iter().any(|key| !key.copy && key.node.visible);
         let steps = match steps.filter(|_| keys.len() > 1) {
-            Some(steps) if !(steps.flags.hidden && shows) => steps,
-            hidden => {
-                self.blend_steps_lost |= hidden.is_some();
-                return keys.into_iter().filter(|key| !key.copy).map(|key| key.node).collect();
+            Some(steps) if !(steps.flags.hidden && shows) && self.take_room(0, 1) => steps,
+            lost => {
+                self.blend_steps_lost |= lost.is_some();
+                let (copies, keys): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|key| key.copy);
+                for copy in copies {
+                    self.give_back(Room::of(&copy.node));
+                }
+                return keys.into_iter().map(|key| key.node).collect();
             }
         };
         let flags = cd::Flags { locked: steps.flags.locked && keys.iter().all(|key| key.node.locked), ..steps.flags };
@@ -122,7 +133,7 @@ impl Builder {
                 Arc::make_mut(&mut key.node).visible = true;
             }
         }
-        self.blends_split |= keys.iter().any(|key| key.copy);
+        self.shared_copies.extend(keys.iter().filter(|key| key.copy).map(|key| key.node.id));
         let (children, mut starts): (Vec<Arc<Node>>, Vec<Option<u32>>) = keys.into_iter().map(|key| (key.node, key.start)).unzip();
         if starts.iter().all(Option::is_none) {
             starts.clear();
@@ -147,8 +158,12 @@ impl Builder {
             && !spec.ease.is_linear()
             && let Some(line) = blend_layout_line(&children, &spec).filter(Spine::has_length)
         {
-            spec.key_anchors = (0..children.len()).map_while(|i| u32::try_from(i).ok()).collect();
-            spec.spine = Some(line);
+            if self.take_room(line.anchor_count(), 0) {
+                spec.key_anchors = (0..children.len()).map_while(|i| u32::try_from(i).ok()).collect();
+                spec.spine = Some(line);
+            } else {
+                self.blends_approximated = true;
+            }
         }
         // The drawing's steps are ordinary objects, so translucent ones show through each other: the
         // blend is no knockout group.
@@ -158,7 +173,7 @@ impl Builder {
 
     /// The path that the steps between `keys` follow, with an anchor at the point nearest each key's
     /// center, and those anchors. `None` when two keys are nearest the same point, or the path does
-    /// not fit the document or what blends may still copy.
+    /// not fit the document, what it may still get, or what blends may still copy.
     fn path_spine(&mut self, path: &Arc<cd::BlendPath>, keys: &[Arc<Node>], to_doc: Affine) -> Option<(PathData, Vec<u32>)> {
         // The search for the nearest point reads the whole path for each key, and each key can add an
         // anchor to it.
@@ -201,7 +216,7 @@ impl Builder {
         }
         self.blend_copies_left = self.blend_copies_left.checked_sub(flatten_cost(&drawn))?;
         let anchors = anchors.into_iter().map(|a| u32::try_from(a).ok()).collect::<Option<_>>()?;
-        Some((spine, anchors))
+        self.take_room(spine.anchor_count(), 0).then_some((spine, anchors))
     }
 
     /// Count the subpaths and segments of each shared blend path once.
@@ -304,6 +319,7 @@ mod tests {
     use vectorcraft_doc::Document;
     use vectorcraft_doc::blend::{MAX_BLEND_STEPS, blend_expand};
 
+    use super::super::room::tests::reads_within;
     use super::super::{
         BLEND_STEP_LOCKS_LOST, BLEND_STEPS_LOST, BLENDS_APPROXIMATED, BLENDS_SPLIT, UNBLENDED, UNSUPPORTED_OBJECTS, blend_warnings, import,
     };
@@ -421,9 +437,76 @@ mod tests {
         b.blend_copies_left = 0;
         b.blends = chains(&read.drawing, &read.blends);
         let doc = b.document(&read.drawing);
-        assert_eq!((b.blend_steps_lost, b.blends_split), (true, false));
+        assert_eq!((b.blend_steps_lost, b.shared_copies.len()), (true, 0));
         let [below, above] = art(&doc) else { panic!("{:?}", art(&doc)) };
         assert_eq!((widths(parts(below).0), width(above)), (vec![50, 30], 10));
+    }
+
+    /// Three squares in a chain of two blends with different step counts.
+    fn split_chain(v: V) -> Vec<synth::Node> {
+        vec![square(v, 1, 10.0), blend(v, 7, BlendSettings::even(9)), square(v, 2, 30.0), blend(v, 8, BlendSettings::even(4)), square(v, 3, 50.0)]
+    }
+
+    /// The blends, their hidden copies and their paths count: the saved document reads back with
+    /// what the import took, and not with one anchor or one object less.
+    #[test]
+    fn blends_take_what_their_saved_document_is_read_with() {
+        let v = V(2500);
+        let eased = BlendSettings { objects: 1.3_f64.powi(5), ..BlendSettings::even(1) };
+        for (what, bytes, taken) in [
+            ("split", file(1600, &[], split_chain(V(1600))), 6),
+            ("path", path_blend_file((200.0, 5.0)), 4),
+            ("eased", file(2500, &[], vec![square(v, 1, 10.0), blend(v, 7, eased), square(v, 2, 30.0)]), 3),
+        ] {
+            let read = craft_cdr::read_with_blends(&bytes, Limits::default()).unwrap();
+            let mut b = Builder::new();
+            b.blends = chains(&read.drawing, &read.blends);
+            let doc = b.document(&read.drawing);
+            let (anchors, objects) = (Room::FULL.anchors - b.room.anchors, Room::FULL.objects - b.room.objects);
+            assert_eq!(objects, taken, "{what}");
+            let objects = objects + doc.layers.len();
+            assert!(reads_within(&doc, anchors, objects), "{what}");
+            assert!(!reads_within(&doc, anchors - 1, objects), "{what}: anchors");
+            assert!(!reads_within(&doc, anchors, objects - 1), "{what}: objects");
+        }
+    }
+
+    /// A blend without room for itself or for its copy leaves its steps out, keeps every object and
+    /// takes nothing.
+    #[test]
+    fn a_blend_past_what_a_saved_document_may_hold_leaves_its_objects() {
+        let read = craft_cdr::read_with_blends(&file(1600, &[], split_chain(V(1600))), Limits::default()).unwrap();
+        // The squares take 12 anchors and 3 objects, each blend an object, and the copy 4 anchors and an object.
+        for (room, kinds, left) in [
+            (Room { anchors: 12, objects: 3 }, vec![false, false, false], Room { anchors: 0, objects: 0 }),
+            (Room { anchors: 15, objects: 9 }, vec![true, false], Room { anchors: 3, objects: 5 }),
+            (Room { anchors: 16, objects: 5 }, vec![true, false], Room { anchors: 4, objects: 1 }),
+            (Room { anchors: 16, objects: 6 }, vec![true, true], Room { anchors: 0, objects: 0 }),
+        ] {
+            let mut b = Builder::new();
+            b.room = room;
+            b.blends = chains(&read.drawing, &read.blends);
+            let doc = b.document(&read.drawing);
+            let blends: Vec<bool> = art(&doc).iter().map(|n| matches!(n.kind, NodeKind::Blend { .. })).collect();
+            let whole = kinds == [true, true];
+            assert_eq!((blends, b.room), (kinds, left), "{room:?}");
+            assert_eq!((b.blend_steps_lost, b.shared_copies.len()), (!whole, usize::from(whole)), "{room:?}");
+            assert_eq!(b.notes.contains(&craft_cdr::Warning::TooDeep), !whole, "{room:?}");
+        }
+    }
+
+    /// A blend whose path has no room keeps its steps on a straight line.
+    #[test]
+    fn a_blend_path_past_what_a_saved_document_may_hold_is_left_out() {
+        let read = craft_cdr::read_with_blends(&path_blend_file((200.0, 5.0)), Limits::default()).unwrap();
+        let mut b = Builder::new();
+        // The three squares and the blend, with one anchor left for the path.
+        b.room = Room { anchors: 13, objects: 4 };
+        b.blends = chains(&read.drawing, &read.blends);
+        let doc = b.document(&read.drawing);
+        let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        assert_eq!((&parts(blended).1.spine, b.blends_approximated, b.blend_steps_lost), (&None, true, false));
+        assert_eq!(b.room, Room { anchors: 1, objects: 0 });
     }
 
     /// An outer split charges for the inner blends and their hidden key and keeps all shown objects when it runs out of room.
@@ -445,7 +528,7 @@ mod tests {
         b.blend_copies_left = 27;
         b.blends = chains(&read.drawing, &read.blends);
         let mut doc = b.document(&read.drawing);
-        assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_SPLIT, BLEND_STEPS_LOST]);
+        assert_eq!(blend_warnings(&mut b, &mut doc), [BLENDS_SPLIT, BLEND_STEPS_LOST]);
         let [below, above] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let (keys, spec) = parts(below);
         let [_, group] = keys else { panic!("{keys:?}") };
@@ -534,7 +617,7 @@ mod tests {
             b.blend_copies_left = budget;
             b.blends = chains(&read.drawing, &read.blends);
             let mut doc = b.document(&read.drawing);
-            assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_APPROXIMATED]);
+            assert_eq!(blend_warnings(&mut b, &mut doc), [BLENDS_APPROXIMATED]);
             let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
             let (keys, spec) = parts(blended);
             assert_eq!((widths(keys), spec.spacing, blend_steps(keys, spec)), (vec![30, 10], BlendSpacing::Steps(4), vec![4]));
@@ -559,7 +642,7 @@ mod tests {
         b.blend_copies_left = 20;
         b.blends = chains(&read.drawing, &read.blends);
         let mut doc = b.document(&read.drawing);
-        assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_APPROXIMATED]);
+        assert_eq!(blend_warnings(&mut b, &mut doc), [BLENDS_APPROXIMATED]);
         let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let (keys, spec) = parts(blended);
         assert!(spec.spine.is_none());
@@ -708,6 +791,13 @@ mod tests {
             let (doc, warnings) = import(&file(1600, &[], grouped)).unwrap();
             assert_eq!(count(art(&doc)), [blends, 2], "{groups}");
             assert_eq!(warnings.contains(&UNBLENDED.to_string()), blends == 0, "{groups}: {warnings:?}");
+        }
+        // Blends of a split chain that are taken apart leave out the hidden copy too.
+        for (groups, counts, expected) in [(room, [2, 4], [BLENDS_SPLIT]), (room + 1, [0, 3], [UNBLENDED])] {
+            let grouped = (0..groups).fold(split_chain(v), |kids, _| vec![list(b"grp ", kids)]);
+            let (doc, warnings) = import(&file(1600, &[], grouped)).unwrap();
+            assert_eq!(count(art(&doc)), counts, "{groups}");
+            assert_eq!(warnings, expected, "{groups}");
         }
     }
 

@@ -505,6 +505,43 @@ fn a_distorted_image_in_enlarged_tile_instances_is_cut_for_the_page() {
     assert!(past > 0.0 && past < 2.0, "{past} pt");
 }
 
+/// A pattern whose tile holds an instance of a symbol shows the symbol's art in every fill: in one
+/// inside that symbol's own art, and in one outside it that is written later as a tiling or as tiles.
+#[test]
+fn a_pattern_in_a_symbols_art_shows_that_symbol_in_its_tile() {
+    // The symbol is a red square from x = 0 to 10 and one from 20 to 30 that the pattern fills. The
+    // tile, 40 pt wide, holds the symbol moved 20 pt to the right: its red square is where the
+    // pattern's square is, and that square's own fill is in the next tile, from x = 0 to 10. The
+    // symbol also holds an instance of itself after the filled square, which draws nothing.
+    let mut d = Document::new(40.0, 40.0);
+    let instance = |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::translate((x, 0.0)) });
+    let solid = filled(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb8(255, 0, 0)));
+    let patterned = |y: f64, xf| filled(Rect::new(20.0, y, 30.0, y + 10.0), Paint::Pattern { pattern: "Tile".into(), xf });
+    let art = Node::group(NodeId(0), vec![Arc::new(solid), Arc::new(patterned(0.0, Affine::IDENTITY)), Arc::new(instance(10.0))]);
+    d.symbols = vec![Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(art) }];
+    let mut tile = PatternDef::new("Tile", vec![Arc::new(instance(20.0))]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(tile);
+    add(&mut d, instance(0.0));
+    // The second placement shifts by a whole number of tiles and exceeds the PDF number limits.
+    for xf in [Affine::IDENTITY, Affine::translate((2e9, 0.0))] {
+        let mut d = d.clone();
+        add(&mut d, patterned(20.0, xf));
+        let out = vectorcraft_testkit::with_stack(8 << 20, || {
+            let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+            if xf != Affine::IDENTITY {
+                assert!(report.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", report.warnings);
+            }
+            crate::import(&report.bytes).unwrap()
+        });
+        let image = render_artboard(&out);
+        assert!(red(&image, 5, 5), "the symbol's own square, with the outer fill placed by {xf:?}");
+        assert!(red(&image, 25, 5), "the fill in the symbol's art, with the outer fill placed by {xf:?}");
+        assert!(red(&image, 25, 25), "the fill outside it, placed by {xf:?}");
+        assert!(!red(&image, 15, 5), "between the squares, with the outer fill placed by {xf:?}");
+    }
+}
+
 /// A turned and scaled outer pattern turns and scales the pattern in its tile with it.
 #[test]
 fn a_turned_pattern_turns_the_pattern_in_its_tile() {

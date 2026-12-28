@@ -9704,6 +9704,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tiff",
  "vectorcraft-color",
@@ -10170,6 +10171,7 @@ dependencies = [
  "craft-font-cmap",
  "craft-font-color",
  "craft-font-features",
+ "craft-font-info",
  "craft-font-metrics",
  "craft-geom",
  "craft-pathops",
@@ -10562,6 +10564,7 @@ name = "vectorcraft-text"
 version = "0.25.3"
 dependencies = [
  "craft",
+ "craft-font-cmap",
  "craft-font-store",
  "craft-fonts-build",
  "craft-geom",
@@ -10717,6 +10720,7 @@ dependencies = [
  "getrandom 0.4.3",
  "image",
  "log",
+ "raw-window-handle",
  "rayon-core",
  "rustix 1.1.6",
  "serde",

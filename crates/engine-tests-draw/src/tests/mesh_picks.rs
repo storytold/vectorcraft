@@ -1007,6 +1007,54 @@ fn dragging_a_whole_square_moves_the_whole_mesh_after_shift_clicking_its_points(
     }
 }
 
+/// Mesh points picked by clicks move with a whole object once a Shift marquee or a Shift-click adds an object or
+/// anchors to the selection. One that only takes art or mesh points away leaves them as they were, and a drag of the
+/// other selected square then moves the whole mesh.
+#[test]
+fn only_a_shift_gesture_that_adds_joins_the_mesh_points_clicked_before() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    let round_square = [Point::new(90.0, -5.0), Point::new(160.0, 70.0)];
+    let under_square = [Point::new(90.0, 70.0), Point::new(160.0, 40.0)];
+    let on_fill = [Point::new(135.0, 45.0); 2];
+    let round_point = [Point::new(75.0, 75.0), Point::new(55.0, 55.0)];
+    // What of the first square is selected before the gesture, and how many mesh points move after it.
+    for (selected, [from, to], moves) in [
+        ("whole", round_square, 4),
+        ("none", round_square, 1),
+        ("top", under_square, 1),
+        ("whole", on_fill, 4),
+        ("none", on_fill, 1),
+        ("none", round_point, 4),
+    ] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        let what = format!("{selected} selected, from {from:?} to {to:?}");
+        let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [m.0, other]})).unwrap();
+        match selected {
+            "whole" => drop(s.execute("select.add", &json!({"ids": [square.0]})).unwrap()),
+            "top" => {
+                let corners = points(&s, square);
+                assert_eq!(corners.len(), 4);
+                let top: Vec<_> = (0..4).filter(|i| corners[*i].y < 30.0).map(|i| [0, i]).collect();
+                s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": top}], "mode": "add"})).unwrap();
+            }
+            _ => {}
+        }
+        press(&mut s, m, 0, Mods::default());
+        if from == round_point[0] {
+            press(&mut s, m, 3, shift);
+        }
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(shift), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 0)], "{what}");
+        assert!(s.doc().unwrap().selection.anchors.is_empty(), "{what}: only whole objects are selected");
+        let mesh = points(&s, m);
+        drag(&mut s, Point::new(235.0, 45.0), Point::new(258.0, 76.0));
+        assert_eq!(moved(&mesh, &points(&s, m)).0.len(), moves, "{what}");
+    }
+}
+
 /// Drag the square of [`mesh_and_square`] by its fill with Direct Selection, which must move it whole, and the mesh
 /// points that move by the same offset. → where those points were.
 fn drag_square(s: &mut Session, m: NodeId, square: NodeId) -> Vec<(f64, f64)> {

@@ -42,7 +42,7 @@ pub(crate) fn metafile(kind: Kind) -> Vec<u8> {
 }
 
 const fn file(id: &'static str, raster: bool) -> Format {
-    Format { id, label: "", extensions: &[], mime: "", read: true, write: false, raster, options: &[] }
+    Format { id, label: "", extensions: &[], mime: "", read: true, write: false, raster, options: &[], reader: () }
 }
 
 static PNG: Format = file("png", true);

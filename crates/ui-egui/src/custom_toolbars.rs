@@ -1120,7 +1120,7 @@ fn menu_item_rows(ui: &mut egui::Ui, rows: &[items::Row], all: &items::MenuBarIt
     for row in rows {
         match row {
             items::Row::Menu(title, inner) => {
-                Menu::submenu_row(ui, crate::i18n::tr(lang, title).to_string(), |ui, _| menu_item_rows(ui, inner, all, held, bar));
+                Menu::submenu_row(ui, all.shown_title(title, inner, lang), |ui, _| menu_item_rows(ui, inner, all, held, bar));
             }
             items::Row::Item(at, label) => {
                 let Some(item) = all.items.get(*at) else { continue };

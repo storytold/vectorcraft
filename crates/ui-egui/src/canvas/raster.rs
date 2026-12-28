@@ -846,6 +846,25 @@ fn isolation_changed(
     None
 }
 
+/// After [`isolation_changed`] showed the kept frame again for `key`: when what changed since was
+/// drawn into it (`drawn`), say which contour gradients in it are not drawn at the view's resolution,
+/// as for a new frame ([`report_contours`]), where the frame shown before it had none (`before`, its
+/// [`crate::CanvasCache::contour_fallback`] and [`crate::CanvasCache::contour_reduced`]). Otherwise
+/// the frame shown before it is shown again until the whole frame is drawn.
+fn went_back(app: &mut VectorcraftApp, key: &CacheKey, drawn: bool, before: (bool, bool)) {
+    if drawn {
+        let kept = (app.canvas.contour_fallback, app.canvas.contour_reduced);
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = before;
+        report_contours(app, key, kept);
+        return;
+    }
+    let now = IsolationFrame::of(&app.canvas);
+    if let Some(was) = app.canvas.isolation_frame.take() {
+        was.show(&mut app.canvas);
+    }
+    app.canvas.isolation_frame = now;
+}
+
 /// The frame kept from before isolation mode last changed shares the texture of the frame shown
 /// ([`isolation_changed`]) until the new frame is drawn.
 fn texture_kept(canvas: &crate::CanvasCache) -> bool {
@@ -1935,6 +1954,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
+    let contours_shown = (app.canvas.contour_fallback, app.canvas.contour_reduced);
     let back = if failing { None } else { isolation_changed(app, key, doc, &opts, view, (w, h)) };
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
@@ -1975,13 +1995,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         let cache = app.canvas.patch_renderer.get_or_insert_with(PatchCache::default);
         (cache.last_ms, cache.slow_frame) = (Some(render_ms(patch_start)), slow_frame);
     }
-    if back.is_some() && !drawn {
-        // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
-        let now = IsolationFrame::of(&app.canvas);
-        if let Some(was) = app.canvas.isolation_frame.take() {
-            was.show(&mut app.canvas);
-        }
-        app.canvas.isolation_frame = now;
+    if back.is_some() {
+        went_back(app, key, drawn, contours_shown);
     }
     let Frame { opts, .. } = part;
     let rendered_inline = match (&mut app.canvas.worker, heavy, drawn) {

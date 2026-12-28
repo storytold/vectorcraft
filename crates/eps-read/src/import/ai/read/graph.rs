@@ -1442,14 +1442,7 @@ impl<'a> Reader<'a> {
         // A group around several objects is one more.
         let whole_art = objects.saturating_add(usize::from(art.len() != 1));
         self.design_room(whole_art)?;
-        let mut members: Vec<Arc<Node>> = art
-            .iter()
-            .map(|n| {
-                let mut kept = self.doc.reid(&GraphDesign::plain_art(n));
-                self.reid_masks(&mut kept, 0);
-                Arc::new(kept)
-            })
-            .collect();
+        let mut members: Vec<Arc<Node>> = art.iter().map(|n| Arc::new(self.copy_of(&GraphDesign::plain_art(n)))).collect();
         let whole = |members: Vec<Arc<Node>>, id: NodeId| match <[_; 1]>::try_from(members) {
             Ok([alone]) => Arc::unwrap_or_clone(alone),
             Err(members) => Node::group(id, members),

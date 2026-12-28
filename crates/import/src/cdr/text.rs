@@ -58,7 +58,8 @@ impl Builder {
     /// Text `t` placed by `to_doc`, as a type object; `None` when it holds no characters, or when
     /// its matrix places it nowhere or places its origin past the document's range, or, for text
     /// that opens as point type, places the estimate of its extent that [`in_range_as_point`]
-    /// makes past that range; the last two count it in `text_left_out` with the limits warning. A
+    /// makes past that range, or when it doesn't fit the document; the last three count it in
+    /// `text_left_out` with the limits warning. A
     /// frame of no area, of sizes that are not numbers or past the document's range opens as point
     /// type and sets `text_repaired`. Text set along a path that [`Self::along`] can't place on it
     /// opens straight and sets `text_straightened`.
@@ -82,6 +83,7 @@ impl Builder {
         let mut runs: Vec<TextRun> = Vec::new();
         let mut paras = Vec::with_capacity(t.paragraphs.len());
         let last_paragraph = t.paragraphs.len().saturating_sub(1);
+        let counts = (self.rgb, self.cmyk);
         for (i, p) in t.paragraphs.iter().enumerate() {
             let mut has_chars = false;
             for r in &p.runs {
@@ -140,8 +142,16 @@ impl Builder {
             (w.is_finite() && h.is_finite() && frame.area() > 0.0 && corners.iter().all(|c| in_range(xf * *c))).then_some(frame)
         });
         if along.is_none() && !matches!(area, Some(Some(_))) && !in_range_as_point(&runs, t.paragraphs.len(), xf) {
+            (self.rgb, self.cmyk) = counts;
             self.text_left_out += 1;
             self.note(Warning::TooDeep);
+            return None;
+        }
+        let frame = area.flatten().map(craft_geom::shapes::rectangle);
+        let outline = along.as_ref().map(|a| &a.path).or(frame.as_ref());
+        if !self.take_room(outline.map_or(0, PathData::anchor_count), 1) {
+            (self.rgb, self.cmyk) = counts;
+            self.text_left_out += 1;
             return None;
         }
         self.text_repaired |= repaired || matches!(area, Some(None));
@@ -159,8 +169,8 @@ impl Builder {
             // The place along the path is measured on the baseline's line, and so are the letters.
             obj.path_spacing = a.distance;
             paras = vec![ParaStyle { justify: a.justify, ..ParaStyle::default() }];
-        } else if let Some(Some(frame)) = area {
-            obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
+        } else if let Some(frame) = frame {
+            obj.kind = TextKind::Area { frame };
         }
         obj.set_paragraph_styles(paras);
         obj.keep_type_values_in_range();
@@ -655,7 +665,7 @@ mod tests {
                 warnings: vec![],
                 left_out: Default::default(),
             };
-            let (_, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps");
+            let (_, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STRAIGHT), named, "{warnings:?}");
         }
     }
@@ -686,6 +696,33 @@ mod tests {
             let held = path.subpaths.iter().map(|part| 1 + part.segment_count()).sum::<usize>();
             assert!(MAX_TEXT_PATHS - b.text_paths_left >= held, "{held}");
             assert_eq!(cost(&t), cost(&plain));
+        }
+    }
+
+    /// Type takes the anchors of its frame or its path and one object from what a saved document may
+    /// hold, and is left out with the limits warning when either does not fit.
+    #[test]
+    fn text_past_what_a_saved_document_may_hold_is_left_out() {
+        use super::super::room::Room;
+        let line = |frame| {
+            let rgb = cd::Run { fill: Some(cd::Color::Rgb([1.0, 0.0, 0.0])), ..run("two") };
+            text(frame, cd::Matrix::IDENTITY, vec![para(cd::Align::None, vec![run("one"), rgb])])
+        };
+        let cases = [("a line", line(None), 0), ("a frame", line(Some((50.0, 50.0))), 4), ("a path", on(line(None), level(), 0.0, 0.0, false), 2)];
+        for (what, t, anchors) in cases {
+            let mut b = Builder::new();
+            b.room = Room { anchors, objects: 1 };
+            assert_eq!(b.text(&t, PAGE).map(|n| matches!(type_of(&n).kind, TextKind::Point)), Some(anchors == 0), "{what}");
+            assert_eq!(b.room, Room { anchors: 0, objects: 0 }, "{what}");
+            assert!(b.notes.is_empty(), "{what}: {:?}", b.notes);
+            let short = [Some(Room { anchors, objects: 0 }), anchors.checked_sub(1).map(|anchors| Room { anchors, objects: 1 })];
+            for room in short.into_iter().flatten() {
+                let mut b = Builder::new();
+                b.room = room;
+                assert!(b.text(&t, PAGE).is_none(), "{what}: {room:?}");
+                assert_eq!((b.room, b.text_left_out, b.notes.as_slice()), (room, 1, [Warning::TooDeep].as_slice()), "{what}");
+                assert_eq!((b.rgb, b.cmyk), (0, 0), "{what}");
+            }
         }
     }
 
@@ -810,7 +847,7 @@ mod tests {
                 warnings: vec![],
                 left_out: Default::default(),
             };
-            let (_, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps");
+            let (_, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_REPAIRED), repaired, "{frame:?} {size:?}: {warnings:?}");
         }
     }
@@ -853,7 +890,7 @@ mod tests {
     fn text_with_an_unplaceable_extent_is_left_out() {
         let outline = cd::Outline {
             width: 1.0,
-            color: cd::Color::Gray(1.0),
+            color: cd::Color::Rgb([1.0, 0.0, 0.0]),
             cap: cd::Cap::Butt,
             join: cd::Join::Miter,
             dashes: vec![],
@@ -867,6 +904,7 @@ mod tests {
             assert!(b.text(&t, PAGE).is_none());
             assert_eq!(b.text_left_out, 1);
             assert_eq!(b.notes, [Warning::TooDeep]);
+            assert_eq!((b.rgb, b.cmyk), (0, 0));
             assert!(!b.text_repaired);
             assert!(!b.text_strokes_approximated);
         }
@@ -1010,7 +1048,7 @@ mod tests {
                 warnings: vec![],
                 left_out: Default::default(),
             };
-            let (doc, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps");
+            let (doc, warnings, _) = super::super::build(&d, &[], super::super::note, "pages", "bitmaps", None);
             assert_eq!(doc.layers[0].children().map_or(0, |c| c.len()), 1, "{m:?}");
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STROKES), named, "{m:?} {scale_with}: {warnings:?}");
         }

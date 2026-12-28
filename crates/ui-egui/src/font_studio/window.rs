@@ -788,29 +788,23 @@ impl Contents<'_> {
         let metadata = &mut self.s.features.metadata;
         let mut changed = false;
         section_from(ui, tr("Font metadata"), true, |ui| {
-            for (caption, value) in [
-                (tl_later!("Version (for example 1.025)"), &mut metadata.version),
-                (tl_later!("Designer"), &mut metadata.designer),
-                (tl_later!("Designer website"), &mut metadata.designer_url),
-                (tl_later!("Manufacturer"), &mut metadata.manufacturer),
-                (tl_later!("Manufacturer website"), &mut metadata.vendor_url),
-                (tl_later!("Trademark"), &mut metadata.trademark),
-                (tl_later!("License website"), &mut metadata.license_url),
-            ] {
-                changed |= captioned_text(ui, tr(caption), value);
+            let pairs = [
+                [(tl_later!("Version (for example 1.025)"), 1, &mut metadata.version), (tl_later!("Trademark"), 1, &mut metadata.trademark)],
+                [(tl_later!("Designer"), 1, &mut metadata.designer), (tl_later!("Designer website"), 1, &mut metadata.designer_url)],
+                [(tl_later!("Manufacturer"), 1, &mut metadata.manufacturer), (tl_later!("Manufacturer website"), 1, &mut metadata.vendor_url)],
+                [(tl_later!("Copyright"), 2, &mut metadata.copyright), (tl_later!("Description"), 2, &mut metadata.description)],
+            ];
+            for (row, mut pair) in pairs.into_iter().enumerate() {
+                field_pair(ui, ("font-metadata", row), |ui| {
+                    for (caption, lines, value) in &mut pair {
+                        changed |= wide_text(ui, tr(caption), *lines, value).1;
+                    }
+                });
             }
-            for (caption, value) in [
-                (tl_later!("Copyright"), &mut metadata.copyright),
-                (tl_later!("Description"), &mut metadata.description),
-                (tl_later!("License text"), &mut metadata.license),
-            ] {
-                let label = tr(caption);
-                Text::new(label).show(ui);
-                let before = value.clone();
-                TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
-                changed |= *value != before;
-            }
+            changed |= wide_text(ui, tr("License website"), 1, &mut metadata.license_url).1;
+            changed |= wide_text(ui, tr("License text"), 2, &mut metadata.license).1;
         });
+        changed |= localized_names::show(ui, self.s, lang);
         changed
     }
 
@@ -1124,6 +1118,24 @@ mod tests {
         panel.advance(1.);
         panel.frame();
         assert!(panel.shows("Font metadata") && !panel.shows("Glyph coverage"), "the Info tab shows its settings");
+    }
+
+    /// The short fields of the Info tab stand in pairs that share the width of the long ones, and one under another in a
+    /// narrow window.
+    #[test]
+    fn the_info_fields_stand_in_pairs_where_they_fit() {
+        let mut panel = studio_with_a_clean_glyph();
+        open_tab(&mut panel, "Info");
+        let fields = |panel: &Panel| ["Designer", "Designer website", "License website"].map(|name| panel.rect_role(name, Role::TEXT_INPUT));
+        let [designer, website, license] = fields(&panel);
+        assert!((designer.top() - website.top()).abs() < 1. && designer.right() < website.left(), "{designer:?} {website:?}");
+        assert!((designer.left() - license.left()).abs() < 1. && (website.right() - license.right()).abs() < 1., "{license:?}");
+
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let [designer, website, _] = fields(&panel);
+        assert!(designer.bottom() < website.top() && (designer.left() - website.left()).abs() < 1., "{designer:?} {website:?}");
     }
 
     /// The sample field starts with one line and grows with its text to three.

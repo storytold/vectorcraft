@@ -959,8 +959,9 @@ impl Session {
     /// name no objects, stand for the color the active tool paints with ([`painting_tool_of`]: the
     /// Live Paint Bucket's fill and stroke, the Shape Builder's fill)? They do while such a tool is
     /// active, while a Cmd+click with it uses the Selection tool, and while the Eyedropper samples
-    /// into a stop of its gradient for the Gradient panel's eyedropper, up to and including the
-    /// sample its click takes before it switches back to that tool.
+    /// into that color for the Fill and Stroke popover's eyedropper, or into a stop of its gradient
+    /// for the Gradient panel's, up to and including the sample its click takes before it switches
+    /// back to that tool.
     pub fn tool_paints(&self, stroke: bool) -> bool {
         self.painting_tool(stroke).is_some()
     }
