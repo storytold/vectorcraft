@@ -285,6 +285,7 @@ fn write(
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
         fine_clips: 0,
+        canvas_space: CanvasSpace::default(),
         stroke_space: StrokeSpace::Placed,
         group_xf: Affine::IDENTITY,
         stroke_first: false,
@@ -552,6 +553,48 @@ impl PatternNesting {
     }
 }
 
+/// A `<pattern>` def that was written.
+struct WrittenPattern {
+    id: String,
+    /// How deep its content nests: one whose patterns were cut at the depth limit serves only the
+    /// depth it was written at.
+    nesting: PatternNesting,
+    /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
+    /// none ([`Writer::fine_clips`]).
+    fine_for: f64,
+    /// This records the tile scales if any images depend on the tile size.
+    drawn_as: Option<[f64; 2]>,
+    /// This records the tile's mask context if any images depend on it.
+    in_mask: Option<bool>,
+}
+
+impl WrittenPattern {
+    /// Returns whether the definition serves a tile drawn at these scales.
+    fn is_sampled_for(&self, scales: [f64; 2]) -> bool {
+        // Transforms composed in another order can round differently.
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+        self.drawn_as.is_none_or(|own| {
+            let ([x, y], [across, down]) = (own, scales);
+            same(x, across) && same(y, down)
+        })
+    }
+}
+
+/// Records the canvas context used to sample freeform gradients.
+#[derive(Default)]
+struct CanvasSpace {
+    /// This maps the page to the surrounding tile's drawing space ([`vectorcraft_doc::PatternDef::drawn_space`]).
+    /// It is `None` outside tiles and at the root of a symbol definition.
+    drawn: Option<Affine>,
+    /// Whether the art is an opacity mask's, which the canvas draws in screen colors also in a CMYK
+    /// document.
+    in_mask: bool,
+    /// Counts tile-dependent images and uses of definitions that contain them.
+    images: usize,
+    /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
+    mask_images: usize,
+}
+
 /// A container, with the blend modes found in it.
 type ContainerBlends = (Arc<Node>, BlendsInside);
 
@@ -582,11 +625,8 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
-    /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
-    /// ([`Self::fine_clips`]).
-    patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
+    /// `<pattern>` defs by pattern name + placement.
+    patterns: HashMap<String, Vec<WrittenPattern>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -699,6 +739,8 @@ struct Writer<'a> {
     /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
     /// (SVG Tiny).
     fine_clips: usize,
+    /// How the canvas draws the art being written.
+    canvas_space: CanvasSpace,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// The transform of the group that type is being written in (the identity outside such a group):
