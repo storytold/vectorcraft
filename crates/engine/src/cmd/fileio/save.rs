@@ -868,6 +868,8 @@ impl std::io::Write for Hashed<'_> {
 /// A writer that fails once the work running on this thread is canceled
 /// ([`crate::cancel::is_cancelled`]), so a streamed save stops writing into its temporary file.
 /// It sits under the stream's buffer: it is checked once per buffer written, not per write.
+/// A write that takes none of its bytes fails here too, so it is a write failure also when the
+/// buffer passes a large write on and the encoder is the one to see that nothing was taken.
 struct StopsWhenCancelled<W>(W);
 
 impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
@@ -875,7 +877,10 @@ impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
         if crate::cancel::is_cancelled() {
             return Err(std::io::Error::other(crate::cancel::Cancelled));
         }
-        self.0.write(buf)
+        match self.0.write(buf)? {
+            0 if !buf.is_empty() => Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the file took no more data")),
+            n => Ok(n),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

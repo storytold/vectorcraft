@@ -1825,6 +1825,31 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// A writer that takes no bytes is a write failure, with the same message for a write that the
+    /// stream buffers and for one larger than its buffer, never an error of the encoder.
+    #[test]
+    fn a_writer_that_takes_nothing_fails_the_same_for_every_size() {
+        struct TakesNothing;
+        impl std::io::Write for TakesNothing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let failure = |size: usize| {
+            let encode = |w: &mut dyn std::io::Write| -> Result<()> {
+                w.write_all(&vec![0; size]).map_err(|_| crate::EngineError::Other("encoder".to_owned()))
+            };
+            super::super::save::stream_to(&mut TakesNothing, encode).unwrap_err().to_string()
+        };
+        let buffered = failure(5);
+        assert_ne!(buffered, "encoder");
+        assert_eq!(failure(1 << 20), buffered);
+    }
+
     /// Moves `link` to lead to `to` with each write.
     struct MovesLink<'a> {
         inner: &'a mut dyn std::io::Write,
