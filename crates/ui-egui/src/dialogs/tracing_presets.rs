@@ -7,7 +7,7 @@
 //! `tracingPresetsReplace`); Cancel keeps the saved ones. The saved presets are the ones the Image
 //! Trace panel, the Control bar and Properties list.
 //!
-//! Fields: `selected` (a preset's name). The editor's: `name`, `params` (the tracing settings, as
+//! Fields: `selected` (a preset's name; one that no preset has is refused). The editor's: `name`, `params` (the tracing settings, as
 //! `imageTrace.presets.save` takes them) and `editing` (the saved preset it edits; empty for a new
 //! one). The question's: `choice`. Opening a `.vctracepresets` file (File › Open, a drop, the
 //! Import… pick) imports it the same way.
@@ -46,6 +46,9 @@ pub(crate) const PRESET_KIND: &str = "tracingPreset";
 
 /// The dialog kind of the question whether an import replaces saved presets of the same names.
 pub(crate) const REPLACE_KIND: &str = "tracingPresetsReplace";
+
+/// The preset the manager selects when no other is named.
+const DEFAULT: &str = "Default";
 
 /// The rows the preset list shows before it scrolls.
 const LIST_ROWS: u16 = 10;
@@ -112,7 +115,8 @@ impl StackDialog for Manager {
         if field != "selected" {
             return Err(FieldRefusal::Unknown.message(field));
         }
-        self.selected = value.as_str().map(str::to_owned).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
+        let name = value.as_str().filter(|name| image_trace::find_preset(&self.list.presets, name).is_some());
+        self.selected = name.ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?.to_owned();
         ctx.request_repaint();
         Ok(())
     }
@@ -182,21 +186,47 @@ impl StackDialog for Manager {
     }
 }
 
-/// Open the presets manager on `selected` (default: the first preset, Default).
-pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    let manager = Manager {
-        list: image_trace::presets(app),
-        selected: selected.unwrap_or("Default").to_string(),
-        data: RowsData::of(app),
-        action: None,
-        import_owner: Arc::new(()),
+/// Open the presets manager on the preset `selected` names (default: [`DEFAULT`]). A value that names no preset is an
+/// error, and nothing opens.
+pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&Value>) -> Result<(), String> {
+    let list = image_trace::presets(app);
+    let selected = match selected.filter(|value| !value.is_null()) {
+        None => DEFAULT.to_owned(),
+        Some(value) => {
+            let name = value.as_str().ok_or("`selected` must be a preset name")?;
+            image_trace::find_preset(&list.presets, name).ok_or_else(|| no_preset(name))?;
+            name.to_owned()
+        }
     };
+    let manager = Manager { list, selected, data: RowsData::of(app), action: None, import_owner: Arc::new(()) };
     match app.dialogs() {
         Some(dialogs) => {
             dialogs.with(|host| host.open(manager));
         }
         None => app.status("no window".to_string()),
     }
+    Ok(())
+}
+
+/// The error for a `name` that no preset has.
+fn no_preset(name: &str) -> String {
+    format!("no preset named `{name}`")
+}
+
+/// Gives the open manager the presets as they are now. A selected preset that was deleted or renamed elsewhere leaves
+/// [`DEFAULT`] selected.
+pub(super) fn sync(app: &mut VectorcraftApp) {
+    if with_manager(app, |_| ()).is_none() {
+        return;
+    }
+    let list = image_trace::presets(app);
+    // The manager was open above, and nothing since closes it.
+    let _ = with_manager(app, |m| {
+        if image_trace::find_preset(&list.presets, &m.selected).is_none() {
+            m.selected = DEFAULT.to_owned();
+        }
+        m.list = list;
+    });
 }
 
 /// Runs `f` on the open manager; `None` while it is closed.
@@ -234,8 +264,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         let data = RowsData::of(app);
         let _ = with_manager(app, |m| m.data = data);
     }
-    let list = image_trace::presets(app);
-    let _ = with_manager(app, |m| m.list = list);
+    sync(app);
 }
 
 impl Manager {
@@ -257,7 +286,7 @@ fn run(app: &mut VectorcraftApp, act: Action, current: &str) -> Result<(), Strin
             // The saved preset below it takes its place, else the one above it, else Default.
             let saved = &app.session.prefs.trace_presets;
             let next = i.and_then(|i| saved.get(i).or_else(|| i.checked_sub(1).and_then(|k| saved.get(k)))).map(|p| p.name.clone());
-            select(app, next.as_deref().unwrap_or("Default"));
+            select(app, next.as_deref().unwrap_or(DEFAULT));
         }
         Action::Import => {
             let Some(owner) = with_manager(app, |m| Arc::clone(&m.import_owner)) else { return Ok(()) };
@@ -443,7 +472,7 @@ fn open_editor(app: &mut VectorcraftApp, name: &str, edit: bool) -> Result<(), S
                 let found = |p: &&Value| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name));
                 all.iter().find(|p| p["builtIn"] != false && found(p)).or_else(|| all.iter().find(found)).map(|p| p["params"].clone())
             })
-            .ok_or_else(|| format!("no preset named `{name}`"))?;
+            .ok_or_else(|| no_preset(name))?;
         (String::new(), app.session.new_trace_preset_name(), params)
     };
     let ctx = app.ui_ctx.clone().ok_or("no window")?;

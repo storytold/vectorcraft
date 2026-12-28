@@ -109,6 +109,45 @@ fn new_and_edit_save_through_the_editor_and_cancel_saves_nothing() {
     assert_eq!((field(&app, "name"), field(&app, "params")), (json!("Tracing Preset 1"), edited));
 }
 
+/// The values of the open manager, as automation reads them.
+fn manager_fields(app: &VectorcraftApp) -> Option<Value> {
+    with_manager(app, |m| m.json_fields()).flatten()
+}
+
+/// A `selected` that names no preset is refused by the command, which opens nothing, and by the field, which keeps the
+/// selection. One left out opens Default.
+#[test]
+fn an_unknown_preset_name_is_refused() {
+    let (mut app, ctx) = windowed(Default::default());
+    assert_eq!(app.run("ui.tracingPresetsDialog", json!({"selected": "Missing"})).unwrap_err(), no_preset("Missing"));
+    assert!(app.run("ui.tracingPresetsDialog", json!({"selected": 6})).is_err());
+    assert_eq!(manager_fields(&app), None, "nothing opened");
+
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    assert_eq!(manager_fields(&app), Some(json!({"selected": DEFAULT})));
+    let set = |value: Value| app.dialogs().expect("a window").with(|h| h.set_json_field(&ctx, dialog_id(KIND), "selected", value));
+    set(json!("[6 colors]")).unwrap();
+    for bad in [json!("Missing"), json!(6), json!(null)] {
+        assert_eq!(set(bad.clone()), Err(FieldRefusal::Rejects(&bad).message("selected")));
+        assert_eq!(manager_fields(&app), Some(json!({"selected": "[6 colors]"})));
+    }
+}
+
+/// The open manager takes a preset saved by a command since the last frame, and shows Default as selected once a
+/// command deleted the selected one.
+#[test]
+fn the_manager_follows_presets_that_commands_save_and_delete() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    app.run("imageTrace.presets.save", json!({"name": "Ink"})).unwrap();
+    crate::dialogs::host::sync(&mut app);
+    app.dialogs().expect("a window").with(|h| h.set_json_field(&ctx, dialog_id(KIND), "selected", json!("Ink"))).unwrap();
+    assert_eq!(manager_fields(&app), Some(json!({"selected": "Ink"})));
+    app.run("imageTrace.presets.delete", json!({"name": "Ink"})).unwrap();
+    pass(&mut app, &ctx);
+    assert_eq!(manager_fields(&app), Some(json!({"selected": DEFAULT})));
+}
+
 #[test]
 fn the_editor_shows_document_library_s_library_and_colors() {
     let (mut app, ctx) = windowed(Default::default());

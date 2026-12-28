@@ -1202,10 +1202,7 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::dialogs::flattener_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
         }
-        "ui.tracingPresetsDialog" => {
-            crate::dialogs::tracing_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.tracingPresetsDialog" => crate::dialogs::tracing_presets::open(app, p.get("selected")).map(|()| Value::Null),
         "ui.flattenerPreview" => crate::panels::flattener_preview::command(app, p),
         "ui.foldPreview" => crate::addons::packaging::preview::command(app, p),
         "ui.copyScriptConsole" => crate::panels::script_console::copy(app, p),

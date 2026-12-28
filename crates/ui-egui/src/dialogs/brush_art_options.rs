@@ -21,7 +21,8 @@
 //! `endTile` (`original`: the art the brush draws there | `none` | `pattern:<name>` | for a
 //! corner `autoCentered` | `autoBetween` | `autoSliced` | `autoOverlap`: a tile made from the side
 //! tile). A tile key is empty until the user picks that tile (from its menu or by setting the
-//! key): an empty tile shows, and saves as, what the brush has there, and any pick is kept.
+//! key): an empty tile shows, and saves as, what the brush has there, and any pick is kept. A value
+//! that no choice of the tile has is refused.
 //! `__tiles` (slot → preview key, for the tiles the brush has).
 
 use std::hash::{Hash, Hasher};
@@ -52,7 +53,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
 
-use super::brush_options::{clamped, mode_key};
+use super::brush_options::{clamped, mode_key, set_choice, set_number, set_varied};
 use super::color_context::OwnerProfiles;
 use crate::VectorcraftApp;
 use crate::panels::color_key;
@@ -367,6 +368,10 @@ fn pen_size_row(size: PenSize) -> Param {
             .output
     })
     .companions([max_key, mode_key])
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| match key {
+        "widthMode" | "scaleMode" => set_choice(f, key, &value, PEN_SIZE_MODES.iter().map(|mode| mode.id())),
+        _ => set_number(f, key, value),
+    })
 }
 
 /// `brush.options` params from the fields.
@@ -558,7 +563,7 @@ fn number_cell(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str
 /// A whole-number row kept within `range` while typed. A custom row: a value set by command outside the range is
 /// kept and clamped on OK ([`params`]), not refused.
 fn clamped_number(key: &'static str, label: &'static str, range: (f64, f64), unit: UnitKind) -> Param {
-    Param::custom(key, label, move |ui, f, _| number_cell(ui, f, key, label, range, unit, true))
+    Param::custom(key, label, move |ui, f, _| number_cell(ui, f, key, label, range, unit, true)).on_set(set_number)
 }
 
 /// A menu over `ids` (id, label) bound to the text field `key`, showing `current`.
@@ -587,6 +592,7 @@ fn scatter_row(key: &'static str, label: &'static str, unit: UnitKind, range: (f
             .output
     })
     .companions([max_key(key), mode_key(key)])
+    .on_set(set_varied)
 }
 
 fn scatter_rows() -> Vec<Param> {
@@ -656,6 +662,10 @@ fn direction_row() -> Param {
         }
         shown.response().clone()
     })
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| {
+        let ids = DIRECTIONS.map(|direction| id_of(&direction));
+        set_choice(f, key, &value, ids.iter().map(String::as_str))
+    })
 }
 
 fn pattern_rows(object: bool, source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param> {
@@ -718,7 +728,25 @@ fn tiles_row(source: ArtSource, profiles: OwnerProfiles) -> Param {
     Param::custom(own, tl!("Tiles"), move |ui, f, _| profiles.scoped(|| tiles_cells(ui, f, &source, names, &keys)))
         .opens_with("")
         .companions(companions)
+        .on_set(set_tile)
         .full_width()
+}
+
+/// Sets tile `key` to `value` from outside the row: a choice of its menu, the name of a document pattern, or empty for
+/// the brush's own tile. Any other value is refused.
+fn set_tile(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let offered = value.as_str().filter(|choice| tile_offered(f, key, choice));
+    set_choice(f, key, &value, offered)
+}
+
+/// Whether tile `key` takes `choice`.
+fn tile_offered(f: &DialogFields, key: &str, choice: &str) -> bool {
+    let Some((field, _)) = TILES.iter().find(|(field, _)| tile_key(field) == key) else { return false };
+    if choice == "original" {
+        return original_available(f, field);
+    }
+    let corner = CORNER_TILES.iter().any(|(_, art, _, _)| art == field);
+    choice.is_empty() || pattern_choice(f, choice).is_some() || tile_choices(f, corner).iter().any(|(id, _)| id == choice)
 }
 
 /// The cells of [`tiles_row`], a tile per name and key.
