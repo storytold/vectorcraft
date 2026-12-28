@@ -9,10 +9,10 @@
 
 use std::cell::Cell;
 
-use vectorcraft_doc::Node;
 #[cfg(test)]
 use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
+use vectorcraft_doc::{Node, NodeKind};
 
 use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, subtree_makes_copies};
 
@@ -180,22 +180,26 @@ pub(super) fn reserve(count: usize) -> bool {
     reserve_placement_work(|| count) && take(|| count)
 }
 
-/// What `make` makes to take the place of `n`, with the objects it adds charged. `None` as well when they
-/// do not fit or a limit has refused before ([`refused`]).
+/// Returns what `make` makes to replace `n` and charges the objects it adds. Returns `None` when they do
+/// not fit or a limit has already refused the art ([`refused`]). An instance outside symbol art uses its
+/// own allowance ([`take_for_instance`]).
 pub(super) fn made(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if INSTANCE_DEPTH.get() == 0 && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return placed(n, make);
+    }
     placed(n, || within_work(n, make)).filter(|art| take(|| added(n, art)))
 }
 
 /// Runs `make` under a work limit when `n` or its descendants make copies outside symbols and Repeaters.
-/// Refuses the object before evaluation if the shared object allowance is spent. The work limit is four
-/// times the object limit because each pass can charge for both copied subpaths and placed objects, and
-/// the trial that preserves type can be followed by a full container evaluation. Any surrounding placement
-/// budget also pays for the work, including work done before a refusal.
+/// Refuses the object before evaluation if the shared object allowance is spent and drawn art makes
+/// copies. The work limit is four times the object limit because each pass can charge for both copied
+/// subpaths and placed objects, and the trial that preserves type can be followed by a full container
+/// evaluation. Any surrounding placement budget also pays for the work, including work done before a refusal.
 fn within_work(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
-    if !IN_OBJECT.get() || INSTANCE_DEPTH.get() > 0 || IN_REPEATER.get() || !subtree_makes_copies(n) {
+    if !IN_OBJECT.get() || INSTANCE_DEPTH.get() > 0 || IN_REPEATER.get() || !subtree_makes_copies(n, false) {
         return make();
     }
-    if spent_by_objects() {
+    if subtree_makes_copies(n, true) && spent_by_objects() {
         return None;
     }
     let mut work = limit().saturating_mul(4);

@@ -2498,8 +2498,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
     if place == Place::InBlend {
         m.opacity = 1.0;
     }
-    let (baked, refused) = made::in_instance(|| bake_node(d, &m));
-    let mut baked = baked.unwrap_or(m);
+    let (mut baked, refused) = bake_instance_art(n, m, |m| bake_node(d, m));
     if place == Place::InBlend {
         baked.opacity = n.opacity;
     }
@@ -2525,6 +2524,25 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
 /// transparency, opacity mask, raster effects, attributes and slice options.
 fn group_of_placed(n: &Node, placed: Node) -> Node {
     crate::reshape::with_attributes(dressed(Node::group(n.id, vec![Arc::new(placed)]), n), n)
+}
+
+/// Bakes the art of instance `n` and reports whether that art exceeded its allowance. The caller bakes
+/// the outermost instance's own mask in the plain-object scope if it still shares its art with `n`.
+fn bake_instance_art(n: &Node, mut art: Node, bake: impl FnOnce(&Node) -> Option<Node>) -> (Node, bool) {
+    let mut mask = None;
+    if INSTANCE_DEPTH.get() == 0
+        && let Some(original) = &n.extras().mask
+        && let Some(extras) = art.extras_if_any()
+        && extras.mask.as_ref().is_some_and(|m| Arc::ptr_eq(&m.art, &original.art))
+    {
+        mask = extras.mask.take();
+    }
+    let (baked, refused) = made::in_instance(|| bake(&art));
+    let mut baked = baked.unwrap_or(art);
+    if let Some(mask) = mask {
+        baked.extras_mut().mask = Some(mask);
+    }
+    (baked, refused)
 }
 
 /// During export preparation, track a fallback with the geometry it produced.
@@ -2577,19 +2595,25 @@ fn makes_copies(n: &Node) -> bool {
     geometry_makes_copies(&n.appearance.effects) || n.appearance.items.iter().any(|item| geometry_makes_copies(item_effects(item)))
 }
 
-/// Checks whether the effects of `n` or any of its descendants make copies.
-fn subtree_makes_copies(n: &Node) -> bool {
-    use std::ops::ControlFlow;
-    n.try_walk(&mut |member| if makes_copies(member) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+/// Checks whether the effects of `n` or any of its descendants make copies. With `drawn_only`, it
+/// skips members that draw nothing unless a blend's steps can show them.
+fn subtree_makes_copies(n: &Node, drawn_only: bool) -> bool {
+    fn check(n: &Node, drawn_only: bool, in_blend: bool) -> bool {
+        let in_blend = shows_hidden_members(n, in_blend);
+        makes_copies(n) || n.children().into_iter().flatten().any(|c| (!drawn_only || in_blend || !undrawn(c)) && check(c, drawn_only, in_blend))
+    }
+    check(n, drawn_only, IN_BLEND.get())
 }
 
-/// Does `n`, outside symbol art, stay as it is, with everything in it, when what the effects of it and of
-/// those in it make does not fit ([`made::in_object`])? A group or layer without art of its own to make
-/// leaves that to each of its members.
+/// Checks whether `n` and everything in it stay as they are when they exceed the plain-object allowance
+/// ([`made::in_object`]). A symbol instance uses its own allowance. A group or layer without art of its
+/// own to make leaves the decision to each of its members.
 fn stays_whole(n: &Node) -> bool {
-    !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        || needs_own_reshaping(n)
-        || n.clipping_path().is_some_and(|clip| needs_bake(clip))
+    match n.kind {
+        NodeKind::SymbolInstance { .. } => false,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => needs_own_reshaping(n) || n.clipping_path().is_some_and(|clip| needs_bake(clip)),
+        _ => true,
+    }
 }
 
 /// [`bake_node_inner`] for `n`, within the limit that the objects outside symbols share when it is the
@@ -3166,14 +3190,12 @@ fn bake_adjustment(
     if !instance {
         return Ok(Some(bake_node(d, &m).unwrap_or(m)));
     }
-    let (baked, no_room) = made::in_instance(|| bake_node(d, &m));
-    let mut baked = if no_room {
+    let (mut baked, no_room) = bake_instance_art(n, m.clone(), |m| bake_node(d, m));
+    if no_room {
         leave_out_instance_art(None);
         // Keep the adjusted colors and leave the effects in the symbol's art live.
-        m
-    } else {
-        baked.unwrap_or(m)
-    };
+        baked = m;
+    }
     own_piece_ids(d, &mut baked);
     Ok(Some(baked))
 }
@@ -3254,9 +3276,8 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     // The Repeaters in the opacity mask of refused art can still fit: the caller bakes the mask
     // ([`bake_node_inner`]). A hidden instance keeps its mask as it is, as other hidden objects
     // that are left out do.
-    let bake = |d: &mut Document| if refused || (in_blend && !n.visible) { baked_with_lobes(|| bake_object(d, &m)) } else { bake_node(d, &m) };
-    let (baked, no_room) = if instance { made::in_instance(|| bake(d)) } else { (bake(d), false) };
-    let mut baked = baked.unwrap_or(m);
+    let bake = |m: &Node| if refused || (in_blend && !n.visible) { baked_with_lobes(|| bake_object(d, m)) } else { bake_node(d, m) };
+    let (mut baked, no_room) = if instance { bake_instance_art(n, m, bake) } else { (bake(&m).unwrap_or(m), false) };
     if in_blend {
         (baked.visible, baked.opacity) = (n.visible, n.opacity);
     }
@@ -3415,26 +3436,37 @@ fn evaluated_container(d: &Document, n: &Node, placing: bool) -> Result<Option<N
 /// ([`crate::rasterize_stage`]) placed as on the canvas ([`crate::drawn_container`]): the paths they are
 /// made of, with those effects still on them. The members keep the ids they have on the canvas, so
 /// several can share one. One with Crop Marks is the group of `n` without them and the marks. `None` for
-/// any other object ([`draws_members`]), and when its distorted Repeaters don't fit in what the groups and
-/// layers of one export may generate here ([`evaluating_before_raster`]); the bake then evaluates it.
+/// any other object ([`draws_members`]) or when the group exceeds a shared generation allowance
+/// ([`evaluating_before_raster`]). The later bake evaluates a group that exceeds an allowance here.
 pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
     if !draws_members(n) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
-    if has_crop_marks(n) {
-        return crop_marks_art(Some(d), n);
-    }
+    let _budget = RepeaterBudget::enter();
+    let _showing = Showing::enter(n);
     let _place = AtPlace::enter(n);
     let counting = COUNTING.replace(true);
     // The work done for a refused group stays charged, which bounds the work for all of them.
-    let evaluated = || match evaluated_container(d, n, true) {
-        Ok(art) => art,
-        Err(RepeaterRefused) => {
-            GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
-            None
+    let evaluate = || {
+        if has_crop_marks(n) {
+            return crop_marks_art(Some(d), n);
         }
+        let evaluated = || match evaluated_container(d, n, true) {
+            Ok(art) => art,
+            Err(RepeaterRefused) => {
+                GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
+                None
+            }
+        };
+        baked_with_lobes(|| crate::drawing_three_d_members(false, evaluated))
     };
-    let art = baked_with_lobes(|| crate::drawing_three_d_members(false, evaluated));
+    let art = if made::starts_object() {
+        let (art, refused) = made::in_object(|| made::made(n, evaluate));
+        // The later bake reports any effects it leaves out.
+        if refused { None } else { art }
+    } else {
+        evaluate()
+    };
     COUNTING.set(counting);
     art
 }
@@ -3448,8 +3480,8 @@ pub fn draws_members(n: &Node) -> bool {
 }
 
 /// Run `f`, which evaluates groups and layers of one document with [`drawn_container_before_raster`]
-/// before an export bakes it: the distorted Repeaters in all of them share what one bake may generate, and
-/// so does the nested symbol art. What art that draws nothing takes there leaves the bake its own.
+/// before an export bakes it. Their distorted Repeaters, nested symbol art and plain objects share
+/// the corresponding allowances for this evaluation.
 pub fn evaluating_before_raster<T>(f: impl FnOnce() -> T) -> T {
     let _budget = RepeaterBudget::enter();
     let before = nested_counts();
@@ -3592,7 +3624,7 @@ fn bake_clip(d: &mut Document, c: &Node) -> Option<Node> {
         return one_deeper(|| bake_node(d, c));
     }
     let mut bake = || {
-        if made::spent() || (subtree_makes_copies(c) && made::spent_by_objects()) {
+        if made::spent() || (subtree_makes_copies(c, true) && made::spent_by_objects()) {
             return None;
         }
         let Some(a) = crate::clip::clip_for_bake(c) else { return one_deeper(|| bake_node(d, c)) };
