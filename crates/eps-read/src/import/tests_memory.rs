@@ -29,6 +29,21 @@ fn spent(src: &str, failed: bool) -> u64 {
     max_ops() + 64 * src.len() as u64 - it.ops_left()
 }
 
+/// The circles that bound a round gradient count against the operation budget whole, as a clip does:
+/// also the pieces of a large one that lie far from the page.
+#[test]
+fn the_circles_of_a_round_gradient_count_whole() {
+    for paint in ["shfill", "<< /PatternType 2 /Shading 3 -1 roll >> matrix makepattern setpattern 0 0 100 100 rectfill"] {
+        let ops = |coords: &str| {
+            let function = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+            spent(&format!("<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [{coords}] /Function {function} >> {paint} false"), false)
+        };
+        // Each of the large circles has about 100 pieces, a few of them near the page.
+        let (small, large) = (ops("50 50 10 50 50 30"), ops("-100000000000 50 100000000020 -100000000000 50 100000000050"));
+        assert!(large > small + 150, "{paint}: {small}, {large}");
+    }
+}
+
 /// Type drawn before the budget ends in the middle of its string stays in the document, so it warns
 /// that its characters may differ from the file's: characters placed one by one (`yshow`), and text
 /// objects too far apart for tracking (`xshow`).

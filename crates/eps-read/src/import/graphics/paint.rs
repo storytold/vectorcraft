@@ -1030,9 +1030,10 @@ impl Painted {
         Self { path, rule, edges }
     }
 
-    /// Its size for the operation budget: what telling how much of some art it covers takes.
+    /// Its size for the operation budget: what telling how much of some art it covers takes, and
+    /// its whole path, which a clip or a fill keeps.
     pub fn work(&self) -> u64 {
-        self.edges.len() as u64
+        (self.edges.len() + self.path.elements().len()) as u64
     }
 
     /// How much of `area`, in the area it was found for, it covers.
