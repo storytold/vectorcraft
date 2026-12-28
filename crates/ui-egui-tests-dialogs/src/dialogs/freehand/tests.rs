@@ -68,11 +68,18 @@ fn ok_sets_each_tools_options() {
     let rows: Vec<(&str, Value, &str, Value)> = vec![
         (
             "pencil",
-            json!({"fidelity": 6.5, "fill": true, "altSmooth": true, "closeWithin": 0, "editWithin": 20, "liveFit": false}),
+            json!({"fidelity": 6.5, "fill": true, "altSmooth": true, "closeWithin": 0, "editWithin": 20, "join": true, "liveFit": false}),
             "pencil",
-            json!({"fidelity": 6.5, "fill": true, "altSmooth": true, "closeWithin": 0.0, "editWithin": 20.0, "liveFit": false}),
+            json!({"fidelity": 6.5, "fill": true, "altSmooth": true, "closeWithin": 0.0, "editWithin": 20.0, "join": true, "liveFit": false}),
         ),
-        ("paintbrush", json!({"fidelity": 3, "keepSelected": false}), "paintbrush", json!({"fidelity": 3.0, "keepSelected": false})),
+        (
+            "paintbrush",
+            json!({"fidelity": 3, "keepSelected": false, "join": true}),
+            "paintbrush",
+            json!({"fidelity": 3.0, "keepSelected": false, "join": true}),
+        ),
+        ("lineSegment", json!({"fillLine": true, "join": true}), "lineSegment", json!({"fillLine": true, "join": true})),
+        ("arc", json!({"slope": 20, "join": true}), "arc", json!({"slope": 20.0, "join": true})),
         ("smooth", json!({"fidelity": 5, "smoothness": 75}), "smooth", json!({"fidelity": 5.0, "smoothness": 75.0})),
         (
             "blobBrush",

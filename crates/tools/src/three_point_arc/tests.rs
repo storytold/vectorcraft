@@ -507,6 +507,40 @@ fn in_direction_mode_the_third_point_snaps_to_carry_the_path_on() {
     assert_eq!((params_of(&acts)["toward"].clone(), params_of(&acts)["at"].clone()), (json!([40.0, 100.0]), json!("end")));
 }
 
+/// With `join` on, the pointer over an open path end shows whether the arc continues that path, closes it or
+/// joins another one to it. A clipping path is not joined on to the path the arc starts on. With `join` off
+/// the tool keeps its own cursor.
+#[test]
+fn the_pointer_shows_what_an_end_on_a_path_does() {
+    for (join, clipping, want) in [
+        (true, false, [Cursor::PenContinue, Cursor::PenClose, Cursor::PenJoin]),
+        (true, true, [Cursor::PenContinue, Cursor::PenClose, Cursor::ThreePointArc]),
+        (false, false, [Cursor::ThreePointArc; 3]),
+    ] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        for (from, to, clips) in [((100.0, 100.0), (200.0, 100.0), false), ((300.0, 100.0), (300.0, 200.0), clipping)] {
+            let id = d.alloc_id();
+            let line = craft_geom::shapes::line(from.into(), to.into());
+            let mut line = vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art());
+            line.set_clipping_path(clips);
+            d.insert(Some(d.layers[0].id), 0, line).unwrap();
+        }
+        let (s, p) = (Selection::default(), paint());
+        let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        let mut t = ThreePointArcTool::default();
+        t.set_option("join", &json!(join));
+        let mut shown = vec![];
+        for (i, at) in [(200.0, 100.0), (100.0, 100.0), (300.0, 100.0)].into_iter().enumerate() {
+            hover(&mut t, &cx, at, Mods::default());
+            shown.push(t.cursor(&cx, at.into(), Mods::default()));
+            if i == 0 {
+                click(&mut t, &cx, at);
+            }
+        }
+        assert_eq!(shown, want, "join: {join}, clipping: {clipping}");
+    }
+}
+
 /// The catalog lists the tool in the Line Segment tool's group, after the Arc tool, with no
 /// default shortcut, and `create` makes it.
 #[test]

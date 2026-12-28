@@ -1,0 +1,406 @@
+//! Join to Open Path Ends: `join` in `shape.line` and `shape.arc`, `subpath` in the `extend` and `connect`
+//! of `path.freehand`, and the Line Segment, Arc, Pencil and Paintbrush tools' drags and clicks that run them.
+
+use craft_geom::{AnchorKind, PathData, Point};
+use serde_json::{Value, json};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+use crate::*;
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    s
+}
+
+fn view() -> ViewInfo {
+    ViewInfo { smart_guides: false, ..ViewInfo::default() }
+}
+
+fn id_of(v: &Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+fn open_path(s: &mut Session, d: &str) -> NodeId {
+    id_of(&s.execute("path.create", &json!({ "d": d })).unwrap())
+}
+
+fn path(s: &Session, id: NodeId) -> PathData {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
+}
+
+/// The anchors of the first subpath of `id`, and whether it is closed.
+fn anchors(s: &Session, id: NodeId) -> (Vec<Point>, bool) {
+    let sp = &path(s, id).subpaths[0];
+    (sp.anchors.iter().map(|a| a.p).collect(), sp.closed)
+}
+
+fn undo_len(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn object_count(s: &Session) -> usize {
+    let mut n = 0;
+    s.doc().unwrap().doc.walk(|_| n += 1);
+    n
+}
+
+fn drag(s: &mut Session, points: &[(f64, f64)]) {
+    let send = |s: &mut Session, k, (x, y)| {
+        s.pointer(&PointerEvent::new(k, x, y).with_mods(Mods::default()), view()).unwrap();
+    };
+    send(s, PointerKind::Down, points[0]);
+    for &p in &points[1..] {
+        send(s, PointerKind::Drag, p);
+    }
+    send(s, PointerKind::Up, points[points.len() - 1]);
+}
+
+/// The tool `id` selected with its `join` option on, and nothing selected in the document.
+fn join_tool(s: &mut Session, id: &str) {
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.select_tool(id, view()).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": id, "key": "join", "value": true})).unwrap();
+}
+
+/// `shape.line` with `join` adds the line to the path whose end it starts on, joins the path it ends on, and
+/// closes a path drawn from one end to the other, each in one undo step. The path keeps its look.
+#[test]
+fn a_line_continues_joins_and_closes_paths() {
+    let mut s = session();
+    let a = open_path(&mut s, "M100 100 L200 100");
+    s.execute("style.strokeWidth", &json!({"width": 7})).unwrap();
+    let b = open_path(&mut s, "M300 100 L300 200");
+    let look = s.doc().unwrap().doc.node(a).unwrap().appearance.clone();
+    let line = |s: &mut Session, [x1, y1, x2, y2]: [f64; 4]| {
+        s.execute("shape.line", &json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "join": true})).unwrap()
+    };
+    let (undo, count) = (undo_len(&s), object_count(&s));
+    let out = line(&mut s, [200.0, 100.0, 200.0, 180.0]);
+    assert_eq!(out, json!({"id": a.0, "joined": true}));
+    assert_eq!((undo_len(&s), object_count(&s)), (undo + 1, count));
+    assert_eq!(anchors(&s, a), (vec![Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 180.0)], false));
+    let node = s.doc().unwrap().doc.node(a).unwrap().clone();
+    assert_eq!(node.appearance, look, "the path keeps its look");
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+
+    line(&mut s, [200.0, 180.0, 300.0, 200.0]);
+    assert_eq!((undo_len(&s), object_count(&s)), (undo + 2, count - 1));
+    assert!(s.doc().unwrap().doc.node(b).is_none());
+    assert_eq!(anchors(&s, a).0.len(), 5);
+
+    line(&mut s, [300.0, 100.0, 100.0, 100.0]);
+    let (points, closed) = anchors(&s, a);
+    assert_eq!((points.len(), closed, undo_len(&s)), (5, true, undo + 3));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!anchors(&s, a).1);
+}
+
+/// `shape.arc` with `join` adds the arc; the anchor where they meet is smooth when the arc leaves the way the
+/// path arrives, and a corner when it turns there.
+#[test]
+fn an_arc_meets_the_path_smoothly_only_when_it_carries_it_on() {
+    for (d, kind) in [("M100 100 C120 100 180 100 200 100", AnchorKind::Smooth), ("M200 40 C200 60 200 80 200 100", AnchorKind::Corner)] {
+        let mut s = session();
+        let id = open_path(&mut s, d);
+        let undo = undo_len(&s);
+        // At slope 100, the arc leaves (200, 100) along x.
+        let params = json!({"x1": 200, "y1": 100, "x2": 260, "y2": 160, "slope": 100, "join": true});
+        assert_eq!(s.execute("shape.arc", &params).unwrap(), json!({"id": id.0, "joined": true}), "{d}");
+        assert_eq!(undo_len(&s), undo + 1);
+        let sp = &path(&s, id).subpaths[0];
+        assert_eq!((sp.anchors.len(), sp.anchors[1].kind, sp.anchors[2].p), (3, kind, Point::new(260.0, 160.0)), "{d}: {sp:?}");
+    }
+}
+
+/// The far end of an arc takes its kind from the merged handles when it joins or closes a path.
+#[test]
+fn an_arcs_second_junction_is_smooth_when_the_handles_align() {
+    let from = Point::new(200.0, 100.0);
+    let to = Point::new(260.0, 160.0);
+    let arc = craft_geom::shapes::arc(from, to, 100.0, false, true);
+    for closes in [false, true] {
+        let mut s = session();
+        let (start, end) = if closes {
+            let id = open_path(&mut s, "M260 160 C260 180 180 100 200 100");
+            (id, id)
+        } else {
+            let start = open_path(&mut s, "M100 100 L200 100");
+            let end = open_path(&mut s, "M260 160 C260 180 280 200 300 200");
+            (start, end)
+        };
+        let outgoing = path(&s, end).subpaths[0].anchors[0].h_out;
+        let params = json!({"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y, "slope": 100, "join": true});
+        assert_eq!(s.execute("shape.arc", &params).unwrap(), json!({"id": start.0, "joined": true}));
+        let joined = path(&s, start);
+        let sp = &joined.subpaths[0];
+        assert_eq!(sp.closed, closes);
+        let junction = sp.anchors.iter().find(|a| a.p == to).unwrap();
+        assert_eq!(junction.kind, AnchorKind::Smooth, "closes {closes}");
+        assert_eq!((junction.h_in, junction.h_out), (arc.subpaths[0].anchors[1].h_in, outgoing));
+    }
+}
+
+/// Without `join`, or away from every path end, a line is a path of its own. A `join` on a line without a
+/// length or on a closed arc, one that is not true or false, and one on a perspective plane are errors that
+/// draw nothing.
+#[test]
+fn a_join_that_cannot_be_drawn_is_refused() {
+    let mut s = session();
+    let id = open_path(&mut s, "M100 100 L200 100");
+    for params in [json!({"x1": 200, "y1": 100, "x2": 260, "y2": 160}), json!({"x1": 200, "y1": 110, "x2": 260, "y2": 160, "join": true})] {
+        let out = s.execute("shape.line", &params).unwrap();
+        assert!(out.get("joined").is_none() && id_of(&out) != id, "{params}: {out}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let (undo, count) = (undo_len(&s), object_count(&s));
+    let ends = |x2: f64, extra: Value| {
+        let mut v = json!({"x1": 200, "y1": 100, "x2": x2, "y2": 100, "join": true});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    for (command, params, want) in [
+        ("shape.line", ends(200.0, json!({})), "`join` needs a line with a length"),
+        ("shape.line", ends(260.0, json!({"join": "yes"})), "`join` must be true or false"),
+        ("shape.arc", ends(260.0, json!({"y2": 160, "closed": true})), "`join` needs an open arc"),
+        (
+            "perspective.draw",
+            json!({"command": "shape.line", "plane": "left", "params": ends(260.0, json!({}))}),
+            "a line or arc that joins a path is not drawn on a perspective plane",
+        ),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(want), "{command} {params}: {e}");
+    }
+    assert_eq!((undo_len(&s), object_count(&s), anchors(&s, id).0.len()), (undo, count, 2));
+}
+
+/// Refusing a join on a perspective plane leaves pending typing and undo history intact.
+#[test]
+fn a_join_refused_in_perspective_leaves_typing_in_progress() {
+    let mut s = session();
+    let path = open_path(&mut s, "M100 100 L200 100");
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 100, "y": 300, "text": "Original", "size": 20})).unwrap());
+    s.prefs.real_time_drawing = false;
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": text.0, "start": 0, "end": "Original".len()}));
+    s.tool_text("Pending", view()).unwrap();
+    assert!(s.typing_in_progress());
+    let undo = undo_len(&s);
+    for (command, params) in [
+        ("shape.line", json!({"x1": 200, "y1": 100, "x2": 260, "y2": 160, "join": true})),
+        ("shape.arc", json!({"x1": 200, "y1": 100, "x2": 260, "y2": 160, "join": true})),
+        ("shape.threePointArc", json!({"start": [200, 100], "end": [260, 160], "through": [220, 150], "join": true})),
+    ] {
+        let error = s.execute("perspective.draw", &json!({"command": command, "plane": "left", "params": params})).unwrap_err();
+        assert!(error.to_string().contains("a line or arc that joins a path is not drawn on a perspective plane"), "{command}: {error}");
+        assert!(s.typing_in_progress(), "{command}");
+        assert_eq!((undo_len(&s), anchors(&s, path).0.len()), (undo, 2), "{command}");
+    }
+}
+
+/// Where two path ends lie at one point, `joinStart` and `joinEnd` name the ones a line or arc joins, whichever
+/// is selected. A name without `join`, or of no path end at that point, is an error that draws nothing.
+#[test]
+fn a_line_or_arc_joins_the_ends_it_names() {
+    for command in ["shape.line", "shape.arc"] {
+        let mut s = session();
+        let id = open_path(&mut s, "M100 100 L150 60 L200 100");
+        let other = open_path(&mut s, "M100 100 L100 300");
+        assert_eq!(s.doc().unwrap().selection.objects, [other]);
+        let undo = undo_len(&s);
+        let params = |join: bool, end: Value| json!({"x1": 200, "y1": 100, "x2": 100, "y2": 100.5, "join": join, "joinStart": {"id": id.0, "end": "end"}, "joinEnd": end});
+        for (params, want) in [
+            (params(false, Value::Null), "joinStart needs `join`"),
+            (params(true, json!({"id": id.0, "end": "start"})), "joinEnd is not an end of an editable open path at that end"),
+        ] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains(want), "{command}: {e}");
+        }
+        assert_eq!(undo_len(&s), undo);
+        let mut params = params(true, json!({"id": id.0, "end": "start"}));
+        params["y2"] = json!(100);
+        s.execute(command, &params).unwrap();
+        assert_eq!(
+            (anchors(&s, id), anchors(&s, other).0.len()),
+            ((vec![(100.0, 100.0), (150.0, 60.0), (200.0, 100.0)].into_iter().map(Point::from).collect(), true), 2),
+            "{command}"
+        );
+    }
+}
+
+/// A line that ends on a clipping path does not join it on to the path it starts on: the group keeps its
+/// clipping path.
+#[test]
+fn a_clipping_path_is_not_joined_on_to_another_path() {
+    let mut s = session();
+    let id = open_path(&mut s, "M100 100 L200 100");
+    let art = open_path(&mut s, "M320 120 L380 180");
+    let clip = open_path(&mut s, "M300 100 L400 100 L400 200");
+    s.execute("select.set", &json!({"ids": [art.0, clip.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(clip).unwrap().is_clipping_path());
+    let ends = json!({"x1": 200, "y1": 100, "x2": 300, "y2": 100, "join": true});
+    let mut named = ends.clone();
+    named["joinStart"] = json!({"id": id.0, "end": "end"});
+    named["joinEnd"] = json!({"id": clip.0, "end": "start"});
+    let e = s.execute("shape.line", &named).unwrap_err().to_string();
+    assert!(e.contains("joinEnd is an end of a clipping path"), "{e}");
+    assert_eq!(s.execute("shape.line", &ends).unwrap(), json!({"id": id.0, "joined": true}));
+    assert_eq!((anchors(&s, id).0.len(), anchors(&s, clip).0.len()), (3, 3));
+}
+
+/// Joining a line from outside a clipping compound path leaves the compound and its member in the mask.
+#[test]
+fn a_member_is_kept_in_its_clipping_compound_path() {
+    let mut s = session();
+    let start = open_path(&mut s, "M100 100 L200 100");
+    let art = open_path(&mut s, "M350 120 L380 130");
+    let member = open_path(&mut s, "M300 100 L400 100 L400 200");
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [art.0, compound.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(compound).unwrap().is_clipping_path());
+    assert_eq!(doc.parent_of(member), Some(compound));
+    assert!(!doc.node(member).unwrap().is_clipping_path());
+
+    let ends = json!({"x1": 200, "y1": 100, "x2": 300, "y2": 100, "join": true});
+    let mut named = ends.clone();
+    named["joinStart"] = json!({"id": start.0, "end": "end"});
+    named["joinEnd"] = json!({"id": member.0, "end": "start"});
+    let error = s.execute("shape.line", &named).unwrap_err();
+    assert!(error.to_string().contains("joinEnd is an end of a clipping path"), "{error}");
+    assert_eq!(s.execute("shape.line", &ends).unwrap(), json!({"id": start.0, "joined": true}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(compound).unwrap().is_clipping_path());
+    assert_eq!(doc.parent_of(member), Some(compound));
+    assert_eq!((anchors(&s, start).0.len(), anchors(&s, member).0.len()), (3, 3));
+}
+
+/// Each tool's drag from an end of a path that is not selected to an end of another makes one path of the two,
+/// in one undo step, and with the option off draws a new path.
+#[test]
+fn each_tool_joins_the_two_paths_it_is_drawn_between() {
+    let stroke = [(201.0, 101.0), (230.0, 130.0), (270.0, 130.0), (299.0, 101.0)];
+    for tool in ["lineSegment", "arc", "pencil", "paintbrush"] {
+        let mut s = session();
+        let a = open_path(&mut s, "M100 100 L200 100");
+        let b = open_path(&mut s, "M300 100 L300 200");
+        let (undo, count) = (undo_len(&s), object_count(&s));
+        join_tool(&mut s, tool);
+        drag(&mut s, &stroke);
+        assert_eq!((undo_len(&s), object_count(&s)), (undo + 1, count - 1), "{tool}");
+        assert!(s.doc().unwrap().doc.node(b).is_none(), "{tool}");
+        let (points, closed) = anchors(&s, a);
+        assert!(!closed, "{tool}");
+        let ends = [points[0], points[points.len() - 1]];
+        assert!(ends.contains(&Point::new(100.0, 100.0)) && ends.contains(&Point::new(300.0, 200.0)), "{tool}: {points:?}");
+        for p in [Point::new(200.0, 100.0), Point::new(300.0, 100.0)] {
+            assert_eq!(points.iter().filter(|q| **q == p).count(), 1, "{tool}: {points:?}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((object_count(&s), anchors(&s, a).0.len(), anchors(&s, b).0.len()), (count, 2, 2), "{tool}");
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        s.set_tool_option_cmd(&json!({"tool": tool, "key": "join", "value": false})).unwrap();
+        drag(&mut s, &stroke);
+        assert_eq!((object_count(&s), anchors(&s, a).0.len()), (count + 1, 2), "{tool}: off");
+    }
+}
+
+/// With the Line Segment tool, a click on a path's end and a click elsewhere add one segment, and more clicks
+/// on the new end carry the path on.
+#[test]
+fn clicks_with_the_line_tool_add_segments() {
+    let mut s = session();
+    let id = open_path(&mut s, "M100 100 L200 100");
+    let (undo, count) = (undo_len(&s), object_count(&s));
+    join_tool(&mut s, "lineSegment");
+    for p in [(201.0, 101.0), (240.0, 160.0), (240.0, 160.0), (300.0, 160.0)] {
+        drag(&mut s, &[p]);
+    }
+    let want = [(100.0, 100.0), (200.0, 100.0), (240.0, 160.0), (300.0, 160.0)].map(Point::from);
+    assert_eq!((anchors(&s, id).0, undo_len(&s), object_count(&s)), (want.to_vec(), undo + 2, count));
+}
+
+/// A Pencil stroke that only ends on a path's first anchor is added before it, and the path keeps its
+/// direction.
+#[test]
+fn a_stroke_onto_a_path_start_keeps_the_path_direction() {
+    let mut s = session();
+    let id = open_path(&mut s, "M300 100 L400 100");
+    let count = object_count(&s);
+    join_tool(&mut s, "pencil");
+    drag(&mut s, &[(100.0, 200.0), (180.0, 190.0), (250.0, 140.0), (299.0, 101.0)]);
+    let (points, _) = anchors(&s, id);
+    assert_eq!((points[0], points[points.len() - 1], object_count(&s)), (Point::new(100.0, 200.0), Point::new(400.0, 100.0), count), "{points:?}");
+}
+
+/// A drag that continues a path of a compound path keeps the compound path, and joining a compound path's
+/// only path to another leaves no empty compound path.
+#[test]
+fn members_of_compound_paths_are_continued_and_joined() {
+    let mut s = session();
+    let a = open_path(&mut s, "M100 100 L200 100");
+    let b = open_path(&mut s, "M300 100 L300 200");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    join_tool(&mut s, "pencil");
+    drag(&mut s, &[(100.0, 100.0), (80.0, 150.0), (90.0, 220.0)]);
+    let members = |s: &Session| s.doc().unwrap().doc.node(compound).map(|n| n.children().unwrap().len());
+    assert_eq!((members(&s), s.doc().unwrap().selection.objects.clone()), (Some(2), vec![compound]));
+    let total = |s: &Session| {
+        let mut n = 0;
+        s.doc().unwrap().doc.walk(|node| n += node.path_data().map_or(0, |p| p.anchor_count()));
+        n
+    };
+    assert!(total(&s) > 4, "the member was continued");
+    // With Keep Selected off, the selected compound path is deselected with its member.
+    s.set_tool_option_cmd(&json!({"tool": "pencil", "key": "keepSelected", "value": false})).unwrap();
+    drag(&mut s, &[(300.0, 200.0), (320.0, 250.0), (310.0, 320.0)]);
+    assert_eq!((members(&s), s.doc().unwrap().selection.objects.len()), (Some(2), 0));
+
+    let mut s = session();
+    let c = open_path(&mut s, "M100 100 L200 100");
+    let d = open_path(&mut s, "M300 100 L300 200");
+    s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    join_tool(&mut s, "pencil");
+    drag(&mut s, &[(200.0, 100.0), (250.0, 130.0), (300.0, 100.0)]);
+    let layer = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(layer, [c]);
+}
+
+/// `extend` and `connect` of `path.freehand` take the open subpath that `subpath` names; an index that names
+/// none is an error, and nothing changes.
+#[test]
+fn freehand_takes_the_named_subpath() {
+    let mut s = session();
+    let two = open_path(&mut s, "M100 100 L200 100 M100 300 L200 300 M0 400 L50 400 L50 450 Z");
+    let other = open_path(&mut s, "M300 100 L400 100 M300 300 L400 300");
+    let points = json!([[200, 100], [250, 120], [300, 100]]);
+    let undo = undo_len(&s);
+    let run = |s: &mut Session, extend: Value, connect: Value| {
+        s.execute(
+            "path.freehand",
+            &json!({"points": points, "extend": {"id": two.0, "subpath": extend}, "connect": {"id": other.0, "end": "start", "subpath": connect}}),
+        )
+    };
+    for (extend, connect, want) in [
+        (json!(2), json!(0), "extend subpath 2 is not an open subpath of the path"),
+        (json!(0), json!(7), "connect subpath 7 is not an open subpath of the path"),
+    ] {
+        let e = run(&mut s, extend, connect).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+    }
+    assert!(run(&mut s, json!(-1), json!(0)).is_err());
+    assert_eq!(undo_len(&s), undo);
+    run(&mut s, json!(0), json!(0)).unwrap();
+    let joined = path(&s, two);
+    let first = &joined.subpaths[0].anchors;
+    assert_eq!((first[0].p, first[first.len() - 1].p), (Point::new(100.0, 100.0), Point::new(400.0, 100.0)));
+    assert_eq!(joined.subpaths[1].anchors.len(), 2, "the other open subpath stays");
+    assert_eq!(path(&s, other).subpaths.len(), 1);
+}

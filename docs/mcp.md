@@ -2675,7 +2675,37 @@ is the path's own, with the handle on the arc's side taken from the arc. When th
 another open path, that path is joined on as `path.join` joins two paths; when it lies on the other end of the
 same subpath, the path closes. It is one undo step, the joined path (or its compound path) is selected, and the result
 is `{id, cx, cy, radius, sweep, joined: true}` with `id` the joined path. With no open path end at either end, the arc
-is drawn as a new path. A `join` that is not true or false is an error.
+is drawn as a new path. A `join` that is not true or false is an error. The anchor where they meet is smooth when its two
+handles then lie on one line, and a corner otherwise.
+
+`shape.line` and `shape.arc` take the same `join` (off by default) and join a line or an open arc in the same way. The
+result is then `{id, joined: true}`. With `join: true`, a line or an arc whose two ends are the same point is an error, and
+so is a closed arc. `perspective.draw` refuses a line or an arc that joins a path. A clipping path can be continued, but it
+is not joined on to another path.
+
+Where several path ends lie at one point, `joinStart` and `joinEnd` name the ones to join: `joinStart` the end that the first
+point of the line or arc is on, and `joinEnd` the end that its last point is on. Each is
+`{id, end: "start"|"end", subpath?}`, with the last open subpath by default. With either given, only the ends named join.
+An end that is not an end of an editable open path at that point is an error, and so is either of them without
+`join: true`. The Line Segment and Arc tools send them, so they join the ends the pointer showed.
+
+The Line Segment, Arc, Pencil and Paintbrush tools have a `join` option too (Join to Open Path Ends in their Tool
+Options, off by default, saved with the preferences). With it on, a line, an arc or a stroke that starts on an end of an
+open path continues that path, and one that ends on an end of another open path joins the two, or closes the path it
+continues when the end is that path's other one. The path does not have to be selected. The tools find the ends as the
+Pen does: within 5 screen points, and not on a locked or hidden path, on a guide, or where a clipping mask hides the end.
+The continued path keeps its look, and each drag is one undo step. Over such an end the pointer shows the Pen's
+cursors for continuing, joining and closing a path (the Pencil shows its own).
+
+- With the Line Segment and Arc tools, a click on an end holds it: the line or arc follows the pointer, and the next press
+  and release place its other end. Escape, another tool, and an edit, Undo or Redo made outside the tool drop the end. A
+  line or arc drawn from its center (`mods.alt`) joins only where the pointer ends it, and an arc drawn with `mods.shift`
+  only where it starts. A line drawn with `mods.shift`, with the Pencil too, ends on a path end only when that end is in the line's
+  direction. A closed arc, a drag that leaves copies (`backquote`) and a drag on an active perspective plane join
+  nothing.
+- The Pencil and the Paintbrush send `path.freehand` with `extend` and `connect`. A stroke that starts away from any
+  path and ends on an end is sent with its points in reverse and `extend` naming the path it ends on, so that path keeps its
+  look and its direction. The Paintbrush does not paint a path it continues or joins this way with its own brush.
 
 The Three-Point Arc tool, in the Line Segment tool's group after the Arc tool, runs this command. A drag from one end to
 the other, or a click on each, places the ends; Shift keeps the second end at 45° steps from the first (from General ›
@@ -16630,7 +16660,9 @@ in `path.curvatureEdit`; `perpendicular`, `keepAngles` and `nearPointer` in `pat
 `style` is "pencil" and the `end` of `extend` is "end". It refuses a `connect` without `extend` with
 `connect needs extend`, and checks a `connect` given with `extend` (its `id`, a path other than the one extended with
 an open end, and an `end` of "start" or "end") before a stroke of one point returns, so a bad `connect` is refused
-there too and a `brush.freehand` call does not change the path's brush or the selection.
+there too and a `brush.freehand` call does not change the path's brush or the selection. `extend` and `connect` take the
+last open subpath of their path, or the one that `subpath` (an index) names; a `subpath` that is not an open subpath of
+the path is an error.
 
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot

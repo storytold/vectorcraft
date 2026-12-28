@@ -10,7 +10,7 @@ use super::{
     switch_or,
 };
 use crate::cmd::f64_req;
-use crate::cmd::path::{compound_or_self, join_pair, join_step};
+use crate::cmd::path::{JoinKind, compound_or_self, join_pair, join_step};
 
 const C: &str = "path.quickPen";
 /// The most pieces one request takes.
@@ -161,7 +161,7 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
                 qp::append(&mut out, &Piece { to, stroke: Stroke::Line, turn: qp::DEFAULT_TURN, flip: false });
             }
             draw(d, out)?;
-            sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), None)?]);
+            sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), JoinKind::Keep)?]);
             fit.refit(d);
             Ok(())
         })?,
