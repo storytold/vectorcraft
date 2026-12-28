@@ -1562,12 +1562,13 @@ the suite) keep the agent to the folders you give it:
 - The same error refuses, before any file or folder is written, every output of these commands and
   `document.exportPdf` that carries the native document (the native file or template, EPS, `.ai`, `.ait` and
   PDF files the JavaScript rule above lists, with `selectedOnly` and `document.exportSelection` the selected
-  objects' document) when that document names a file outside the read roots: a linked image or placed file, the
+  objects' document, with only the resources they use) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
-  pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
-  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
-  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
+  pattern, graph design and brush, used or not. The output is also refused if the carried document still has a
+  stored brush entry that does not read as a brush. A file of some objects leaves out that entry.
+  A file that also holds the art of placed documents is refused when a linked image in that art, including
+  the art of their brushes, symbols and patterns, is outside the read roots: a `.ai` or `.ait` file unless
+  `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
   `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
   in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
@@ -3603,6 +3604,20 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+A file of some objects keeps only the symbols, patterns, swatches, graphic, character and paragraph styles,
+brushes, graph designs, composite fonts, Kinsoku Shori and Mojikumi sets and SVG filters that the objects use,
+directly or through another resource. The Default Graphic Style and the Normal text styles always stay with
+the resources they use. None and Registration stay. Every spot swatch stays when a linked image shows its
+preview. Swatches and patterns named in a plug-in effect's settings count as used. A stored brush entry that does
+not read as a brush is left out. Saved selections, collected assets, variables and data sets keep what is about
+the exported objects. A cropped export keeps the slices that meet the crop. Saved views, print and export
+settings, the document's material and Repeater style lists and the data that plug-ins stored in the document
+are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets.export` and
+`document.exportForScreens` with `selection`,
+`layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
+editing. With `selectedOnly`, export starts with the document's artboards and all its slices. The format's
+artboard options apply the same way as for the whole document.
 
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or

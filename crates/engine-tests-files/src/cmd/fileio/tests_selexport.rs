@@ -252,6 +252,65 @@ fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
     }
 }
 
+/// A native file or the editing copy of a PDF keeps the symbols the exported objects use.
+#[test]
+fn a_file_of_some_objects_holds_only_the_symbols_they_use() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let art = dot(&mut s, (20.0, 20.0));
+    let placed = id(&run(&mut s, "symbol.new", json!({"name": "Dot", "ids": [art]})));
+    // Card shows Dot inside it.
+    let card = id(&run(&mut s, "symbol.new", json!({"name": "Card", "ids": [placed]})));
+    let other_layer = id(&run(&mut s, "layer.new", json!({"name": "Other layer"})));
+    let art = dot(&mut s, (20.0, 20.0));
+    let other = id(&run(&mut s, "symbol.new", json!({"name": "Other", "ids": [art]})));
+    assert_eq!(s.doc().unwrap().doc.layer_containing(vectorcraft_doc::NodeId(other)).map(|id| id.0), Some(other_layer));
+    let asset = run(&mut s, "assets.add", json!({"ids": [card]}))["assets"][0].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [card]}));
+    let before = s.doc().unwrap().doc.clone();
+    for row in [json!({"format": "vectorcraft"}), json!({"format": "pdf", "preserveEditing": true})] {
+        let mut whole = row.clone();
+        whole["selectedOnly"] = json!(true);
+        let files = [
+            ("Export Selection", run(&mut s, "document.exportSelection", row.clone())),
+            ("Selected Only", run(&mut s, "document.export", whole)),
+            ("Export for Screens", run(&mut s, "document.exportForScreens", json!({"selection": "one", "formats": [row]}))["files"][0].clone()),
+            (
+                "Export for Screens by layer",
+                run(&mut s, "document.exportForScreens", json!({"layers": [layer], "formats": [row]}))["files"][0].clone(),
+            ),
+            ("Asset Export", run(&mut s, "assets.export", json!({"assets": [asset], "formats": [row]}))["files"][0].clone()),
+        ];
+        for (command, file) in files {
+            let bytes = b64(&file);
+            let native = if row["format"] == "pdf" { vectorcraft_pdf::editing(&bytes).unwrap().data } else { bytes };
+            let written = vectorcraft_format::load(&native).unwrap();
+            let mut symbols: Vec<&str> = written.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, ["Card", "Dot"], "{command}, {row}");
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc.symbols, before.symbols, "the open document keeps its symbols");
+}
+
+#[test]
+fn export_selection_keeps_slices_that_meet_the_crop() {
+    let mut s = session();
+    let art = dot(&mut s, (20.0, 20.0));
+    let overlap = id(&run(&mut s, "object.slice.create", json!({"x": 25, "y": 25, "width": 10, "height": 10})));
+    let outside = id(&run(&mut s, "object.slice.create", json!({"x": 40, "y": 40, "width": 10, "height": 10})));
+    run(&mut s, "select.set", json!({"ids": [art]}));
+
+    let slices = |file: &Value| {
+        let written = vectorcraft_format::load(&b64(file)).unwrap();
+        written.slices.iter().map(|slice| slice.id.0).collect::<Vec<_>>()
+    };
+    let cropped = run(&mut s, "document.exportSelection", json!({"format": "vectorcraft"}));
+    assert_eq!(slices(&cropped), [overlap]);
+    let selected = run(&mut s, "document.export", json!({"format": "vectorcraft", "selectedOnly": true}));
+    assert_eq!(slices(&selected), [overlap, outside]);
+}
+
 /// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
 /// when the clip group itself is selected; HP-GL cuts it.
 #[test]
