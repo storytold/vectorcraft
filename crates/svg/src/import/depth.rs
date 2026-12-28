@@ -63,10 +63,17 @@ fn urls(value: &str) -> impl Iterator<Item = &str> {
                 let Some(tail) = rest.strip_prefix(')') else { continue };
                 rest = tail;
             }
-            let id = id.trim_end();
-            if quote.is_none() && id.bytes().any(|b| b.is_ascii_whitespace()) {
-                continue;
-            }
+            let id = if quote.is_some() {
+                id.trim_end()
+            } else if let Some((id, padding)) = id.split_once(' ') {
+                if !padding.trim().is_empty() {
+                    continue;
+                }
+                id
+            } else {
+                // svgtypes treats a literal space as a delimiter, but not a tab inside the ID.
+                id
+            };
             if !id.is_empty() {
                 return Some(id);
             }
@@ -101,7 +108,8 @@ fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css:
 }
 
 /// The properties that make a clip path, mask or filter convert another one while it is converted.
-const RESOURCE_PROPERTIES: [(&str, &str); 3] = [("clip-path", "clipPath"), ("mask", "mask"), ("filter", "filter")];
+const RESOURCE_PROPERTIES: [(&str, &str); 5] =
+    [("clip-path", "clipPath"), ("mask", "mask"), ("filter", "filter"), ("fill", "pattern"), ("stroke", "pattern")];
 
 /// Do three or more clip paths, masks and filters refer to one another in a loop, each through
 /// itself or what it holds? usvg takes out a loop of one or of two, and converts a longer one
@@ -218,16 +226,19 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
             if low[f] == order[f] {
                 let mut size = 0;
                 let mut image = false;
+                let mut pattern = false;
                 while let Some(g) = stack.pop() {
                     on_stack[g] = false;
                     size += usize::from(is_resource(nodes[g % count]));
                     image |= nodes[g % count].tag_name().name() == "feImage";
+                    pattern |= nodes[g % count].tag_name().name() == "pattern";
                     if g == f {
                         break;
                     }
                 }
                 // A filter image converts its linked art without usvg's short-loop removal.
-                if size >= 3 || (image && size > 0) {
+                // A pattern converts its painted children before caching the result.
+                if size >= 3 || ((image || pattern) && size > 0) {
                     return true;
                 }
             }
@@ -588,6 +599,14 @@ mod tests {
         assert!(!deep(&svg(&ring("filter", "filter"))));
         let malformed = ring("clipPath", "clip-path").replace("a'", "a j'").replace("b'", "b j'").replace("c'", "c j'").replace(")", " j)");
         assert!(!deep(&svg(&malformed)));
+        assert!(deep(&svg(&malformed.replace(" j", "&#9;x"))));
+        for paint in ["fill", "stroke"] {
+            let mixed = format!(
+                "<defs><mask id='m'><rect width='2' height='2' {paint}='url(#p)'/></mask><pattern width='1' height='1' id='p'><rect width='2' height='2' mask='url(#m)'/></pattern></defs><rect width='2' height='2' mask='url(#m)'/>"
+            );
+            assert!(deep(&svg(&mixed)));
+            assert!(matches!(crate::import(&svg(&mixed)), Err(crate::SvgError::TooDeep(_))));
+        }
         assert_eq!(urls("url(#a) url(#b j) url(#c )").collect::<Vec<_>>(), ["a", "c"]);
         // The property must match the target kind. Inline style wins over presentation.
         assert!(!deep(&svg(&ring("mask", "filter"))));
