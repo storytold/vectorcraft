@@ -34,6 +34,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_preset_name};
 
 use super::host::{HeldOptions, open_held_with};
+use crate::background::JobReply;
 use crate::menus::opt_text;
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -1008,7 +1009,7 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     let (tx, result) = mpsc::channel();
     let stop = CancelToken::new();
     let token = stop.clone();
-    let reply = CheckReply { sender: Some(tx), ctx: app.ui_ctx.clone() };
+    let reply = JobReply::new(tx, app.ui_ctx.clone());
     // The automation roots in force here are in force there, as for a background export.
     let scope = ScopeHandle::capture();
     let worker_scope = scope.clone();
@@ -1033,30 +1034,6 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     };
     app.jobs().spawn("pdf-summary", Box::new(job));
     Ok(Checking { key, scope, result, cancel: stop, retired: false, claimed, settling: app.pdf_checks_settling.clone() })
-}
-
-/// Wakes the dialog after the host runs or discards the queued job.
-struct CheckReply {
-    sender: Option<mpsc::Sender<Result<Vec<String>, String>>>,
-    ctx: Option<egui::Context>,
-}
-
-impl CheckReply {
-    fn send(self, warnings: Result<Vec<String>, String>) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(warnings);
-        }
-    }
-}
-
-impl Drop for CheckReply {
-    fn drop(&mut self) {
-        // Close the channel before waking the UI so it can observe a missing result.
-        drop(self.sender.take());
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
-        }
-    }
 }
 
 /// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the

@@ -8,11 +8,16 @@ use std::sync::Arc;
 
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
 #[cfg(not(target_family = "wasm"))]
-use vectorcraft_doc::source::{OpenFile, SourceError};
-use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, SourceError, with_free};
 
+#[cfg(not(target_family = "wasm"))]
+use super::entity::MANY_ARRAYS;
+#[cfg(not(target_family = "wasm"))]
+use super::mline::NO_ROOM_FOR_NAMES;
+#[cfg(not(target_family = "wasm"))]
 use super::parts::{CHUNK_MEMORY, Size};
 use super::*;
+#[cfg(not(target_family = "wasm"))]
 use crate::dwg::NO_MEMORY;
 
 /// Every entity in a batch of its own, and none kept in memory.
@@ -111,6 +116,8 @@ fn the_layouts_of_a_drawing_are_read_without_its_entities() {
     assert_eq!(names, ["Model", "Layout1"]);
 }
 
+/// Not in the web app, where the room is all there is whatever memory is free.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_drawing_past_its_room_in_memory_is_read_again_or_refused() {
     let bytes = lines(20);
@@ -256,6 +263,7 @@ fn an_insert_with_too_much_text_is_kept_without_it_in_batches() {
 }
 
 /// The leaders and regions of a drawing don't count for what `document.dxfInfo` reads of it.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {
     let leader = [(0, "LEADER"), (8, "0"), (340, "B7"), (10, "0"), (20, "0"), (10, "9"), (20, "9")];
@@ -266,6 +274,7 @@ fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {
 }
 
 /// Text past what one chunk may hold is kept when the drawing has more chunks, while there is memory.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_drawing_of_many_chunks_has_the_limits_of_one_for_each() {
     let long = "x".repeat(50 << 10);
@@ -282,8 +291,9 @@ fn a_drawing_of_many_chunks_has_the_limits_of_one_for_each() {
     assert!(!cut(&many), "{:?}", many.warnings);
     let kept = |r: &Imported| r.document.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
     assert_eq!((kept(&one) < 4, kept(&many)), (true, 4));
-    // Past the limits of one chunk, the free memory decides.
-    assert_eq!(read(50 << 10, 0).err().as_deref(), Some(NO_MEMORY));
+    // Without free memory for more, it opens as a drawing of one chunk does.
+    let short = read(50 << 10, 0).unwrap().0;
+    assert_eq!((kept(&short), &short.warnings), (kept(&one), &one.warnings));
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -303,25 +313,60 @@ fn blocks_and_layout_items_share_the_memory_budget() {
     for room in [NO_ROOM, Room::default()] {
         let read = |chunk_bytes, free| {
             let room = Room { chunk_bytes, ..room };
-            with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room))
+            let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
+            let read = read.unwrap().0;
+            (read.document.node_count(), read.warnings)
         };
-        assert!(read(64 << 20, 0).is_ok());
-        assert!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY).is_ok());
-        assert_eq!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY - 1).err().as_deref(), Some(NO_MEMORY));
+        let cut = |warnings: &[String]| warnings.iter().any(|w| w.contains("64 MB of text"));
+        let one = read(64 << 20, 0);
+        assert!(cut(&one.1), "{:?}", one.1);
+        let (nodes, warnings) = read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY);
+        assert_eq!((nodes > one.0, cut(&warnings)), (true, false), "{warnings:?}");
+        assert_eq!(read(40 << 10, CHUNK_MEMORY + SPARE_MEMORY - 1), one, "it opens as a drawing of one chunk does");
     }
 }
 
 /// The copies of array inserts past what one chunk may make need free memory too, whether the drawing's
-/// entities are held in memory or read in batches.
+/// entities are held in memory or read in batches. Without it the drawing opens, with those left out.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn the_copies_of_array_inserts_past_one_chunk_need_free_memory() {
     let array = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
     let bytes = file(&[("ENTITIES", &array.repeat(201))]);
     for room in [Room::default(), NO_ROOM] {
         let room = Room { chunk_bytes: 1 << 10, ..room };
-        let read = with_free(Some(0), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
-        assert_eq!(read.err().as_deref(), Some(NO_MEMORY));
+        let limited = |free| {
+            let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &ImportOptions::default(), &Xrefs::none(), false, room));
+            read.unwrap().0.warnings.iter().any(|w| w == MANY_ARRAYS)
+        };
+        assert_eq!([limited(0), limited(CHUNK_MEMORY + SPARE_MEMORY)], [true, false]);
     }
+}
+
+/// Multilines whose names go past what one chunk may have are drawn while there is memory, and are left out
+/// with a warning when there isn't, as they were when no drawing could have more.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_names_of_multilines_past_one_chunk_need_free_memory() {
+    // Up to 5 copies of a layer name of 1,000 bytes each: about 200 KB against the 64 KB that tests allow.
+    let layer = "W".repeat(1000);
+    let mut one = vec![(0, "MLINE"), (8, layer.as_str()), (2, "Wall"), (70, "1"), (71, "1")];
+    for x in ["0", "100"] {
+        one.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+        one.extend([(74, "2"), (41, "5"), (41, "0"), (75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+    }
+    let bytes = file(&[("ENTITIES", &one.repeat(40))]);
+    let read = |free| {
+        let room = Room { chunk_bytes: 1 << 10, ..Room::default() };
+        let options = ImportOptions::default();
+        let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &options, &Xrefs::none(), false, room));
+        let read = read.unwrap().0;
+        let drawn: usize = read.document.layers.iter().map(|layer| layer.children().map_or(0, Vec::len)).sum();
+        (drawn, read.warnings.iter().any(|w| w == NO_ROOM_FOR_NAMES))
+    };
+    assert_eq!(read(CHUNK_MEMORY + SPARE_MEMORY), (40, false));
+    let (drawn, warned) = read(0);
+    assert!((1..40).contains(&drawn) && warned, "{drawn} drawn, warned: {warned}");
 }
 
 /// Array inserts in a paper layout's own block check available memory in the batched path.
@@ -340,9 +385,11 @@ fn a_batched_paper_layout_block_checks_available_memory() {
     let parts = Parts::read(source, room, Want::Art).unwrap();
     assert!(parts.not_held().is_some());
     let options = ImportOptions { layout: Some("Layout1".into()), ..ImportOptions::default() };
-    let read = |free| with_free(Some(free), None, || import_impl(source, &options, &Xrefs::none(), false, room));
-    assert!(read(CHUNK_MEMORY + SPARE_MEMORY).is_ok());
-    assert_eq!(read(0).err().as_deref(), Some(NO_MEMORY));
+    let limited = |free| {
+        let read = with_free(Some(free), None, || import_impl(source, &options, &Xrefs::none(), false, room));
+        read.unwrap().0.warnings.iter().any(|w| w == MANY_ARRAYS)
+    };
+    assert_eq!([limited(0), limited(CHUNK_MEMORY + SPARE_MEMORY)], [true, false]);
 }
 
 #[test]

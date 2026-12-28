@@ -407,10 +407,11 @@ fn combine(
         return no("the document's color profile isn't an RGB profile");
     }
     let n = usize::try_from(pixels).map_err(err)?;
+    let no_memory = || no("there isn't enough free memory to combine its layers");
     if manifest_memory.is_some_and(|bytes| need_memory(bytes.saturating_add(pixels.saturating_mul(PIXEL_MEMORY))).is_err()) {
-        return no("there isn't enough free memory to combine its layers");
+        return no_memory();
     }
-    let mut out = vec![[0.0f32; 4]; n];
+    let Ok(mut out) = vectorcraft_doc::cmyk::zeroed::<[f32; 4]>(n) else { return no_memory() };
     let mut reader: Option<PcraftLayers<'_>> = None;
     for i in visible {
         let l = &layers[i];

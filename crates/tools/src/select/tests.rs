@@ -4436,12 +4436,16 @@ fn a_move_leaves_hidden_guide_objects_alone() {
     assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
     assert_eq!(snap.snap_along(&guides_hidden(&smart), held, level, false), (level, vec![]));
     assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    // A ruler guide pulls while it shows, locked or not, freely and along Shift's line.
     let towards_ruler = Vec2::new(449.0, 0.0);
     for shown in [&smart, &points] {
+        let locked = ToolContext { guides: false, ..*shown };
         let mut snap = MoveSnap::new(shown);
-        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
-        assert_eq!(snap.snap(&guides_hidden(shown), held, towards_ruler, false).0.x, towards_ruler.x);
-        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+        for (c, x) in [(shown, 450.0), (&guides_hidden(shown), towards_ruler.x), (&locked, 450.0)] {
+            assert_eq!(snap.snap(c, held, towards_ruler, false).0.x, x);
+            assert_eq!(snap.snap_along(c, held, towards_ruler, false).0.x, x);
+        }
+        assert_eq!(MoveSnap::new(&locked).snap(&locked, held, towards_ruler, false).0.x, 450.0, "locked before the move");
     }
 }
 
@@ -4479,6 +4483,11 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     // Smart Guides on: the ruler guide, 2.5 px away, pulls the side too.
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
+    // Lock Guides leaves it pulling, and hiding the guides does not.
+    let r = drag(&ToolContext { guides: false, ..off }, (200.0, 150.0), (231.5, 150.0));
+    assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "locked: {r:?}");
+    let r = drag(&guides_hidden(&off), (200.0, 150.0), (231.5, 150.0));
+    assert!(near(r, Rect::new(100.0, 100.0, 231.5, 200.0)), "hidden: {r:?}");
 }
 
 /// #1745: Cmd/Ctrl pressed during a handle drag suspends its snapping while it is down, as for a

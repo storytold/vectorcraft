@@ -94,3 +94,24 @@ fn prefs_commands_leave_out_folders_outside_the_read_root() {
     assert_eq!(s.prefs.plugins_folder, outside, "the preferences are unchanged");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A folder written as a Windows path is left out under a read root, also when that root holds the working folder, in
+/// which the path would be a name.
+#[cfg(not(windows))]
+#[test]
+fn prefs_commands_leave_out_a_folder_of_another_system() {
+    let working = std::env::current_dir().unwrap();
+    let roots = AutomationRoots::new(&[&working], &[]).unwrap();
+    let inside = text(&working);
+    for elsewhere in [r"C:\Users\Example\Exports", r"\\server\share\Exports"] {
+        let mut s = session(&inside, elsewhere);
+        s.keep_screen_export(json!({"folder": elsewhere, "prefix": "p", "formats": []}).as_object().cloned().unwrap());
+        let all = confine(roots.as_ref(), || run(&mut s, "prefs.get", json!({})));
+        assert!(!holds(&all, elsewhere), "{all}");
+        let prefs = &all["prefs"];
+        assert_eq!((&prefs["fontsFolder"], &prefs["pluginsFolder"]), (&json!(inside), &Value::Null));
+        assert_eq!((&prefs["lastScreenExport"]["prefix"], prefs["lastScreenExport"].get("folder")), (&json!("p"), None));
+        assert_eq!(prefs["screenExportPresets"][0]["settings"]["folder"], json!(inside));
+        assert_eq!(prefs["screenExportPresets"][1]["settings"].get("folder"), None);
+    }
+}

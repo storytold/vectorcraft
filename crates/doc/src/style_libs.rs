@@ -159,8 +159,9 @@ pub const STYLES_EXT: &str = "vcstyles";
 
 /// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
 /// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
-/// way to the center ([`crate::pucker_bloat`]).
-const STYLES_VERSION: u32 = 3;
+/// way to the center ([`crate::pucker_bloat`]). Version 4: a positive Scribble angle turns
+/// counterclockwise ([`crate::scribble`]).
+const STYLES_VERSION: u32 = 4;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -215,8 +216,8 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
-/// has its Pucker & Bloat amounts halved. The values of the pattern tiles' art are kept within their
-/// ranges ([`Node::keep_values_in_range`]).
+/// has its Pucker & Bloat amounts halved, and one before version 4 its Scribble angles negated. The
+/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
@@ -229,8 +230,11 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
     }
-    if f.version < STYLES_VERSION {
+    if f.version < 3 {
         crate::pucker_bloat::halve_library(&mut lib);
+    }
+    if f.version < 4 {
+        crate::scribble::turn_library(&mut lib);
     }
     // Untrusted: the values of the type and graphs in the pattern tiles, as a document's are. The
     // walk recurses no deeper than the JSON reader's nesting limit.
@@ -424,8 +428,8 @@ fn hand_drawn() -> Vec<GraphicStyle> {
     };
     vec![
         style("Sketchy Line", vec![F(fill("#fefae0")), S(rough("#1d3557", 1.25, 1)), S(rough("#1d3557", 0.75, 7))], vec![]),
-        style("Scribble Fill", vec![F(scribble("#e63946", 30.0, 1.0)), S(rough("#1d3557", 1.25, 3))], vec![]),
-        style("Crosshatch", vec![F(scribble("#457b9d", 45.0, 0.8)), F(scribble("#457b9d", -45.0, 0.8)), S(rough("#1d3557", 1.0, 5))], vec![]),
+        style("Scribble Fill", vec![F(scribble("#e63946", -30.0, 1.0)), S(rough("#1d3557", 1.25, 3))], vec![]),
+        style("Crosshatch", vec![F(scribble("#457b9d", -45.0, 0.8)), F(scribble("#457b9d", 45.0, 0.8)), S(rough("#1d3557", 1.0, 5))], vec![]),
         style(
             "Wobble",
             vec![F(fill("#a8dadc")), S(round("#1d3557", 2.0))],

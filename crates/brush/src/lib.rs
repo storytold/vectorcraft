@@ -888,12 +888,13 @@ impl Brush {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
         });
         if keyless {
-            // Read the art with the colorization field left out.
+            // Read the art with the colorization field left out. The read below counts its unusable mockups.
             let mut plain = v.clone();
             if let Some(o) = plain.as_object_mut() {
                 o.remove("colorization");
             }
-            let b = Brush::from_value(plain)?;
+            let (b, _) = vectorcraft_doc::mockup::counting_unusable(|| Brush::from_value(plain));
+            let b = b?;
             let key = art_colors(b.art()).first().copied().unwrap_or(vectorcraft_color::Color::BLACK);
             if let Some(c) = v.get_mut("colorization").and_then(serde_json::Value::as_object_mut) {
                 c.insert("key".into(), serde_json::to_value(key)?);
