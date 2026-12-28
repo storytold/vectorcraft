@@ -2118,13 +2118,16 @@ fn check_labels(s: &Session, x: f64, what: &str) {
 
 /// The matrices of a form's draws add up without `q` and `Q` between them: numbers that would place a notice's
 /// form one by one place every second label upright, and the page is art. So is one that turns its whole page
-/// over, then places each label.
+/// over, then places each label, and one with several labels in one place.
 #[test]
 fn a_form_of_type_drawn_by_matrices_that_add_up_opens_as_the_page() {
     let steps = [(30, 50), (20, 10), (20, 20), (20, 30), (20, 10), (20, 20), (20, 30), (20, 10)];
     let added: String = steps.iter().map(|(x, y)| format!("{NOTICE_TURN} {x} {y} cm 0 TL/Fm0 Do\n")).collect();
     let placed: String = (0..8).map(|i| format!("q 1 0 0 1 {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
-    for (draws, x) in [(added, 18.0), (format!("{NOTICE_TURN} 0 100 cm\n{placed}"), 38.0)] {
+    // Four labels in one place and one in each of four others: two columns and four rows, not all of them filled.
+    let places = [(50, 14), (50, 14), (50, 14), (50, 14), (50, 38), (50, 62), (50, 86), (150, 14)];
+    let piled: String = places.iter().map(|(x, y)| format!("q {NOTICE_TURN} {x} {y} cm 0 TL/Fm0 Do Q\n")).collect();
+    for (draws, x) in [(added, 18.0), (format!("{NOTICE_TURN} 0 100 cm\n{placed}"), 38.0), (piled, 38.0)] {
         let mut s = Session::new();
         let r = open(&mut s, "text.ai", &drawn_form_ai(b"%AI12_CompressedData not zlib", &draws, "", ""), json!({})).unwrap();
         check_labels(&s, x, &format!("{draws}: {r}"));

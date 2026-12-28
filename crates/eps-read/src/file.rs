@@ -88,8 +88,17 @@ pub(crate) struct Marks {
 impl Marks {
     /// Notes the marks in `part`, which starts `at` bytes into the program and is its `last` one or not.
     fn look(&mut self, part: &[u8], at: u64, last: bool) {
-        let native = [BEGIN_DATA.as_bytes(), NATIVE.as_bytes()].concat();
-        self.native = self.native.or_else(|| memchr::memmem::find(part, &native).map(|i| at + i as u64));
+        self.native = self.native.or_else(|| {
+            // Blanks can come before the name, as [`DataLines::find`] reads the line: as many as leave the
+            // mark within what the next part starts with again.
+            const MAX_BLANKS: usize = OVERLAP - BEGIN_DATA.len() - NATIVE.len();
+            let names_native = |i: &usize| {
+                let name = part.get(i + BEGIN_DATA.len()..).unwrap_or_default();
+                let blanks = name.iter().take(MAX_BLANKS).take_while(|b| matches!(b, b' ' | b'\t' | b'\x0c')).count();
+                name.get(blanks..).is_some_and(|name| name.starts_with(NATIVE.as_bytes()))
+            };
+            memchr::memmem::find_iter(part, BEGIN_DATA.as_bytes()).find(names_native).map(|i| at + i as u64)
+        });
         self.layers = self.layers || memchr::memmem::find(part, LAYER).is_some();
         if self.bitmap.is_none() {
             // A line that starts `part` was in the part before it, except in the first.

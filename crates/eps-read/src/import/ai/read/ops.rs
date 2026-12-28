@@ -783,6 +783,10 @@ impl<'a> Reader<'a> {
         if code == Some(6.0) && self.mesh_undo.take().is_some() {
             self.layer_state = None;
         }
+        // So was one after an object that is left out, whatever ends its block: only the layer's ends `7 () XW`.
+        if self.after_unread_object && code != Some(7.0) {
+            self.layer_state = None;
+        }
         match code {
             Some(6.0) => self.container_undo = None,
             Some(7.0) => {
@@ -1296,7 +1300,7 @@ impl<'a> Reader<'a> {
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let fitted = shows_aligned_dashes(&ap);
                 let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed && (!fitted || self.dash_checks > 0));
-                let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
+                let compared = compared.filter(|_| !crate::import::ai::envelope::draws_copies_of_rows(&ap) || self.copy_checks.take(object, &ap));
                 let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
@@ -3035,8 +3039,8 @@ pub(super) fn holds_row_copies(
     (look, hidden): (&Node, bool),
     (ids, states): (LookIds<'_>, LookStates<'_>),
 ) -> bool {
-    use crate::import::ai::envelope::{copies_rows, draws_row_copies};
-    !copies_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
+    use crate::import::ai::envelope::{draws_copies_of_rows, draws_row_copies};
+    !draws_copies_of_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
 }
 
 /// Does `n`, or an object in it, have an opacity mask?
@@ -3076,8 +3080,8 @@ fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
 
 /// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
 /// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
-/// and one of `copy_checks` when its Transform, or one of a fill or stroke, makes copies. Returns
-/// whether they were left; when they weren't, none is taken.
+/// and one of `copy_checks` when its Transform, or one of a fill or stroke that isn't at 0% opacity,
+/// makes copies. Returns whether they were left; when they weren't, none is taken.
 pub(super) fn take_checks(
     object: &Node,
     appearance: &Appearance,
@@ -3085,7 +3089,7 @@ pub(super) fn take_checks(
     dash_checks: &mut usize,
     copy_checks: &mut crate::import::ai::CopyChecks,
 ) -> bool {
-    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::copies_rows(appearance);
+    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::draws_copies_of_rows(appearance);
     if stroked && *dash_checks == 0 || copied && !copy_checks.take(object, appearance) {
         return false;
     }
@@ -6021,6 +6025,24 @@ mod tests {
     use super::*;
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
+
+    /// The copies of a fill take a check, but not those of one at 0% opacity, which draws none.
+    #[test]
+    fn copies_of_a_fill_at_no_opacity_take_no_check() {
+        use crate::import::ai::CopyChecks;
+
+        let object = Node::group(NodeId(1), vec![]);
+        for (opacity, takes) in [(1.0, true), (0.5, true), (0.0, false)] {
+            let mut fill = FillLayer::new(Paint::solid(default_black(ColorMode::Rgb)));
+            fill.opacity = opacity;
+            fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true });
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut left = CopyChecks::ALL;
+            assert!(take_checks(&object, &appearance, false, &mut 0, &mut left), "{opacity}");
+            assert_eq!(left != CopyChecks::ALL, takes, "{opacity}");
+            assert_eq!(take_checks(&object, &appearance, false, &mut 0, &mut CopyChecks::default()), !takes, "{opacity}: none left");
+        }
+    }
 
     #[test]
     fn shown_row_effect_lengths_stay_within_the_scaled_limits() {

@@ -1824,6 +1824,9 @@ impl<'a> Reader<'a> {
             // It had no object to go to, and what it doesn't read matters to none.
         } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
             return self.leave_out_mask_owner(mask, owner_shows);
+        } else if self.leave_out_unread && self.after_unread_object {
+            // It goes with its owner, which isn't read.
+            return Ok(());
         } else if let Some(art) = &mask.art {
             if enabled {
                 self.skipped += mask.skipped;

@@ -914,8 +914,9 @@ const NOTICE_CONTENT: usize = 4096;
 /// Does `page`, which holds an editor's private data, draw one form of type [`NOTICE_DRAWS`] times and
 /// nothing else, as the notice of a file saved without its PDF part does to cover its page? The form is
 /// the page's only resource, has no transparency group and has its box centered on its origin, and each
-/// time it is drawn upside down, in two columns of four. A page of art names more resources (the layers its
-/// art is on, its fonts or its colors), and copies of a label on it stand as the label does.
+/// time it is drawn upside down, in a place of its own in two columns of four. A page of art names more
+/// resources (the layers its art is on, its fonts or its colors), and copies of a label on it stand as the
+/// label does.
 fn repeats_a_notice(page: &Page<'_>) -> bool {
     if !has_private_data(page) {
         return false;
@@ -937,7 +938,10 @@ fn repeats_a_notice(page: &Page<'_>) -> bool {
     let Some(content) = page.raw().get::<Stream<'_>>(b"Contents").and_then(|s| inflated(&s, NOTICE_CONTENT).ok()) else { return false };
     let Some(places) = form_draws(&content, &objects) else { return false };
     let distinct = |i: usize| places.iter().map(|m| m[i].to_bits()).collect::<HashSet<_>>().len();
-    places.len() == NOTICE_DRAWS && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0]) && (distinct(4), distinct(5)) == (2, 4)
+    let apart = places.iter().map(|m| (m[4].to_bits(), m[5].to_bits())).collect::<HashSet<_>>().len();
+    (places.len(), apart) == (NOTICE_DRAWS, NOTICE_DRAWS)
+        && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0])
+        && (distinct(4), distinct(5)) == (2, 4)
 }
 
 /// The transformation matrix each draw of one of `objects` has in `content`, from every `cm` in effect there

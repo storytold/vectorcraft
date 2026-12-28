@@ -1446,6 +1446,19 @@ fn unread_mask_leaves_with_an_unread_owner() {
         assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, placed files)")]);
     }
 
+    // So does a mask that is read, turned off too.
+    let masked = masked_by(&square(30, 30));
+    let read = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let off = read.replacen("%_1 /Bool (Clipping) ,\n", "%_1 /Bool (Clipping) ,\n%_1 /Bool (Disabled) ,\n", 1);
+    assert_ne!(off, read);
+    for mask in [read, off.as_str()] {
+        let art = native(&layer("Art", true, &format!("{}\n{bounded}{mask}", square(10, 10))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        let [path] = doc.layers[0].children().unwrap().as_slice() else { panic!("one surviving path: {notes:?}") };
+        assert!(path.extras().mask.is_none(), "{mask}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")], "{notes:?}");
+    }
+
     for before in [String::new(), format!("{bounded}0 w\n")] {
         let art = native(&(layer("Live", true, &square(80, 80)) + &layer("Masked", true, &format!("{before}{dictionary}"))));
         let error = alone_leaving_out(&art).unwrap_err();
@@ -1508,14 +1521,26 @@ fn ruler_guides_do_not_count_as_remaining_art() {
     assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
 }
 
-/// The transparency written after an object that is left out isn't given to the group before it.
+/// The transparency written after an object that is left out isn't given to the group before it, nor to
+/// the layer, whose own is still read after it.
 #[test]
 fn what_follows_an_object_that_is_left_out_is_not_the_group_before_its() {
-    let body = os1_group(&square(50, 10)) + "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n2 0.5 0 0 0 Xy\n9 () XW\n";
-    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
-    let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
-    assert_eq!((group.opacity, group.blend), (1.0, vectorcraft_color::BlendMode::Normal));
-    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+    use vectorcraft_color::BlendMode::{Multiply, Normal, Screen};
+    let gone = "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n";
+    let (own, layers) = ("2 0.5 0 0 0 Xy\n9 () XW\n", "1 0.25 0 0 0 Xy\n0 0 Xd\n7 () XW\n");
+    for (after, state) in [
+        (own.to_string(), (1.0, Normal)),
+        (layers.to_string(), (0.25, Multiply)),
+        (format!("{own}{layers}"), (0.25, Multiply)),
+        ("2 0.5 0 0 0 Xy\n".into(), (0.5, Screen)),
+    ] {
+        let body = os1_group(&square(50, 10)) + gone + &after;
+        let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+        let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
+        assert_eq!((group.opacity, group.blend), (1.0, Normal), "{after}");
+        assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), state, "the layer after {after}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+    }
 }
 
 /// Does `n` have a fill, and a stroke, that paints something?
@@ -1547,6 +1572,12 @@ fn a_pattern_that_is_not_in_the_file_paints_with_nothing() {
         assert_eq!(painted(&art[0]), paints, "{what}");
         assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (pattern fills)")], "{what}: {notes:?}");
     }
+    // On the copy of an object that its drawn look stands for, the pattern is no part of what shows.
+    let copy: String = format!("0 1 1 0 k\n{stroke}\n{path}\n1 BB").lines().map(|l| format!("%_{l}\n")).collect();
+    let body = format!("{}9 () XW\n{copy}1 (Missing) XW\n", os1_group(&square(50, 10)));
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"], "{notes:?}");
+    assert_eq!(left_out_art(&notes), Vec::<&str>::new(), "{notes:?}");
 }
 
 /// A file whose layers have nothing but art that can't be read still says why it doesn't open, and one
@@ -8756,6 +8787,18 @@ fn page_art_of_an_eps_that_its_layers_dont_have_stays_above_them() {
         assert_eq!(kinds(&r.document.layers[1]), ["path"], "{what}");
         assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.contains("on a layer above its layers")), "{what}: {:?}", r.warnings);
     }
+}
+
+/// The page's type of a text object with a name of its own takes that name, as other art takes its object's.
+#[test]
+fn the_page_type_of_an_eps_takes_the_name_of_its_text() {
+    let words = format!("{}\n{}", legacy_text(10, 50, "Hi"), vectorcraft_testkit::ai::named("Title"));
+    let layers = [layer("Words", true, &words), layer("Art", true, &format!("{}\n{UNDRAWN}", square(10, 10)))].concat();
+    let page = format!("0 0 0 1 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 50 moveto (Hi) show\n{}", page_square(10, 10));
+    let r = import(&eps(&page, &native(&layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    let art: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.name.as_deref()).collect();
+    assert_eq!(art, [Some("Title")], "{:?}", r.warnings);
 }
 
 /// The art of a large canvas editing copy is matched at the page's size.

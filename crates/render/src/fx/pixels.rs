@@ -1703,7 +1703,9 @@ impl Renderer {
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
-        let own_pixels = matches!(grid, SourceGrid::Image(..) | SourceGrid::Composed);
+        // The image can also come from the part of a split stack before these effects.
+        let own_pixels =
+            matches!(grid, SourceGrid::Image(..) | SourceGrid::Composed) || content.split.is_some_and(|k| k.holds_grid(KeptMode::of(frame.opts)));
         for (i, fx) in chain.iter().enumerate() {
             let before = bounds;
             bounds = fx.spread(before, space.line);
