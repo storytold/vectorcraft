@@ -157,11 +157,6 @@ const ROWS: &[Row] = &[
 /// The captions that were placed by hand before their row.
 const OLDER_CAPTIONS: &[Older] = &[
     Older { file: "crates/ui-dialogs/src/composite_fonts/sample.rs", function: "show", places: 1 },
-    Older { file: "crates/ui-dialogs/src/export_for_screens.rs", function: "pdf_mode", places: 1 },
-    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "export_preset_row", places: 1 },
-    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "folders_row", places: 1 },
-    Older { file: "crates/ui-dialogs/src/screen_extended.rs", function: "platform_row", places: 1 },
-    Older { file: "crates/ui-dialogs/src/screen_formats.rs", function: "settings", places: 2 },
     Older { file: "crates/ui-dialogs/src/three_d_materials.rs", function: "library", places: 1 },
     Older { file: "crates/ui-egui/src/dialogs/brush_art_options.rs", function: "tiles_cells", places: 1 },
     Older { file: "crates/ui-egui/src/dialogs/bullets_numbering.rs", function: "BulletsDialog::bullet_tab", places: 1 },

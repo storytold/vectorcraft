@@ -43,12 +43,14 @@ use craft::theme::Srgba;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
+    Bind, CollectionEvent, ColumnSpec, Entry, Gap, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
     SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize, ToggleCell, ToggleState};
 use craft::ui::patterns::form_dialogs::{FormDialog, PathRow};
 use craft::ui::primitives::{ContentPainterCx, fit_rect};
@@ -114,6 +116,9 @@ pub(crate) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer",
 /// Where a pass keeps whether More Options was turned on or off, for [`pump`] to set the preference. It is in the
 /// context's memory because the host drops a dialog that closes in the pass of the press before the pump runs.
 const EXTENDED_PICKED: &str = "vectorcraft.export-for-screens.extended-picked";
+
+/// The items pane and the options pane, which stands under the items where the two do not fit beside each other.
+const PANES: &[ColumnWidth] = &[ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
 
 /// The check column of the list view, its name column and, with 3D assets, their mesh formats.
 const CHECK: ColumnKey = ColumnKey::new("check");
@@ -1199,33 +1204,61 @@ impl ExportForScreensDialog {
     /// the Format Settings while `__settings` names a format. The settings close when only 3D assets are left checked.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let only_3d = self.only_3d(fields);
-        let off = only_3d.then(asset_export::only_3d_reason);
         if only_3d && !text(fields, "__settings").is_empty() {
             fields.insert("__settings".into(), json!(""));
         }
+        // The labeled rows share one label column, and the check boxes among them start where the controls do.
+        let labeled = || FieldGroup::new(tl!("Export Settings"));
         if settings_shown(fields) {
-            let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
-            // A second pass of the frame has no press: only a request replaces what the first pass asked for.
-            if picking.is_some() {
-                self.color_request = picking;
-            }
-            return;
+            labeled().show(ui, |ui, _| {
+                let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
+                // A second pass of the frame has no press: only a request replaces what the first pass asked for.
+                if picking.is_some() {
+                    self.color_request = picking;
+                }
+            });
+        } else if self.extended {
+            labeled().show(ui, |ui, _| {
+                self.place_options(ui, fields, only_3d);
+                self.format_options(ui, fields, only_3d);
+            });
+        } else {
+            // Without the Folders list no row of Export to has a label beside it: its check boxes and Scale and Format
+            // stay at the pane's edge.
+            self.place_options(ui, fields, only_3d);
+            labeled().show(ui, |ui, _| self.format_options(ui, fields, only_3d));
         }
-        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
+    }
+
+    /// Export Preset (with More Options), Select (for artboards) and Export to, whose sub-folder controls are disabled
+    /// while `only_3d`: only 3D assets are checked.
+    fn place_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
         let extended = self.extended;
-        let mut picked = if extended { screen_extended::export_preset_row(ui, fields, presets, &mut self.focus_preset_name) } else { None };
+        if extended {
+            let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
+            if let Some(pick) = screen_extended::export_preset_row(ui, fields, presets, &mut self.focus_preset_name) {
+                self.pending = Some(pick);
+            }
+        }
         if text(fields, "tab") != "assets" {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| {
-            destination(ui, fields, web, extended, only_3d.then(asset_export::only_3d_names_reason));
-        });
+        let off = only_3d.then(asset_export::only_3d_names_reason);
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended, off));
+    }
+
+    /// Export PDFs As, the Preset list (with More Options), the format rows and Save Preset's name. The Preset list and
+    /// the format rows are disabled while `only_3d`: only 3D assets are checked.
+    fn format_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
+        let off = only_3d.then(asset_export::only_3d_reason);
         pdf_mode(ui, fields);
-        if extended {
+        if self.extended {
             screen_extended::platform_row(ui, fields, off);
         }
+        let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
+        let mut picked = None;
         let mut menu = |ui: &mut Ui, fields: &mut Map<String, Value>| {
             if let Some(pick) = screen_formats::preset_menu_of(presets, ui, fields) {
                 picked = Some(pick);
@@ -1496,8 +1529,7 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended
 fn pdf_mode(ui: &mut Ui, fields: &mut Map<String, Value>) {
     let on = pdfs_enabled(fields);
     let mut pdfs = if text(fields, "pdfs") == "single" { "single" } else { "multiple" }.to_string();
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Export PDFs As:")).shade(Shade::Muted).show(ui);
+    Field::new(tl!("Export PDFs As:")).enabled(on).show(ui, |ui, _| {
         RadioGroup::new(tl!("Export PDFs As:"), Bind::bound(&mut pdfs)).enabled(on).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 Radio::new("single".to_string()).label(tl!("Single File")).show(ui);
@@ -1617,7 +1649,7 @@ impl StackDialog for ExportForScreensDialog {
             dialog = dialog.ok_reason(reason);
         }
         let shown = dialog.show(ui, |ui, _, fields| {
-            Row::new().show(ui, |ui, _| {
+            Grid::new(PANES).cells(CellAlign::Top).gap(Gap::Section).fill_width().show(ui, |ui, _| {
                 Stack::new().show(ui, |ui, _| self.items_pane(ui, fields));
                 // The options column is at least as wide as a dock column, so the Save Preset row stays above the file
                 // count when the gaps between items and rows are wider.
