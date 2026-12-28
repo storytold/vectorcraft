@@ -10568,6 +10568,7 @@ dependencies = [
  "flate2",
  "fontique",
  "harfrust 0.13.3",
+ "icu_normalizer",
  "icu_segmenter",
  "kurbo 0.13.1",
  "log",
