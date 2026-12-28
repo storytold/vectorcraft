@@ -5350,8 +5350,9 @@ format's settings also take `includeArtboardFill`, `richBlack`, `params` (an exp
 `security.passwordRequired` (which remembered settings hold where PDF passwords were left out), and `settings`
 takes an exporter plug-in's format. The error names the row (`formats[1].marks.useDocumentBleed`). A `format`, `suffix` or
 `folder` of a row that is not a string, `settings` that are not an object, and settings of a format that are not an object
-(`{"png": "transparent"}`) are errors too, and null counts as left out. A key that only
-another format takes is accepted and not used, and the reply's `warnings` name it as the request does
+(`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options.
+If the request supplies `settings`, that value replaces the preset's entire `settings` object, including when the value is null.
+A key that only another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
 export. A key in a format's settings gets a warning only when no row of that format, as the export writes it, reads it.
 A row's own keys (`format`, `scale`, `ppi`, `width`, `height`, `suffix` and `folder`) are used only in a row of
@@ -5709,7 +5710,7 @@ swatch refuses a `tint` that is not a number with `` stop 0: `tint` must be a nu
 Every command that takes the `tint` of a `swatch` refuses one outside 0 to 100 with `` `tint` must be from 0 to 100, not 140 ``,
 also in a gradient stop and in the `colors` of `swatch.new`. It also refuses a `tint` for a tint swatch whose base swatch is
 not in the document; without a `tint`, that swatch paints with the color it keeps. A saved step uses the nearest end of the
-range, and that color, instead.
+range and its color, except for `paint.editGradient` with a single `stop`, which still refuses an out-of-range tint.
 The `gradient` of a command that takes a paint refuses a `kind`, a `swatch` or a freeform `mode` that is not a string,
 and `paint.editGradient` a `kind`, `mode` or `strokeMode`, with `` `kind` must be a string ``, naming the key; both refuse
 such a `swatch` in their `stops` list with `` stop 0: `swatch` must be a string ``. They change nothing. The freeform error

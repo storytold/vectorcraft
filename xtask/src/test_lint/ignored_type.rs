@@ -16,7 +16,10 @@
 
 use super::flow::{Callable, Span, arguments, callables, receiver, unborrowed};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish, skip_ws, split_args};
+use super::{
+    File, Hit, Rule, arm_end, block_arm_end, calls_at, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish, skip_ws, split_args,
+    statement_end,
+};
 
 /// Where the commands read their params.
 const COMMANDS: [&str; 3] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/"];
@@ -35,6 +38,7 @@ struct Read {
     fallback: Option<usize>,
 }
 
+/// Finds command params that take a default when given a value of the wrong type.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !COMMANDS.iter().any(|start| file.path.starts_with(start)) {
         return vec![];
@@ -102,19 +106,47 @@ fn default_arm(m: &[u8], (start, end): Span) -> Option<usize> {
             let arrow = if none && m.get(next) == Some(&b'|') { match_arm_arrow(m, next + 1, close)? } else { next };
             if m[arrow..].starts_with(b"=>") {
                 let from = skip_ws(m, arrow + 2);
-                let refuses = match m[from] {
-                    b'{' => m[from..=matching(m, from)?].windows(4).any(|part| part == b"Err("),
-                    _ => m[from..].starts_with(b"Err(") || m[from..].starts_with(b"return Err("),
+                let to = block_arm_end(m, from).unwrap_or_else(|| arm_end(m, from).min(close));
+                let body = m[from..to].trim_ascii_end();
+                let last = if body.starts_with(b"{") && matching(body, 0) == body.len().checked_sub(1) {
+                    last_statement(&body[1..body.len() - 1])
+                } else {
+                    body
                 };
+                let hit = (!returns_err(last)).then_some((from + body.len()).saturating_sub(1));
                 if none {
-                    return (!refuses).then_some(i);
+                    return hit;
                 }
-                wildcard = (!refuses).then_some(i);
+                wildcard = hit;
             }
         }
         i += 1;
     }
     wildcard
+}
+
+/// Finds the last statement or expression at the top level of a block body.
+fn last_statement(body: &[u8]) -> &[u8] {
+    let mut from = skip_ws(body, 0);
+    let mut last = &body[..0];
+    while from < body.len() {
+        let end = block_arm_end(body, from).unwrap_or_else(|| statement_end(body, from));
+        let next = skip_ws(body, end);
+        let end = next + usize::from(body.get(next) == Some(&b';'));
+        last = &body[from..end];
+        from = skip_ws(body, end);
+    }
+    last.trim_ascii()
+}
+
+/// Checks for a bare `Err` call or a `return Err` with an optional semicolon.
+fn returns_err(statement: &[u8]) -> bool {
+    let call = match statement.strip_prefix(b"return").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+        Some(rest) => rest.strip_suffix(b";").unwrap_or(rest).trim_ascii(),
+        None => statement,
+    };
+    let Some(args) = call.strip_prefix(b"Err").map(<[u8]>::trim_ascii_start) else { return false };
+    args.starts_with(b"(") && matching(args, 0) == args.len().checked_sub(1)
 }
 
 /// Checks whether the `is_none()` condition leads straight to a return of `Err`.
@@ -249,6 +281,7 @@ mod tests {
             "    let folder = match str_param(p, \"folder\").filter(|f| !f.is_empty()) {\n        Some(f) => f,\n        None => beside(st),\n    };",
             "    let size = match p.get(\"size\").and_then(Value::as_f64) {\n        Some(size) => size,\n        None => 12.0,\n    };",
             "    let name = match str_param(p, \"name\") {\n        Some(n) => n,\n        None => {\n            count += 1;\n            \"New\"\n        }\n    };",
+            "    match str_param(p, \"axis\") {\n        Some(_) => Ok(x),\n        None => {\n            if strict { return Err(bad(C, \"axis\")); }\n            Ok(y)\n        }\n    }",
             // Asking whether the param was given does not refuse another type.
             "    let given = p.get(\"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    let given = given(p, \"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
@@ -283,6 +316,8 @@ mod tests {
             "    match str_param(p, \"op\") {\n        Some(o) => run(o, match hint { None => 1, Some(n) => n }),\n        None => Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => return Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => {\n            let known = ops();\n            return Err(bad(C, known));\n        }\n    }",
+            "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => { if report { note(); } Err(bad(C, \"axis\")) } }",
+            "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => { note(); return Err(bad(C, \"axis\")) } }",
             "    match text_param(p, \"key\", C)? {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
             "    let first = p.get(\"names\").and_then(first_name).unwrap_or(\"A\");",
             // The value of a stored object, and a key that is no literal.
@@ -325,5 +360,14 @@ mod tests {
         let allowed = src.replace("    str_param", "    // test-lint: allow ignored-type the caller checked it\n    str_param");
         assert_ne!(src, allowed);
         assert_eq!(hits_in(COMMAND, &allowed), []);
+    }
+
+    #[test]
+    fn the_hit_includes_the_default_arm_body() {
+        let src = "fn cut(p: &Value) {\n    match str_param(p, \"axis\") {\n        None => {\n            default_axis()\n        }\n        Some(axis) => axis,\n    }\n}\n";
+        let found = hits_in(COMMAND, src);
+        assert_eq!(found.len(), 1);
+        assert!(touches(&found[0], Some(&[4].into())));
+        assert!(!touches(&found[0], Some(&[6].into())));
     }
 }

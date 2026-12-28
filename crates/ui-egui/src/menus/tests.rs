@@ -14,11 +14,15 @@ fn ui_commands_refuse_an_optional_text_of_another_type() {
     use super::run::{UI_NAME_LIST_PARAMS, UI_TEXT_PARAMS, run_ui_command};
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({})).unwrap();
-    for (rows, wrong) in [(UI_TEXT_PARAMS, vec![json!(5), json!(["A"])]), (UI_NAME_LIST_PARAMS, vec![json!("A"), json!(["A", 5])])] {
-        for &(id, key) in rows {
+    let cases = [
+        (UI_TEXT_PARAMS, &[("ui.brushOptions", "name"), ("tool.select", "tool")][..], [json!(5), json!(["A"])]),
+        (UI_NAME_LIST_PARAMS, &[("ui.saveBrushLibrary", "names")][..], [json!("A"), json!(["A", 5])]),
+    ];
+    for (rows, required, wrong) in cases {
+        for &(id, key) in rows.iter().chain(required) {
             for value in &wrong {
                 let error = run_ui_command(&mut app, id, &json!({key: value})).and_then(Result::err).unwrap_or_else(|| panic!("{id} {key}: {value}"));
-                assert!(error.contains(&format!("`{key}`")), "{id} {value}: {error}");
+                assert!(error.contains(&format!("`{key}` must be")), "{id} {value}: {error}");
             }
         }
     }

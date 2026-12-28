@@ -92,8 +92,8 @@ pub fn trimmed_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'
     Ok(text_param(p, key, cmd)?.map(str::trim).filter(|v| !v.is_empty()))
 }
 
-/// The list `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null included,
-/// is an error: "`{key}` must be a list".
+/// Reads the list `p` gives for `key`. An omitted key or a null in a saved step gives `None`.
+/// Any other value gives the error "`{key}` must be a list".
 pub fn list_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a [Value]>> {
     match given(p, key) {
         None => Ok(None),

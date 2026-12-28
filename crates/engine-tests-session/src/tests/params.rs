@@ -1793,6 +1793,9 @@ fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
 fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
     let (mut s, id) = square();
     s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch =
+        |key: &str, value: Value| json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id], key: value});
     let mixed = json!(["A", 5]);
     let cases: [(&str, Value, &str); _] = [
         // Words that choose what a command does.
@@ -1818,9 +1821,11 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         ("flattener.preview", json!({"highlight": 5}), "highlight"),
         ("flattener.preview", json!({"preset": 5}), "preset"),
         ("object.flattenTransparency", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"options": 5}), "options"),
         ("text.spelling.suggest", json!({"word": "teh", "lang": 5}), "lang"),
         ("file.newPresets", json!({"category": 5}), "category"),
         ("document.exportForScreens", json!({"exportPreset": 5}), "exportPreset"),
+        ("document.exportForWeb", json!({"preset": 5, "format": "png24", "width": 16}), "preset"),
         ("prefs.get", json!({"key": 5}), "key"),
         ("colorTheme.save", json!({"colors": ["#ff0000"], "rule": 5}), "rule"),
         ("file.formatOptions", json!({"format": 5}), "format"),
@@ -1846,10 +1851,18 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         ("print.presets.save", json!({"preset": 5}), "preset"),
         ("pdf.preset.save", json!({"name": 5}), "name"),
         ("pdf.preset.save", json!({"description": 5}), "description"),
+        ("webExport.presets.save", json!({"name": "Test Web", "newName": 5}), "newName"),
         ("flattener.presets.save", json!({"name": 5}), "name"),
         ("perspective.presets.save", json!({"name": 5}), "name"),
         ("command.batch", json!({"label": 5, "commands": []}), "label"),
         ("command.batch", json!({"discard": true, "label": 5, "commands": [{"command": "edit.copy", "params": {}}]}), "label"),
+        (
+            "shape.drawTrail",
+            json!({"label": 5, "commands": [{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}]}),
+            "label",
+        ),
+        ("document.patch", patch("label", json!(5)), "label"),
+        ("document.patch", patch("editLocked", json!("yes")), "editLocked"),
         ("prefs.set", json!({"key": 5, "value": 1}), "key"),
         // Lists, objects and whole numbers.
         ("graphicStyle.delete", json!({"names": mixed}), "names"),
@@ -1878,6 +1891,17 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn saved_selection_edits_refuse_a_non_list() {
+    let (mut s, _) = square();
+    s.execute("select.save", &json!({"name": "Front"})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let error = s.execute("select.editSaved", &json!({"name": "Front", "newName": "Back", "edits": 5})).unwrap_err();
+    assert!(matches!(error, EngineError::BadParams { msg, .. } if msg.contains("`edits`")));
+    assert_eq!(s.execute("select.savedList", &json!({})).unwrap(), json!(["Front"]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
 }
 
 /// A saved step recorded with a null for one of these params plays as if the key was left out.

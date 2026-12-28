@@ -277,8 +277,13 @@ impl FlattenOptions {
             None => Self::default(),
             Some(_) => return Err("`preset` must be a string".into()),
         };
+        let options = match p.get("options") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(options)) => Some(options),
+            Some(_) => return Err("`options` must be an object".into()),
+        };
         let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
-        for src in [Some(p), p.get("options")].into_iter().flatten().filter_map(Value::as_object) {
+        for src in [p.as_object(), options].into_iter().flatten() {
             for (k, val) in src {
                 if let Some(slot) = v.get_mut(k) {
                     *slot = val.clone();
