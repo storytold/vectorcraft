@@ -36,8 +36,8 @@ use super::colors::Unread;
 use super::css::{Styles, XNode, parse_decls};
 use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is_data, percent_decoded, target};
 use super::layers::INKSCAPE;
-use super::prepass::without_sheets;
-use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree, styles_room};
+use super::prepass::{styles_room_after, without_sheets};
+use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree};
 use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
 use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
 
@@ -129,7 +129,7 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
     let Source { svg, xml, warnings, unread, written, .. } = Source::read(svg, &mut texts).ok()?;
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
     art.before = Before { warnings, unread, foreign, ..Before::default() };
-    let flat = without_rules(svg, &xml, &mut art.room)?;
+    let flat = art.without_rules(svg, &xml)?;
     let edited = match &flat {
         Cow::Borrowed(_) => None,
         Cow::Owned(text) => Some(super::parse(text).ok()?),
@@ -687,9 +687,9 @@ struct Art<'o> {
     uses: HashMap<Place, Place>,
     /// The copied `<use>`s that link back to art around them.
     circular: HashSet<Place>,
-    /// What the files make, each on its own, and the bytes left to write what their style sheets set in.
+    /// What the files make, each on its own, and the bytes written of what their style sheets set.
     spent: Cost,
-    room: usize,
+    styles: usize,
     /// A file was past the limits: no other is read.
     stopped: bool,
     before: Before,
@@ -709,10 +709,20 @@ impl<'o> Art<'o> {
             uses: HashMap::new(),
             circular: HashSet::new(),
             spent: Cost::default(),
-            room: styles_room(),
+            styles: 0,
             stopped: false,
             before: Before::default(),
         }
+    }
+
+    /// [`without_rules`], within the bytes left to write what the style sheets of the files set. Each file read
+    /// can make more room ([`chunks`]).
+    fn without_rules<'t>(&mut self, svg: &'t str, xml: &roxmltree::Document) -> Option<Cow<'t, str>> {
+        let room = styles_room_after(self.styles);
+        let mut left = room;
+        let flat = without_rules(svg, xml, &mut left);
+        self.styles = self.styles.saturating_add(room.saturating_sub(left));
+        flat
     }
 
     /// Are the limits on the files reached?
@@ -785,13 +795,23 @@ impl<'o> Art<'o> {
         self.before.read.files += 1;
         let (bytes, _) = read(path)?;
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
+        let is_raster = !is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some();
+        // The file adds its own chunks to the limits it is read within.
+        let is_unpacked_first = !is_own && !is_raster && chunks::add_file(&identity(path), &bytes);
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
         // The file is in memory, and its text and elements are kept beside it.
-        let fits = chunks::fits(self.before.read.text, MAX_NESTED_SVG_TEXT, 2 * size as u64);
-        if fits.is_err() || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
+        let read_so_far = self.before.read.text;
+        let fits = || chunks::fits(read_so_far, MAX_NESTED_SVG_TEXT, 2 * size as u64).is_ok();
+        if is_raster || (!is_unpacked_first && !fits()) {
             return None;
         }
         let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
+        if is_unpacked_first {
+            chunks::add_unpacked(&text);
+            if !fits() {
+                return None;
+            }
+        }
         let mut texts = Texts::default();
         // A file that can't be read costs the selector tests made for it.
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
@@ -806,7 +826,7 @@ impl<'o> Art<'o> {
         if root.name() != "svg" || !matches!(root.namespace(), None | Some(SVG_NS)) {
             return None;
         }
-        let flat = without_rules(svg, &xml, &mut self.room)?;
+        let flat = self.without_rules(svg, &xml)?;
         let edited = match &flat {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(super::parse(text).ok()?),
@@ -1304,6 +1324,36 @@ mod tests {
         };
         assert!(fits(u64::MAX));
         assert!(!fits(0));
+    }
+
+    /// A file whose art a `<use>` shows adds chunks to a short drawing, by its text when it is an SVGZ file, for
+    /// the text read and for the styles written.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_long_linked_file_raises_the_limits_of_a_short_drawing() {
+        use vectorcraft_doc::source::with_free;
+
+        let rects = "<rect/>".repeat(64);
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><style>rect{{fill:red}}</style>{rects}</svg>"#);
+        for bytes in [svg.clone().into_bytes(), crate::compress(&svg)] {
+            let read = |path: &str| Some((bytes.clone(), LinkInfo::new(path.to_string())));
+            let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+            let fits = |chunk: usize, text: u64, styles: usize| {
+                with_free(Some(u64::MAX), None, || {
+                    chunks::with_chunks_of(chunk as u64, u64::MAX, || {
+                        chunks::reading("<svg/>", || {
+                            let mut art = Art::new("", &opts);
+                            art.before.read.text = text;
+                            art.styles = styles;
+                            art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
+                        })
+                    })
+                })
+            };
+            for (text, styles) in [(MAX_NESTED_SVG_TEXT, 0), (0, styles_room_after(0))] {
+                assert_eq!([fits(svg.len() / 2, text, styles), fits(usize::MAX, text, styles)], [true, false], "{text} {styles}");
+            }
+        }
     }
 
     #[test]

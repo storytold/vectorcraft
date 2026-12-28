@@ -252,7 +252,7 @@ fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Resul
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
 /// object named after it), by element id, and the placeholders of the linked images not read. The
 /// art of other files comes in with it when the SVG can be imported with it ([`linked_uses`]). The limits
-/// hold for each chunk of `svg` ([`chunks`]), and so does `max_nodes`.
+/// hold for each chunk of `svg` and the files it links to ([`chunks`]), and so does `max_nodes`.
 pub(crate) fn import_finding(
     svg: &str,
     opts: &ImportOptions,
@@ -260,15 +260,16 @@ pub(crate) fn import_finding(
     wanted: &HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<Imported, SvgError> {
-    chunks::reading(svg, || {
-        let max_nodes = chunks::count(max_nodes);
-        if let Some((joined, before)) = linked_uses::joined(svg, opts)
-            && let Ok(imported) = import_after(before, &joined, opts, max_nodes, wanted, sizing)
-        {
-            return Ok(imported);
-        }
-        import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing)
-    })
+    let own = opts.file.map(files::identity);
+    let with_art = chunks::reading_file(svg, own.clone(), || {
+        let (joined, before) = linked_uses::joined(svg, opts)?;
+        import_after(before, &joined, opts, max_nodes, wanted, sizing).ok()
+    });
+    if let Some(imported) = with_art {
+        return Ok(imported);
+    }
+    // The files whose art doesn't come in add no chunks.
+    chunks::reading_file(svg, own, || import_after(linked_uses::Before::default(), svg, opts, max_nodes, wanted, sizing))
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -363,6 +364,7 @@ fn import_after(
             font_size: DEFAULT_FONT_SIZE as f32,
             image_href_resolver: files.resolver(height),
             max_elements: budget::usvg_elements(),
+            max_style_parts: budget::max_style_parts(),
             ..usvg::Options::default()
         };
         usvg::Tree::from_str(&src, &opt).map_err(|e| SvgError::Parse(e.to_string()))?
@@ -419,7 +421,8 @@ fn import_after(
         blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
-        max_nodes,
+        // Counted here, with the linked files read.
+        max_nodes: chunks::count(max_nodes),
         error: None,
         nested_svg_images: 0,
         checked: 0,

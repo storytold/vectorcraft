@@ -5,7 +5,8 @@
 //! can be relinked, and a warning.
 //!
 //! A linked SVG file's own `<image>` links are read the same way, relative paths from that file's
-//! folder, within the same limits. An href that leads back to an SVG file showing it gets the
+//! folder, within the same limits, which grow with the length of the linked files
+//! ([`chunks::add_file`]). An href that leads back to an SVG file showing it gets the
 //! placeholder and a warning. An image left out for the limits gives a limit warning, which also
 //! covers an `<feImage>` in the same file with that href.
 //!
@@ -48,7 +49,7 @@ use super::convert::clip_path_ids;
 use super::prepass::mixing_in_image;
 use super::{Edits, budget, circles, colors, depth, href, links, variables};
 use crate::chunks::{self, Past, Room};
-use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError, fnv1a};
+use crate::{ImportOptions, MAX_ELEMENT_DEPTH, SvgError, fnv1a};
 
 // Each of these limits holds for each chunk of the imported SVG ([`chunks`]).
 
@@ -113,8 +114,7 @@ pub(in crate::import) struct Files {
     /// holds for them all.
     depth: AtomicUsize,
     /// The bytes the SVGZ images (data and files) unpacked to so far, whether or not they
-    /// decoded: together they unpack to at most what one SVGZ file may ([`MAX_SVGZ`]), however
-    /// they nest.
+    /// decoded: together they unpack to at most [`Room::unpacked`], however they nest.
     unpacked: AtomicU64,
     /// An SVG image was left out for nesting too deep in the SVGs around it.
     too_deep: AtomicBool,
@@ -905,7 +905,8 @@ impl Files {
     /// at, and once the files read for links pass [`MAX_NESTED_SVG_READS`] or
     /// [`MAX_NESTED_SVG_TEXT`] no file is read there; a raster whose read passes them is left out
     /// undecoded. Every file the imported SVG links to is read. `nested`: the link is in a linked SVG
-    /// file, or in art copied from one.
+    /// file, or in art copied from one. A file that counts toward the limits, by its bytes or its text,
+    /// first adds its own chunks to them ([`chunks::add_file`]).
     fn file(
         &mut self,
         file: Option<&str>,
@@ -922,6 +923,7 @@ impl Files {
         if bytes.is_empty() && link.size.is_some_and(|size| size > 0) {
             return Ok(Outcome::not_read("is too large to read"));
         }
+        let is_unpacked_first = (nested || image_format(&bytes).is_none()) && chunks::add_file(&identity(file), &bytes);
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
         if nested {
@@ -934,6 +936,9 @@ impl Files {
         }
         Ok(match self.source(file, bytes, link) {
             Ok(Some(Source::Svg(svg))) => {
+                if is_unpacked_first {
+                    chunks::add_unpacked(&svg.text);
+                }
                 let inside = *inside.get_or_insert_with(|| depth::height(xml, MAX_ELEMENT_DEPTH).unwrap_or(MAX_ELEMENT_DEPTH));
                 self.svg_file(svg, file, inside, counted, reading)
             }
@@ -1143,7 +1148,7 @@ impl Files {
             notes.push("SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle".into());
         }
         if self.too_big.load(Ordering::Relaxed) {
-            notes.push(format!("SVGZ images were left out: together they unpack to more than {} MB", chunks::most(MAX_SVGZ) >> 20));
+            notes.push(format!("SVGZ images were left out: together they unpack to more than {} MB", chunks::most_unpacked() >> 20));
         }
         if self.too_many_svg_images.load(Ordering::Relaxed) {
             notes.push(format!("SVG images were left out: more than {} nested SVG images", chunks::count(MAX_NESTED_SVG_IMAGES)));
@@ -1777,6 +1782,7 @@ impl Files {
             image_rendering: opts.image_rendering,
             default_size: opts.default_size,
             max_elements: opts.max_elements,
+            max_style_parts: opts.max_style_parts,
             image_href_resolver: ImageHrefResolver {
                 resolve_data: Box::new(|mime, bytes, o| (opts.image_href_resolver.resolve_data)(mime, bytes, o)),
                 resolve_string: Box::new(|h, o| (opts.image_href_resolver.resolve_string)(h, o)),
@@ -2022,6 +2028,7 @@ fn leave_out(why: &AtomicBool, noted: bool) -> Option<ImageKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MAX_SVGZ;
 
     /// A path is in a folder by its text, however its `..` and, on Windows, its prefix are written.
     #[test]
@@ -2483,6 +2490,32 @@ mod tests {
             } else {
                 assert_eq!(notes, ["images were left out: they are too large for the available memory"]);
             }
+        }
+    }
+
+    /// A linked file adds chunks to a short drawing, by its text when it is an SVGZ file.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_long_linked_file_raises_the_text_limit_of_a_short_drawing() {
+        use vectorcraft_doc::source::with_free;
+
+        let a = linking(&["one.png", "two.png"]);
+        let image = png();
+        for bytes in [a.clone(), crate::compress(std::str::from_utf8(&a).unwrap())] {
+            // Room for the file's text and the first image in one chunk.
+            let text = MAX_NESTED_SVG_TEXT - (a.len().max(bytes.len()) + image.len()) as u64;
+            let served = [("a.svg", bytes), ("one.png", image.clone()), ("two.png", image.clone())];
+            let read = |chunk: u64, free: u64| {
+                let (_, files) = with_free(Some(free), None, || {
+                    chunks::with_chunks_of(chunk, u64::MAX, || chunks::reading("<svg/>", || read_links(&["a.svg"], &served, 0, text)))
+                });
+                let Some(Source::Svg(a)) = files.sources.get("a.svg") else { panic!("a.svg is shown") };
+                (a.sources.contains_key("two.png"), files.left_out())
+            };
+            let half = a.len() as u64 / 2;
+            assert_eq!(read(half, u64::MAX), (true, vec![]));
+            assert_eq!(read(u64::MAX, u64::MAX), (false, vec![linked_note()]), "one chunk");
+            assert_eq!(read(half, 0), (false, vec!["images were left out: they are too large for the available memory".to_string()]));
         }
     }
 

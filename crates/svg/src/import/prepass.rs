@@ -8,7 +8,7 @@ use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
-pub(super) use id_styles::{root_style, styles_room};
+pub(super) use id_styles::{root_style, styles_room, styles_room_after};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -193,9 +193,10 @@ impl Edits {
     /// Does a `style` value replaced by `preserve_matches` (list entries from `first` on), or a new
     /// `style` attribute, have too many parts? XML escapes can add parts to this count.
     fn has_too_many_style_parts(&self, first: usize) -> bool {
-        use super::budget::{MAX_STYLE_PARTS, attribute_parts};
+        use super::budget::{attribute_parts, max_style_parts};
 
-        let past = |text: &str| text.len() > MAX_STYLE_PARTS && attribute_parts(text) > MAX_STYLE_PARTS;
+        let most = max_style_parts();
+        let past = |text: &str| text.len() > most && attribute_parts(text) > most;
         // Additions to existing attributes left here are on elements no rule matched.
         self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
     }

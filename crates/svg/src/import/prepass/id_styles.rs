@@ -8,7 +8,12 @@ const MAX_STYLES: u64 = crate::MAX_SVGZ;
 
 /// The bytes of declarations that may be written for one SVG: up to [`MAX_STYLES`] for each chunk.
 pub(in crate::import) fn styles_room() -> usize {
-    usize::try_from(chunks::writable(MAX_STYLES)).unwrap_or(usize::MAX)
+    styles_room_after(0)
+}
+
+/// [`styles_room`] once `spent` bytes are written.
+pub(in crate::import) fn styles_room_after(spent: usize) -> usize {
+    usize::try_from(chunks::writable_after(MAX_STYLES, spent as u64).0).unwrap_or(usize::MAX)
 }
 
 /// The most element and rule pairs to match when resolving or moving style sheets, for each chunk of the
@@ -48,7 +53,7 @@ pub(super) fn style_texts(xml: &roxmltree::Document) -> Vec<String> {
 }
 
 fn style_sheet(texts: &[String]) -> simplecss::StyleSheet<'_> {
-    let mut sheet = simplecss::StyleSheet::new();
+    let mut sheet = budget::empty_sheet();
     for text in texts {
         sheet.parse_more(text);
     }
@@ -151,7 +156,7 @@ fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, r
 /// their order and importance for usvg to resolve, using the same selector adapter as the artwork
 /// pre-pass.
 pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn(&str) -> bool) -> Result<String, SvgError> {
-    let mut sheet = simplecss::StyleSheet::new();
+    let mut sheet = budget::empty_sheet();
     // This XML has already passed through the artwork pre-pass. Read the same stylesheet
     // text node as usvg, including its handling of comments within a style element.
     for style in style_elements(xml) {

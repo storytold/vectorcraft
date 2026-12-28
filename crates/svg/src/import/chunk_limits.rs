@@ -4,7 +4,7 @@ use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
 use super::budget::{self, Cost, MAX_COPIED_STYLES, MAX_RULE_TESTS, MAX_SELECTOR_TESTS, MAX_WALKED};
 use super::*;
-use crate::chunks::{reading, with_at_least};
+use crate::chunks::{reading, with_at_least, with_chunks_of};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="{SVG_NS}" width="10" height="10">{body}</svg>"#)
@@ -78,6 +78,65 @@ fn an_svg_may_have_more_ruler_guides_in_more_chunks() {
         warnings.iter().filter(|w| w.contains("additional guides")).count()
     };
     assert_eq!((left_out(1), left_out(2)), (1, 0));
+}
+
+/// The objects that a linked file shows count toward the limit of the drawing with that file's chunks.
+#[test]
+fn a_long_linked_file_may_expand_to_more_objects() {
+    let sheet = svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="1" height="1"/>"#.repeat(6)));
+    let read = |path: &str| Some((sheet.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path.to_string())));
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    let short = svg(r##"<use href="s.svg#art"/>"##);
+    let objects = |chunk: usize| {
+        let read = || {
+            crate::import::import(&short, &opts, 5).map(|(doc, _)| {
+                let mut paths = 0;
+                doc.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+                paths
+            })
+        };
+        with_free(Some(u64::MAX), None, || with_chunks_of(chunk as u64, u64::MAX, read))
+    };
+    assert!(sheet.len() > short.len());
+    assert!(matches!(objects(short.len()), Ok(6)));
+    assert!(!matches!(objects(usize::MAX), Ok(6)), "one chunk");
+}
+
+#[test]
+fn styles_may_have_more_parts_in_more_chunks() {
+    let most = budget::MAX_STYLE_PARTS;
+    let refused = |chunks: u64, parts: usize| {
+        let text = svg(&format!("<rect style='{}'/>", ";".repeat(parts)));
+        let read = || imported(&text, MAX_NODES).err();
+        match with_at_least(chunks, || with_free(Some(u64::MAX), None, read)) {
+            Some(SvgError::TooManyStyles(limit)) => Some(limit),
+            other => {
+                assert!(other.is_none(), "{other:?}");
+                None
+            }
+        }
+    };
+    assert_eq!([refused(1, most + 1), refused(2, most + 1)], [Some(most), None]);
+    assert_eq!(refused(2, 2 * most + 1), Some(2 * most));
+}
+
+/// The rules past what the style sheet of one chunk keeps apply, in an SVG and in an SVG image it shows.
+#[test]
+fn a_longer_drawing_keeps_more_style_rules() {
+    let sheet = svg(&format!("<style>{}rect{{fill:#00f}}</style><rect width='1' height='1'/>", budget::rule_cut_short()));
+    let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    for text in [sheet, image] {
+        let read = || crate::import::import(&text, &ImportOptions::default(), MAX_NODES);
+        let (doc, warnings) = with_at_least(2, || with_free(Some(u64::MAX), None, read)).unwrap();
+        let mut fills = vec![];
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                fills.push(n.appearance.fill_paint());
+            }
+        });
+        assert!(fills.contains(&blue), "{fills:?} {warnings:?}");
+    }
 }
 
 #[test]

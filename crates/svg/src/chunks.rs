@@ -7,9 +7,12 @@
 //! refused for the number of elements written in it. What goes past one chunk's limit on something kept in
 //! memory also needs that memory to be free. In the web app a drawing is one chunk.
 //!
-//! The SVG images and linked files of a drawing are read in its chunks, not in chunks of their own.
+//! The files a drawing links to add their own length to it ([`add_file`]), each file once, so a short drawing
+//! that shows a long file gets the chunks of that file. The images embedded in a drawing are part of its text.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, need_memory};
 
@@ -26,8 +29,10 @@ pub(crate) const PACKED: u64 = 4 << 20;
 const STEP: u64 = 4 << 20;
 
 thread_local! {
-    /// The chunks of the drawing that this thread imports; `None` while it imports none.
-    static CURRENT: Cell<Option<Chunks>> = const { Cell::new(None) };
+    /// The drawing that this thread imports; `None` while it imports none.
+    static CURRENT: Cell<Option<Drawing>> = const { Cell::new(None) };
+    /// The files counted in it ([`add_file`]), its own with them.
+    static FILES: RefCell<HashSet<Arc<str>>> = RefCell::default();
     /// The remaining bytes from the last free memory check.
     static ALLOWANCE: Cell<u64> = const { Cell::new(0) };
 }
@@ -35,6 +40,30 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static AT_LEAST: Cell<u64> = const { Cell::new(1) };
+    /// The bytes of a chunk of SVG text and of SVGZ data.
+    static SIZES: Cell<(u64, u64)> = const { Cell::new((TEXT, PACKED)) };
+}
+
+/// What `f` gives when a chunk is `text` bytes of SVG text or `packed` bytes of an SVGZ file.
+#[cfg(test)]
+pub(crate) fn with_chunks_of<T>(text: u64, packed: u64, f: impl FnOnce() -> T) -> T {
+    struct Outer((u64, u64));
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            SIZES.set(self.0);
+        }
+    }
+    let _outer = Outer(SIZES.replace((text, packed)));
+    f()
+}
+
+/// The most bytes of SVG text and of an SVGZ file in one chunk.
+fn sizes() -> (u64, u64) {
+    #[cfg(test)]
+    let sizes = SIZES.get();
+    #[cfg(not(test))]
+    let sizes = (TEXT, PACKED);
+    sizes
 }
 
 /// What `f` gives when each SVG that this thread reads has at least `chunks` chunks.
@@ -53,7 +82,7 @@ pub(crate) fn with_at_least<T>(chunks: u64, f: impl FnOnce() -> T) -> T {
 /// The chunks of an SVG with `bytes` of text that has `tags` start and end tags. The tags are no fewer than
 /// the elements and the runs of text between them, which usvg counts as elements.
 fn chunks_for(bytes: u64, tags: u64) -> Chunks {
-    let of_text = Chunks::of(bytes, TEXT).most(1);
+    let of_text = Chunks::of(bytes, sizes().0).most(1);
     let of_tags = Chunks::of(tags, MAX_SVG_ELEMENTS as u64).most(1);
     let most = of_text.max(of_tags);
     #[cfg(test)]
@@ -61,9 +90,75 @@ fn chunks_for(bytes: u64, tags: u64) -> Chunks {
     Chunks::of(most, 1)
 }
 
-/// The chunks of SVG text `svg`.
-fn of(svg: &str) -> Chunks {
-    chunks_for(svg.len() as u64, svg.bytes().filter(|b| *b == b'<').count() as u64)
+/// How long SVG text is: its bytes, and the start and end tags in them.
+#[derive(Clone, Copy, Default)]
+struct Length {
+    bytes: u64,
+    tags: u64,
+}
+
+impl Length {
+    fn of(text: &[u8]) -> Self {
+        Self { bytes: text.len() as u64, tags: text.iter().filter(|b| **b == b'<').count() as u64 }
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self { bytes: self.bytes.saturating_add(other.bytes), tags: self.tags.saturating_add(other.tags) }
+    }
+
+    fn chunks(self) -> Chunks {
+        chunks_for(self.bytes, self.tags)
+    }
+}
+
+/// The drawing being imported: what it is read from, and the chunks that gives.
+#[derive(Clone, Copy)]
+struct Drawing {
+    /// Its text and the linked files that aren't SVGZ files.
+    plain: Length,
+    /// The text that the linked SVGZ files unpacked to.
+    unpacked: Length,
+    /// The bytes of the linked SVGZ files.
+    packed: u64,
+    chunks: Chunks,
+    /// The chunks that its SVGZ data may unpack in. What SVGZ files unpacked to doesn't count, so that a small
+    /// file which unpacks to a lot makes no room for another.
+    unpacking: Chunks,
+}
+
+impl Drawing {
+    fn of(plain: Length, unpacked: Length, packed: u64) -> Self {
+        // The first chunk of the drawing has room for the first one of the SVGZ files.
+        let more = Chunks::of(packed, sizes().1).most(1) - 1;
+        let unpacking = Chunks::of(plain.chunks().most(1).saturating_add(more), 1);
+        Self { plain, unpacked, packed, chunks: plain.and(unpacked).chunks(), unpacking }
+    }
+}
+
+/// Counts linked file `id` (its path, with links resolved), which holds `bytes`, in the drawing being
+/// imported, once. Gives whether its text is to be counted as well once it is unpacked
+/// ([`add_unpacked`]): that of an SVGZ file not counted before.
+pub(crate) fn add_file(id: &Arc<str>, bytes: &[u8]) -> bool {
+    let Some(Drawing { plain, unpacked, packed, .. }) = CURRENT.get() else { return false };
+    if !FILES.with_borrow_mut(|files| files.insert(id.clone())) {
+        return false;
+    }
+    let is_packed = crate::is_svgz(bytes);
+    CURRENT.set(Some(if is_packed {
+        Drawing::of(plain, unpacked, packed.saturating_add(bytes.len() as u64))
+    } else {
+        // An image has no tags, whatever its bytes are.
+        let tags = if vectorcraft_doc::cmyk::image_format(bytes).is_some() { 0 } else { Length::of(bytes).tags };
+        Drawing::of(plain.and(Length { bytes: bytes.len() as u64, tags }), unpacked, packed)
+    }));
+    is_packed
+}
+
+/// Counts `text`, which a linked SVGZ file unpacked to, in the drawing being imported.
+pub(crate) fn add_unpacked(text: &str) {
+    if let Some(Drawing { plain, unpacked, packed, .. }) = CURRENT.get() {
+        CURRENT.set(Some(Drawing::of(plain, unpacked.and(Length::of(text.as_bytes())), packed)));
+    }
 }
 
 /// About the most bytes that the XML tree of `svg` takes for each tag, with what is measured of it.
@@ -89,20 +184,38 @@ pub(crate) fn need_tree(svg: &str) -> Result<(), SvgError> {
 
 /// What `f` gives when the limits hold for each chunk of `svg`, the drawing it imports.
 pub(crate) fn reading<T>(svg: &str, f: impl FnOnce() -> T) -> T {
-    struct Outer(Option<Chunks>, u64);
+    reading_file(svg, None, f)
+}
+
+/// [`reading`] of an SVG that comes from the file `id` ([`add_file`]), which adds nothing to it when it links
+/// to itself.
+pub(crate) fn reading_file<T>(svg: &str, id: Option<Arc<str>>, f: impl FnOnce() -> T) -> T {
+    struct Outer(Option<Drawing>, HashSet<Arc<str>>, u64);
     impl Drop for Outer {
         fn drop(&mut self) {
             CURRENT.set(self.0);
-            ALLOWANCE.set(self.1);
+            FILES.set(std::mem::take(&mut self.1));
+            ALLOWANCE.set(self.2);
         }
     }
-    let _outer = Outer(CURRENT.replace(Some(of(svg))), ALLOWANCE.replace(0));
+    let drawing = Drawing::of(Length::of(svg.as_bytes()), Length::default(), 0);
+    let _outer = Outer(CURRENT.replace(Some(drawing)), FILES.replace(id.into_iter().collect()), ALLOWANCE.replace(0));
     f()
 }
 
 /// The chunks of the drawing being imported.
 fn current() -> Chunks {
-    CURRENT.get().unwrap_or_default()
+    CURRENT.get().map_or_else(Chunks::default, |drawing| drawing.chunks)
+}
+
+/// The chunks that the SVGZ data of the drawing being imported may unpack in.
+fn unpacking() -> Chunks {
+    CURRENT.get().map_or_else(Chunks::default, |drawing| drawing.unpacking)
+}
+
+/// The most bytes that the SVGZ data of the drawing being imported may unpack to.
+pub(crate) fn most_unpacked() -> u64 {
+    unpacking().most(crate::MAX_SVGZ)
 }
 
 /// The most of something that the drawing being imported may take, of which one chunk may take `limit`.
@@ -142,6 +255,12 @@ impl Room {
     /// The room in the drawing being imported, of whose chunks one may take `limit` bytes.
     pub(crate) fn here(limit: u64) -> Self {
         Self::of(current(), limit)
+    }
+
+    /// The room for what the SVGZ data of the drawing being imported unpacks to: [`crate::MAX_SVGZ`] for each
+    /// chunk that it may unpack in.
+    pub(crate) fn unpacked() -> Self {
+        Self::of(unpacking(), crate::MAX_SVGZ)
     }
 
     /// The room left once `spent` bytes are taken.
@@ -221,7 +340,7 @@ pub(crate) fn writable_after(limit: u64, spent: u64) -> (u64, Past) {
 /// [`most`] and [`writable`] for SVG text `svg`: in the drawing being imported, or in `svg` itself outside an
 /// import.
 pub(crate) fn written_for(svg: &str, limit: u64) -> (u64, u64) {
-    let chunks = CURRENT.get().unwrap_or_else(|| of(svg));
+    let chunks = CURRENT.get().map_or_else(|| Length::of(svg.as_bytes()).chunks(), |drawing| drawing.chunks);
     (chunks.most(limit), writable_in(chunks, limit, 0))
 }
 
@@ -279,6 +398,61 @@ mod tests {
             });
         });
         assert_eq!(most(10), 10);
+    }
+
+    /// `f` for a drawing of 6 bytes from the file `own.svg`, where a chunk is 10 bytes of text or of an SVGZ file.
+    fn in_small_chunks(f: impl FnOnce()) {
+        with_chunks_of(10, 10, || reading_file("<svg/>", Some("own.svg".into()), f));
+    }
+
+    #[test]
+    fn a_linked_file_adds_its_length_once() {
+        in_small_chunks(|| {
+            assert_eq!(most(1), 1);
+            assert!(!add_file(&"own.svg".into(), &[b' '; 100]));
+            assert_eq!(most(1), 1, "a drawing that links to itself");
+            assert!(!add_file(&"a.svg".into(), &[b' '; 4]));
+            assert_eq!(most(1), 1);
+            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert_eq!((most(1), most_unpacked()), (2, 2 * crate::MAX_SVGZ));
+            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert_eq!(most(1), 2, "a file read again");
+            reading("<svg/>", || assert_eq!(most(1), 1, "a drawing read inside it has its own files"));
+            assert!(!add_file(&"b.svg".into(), &[b' '; 10]));
+            assert_eq!(most(1), 2);
+        });
+        assert!(!add_file(&"a.svg".into(), &[0x1f, 0x8b]), "no drawing is imported");
+    }
+
+    #[test]
+    fn a_linked_image_adds_its_bytes_and_no_tags() {
+        let image = [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![b'<'; MAX_SVG_ELEMENTS]].concat();
+        let added = |bytes: &[u8]| {
+            reading("<svg/>", || {
+                assert!(!add_file(&"a".into(), bytes));
+                most(1)
+            })
+        };
+        assert_eq!((added(&image), added(&image[8..])), (1, 2));
+        assert_eq!(with_chunks_of(image.len() as u64, 10, || added(&image)), 2);
+    }
+
+    #[test]
+    fn a_linked_svgz_file_adds_room_to_unpack_by_its_own_bytes() {
+        let packed = |length: usize| {
+            let mut bytes = vec![0; length];
+            bytes[..4].copy_from_slice(&[0x1f, 0x8b, 8, 0]);
+            bytes
+        };
+        in_small_chunks(|| {
+            assert!(add_file(&"a.svgz".into(), &packed(10)));
+            assert_eq!((most(1), most_unpacked()), (1, crate::MAX_SVGZ));
+            add_unpacked(&" ".repeat(94));
+            assert_eq!((most(1), most_unpacked()), (10, crate::MAX_SVGZ), "what it unpacked to makes no room to unpack more");
+            assert!(add_file(&"b.svgz".into(), &packed(4)));
+            assert_eq!((most(1), most_unpacked()), (10, 2 * crate::MAX_SVGZ));
+            assert!(!add_file(&"b.svgz".into(), &packed(4)), "its text is counted already");
+        });
     }
 
     #[test]

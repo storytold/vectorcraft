@@ -3475,10 +3475,13 @@ others give no warning.
 An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
 images, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each
 64 MB of the SVG's text or each 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
-for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. An SVG may have 4,000,000 style
-sheet parts (selectors, declarations and values) in all. Installed memory or a container's memory limit can lower the element limit.
-Beyond one chunk's limits, only elements, copied styles, and text or bytes kept in memory require free memory. Selector tests, object
-counts, and image counts use the per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
+for each 4 MB of it. The text of each SVG file that `<image>` or `<use>` links to, and the files that an SVG file shown by `<image>`
+links to in turn, count once as part of the SVG's text, so a short SVG that shows a long file gets the limits of that length. Each 4 MB
+of linked SVGZ files past the first 4 MB lets them unpack to 512 MB more. In the web app the limits hold for the whole file, with
+500,000 elements and objects. An SVG may have 4,000,000 style sheet parts (selectors, declarations and values) for each chunk. Installed
+memory or a container's memory limit can lower the element limit. Beyond one chunk's limits, only elements, copied styles, style sheet
+parts, and text or bytes kept in memory require free memory. Selector tests, object counts, and image counts use the per-chunk limits
+alone. If the required memory is unavailable, the SVG is refused with
 `there isn't enough memory to read the file`, or an image is left out with a warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies

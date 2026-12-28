@@ -655,7 +655,8 @@ pub fn compress_bytes(svg: &[u8]) -> Vec<u8> {
 }
 
 /// Most bytes an SVGZ file may unpack to for each [`chunks::PACKED`] bytes of it (a guard against
-/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk of that SVG.
+/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk that they may unpack
+/// in ([`chunks::Room::unpacked`]).
 pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
 /// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
@@ -669,11 +670,11 @@ pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
 }
 
 /// [`text_of`], SVGZ bytes unpacking within what `unpacked`, the bytes SVGZ data unpacked to so
-/// far, leaves of [`MAX_SVGZ`] for each chunk of the SVG being imported. What they unpack to is added
-/// to it, whether or not it decodes.
+/// far, leaves of [`chunks::Room::unpacked`] in the SVG being imported. What they unpack to is added to
+/// it, whether or not it decodes.
 pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<std::borrow::Cow<'a, str>, SvgError> {
     use std::sync::atomic::Ordering;
-    let room = chunks::Room::here(MAX_SVGZ).after(unpacked.load(Ordering::Relaxed));
+    let room = chunks::Room::unpacked().after(unpacked.load(Ordering::Relaxed));
     text_in(bytes, room, |len| {
         unpacked.fetch_add(len, Ordering::Relaxed);
     })
