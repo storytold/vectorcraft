@@ -242,6 +242,16 @@ pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
     build(&raw, &limits)
 }
 
+/// [`read`] of a file of `len` bytes that is not in memory. `head` is the start of the file, and
+/// `from` reads the file from an offset on. The compressed drawing is decompressed as it is read. When
+/// the header is not in `head`, the file is read whole. An error of `from` ends the read with its text.
+pub fn read_parts<R: std::io::Read>(head: &[u8], len: u64, from: impl Fn(u64) -> R, limits: Limits) -> Result<Document, Error> {
+    let len = usize::try_from(len).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+    let limits = limits.for_file(len);
+    let head = head.get(..len).unwrap_or(head);
+    build(&container::open_parts(head, len, from, &limits)?, &limits)
+}
+
 fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     let mut b = Builder::new(raw, limits);
     let (pages, matrix) = b.pages()?;

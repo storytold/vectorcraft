@@ -40,7 +40,20 @@ const MAX_PATTERNS: usize = 10_000;
 
 /// The drawing of a FreeHand file, with its warnings.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
+    import_source(Source::Borrowed(bytes))
+}
+
+/// [`import`] of a file that can be on disk. Its compressed records are decompressed as they are
+/// read, so the file is not held beside them. The caller ends with [`Source::finish`], also after an
+/// error, which tells whether the file changed during the read.
+pub fn import_source(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let read = match file {
+        Source::File(_) => fh::read_parts(file.head(), file.len(), |at| file.reader(at), fh::Limits::default()),
+        Source::Borrowed(_) | Source::Shared(_) => fh::read(file.head(), fh::Limits::default()),
+    };
+    // A canceled read ends as a cancel and not as an error of the file.
+    vectorcraft_doc::cancel::check()?;
+    let drawn = read.map_err(|e| err(e.to_string()))?;
     let mut b = Builder::new(Document::new(612.0, 792.0));
     b.document(&drawn);
     b.doc.limit_depth_noting(&mut b.warnings);

@@ -1615,29 +1615,46 @@ impl<'a> FileBytes<'a> {
     }
 }
 
-/// The FreeHand drawing `bytes`, or the PICT picture that they are, with its format.
-///
-/// Only decoding can settle a collision with a plausible but unreadable FreeHand stream. The error is
-/// that of the drawing when neither reader succeeds.
-fn freehand_or_picture(
-    bytes: &[u8],
+/// The reader of FreeHand drawings ([`super::Format::reader`]).
+pub(super) fn read_freehand(file: FileSource<'_>, _: &Reading<'_>) -> Result<reader::Read> {
+    let (doc, warnings) = super::freehand::import_source(file)?;
+    Ok(reader::Read { doc, warnings, native: None })
+}
+
+/// What `read`, the reader of `format`, makes of `file`, with the format when it is another one.
+fn read_source(
+    format: &Format,
+    read: reader::ReadSource,
+    file: FileSource<'_>,
+    reading: &Reading<'_>,
     inks: &mut Option<InkSource>,
     through: Option<&std::sync::Arc<Cms>>,
-) -> Result<(Option<&'static Format>, Document, Vec<String>)> {
-    let error = match importing_drawing(inks, through, || super::freehand::import(bytes)) {
-        Ok((doc, warnings)) => return Ok((None, doc, warnings)),
-        Err(error) => error,
-    };
-    if bytes.len() <= super::freehand_input_limit()
-        && vectorcraft_metafile::is_pict(bytes)
-        && let Some(pict) = super::format("pict")
-        && let Ok((doc, warnings)) = FontWait::current().waiting().run(|| super::metafile::import_pict(bytes))
-    {
-        // Any settings noted were for the drawing that couldn't be read.
-        *inks = None;
-        return Ok((Some(pict), doc, warnings));
+) -> Result<(Option<&'static Format>, reader::Read)> {
+    if format.id != "freehand" {
+        return Ok((None, importing_drawing(inks, through.filter(|_| format.raster), || read(file, reading))?));
     }
-    Err(error)
+    match importing_drawing(inks, through, || read(file, reading)) {
+        Ok(drawing) => Ok((None, drawing)),
+        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+        Err(error) => {
+            let (pict, picture) = picture_in(file).ok_or(error)?;
+            // Any settings noted were for the drawing that couldn't be read.
+            *inks = None;
+            Ok((Some(pict), picture))
+        }
+    }
+}
+
+/// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
+/// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
+fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
+    if file.len() > super::freehand_input_limit() as u64 || !vectorcraft_metafile::is_pict(file.head()) {
+        return None;
+    }
+    let pict = super::format("pict")?;
+    let whole = file.whole().ok()?;
+    let (doc, warnings) = FontWait::current().waiting().run(|| super::metafile::import_pict(whole.head())).ok()?;
+    Some((pict, reader::Read { doc, warnings, native: None }))
 }
 
 /// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]
@@ -1761,10 +1778,12 @@ fn load_through(
             let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
             let reading = Reading { name, options: opts, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
             // The inks of a raster image file go through the same settings whichever way it is read.
-            let result = importing_drawing(&mut inks, format.raster.then_some(&raster_inks), || read(source, &reading));
+            let through = if format.raster { Some(&raster_inks) } else { through };
+            let result = read_source(format, read, source, &reading, &mut inks, through);
             source.finish()?;
             (icc_left_out, layers_unread) = (left_out.get(), unread.get());
-            let reader::Read { doc, warnings, native } = result?;
+            let (other, reader::Read { doc, warnings, native }) = result?;
+            format = other.unwrap_or(format);
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
@@ -2111,11 +2130,6 @@ fn load_through(
             let note = img.note.take();
             icc_left_out = img.icc_left_out;
             (image_doc(&title, img)?, note.into_iter().collect(), false)
-        }
-        "freehand" => {
-            let (picture, doc, warnings) = freehand_or_picture(bytes, &mut inks, through)?;
-            format = picture.unwrap_or(format);
-            (doc, warnings, false)
         }
         _ if format.raster => {
             let mut img = noting_inks(&mut inks, &raster_inks, || image_of(format, source))?;

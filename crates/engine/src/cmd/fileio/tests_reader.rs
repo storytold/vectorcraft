@@ -339,6 +339,95 @@ fn a_canceled_read_of_an_image_on_disk_is_a_cancel() {
     }
 }
 
+/// A 24-bit BMP of `side` by `side` pixels that do not compress. `side` is a multiple of 4.
+fn noisy_bmp(side: u32) -> Vec<u8> {
+    let pixels = side * side * 3;
+    let mut bmp = b"BM".to_vec();
+    for n in [54 + pixels, 0, 54, 40, side, side, 1 | (24 << 16), 0, pixels, 0, 0, 0, 0] {
+        bmp.extend(n.to_le_bytes());
+    }
+    let mut x = 1u32;
+    bmp.extend((0..pixels).map(|_| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    }));
+    bmp
+}
+
+/// FreeHand 8 stores its records raw and later versions compress them.
+#[test]
+fn a_freehand_drawing_opens_from_disk_without_being_read_whole() {
+    let dir = TempDir::new("reader-freehand");
+    for version in [8, 11] {
+        let bytes = vectorcraft_freehand::synth::placed_image(&noisy_bmp(200), version);
+        assert!(bytes.len() > HEAD, "v{version}: the dictionary is past the first bytes");
+        let path = dir.join(format!("art.fh{version}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let name = path.to_string_lossy().into_owned();
+        let file = OpenFile::open(&path).unwrap();
+        let read = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
+        assert!(!file.is_held_whole(), "v{version}");
+        let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+        assert_eq!((read.format.id, read.doc.images.len()), ("freehand", 1), "v{version}");
+        assert_eq!(read.warnings, memory.warnings, "v{version}");
+        assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "v{version}");
+        assert_eq!(read_whole(&mut Session::new(), "document.open", json!({"path": name})), [""; 0], "v{version}");
+    }
+}
+
+#[test]
+fn a_cancel_while_the_records_of_a_freehand_drawing_are_read_stops_the_read() {
+    let dir = TempDir::new("reader-freehand-cancel");
+    for version in [8, 11] {
+        let bytes = vectorcraft_freehand::synth::placed_image(&noisy_bmp(1200), version);
+        assert!(bytes.len() > 3 << 20, "v{version}: several steps of the progress");
+        let path = dir.join(format!("art.fh{version}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let token = CancelToken::new();
+        let steps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (seen, raised) = (steps.clone(), token.clone());
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                seen.set(seen.get() + 1);
+                raised.cancel();
+            }
+        });
+        let name = path.to_string_lossy();
+        let read = scope(&token, Some(sink), || load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()));
+        assert!(matches!(read, Err(EngineError::Cancelled)), "v{version}: {:?}", read.err());
+        assert_eq!(steps.get(), 1, "v{version}");
+    }
+}
+
+/// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
+#[test]
+fn a_picture_that_looks_like_a_freehand_drawing_opens_from_disk() {
+    let words = |v: &[i16]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    let mut picture = words(&[0, 0, 0, 100, 200]);
+    picture.extend([0x00, 0x11, 0x02, 0xFF, 0x0C, 0x00]);
+    picture.extend(words(&[-1, 0]));
+    picture.extend([0; 20]);
+    picture.extend(words(&[0x1A, -1, 0, 0, 0x31, 10, 20, 50, 80, 0xFF]));
+    let mut bytes = vectorcraft_freehand::synth::with_pict_header(&picture).unwrap();
+    // The length of the first record.
+    bytes[12..16].fill(0xff);
+    let dir = TempDir::new("reader-picture");
+    let path = dir.join("art.fh8");
+    std::fs::write(&path, &bytes).unwrap();
+    let name = path.to_string_lossy();
+    assert!(opens_in_parts(&name, &bytes, &Value::Null));
+    let file = OpenFile::open(&path).unwrap();
+    let read = |token: &CancelToken| scope(token, None, || load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()));
+    let canceled = CancelToken::new();
+    canceled.cancel();
+    assert!(matches!(read(&canceled), Err(EngineError::Cancelled)));
+    let opened = read(&CancelToken::new()).unwrap();
+    let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+    assert_eq!((opened.format.id, memory.format.id), ("pict", "pict"));
+    assert_eq!(serde_json::to_value(&opened.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
