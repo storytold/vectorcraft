@@ -1122,7 +1122,9 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
             return Err(vectorcraft_plugins::import::too_large().to_string());
         }
     }
-    let bytes = head(path, limit + 1)?;
+    // Without a limit nothing has to be known before the whole file is read.
+    let Some(past) = limit.checked_add(1) else { return read(app, path) };
+    let bytes = head(path, past)?;
     if bytes.len() <= limit {
         return Ok(bytes);
     }
@@ -1523,6 +1525,18 @@ fn a_zip_file_on_disk_is_a_drawing_or_a_material_by_its_members() {
         let found = open_in_parts(&app, &path.to_string_lossy(), &Value::Null, false).unwrap();
         assert_eq!(found.is_some(), on_disk, "{member}");
     }
+}
+
+#[test]
+fn a_file_without_a_limit_is_read_once() {
+    let services = crate::Services {
+        read: Some(Box::new(|_| Ok(b"AGD6.....".to_vec()))),
+        read_head: Some(Box::new(|_, max| panic!("a read of {max} bytes"))),
+        ..Default::default()
+    };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    let limit = vectorcraft_doc::source::with_free(Some(8 << 30), None, fileio::freehand_input_limit);
+    assert_eq!(read_for_open(&app, "large.fh11", limit).unwrap(), b"AGD6.....");
 }
 
 #[test]

@@ -906,6 +906,15 @@ fn a_cancel_while_the_records_of_a_freehand_drawing_are_read_stops_the_read() {
     }
 }
 
+/// A drawing that needs more memory than is free is not opened as the picture beside it.
+#[test]
+fn only_an_error_of_the_file_lets_it_be_another_format() {
+    let blames = |error: EngineError| super::load::blames_the_file(&error);
+    assert!(blames(EngineError::Other("the FreeHand file is cut off in a record".into())));
+    assert!(!blames(SourceError::Memory.into()));
+    assert!(!blames(EngineError::Cancelled));
+}
+
 /// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
 #[test]
 fn a_picture_that_looks_like_a_freehand_drawing_opens_from_disk() {
