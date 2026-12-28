@@ -1680,8 +1680,9 @@ pub(super) fn blames_the_file(error: &EngineError) -> bool {
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
 /// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
 fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
-    // The picture is read whole, so a file past the limit of one chunk needs free memory for that.
-    let fits = file.len() <= vectorcraft_freehand::Limits::default().max_input as u64 || need_memory(file.len()).is_ok();
+    // The picture is read whole, so a file on disk past the limit of one chunk needs free memory for that.
+    let small = file.len() <= vectorcraft_freehand::Limits::default().max_input as u64;
+    let fits = small || !matches!(file, FileSource::File(_)) || need_memory(file.len()).is_ok();
     if !fits || !vectorcraft_metafile::is_pict(file.head()) {
         return None;
     }

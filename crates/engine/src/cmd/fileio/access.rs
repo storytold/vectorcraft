@@ -483,6 +483,8 @@ fn read_rest(mut stream: impl std::io::Read, bytes: &mut Vec<u8>, step: usize) -
     use std::io::Read;
     use vectorcraft_doc::source::{SourceError, free_memory, need_memory};
     let full = |e: String| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e);
+    // Free memory that can no longer be read during the read is an error too.
+    let known = free_memory().is_some();
     loop {
         let read = if bytes.len() < step {
             step - bytes.len()
@@ -494,7 +496,7 @@ fn read_rest(mut stream: impl std::io::Read, bytes: &mut Vec<u8>, step: usize) -
             }
             let more = (bytes.len() / 8).max(step / 8).max(1);
             if bytes.capacity() - bytes.len() < more {
-                if free_memory().is_some() {
+                if known {
                     need_memory((bytes.len() as u64).saturating_add(more as u64)).map_err(|e| full(e.to_string()))?;
                 }
                 bytes.try_reserve_exact(more).map_err(|_| full(SourceError::Memory.to_string()))?;

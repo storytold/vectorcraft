@@ -41,6 +41,11 @@ impl Room {
         self.take((count as u64).saturating_mul(size_of::<T>() as u64))
     }
 
+    /// Takes back the charge of `bytes` that were freed.
+    pub(crate) fn give(&mut self, bytes: u64) {
+        self.left = self.left.saturating_add(bytes);
+    }
+
     /// Whether every charge so far was allowed.
     pub fn check(&self) -> Result<(), Error> {
         if self.refused { Err(crate::no_memory()) } else { Ok(()) }
@@ -103,6 +108,14 @@ mod tests {
         assert!(ASKED.take().is_empty(), "only net growth spends credit");
         assert_eq!(room.take(1), Ok(()));
         assert_eq!(ASKED.take(), [STEP]);
+    }
+
+    #[test]
+    fn memory_that_was_freed_is_not_asked_for_again() {
+        let mut room = Room::new(&Limits { unasked: 100, more_memory: |_| false, ..Limits::default() });
+        assert_eq!(room.take(80), Ok(()));
+        room.give(80);
+        assert_eq!((room.take(100), room.take(1)), (Ok(()), Err(crate::no_memory())));
     }
 
     #[test]

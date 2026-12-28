@@ -21,6 +21,11 @@ impl Piece {
     pub(crate) fn bytes(&self) -> &[u8] {
         self.stream.get(self.range.clone()).unwrap_or(&[])
     }
+
+    /// The bytes that this piece holds itself: none when it shares the stream it was read from.
+    pub(crate) fn copied(&self) -> usize {
+        if self.range == (0..self.stream.len()) { self.range.len() } else { 0 }
+    }
 }
 
 impl From<Vec<u8>> for Piece {

@@ -314,10 +314,10 @@ chunk, and so does the engine where the free memory is not known.
 
 The record stream, the records and the built drawing each take up to 2 GiB before they ask for more memory
 (`Limits::unasked`, `Limits::more_memory`). The engine then answers from the memory that is free, and asks from
-the first byte for a file of more than 512 MiB. A drawing that needs more ends
+the first byte for a file past the input limit of one chunk. A drawing that needs more ends
 with an error that says so.
 
-Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
+These are the limits of one chunk. Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
 1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries, 8_000_000 path nodes,
 8_000_000 cubic segments of built path geometry, 2_000_000 visits of objects while the drawing is built, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32

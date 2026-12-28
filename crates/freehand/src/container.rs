@@ -275,7 +275,7 @@ fn inflate(data: impl Read, max: usize, room: &mut Room) -> Result<Vec<u8>, Erro
         }
         let chunk = buf.get(..n).ok_or_else(|| Error::new("the FreeHand file's compressed data is damaged"))?;
         if out.capacity() - out.len() < n {
-            let more = growth(out.len(), n);
+            let more = growth(out.len(), n).min(max - out.len());
             room.grow(out.len(), more)?;
             out.try_reserve_exact(more).map_err(|_| crate::no_memory())?;
         }
@@ -505,7 +505,10 @@ pub(crate) fn open_parts<R: Read>(head: &[u8], len: usize, from: impl Fn(u64) ->
         let tail = read_part(from(stored.end as u64), len, room)?;
         match record_types(&tail, version, limits) {
             // The dictionary or the list goes on past this part.
-            Err(e) if len < rest && ends_early(&e) => len = rest.min(len.saturating_mul(2)),
+            Err(e) if len < rest && ends_early(&e) => {
+                room.give(len as u64);
+                len = rest.min(len.saturating_mul(2));
+            }
             types => break types?,
         }
     };
@@ -667,6 +670,10 @@ mod tests {
             let read = inflate(zip.finish().unwrap().as_slice(), usize::MAX, &mut Room::new(&refuse));
             assert_eq!(read, if fits { Ok(vec![7; len]) } else { Err(crate::no_memory()) }, "{len} bytes");
         }
+        let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zip.write_all(&[7; 24_576]).unwrap();
+        let tight = inflate(zip.finish().unwrap().as_slice(), 24_576, &mut Room::new(&refuse)).unwrap();
+        assert_eq!(tight.capacity(), 24_576, "the buffer does not grow past the limit");
         assert_eq!([growth(0, 9), growth(100, 9), growth(400 << 20, 9)], [9, 100, 100 << 20]);
     }
 

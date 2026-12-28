@@ -357,6 +357,7 @@ impl<'a> Bend<'a> {
             from = self.map.inside(from);
         }
         let (start, _) = self.map.at(from)?;
+        self.room.take_all::<[[f64; 2]; 3]>(sub.cubics.len()).ok()?;
         let mut cubics = Vec::with_capacity(sub.cubics.len());
         for cubic in &sub.cubics {
             let [a, b, end] = cubic.map(point);
@@ -533,6 +534,10 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(bend.curve(CubicBez::new(from, from, to, to), HALVINGS, &mut out), None);
         assert!(out.is_empty());
+        assert_eq!(room.check(), Err(crate::no_memory()));
+        // The copy of a path that is not split is charged as well.
+        let mut room = Room::new(&Limits { unasked: 0, more_memory: |_| false, ..Limits::default() });
+        assert!(Bend::new(&map, &mut 0, &mut 0, &mut room).items(vec![Item::Path(square(10.0, 20.0, 5.0))]).is_empty());
         assert_eq!(room.check(), Err(crate::no_memory()));
     }
 

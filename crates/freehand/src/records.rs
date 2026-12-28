@@ -306,19 +306,18 @@ pub(crate) fn parse(c: &mut Cur<'_>, types: &[Rc<str>], version: u16, limits: &L
         // charged once it is read.
         room.take_all::<Node3>(ctx.nodes + ctx.arrow_nodes - nodes)?;
         room.take_all::<Prop>(ctx.items - items)?;
-        room.take_all::<u8>(held_bytes(&rec, version))?;
+        room.take_all::<u8>(held_bytes(&rec))?;
         recs.push(rec);
     }
     Ok(recs)
 }
 
 /// The bytes of text and pictures that `rec` holds outside the record stream.
-fn held_bytes(rec: &Rec, version: u16) -> usize {
+fn held_bytes(rec: &Rec) -> usize {
     match rec {
         Rec::Str(text) => text.len(),
         Rec::LinkedFile { path, .. } => path.as_ref().map_or(0, String::len),
-        // A stream that is not compressed can belong to the file, and its pieces are copied.
-        Rec::Data(piece) if version < 9 => piece.bytes().len(),
+        Rec::Data(piece) => piece.copied(),
         _ => 0,
     }
 }

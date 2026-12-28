@@ -294,6 +294,9 @@ impl Builder {
                 self.layer_node(&layer.name, kids, layer.visible, layer.locked)
             })
             .collect();
+        if self.room.check().is_err() {
+            return;
+        }
         if self.doc.layers.is_empty() {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
