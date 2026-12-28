@@ -116,15 +116,18 @@ fn hidden_characters_stay_in_a_font_without_them() {
 
 #[test]
 fn a_hidden_character_between_fallback_letters_uses_the_fallback_font() {
-    let (db, _) = db_with(&[('e', 'e'), (' ', ' ')]);
+    let (db, _) = db_with(&[('e', 'e'), (' ', ' '), ('\u{2060}', ' ')]);
     let mapping = [('\u{1B05}', 'A'), (' ', ' ')];
     let font = remapped_source_sans("Fallback Space Test", "FallbackSpaceTest-Regular", &mapping).expect("the test font builds");
     assert_eq!(db.add_font(font), 1);
     let face = db.face("Fallback Space Test", "Regular").expect("the test font is registered");
-    let drawn = glyphs(&db, &point("\u{1B05}\u{200B}\u{1B05}", in_test_font()));
-    assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('\u{1B05}')).count(), 2);
-    assert!(drawn.iter().any(|g| g.2 == '\u{1B05}'.len_utf8()), "{drawn:?}");
-    assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
+    for text in ["\u{1B05}\u{200B}\u{1B05}", "\u{1B05}\u{2060}\u{1B05}"] {
+        let drawn = glyphs(&db, &point(text, in_test_font()));
+        assert_eq!(drawn.len(), 3);
+        assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('\u{1B05}')).count(), 2);
+        assert!(drawn.iter().any(|g| g.2 == '\u{1B05}'.len_utf8()), "{drawn:?}");
+        assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
+    }
 }
 
 #[test]

@@ -881,8 +881,16 @@ fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
 /// edit, each frame with such type must have one, and none is chosen for type of `edited`, the frames
 /// whose text it changed as they were ([`edited_frames`]). At most `most` are chosen.
 fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], fonts: &mut [ThreadFont], source: ThreadSource, most: usize) {
+    if fonts.iter().all(|f| f.available) {
+        return;
+    }
     let imported = source == ThreadSource::Import;
-    let mut needs = glyph_needs_by_font(texts, fonts);
+    // Letters and their marks can meet across frame boundaries.
+    let mut story = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+    story.runs = vectorcraft_text::thread::story(texts);
+    story.set_paragraph_styles(vectorcraft_text::thread::story_paras(texts, &[]));
+    story.vertical = texts.first().is_some_and(|t| t.vertical);
+    let mut needs = glyph_needs_by_font(&[&story], fonts);
     // The saved keys of frames with type in the family and style, then those of the other frames. A
     // stored None means frames named different keys for this family and style.
     let mut saved_keys = [HashMap::new(), HashMap::new()];
@@ -908,13 +916,6 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
                 unbound.insert(name);
             }
         }
-    }
-    // The frames join into one story as it flows, and so do the letters on either side of a frame's end.
-    let mut story = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
-    if fonts.iter().any(|f| !f.available) {
-        story.runs = vectorcraft_text::thread::story(texts);
-        story.set_paragraph_styles(vectorcraft_text::thread::story_paras(texts, &[]));
-        story.vertical = texts.first().is_some_and(|t| t.vertical);
     }
     let mut chosen = HashSet::new();
     for f in fonts.iter_mut().filter(|f| !f.available) {

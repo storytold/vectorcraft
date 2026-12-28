@@ -945,11 +945,11 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
-                primary.clone()
-            } else if i > seg.range.start && takes_unseen(&seg.face, cluster) {
-                // It doesn't part the letters on either side of it.
+            let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
+                // Keep hidden characters with the fallback letters.
                 seg.face.clone()
+            } else if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) {
+                primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
                 let drawn = || cased_text(cluster, st.digits, st.all_caps || small_capital(cluster, st));
@@ -1865,11 +1865,11 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
-/// Does the grapheme cluster `cluster` show nothing, and does `face` have glyphs for its characters or
-/// hide them ([`crate::coverage::hides`])?
+/// Is the grapheme cluster `cluster` made of hidden characters, which a line break isn't, and does
+/// `face` have glyphs for them or hide them ([`crate::coverage::hides`])?
 fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
     let has = |c| face.covers(c);
-    crate::coverage::shows_nothing(cluster) && cluster.chars().all(|c| has(c) || crate::coverage::hides(c, has))
+    cluster.chars().all(|c| crate::coverage::is_hidden(c) && (has(c) || crate::coverage::hides(c, has)))
 }
 
 /// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because

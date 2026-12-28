@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use vectorcraft_doc::{CharStyle, Digits, TextObject, TextRun};
 
+use crate::coverage::{is_hidden, shows_nothing};
 use crate::shape::{Piece, cluster_chars, drawn_chars, shaped_pieces};
 use crate::{FontDb, FontFace};
 
@@ -34,13 +35,16 @@ impl GlyphNeeds {
         for (cluster, whole) in piece.clusters() {
             // A single letter can have capitals of several characters.
             let several = cluster.chars().nth(1).is_some() || cluster_chars(cluster, piece.st).nth(1).is_some();
+            let chars = cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace());
             if whole && several {
                 needs.clusters.insert(piece.cased_cluster(cluster));
+            } else if several {
+                let drawn = piece.cased_cluster(cluster);
+                let only_hidden = shows_nothing(&drawn);
+                needs.chars.extend(chars.filter(|&c| only_hidden || !is_hidden(c)));
+                needs.split_clusters.insert(drawn);
             } else {
-                needs.chars.extend(cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace()));
-                if several {
-                    needs.split_clusters.insert(piece.cased_cluster(cluster));
-                }
+                needs.chars.extend(chars);
             }
         }
         needs
@@ -63,9 +67,9 @@ impl GlyphNeeds {
             && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, Some(face), has).iter().all(|c| c.is_whitespace()))
     }
 
-    /// Does `face`, a font that a file carries, draw the type of `texts` in `family` and `style`, whose
-    /// needs these are? The face can map a letter only as a part of a ligature, to a glyph that may be
-    /// empty. Such a letter is drawn only where it joins its neighbors.
+    /// Does `face`, a carried font held by [`FontDb::global()`], draw the type of `texts` in
+    /// `family` and `style`, whose needs these are? A letter mapped only as part of a ligature
+    /// is drawn only where it joins its neighbors.
     pub fn drawn_by(&self, face: &FontFace, (family, style): (&str, &str), texts: &[&TextObject]) -> bool {
         if !self.met_by(face) {
             return false;
@@ -235,6 +239,16 @@ mod tests {
         let same = [TextRun::new("e", typed.clone()), TextRun::new("e\u{301}", red.clone())];
         assert!(needs(&same).met_by(&face));
         assert!(!needs(&[TextRun::new("e", typed), TextRun::new("\u{301}", red)]).met_by(&face));
+    }
+
+    #[test]
+    fn a_hidden_mark_in_a_run_of_its_own_needs_no_glyph() {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(limited_font("Glyph Needs Test", "GlyphNeedsTest-Regular", "e").expect("the test font builds")), 1);
+        let face = db.face("Glyph Needs Test", "Regular").expect("the test font is registered");
+        let typed = CharStyle::default();
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(200, 30, 30)), ..typed.clone() };
+        assert!(needs(&[TextRun::new("e", typed), TextRun::new("\u{34F}", red)]).met_by(&face));
     }
 
     #[test]

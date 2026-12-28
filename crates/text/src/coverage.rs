@@ -22,7 +22,7 @@ fn is_drawable(c: char) -> bool {
 /// Does the shaper hide `c` in a font without a glyph for it, as it hides a Mongolian free variation
 /// selector or a direction mark? It shows U+180F and the shorthand format controls. The tags of an
 /// emoji flag are hidden too, but they tell which flag it is, so they need a font that has them.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     match c {
         '\u{180F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{E0020}'..='\u{E007F}' => false,
         '\u{FFF0}'..='\u{FFF8}' => true,
@@ -390,6 +390,7 @@ mod tests {
             (vec![], "\u{5B7}\u{5BD}\u{FB1D}", "\u{5D9}\u{5B7}\u{5B4}\u{5BD}", false),
             (gpos(None), shin, shin_parts, true),
             (gpos(Some(b"mark")), shin, shin_parts, false),
+            (vec![(b"GSUB", layout_table(b"hebr", Some(b"mark")))], shin, shin_parts, false),
         ] {
             let bytes = font(characters, &tables);
             let rules = ShaperRules::in_font(&skrifa::FontRef::new(&bytes).unwrap(), cluster);
@@ -397,6 +398,11 @@ mod tests {
             assert_eq!(shapes(&bytes, cluster), drawable, "the shaper, {cluster:?} in {characters:?} with {names:?}");
             assert_eq!(composed(cluster, rules, |c| characters.contains(c)).is_some(), drawable, "{cluster:?} in {characters:?} with {names:?}");
         }
+        let mut tables = gsub(b"dev2");
+        tables.extend(morx());
+        let bytes = font(rra_parts, &tables);
+        let rules = ShaperRules::in_font(&skrifa::FontRef::new(&bytes).unwrap(), rra);
+        assert!(composed(rra, rules, |c| rra_parts.contains(c)).is_none());
     }
 
     /// A font without a space loses the place of a character that shows nothing and stands alone.

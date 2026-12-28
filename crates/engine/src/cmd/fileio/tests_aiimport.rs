@@ -1102,6 +1102,33 @@ fn a_thread_with_combining_marks_stays_in_a_carried_font_with_the_composed_lette
     }
 }
 
+#[test]
+fn a_combining_mark_across_frames_stays_in_the_carried_font() {
+    let composed = "wide létters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&composed);
+    let story = composed.replace('é', "e\u{301}");
+    let split = story.find('\u{301}').unwrap();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let images = doc.images.clone();
+    for (id, part) in [(a, &story[..split]), (b, &story[split..])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs.truncate(1);
+        t.runs[0].text = part.to_owned();
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], part)));
+            assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+        }
+    }
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frames = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(frames.map(|t| t.plain_text()).concat(), story);
+    for t in frames {
+        assert_frame_in_carried_font(t);
+    }
+}
+
 /// A carried font that has `f` only as a part of its `fi` draws a story whose `f`s all stand before an
 /// `i`, even when the file ends the first frame between the two. A story with another `f` takes the
 /// substitute.
