@@ -11,6 +11,8 @@ use vectorcraft_doc::ppi::{in_range, tiff};
 pub use vectorcraft_doc::ppi::{png_chunks, with_png_resolution};
 use vectorcraft_doc::source::{Source, SourceError};
 
+use super::boxparts::{BoxAt, MAX_ENTRIES};
+
 /// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
 pub fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
     let (x, y) = ppi.unwrap_or((72.0, 72.0));
@@ -32,7 +34,7 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
         return vectorcraft_doc::ppi::resolution(bytes);
     }
     let r = if super::jxlread::is_jxl(bytes) {
-        jxl(Source::Borrowed(bytes)).ok().flatten()
+        jxl(Source::Borrowed(bytes)).ok().and_then(|found| found.ppi)
     } else if super::psdread::is_psd(bytes) {
         return psd_resolution(&bytes.into());
     } else if super::pcxread::is_pcx(bytes) {
@@ -85,18 +87,36 @@ fn jp2(b: &[u8]) -> Option<(f64, f64)> {
     Some((dx.or(cx).unwrap_or(72.0), dy.or(cy).unwrap_or(72.0)))
 }
 
-/// The resolution of a JPEG XL file: the tags in the first `Exif` box of its container.
-pub(super) fn jxl(source: Source<'_>) -> Result<Option<(f64, f64)>, SourceError> {
+/// The resolution of a JPEG XL file.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct JxlResolution {
+    /// The tags in the first `Exif` box of the container.
+    pub(super) ppi: Option<(f64, f64)>,
+    /// The first [`MAX_ENTRIES`] boxes after the signature have no `Exif` box, and more boxes follow that
+    /// were not looked at.
+    pub(super) unfinished: bool,
+}
+
+/// The resolution of the JPEG XL file `source`.
+pub(super) fn jxl(source: Source<'_>) -> Result<JxlResolution, SourceError> {
     if !source.head().starts_with(&super::jxlread::CONTAINER) {
-        return Ok(None);
+        return Ok(JxlResolution::default());
     }
     let mut exif = None;
+    let mut count = 0;
+    let mut unfinished = false;
     super::boxparts::each_box(source, super::jxlread::CONTAINER.len() as u64, |b| {
+        count += 1;
+        unfinished = count > MAX_ENTRIES;
         let cut_short = b.end > source.len();
-        exif = Some(b).filter(|b| &b.kind == b"Exif" && !cut_short);
-        exif.is_none() && !cut_short
+        exif = Some(b).filter(|b| &b.kind == b"Exif" && !cut_short && !unfinished);
+        exif.is_none() && !cut_short && !unfinished
     })?;
-    let Some(exif) = exif else { return Ok(None) };
+    Ok(JxlResolution { ppi: exif.map(|exif| jxl_exif(source, exif)).transpose()?.flatten(), unfinished })
+}
+
+/// The resolution in the `Exif` box `exif` of a JPEG XL file.
+fn jxl_exif(source: Source<'_>, exif: BoxAt) -> Result<Option<(f64, f64)>, SourceError> {
     let known = usize::try_from(exif.data).ok().zip(usize::try_from(exif.end).ok()).and_then(|(at, end)| source.head().get(at..end));
     let payload = match known {
         Some(payload) => Cow::Borrowed(payload),
