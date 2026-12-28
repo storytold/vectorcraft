@@ -431,6 +431,22 @@ fn releasing_a_mockup_keeps_hidden_artwork_hidden() {
     assert!(!d.node(square).unwrap().visible);
 }
 
+/// Locked artwork is neither moved over the surface, replaced nor released.
+#[test]
+fn locked_artwork_is_not_released() {
+    let (mut s, _, _, id) = mockup();
+    let new = rect(&mut s, 500.0, 300.0, 40.0, 20.0);
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    s.edit("Lock Mockup Envelope", |d, _| {
+        d.node_mut(envelope).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "object.mockup.set", json!({"id": id.0, "placement": {"x": 60}}), "locked");
+    refused(&mut s, "object.mockup.replaceArtwork", json!({"id": id.0, "ids": [new.0]}), "locked");
+    refused(&mut s, "object.mockup.release", json!({"id": id.0}), "locked");
+}
+
 #[test]
 fn replaced_artwork_keeps_the_center_and_its_own_proportions() {
     let (mut s, photo, square, id) = mockup();
