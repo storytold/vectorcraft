@@ -247,13 +247,13 @@ Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
 smart connectors, SVG Source editing for selected attributes, and Retype font
 ranking for readable raster lettering. Of nine tracked feature requests, seven
 are closed and two have partial implementations. See the
-[current feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-28)
 and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
 These describe the source on main and work in review; check the release notes
 for the features in a distributed build.
 
-**Last scored assessment (2026-12-27): alpha.** About 99% of core menu items, tools, effects and formats exist
-(every menu item does something), feature depth is ~90%, and we estimate ~71% ready for real work for a mainstream illustrator (~75% for full Illustrator use, including hardware, stability, and localization): everyday
+**Last scored assessment (2026-12-28): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (~78% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
 files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).

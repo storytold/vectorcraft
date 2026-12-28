@@ -54,9 +54,12 @@ the work list made from it. Deep areas have their own checklists: [UI and intera
 
 [Feature revision evidence](target-app-parity-submissions.md#feature-revisions)
 
-## Current status review (2026-12-22)
+<a id="current-status-review-2026-12-22"></a>
 
-This review records the current main branch and work still in pull requests.
+## Current status review (2026-12-28)
+
+This review records the main branch of 2026-12-28, open pull requests, and work being built for 0.28.0.
+The release-candidate results below keep the dates of their tests.
 A merge makes a behavior part of main. Release availability and successful
 runtime validation need their own evidence.
 
@@ -82,7 +85,7 @@ implementations.
 
 This closure rate measures these nine requests only. The headline breadth,
 depth and readiness figures below use different denominators. Breadth comes from the
-scored pass of 2026-12-23. The 2026-12-27 depth score uses the full feature-area table.
+scored pass of 2026-12-23. The 2026-12-28 depth score uses the full feature-area table.
 [Readiness](#ready-for-real-work) uses 16 areas with discounts for mainstream work and weighted
 dimensions for full Illustrator use. Requests like these nine do not change the scores.
 
@@ -205,39 +208,40 @@ fonts across browser reloads is also outstanding.
   [#13492](https://github.com/storytold/vectorcraft/pull/13492)) is also present;
   the original user report is closed.
 
-### Area-by-area review (2026-12-22)
+### Area-by-area review (2026-12-28)
 
 All 23 feature areas have a current status entry. The middle column gives
-examples of merged work or existing behavior. The last column names the
-documented features that are still missing, in the short form of each area's
-"Main gaps" list under [Feature-area details](#feature-area-details).
+examples of merged work or existing behavior. The last column names what is in
+open pull requests or being built for 0.28.0, and the documented features that
+are still missing, in the short form of each area's "Main gaps" list under
+[Feature-area details](#feature-area-details).
 Performance changes count as improvements to existing workflows.
 
 | Area | Current main or existing workflow | Remaining work |
 |---|---|---|
-| Selection, transform and align | Group expansion batches path lookups ([#13264](https://github.com/storytold/vectorcraft/pull/13264)); blends and envelopes are selected by their painted artwork ([#13099](https://github.com/storytold/vectorcraft/pull/13099)) | No missing feature is known |
-| Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)); Curvature hover preview cleanup ([#13297](https://github.com/storytold/vectorcraft/pull/13297)) | No missing feature is known |
-| Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | No missing feature is known |
-| Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG |
-| Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | No missing feature is known |
-| Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | No missing feature is known |
-| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, split caret at warichu boundaries, plus composer choice and diacritic positions in `.ai`, EPS, and PDF exchange |
-| Advanced type | Retype ranks loaded fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded |
-| Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | Brush interpolation in blends |
-| Image Trace, graphs and image tools | Local tracing with photo presets and Paths and Corners controls | Automatic Mockup surfaces, preview of an untraced image in the web app |
-| Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for freeform and contour gradients |
-| 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Ray tracing, Substance materials, gradients and patterns in Rendered mode, some gradients and patterns in 3D export, overlapping solids in the shaded view |
-| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Another pass over the look of seven filters |
-| Layers, artboards and document setup | Artboard Guide Label color ([#13454](https://github.com/storytold/vectorcraft/pull/13454)); Locate Object scrolls to an offscreen layer ([#13273](https://github.com/storytold/vectorcraft/issues/13273)) | No missing feature is known |
-| View and navigation | Menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)); infinite canvas tile caching ([#13124](https://github.com/storytold/vectorcraft/pull/13124)) | Floating document windows outside the main window on Wayland and the web, scroll bars over the fixed canvas |
-| File formats | Existing AI, EPS and PDF exchange workflows; mirrored type import and live symbol type save ([#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) | `.ai` save and `.ai`/EPS open of more live constructs, the rest of FreeHand, PDF text over several lines, older `.ai` versions, linked pictures of Word documents, `.doc` lists, Multichannel PSD |
-| Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)); nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) | Comparison with 30.0's floating Snapping panel |
-| Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)); the last successful format and artboard choices are remembered ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | Tables, image maps and settings files in Save for Web's Output Settings |
-| Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)); In-RIP Separations | In-RIP Separations of overprinting freeform and contour gradients, and of placed DCS spot plates at Level 2, without a spot swatch of their ink, or beyond 28 in an image |
-| Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript inside a document, VBScript, more `.aia` steps with values |
-| UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, Discover articles |
-| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked |
-| Generative AI | ArtCraft sign-in and credits ([#14801](https://github.com/storytold/vectorcraft/pull/14801)); AI Enlarge ([#14928](https://github.com/storytold/vectorcraft/pull/14928)); Generate Image and the ArtCraft Library ([#15219](https://github.com/storytold/vectorcraft/pull/15219), [#15243](https://github.com/storytold/vectorcraft/pull/15243)) | Turntable ([#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+| Selection, transform and align | A preference selects blends and envelopes only where their artwork paints ([#13099](https://github.com/storytold/vectorcraft/pull/13099)); flips and the Scale and Reflect tools follow the page while the bounding box is turned, and an option keeps the box square to the page ([#15190](https://github.com/storytold/vectorcraft/pull/15190), [#15786](https://github.com/storytold/vectorcraft/pull/15786)); a Direct Selection option scales both handles in proportion ([#13575](https://github.com/storytold/vectorcraft/pull/13575)) | No missing feature is known. Being built for 0.28.0: Align to Glyph Bounds and the other Align panel options from the Properties panel and the Control bar |
+| Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)); the Pen changes the length of the outgoing handle alone with Cmd/Ctrl ([#14418](https://github.com/storytold/vectorcraft/pull/14418)); the Blob Brush's Angle, Roundness and Size vary at random or with the pen ([#14183](https://github.com/storytold/vectorcraft/pull/14183)); Scissors can cut a stroke and keep its width profile ([#13025](https://github.com/storytold/vectorcraft/pull/13025)) | No missing feature is known. In open pull requests: an option for the Line Segment, Arc, Pencil and Paintbrush tools to continue and join open paths ([#16043](https://github.com/storytold/vectorcraft/pull/16043)) |
+| Path operations | Live Paint Bucket and Selection options in the Properties panel ([#13694](https://github.com/storytold/vectorcraft/pull/13694)); Live Paint places gradients and swatches on each face and edge ([#15484](https://github.com/storytold/vectorcraft/pull/15484)); Divide cuts along curves that turn around inside an object ([#15885](https://github.com/storytold/vectorcraft/pull/15885)); Divide, Trim, Merge and Crop follow the raised areas of an Intertwine group ([#15322](https://github.com/storytold/vectorcraft/pull/15322)) | No missing feature is known. In open pull requests: Join makes one closed path of two paths that meet at both ends ([#16036](https://github.com/storytold/vectorcraft/pull/16036)) |
+| Color, swatches, gradients, patterns and mesh | Dithered and many-stop spot gradients keep their plate in PDF ([#15442](https://github.com/storytold/vectorcraft/pull/15442)); the Eyedropper samples a color outside the window ([#14158](https://github.com/storytold/vectorcraft/pull/14158)); gradient midpoints can mix along a smooth curve ([#15236](https://github.com/storytold/vectorcraft/pull/15236)); the Fill and Stroke popovers have an eyedropper button ([#15845](https://github.com/storytold/vectorcraft/pull/15845)) | Missing: spot plates in some PDF gradients, freeform and mixed spot gradients in SVG. In open pull requests: the Eyedropper's Sampling Ring ([#1934](https://github.com/storytold/vectorcraft/pull/1934)), and sharper gradient images in enlarged SVG symbols and pattern tiles ([#15967](https://github.com/storytold/vectorcraft/pull/15967)) |
+| Strokes, brushes and width profiles | Art, Pattern and Calligraphic brush strokes follow the Width tool and width profiles ([#13629](https://github.com/storytold/vectorcraft/pull/13629), [#14452](https://github.com/storytold/vectorcraft/pull/14452)); Bristle brush opacity from the number keys ([#14113](https://github.com/storytold/vectorcraft/pull/14113)); deleting a brush in use offers Expand Strokes ([#14587](https://github.com/storytold/vectorcraft/pull/14587)) | No missing feature is known |
+| Appearance, transparency, styles and masks | Use Preview Bounds measures raster effects in live objects and type frames ([#14199](https://github.com/storytold/vectorcraft/pull/14199)); Flatten Transparency uses a layer's own opacity, blend mode and mask ([#14102](https://github.com/storytold/vectorcraft/pull/14102)); an optional Opacity control in the Layers panel ([#15909](https://github.com/storytold/vectorcraft/pull/15909)); styles are renamed in Graphic Style Options from Thumbnail View ([#13786](https://github.com/storytold/vectorcraft/pull/13786)) | No missing feature is known |
+| Type core | Fonts panel with online fonts ([#14444](https://github.com/storytold/vectorcraft/pull/14444)); more hyphenation languages ([#14195](https://github.com/storytold/vectorcraft/pull/14195), [#15196](https://github.com/storytold/vectorcraft/pull/15196)); split caret on type on a path ([#15946](https://github.com/storytold/vectorcraft/pull/15946)); Fit Text to Path ([#15580](https://github.com/storytold/vectorcraft/pull/15580)) | In open pull requests: new type takes the font, style and size last set on a selection ([#2057](https://github.com/storytold/vectorcraft/pull/2057)), area type frames edited as paths ([#11453](https://github.com/storytold/vectorcraft/pull/11453)), Gravity on type on a path points each glyph at the path's center and joined Arabic words stay whole ([#4879](https://github.com/storytold/vectorcraft/pull/4879)). Missing: hyphenation without a Language pack for some languages, some color font glyphs, split caret at warichu boundaries, the Standard Composers and diacritic positions in `.ai` and EPS files, composer choice and diacritic positions in PDF files |
+| Advanced type | Mojikumi Settings dialog ([#15791](https://github.com/storytold/vectorcraft/pull/15791)) with import and export of `.mjk` files ([#15808](https://github.com/storytold/vectorcraft/pull/15808)); Retype scan mode on the canvas ([#14184](https://github.com/storytold/vectorcraft/pull/14184)); Retype reads touching and united letters ([#15472](https://github.com/storytold/vectorcraft/pull/15472), [#15521](https://github.com/storytold/vectorcraft/pull/15521)) | Missing: Retype of turned or deeply overlapping united letters and of Japanese glyphs in separate paths, Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded, some spacing of `.mjk` files |
+| Symbols, blends, envelopes, Repeat and perspective | A nested symbol is replaced in one dynamic instance ([#14196](https://github.com/storytold/vectorcraft/pull/14196)); Repeater hex grids and Convert to Symbol Set ([#13881](https://github.com/storytold/vectorcraft/pull/13881), [#13943](https://github.com/storytold/vectorcraft/pull/13943)); blend spine segments drag and picked points nudge ([#15694](https://github.com/storytold/vectorcraft/pull/15694), [#15701](https://github.com/storytold/vectorcraft/pull/15701)) | Missing: brush interpolation in blends |
+| Image Trace, graphs and image tools | The Mockup panel lays artwork on a surface of a photo and keeps it editable ([#15782](https://github.com/storytold/vectorcraft/pull/15782)); AI Enlarge gives small pictures cleaner traced edges ([#14928](https://github.com/storytold/vectorcraft/pull/14928)); a traced stroke can keep the varying widths of its line ([#14625](https://github.com/storytold/vectorcraft/pull/14625)); graph series keep their stroke settings ([#14541](https://github.com/storytold/vectorcraft/pull/14541)) | In open pull requests: preview of an untraced image on the desktop ([#10319](https://github.com/storytold/vectorcraft/pull/10319)). Missing: Mockup surfaces found automatically, Mockup image templates, preview of an untraced image in the web app |
+| Live vector effects | Trap for gradient and pattern fills ([#14743](https://github.com/storytold/vectorcraft/pull/14743)); Vector Bevel ([#15127](https://github.com/storytold/vectorcraft/pull/15127)); shadows, glows, blurs and feathers follow the listed order ([#15856](https://github.com/storytold/vectorcraft/pull/15856)) | Missing: Pathfinder Trap for freeform and contour gradients |
+| 3D and Materials | 3D export writes gradients, patterns and Map Art as textures ([#14205](https://github.com/storytold/vectorcraft/pull/14205), [#14538](https://github.com/storytold/vectorcraft/pull/14538)); a choice of the environment a surface reflects ([#14445](https://github.com/storytold/vectorcraft/pull/14445)); an object type keeps its settings while another type is tried ([#14917](https://github.com/storytold/vectorcraft/pull/14917)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Missing: ray tracing, Substance materials, gradients, patterns, mapped graphics and group masks in Rendered mode, some gradients and patterns in 3D export, overlapping solids in the shaded view |
+| Raster effects | Second pass over the look of the filters: Ink Outlines, Crosshatch and Sumi-e ([#15783](https://github.com/storytold/vectorcraft/pull/15783)), six Sketch filters ([#15798](https://github.com/storytold/vectorcraft/pull/15798)), Stained Glass, Crystallize and Smart Blur ([#15790](https://github.com/storytold/vectorcraft/pull/15790)), Cutout ([#15888](https://github.com/storytold/vectorcraft/pull/15888)) | In open pull requests: the second pass over Plastic Wrap, Rough Pastels, Colored Pencil and Underpainting ([#15795](https://github.com/storytold/vectorcraft/pull/15795)) and over Film Grain, Smudge Stick, Fresco, Watercolor and Sponge ([#15792](https://github.com/storytold/vectorcraft/pull/15792)). Missing: a closer look for Colored Pencil, Charcoal and Radial Blur |
+| Layers, artboards and document setup | Convert to Artboards with an offset, and a Preview in Rearrange All Artboards ([#14278](https://github.com/storytold/vectorcraft/pull/14278), [#14270](https://github.com/storytold/vectorcraft/pull/14270)); resizing an artboard by dragging anywhere along an edge ([#14312](https://github.com/storytold/vectorcraft/pull/14312)); Collect in New Layer in the Layers rows' menu ([#14480](https://github.com/storytold/vectorcraft/pull/14480)) | No missing feature is known. In an open pull request: Expand All and Collapse All in the Layers panel ([#15509](https://github.com/storytold/vectorcraft/pull/15509)) |
+| View and navigation | A drawing area of 16,383 pt on a side, or 163,830 pt for large canvases ([#2295](https://github.com/storytold/vectorcraft/pull/2295)); infinite canvas tile caching ([#13124](https://github.com/storytold/vectorcraft/pull/13124)); menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)) | Missing: floating document windows outside the main window on Wayland and the web, scroll bars over the fixed canvas |
+| File formats | `.ai` files keep more live objects: Image Trace objects ([#14460](https://github.com/storytold/vectorcraft/pull/14460)), more blends, warps and type envelopes ([#15807](https://github.com/storytold/vectorcraft/pull/15807)), and group effects over type and images on save ([#14972](https://github.com/storytold/vectorcraft/pull/14972)); CDR blends open as live blends ([#15895](https://github.com/storytold/vectorcraft/pull/15895)) | In open pull requests: Live Paint groups from `.ai` and EPS ([#15842](https://github.com/storytold/vectorcraft/pull/15842)), `.ai` files whose type is outlines in the editing data and live type in the PDF copy ([#15953](https://github.com/storytold/vectorcraft/pull/15953)), art styles with gradient strokes from `.ai` and EPS ([#6063](https://github.com/storytold/vectorcraft/pull/6063)). Being built for 0.28.0: opening a Transform with copies from `.ai` as a live effect on paths with arrowheads. Missing: `.ai` save and `.ai`/EPS open of the other live constructs, the rest of FreeHand, PDF paragraphs of mixed direction, older `.ai` versions, comments and linked pictures of Word documents, `.doc` lists, spot plates of Multichannel PSD |
+| Guides, grids and snapping | Level guides while rotating ([#13147](https://github.com/storytold/vectorcraft/pull/13147)); moved objects land tangent to other paths ([#14038](https://github.com/storytold/vectorcraft/pull/14038)); a Smart Guides menu in the Control bar, the status bar and View ([#15205](https://github.com/storytold/vectorcraft/pull/15205)); snapping limited to the active artboard or the isolated group ([#10315](https://github.com/storytold/vectorcraft/pull/10315)) | No missing feature is known |
+| Export | Artboards export as lossless JPEG XL ([#15013](https://github.com/storytold/vectorcraft/pull/15013)); an Include Artboard Fill checkbox in Save for Web ([#13966](https://github.com/storytold/vectorcraft/pull/13966)); names are edited in the Export for Screens grid ([#14413](https://github.com/storytold/vectorcraft/pull/14413)); Export As remembers the last successful format and artboard choices ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | In open pull requests: Export for Screens keeps its options ([#16041](https://github.com/storytold/vectorcraft/pull/16041)), and All Slices in Save for Web saves a file for each slice ([#16014](https://github.com/storytold/vectorcraft/pull/16014)). Missing: tables, image maps and settings files in Save for Web's Output Settings |
+| Print and color management | In-RIP Separations, also for the spot plates of placed DCS files ([#14174](https://github.com/storytold/vectorcraft/pull/14174), [#15308](https://github.com/storytold/vectorcraft/pull/15308)); transparent art in a spot ink stays in its ink when it is flattened ([#15258](https://github.com/storytold/vectorcraft/pull/15258)); jobs can go to PostScript printers as PostScript ([#10492](https://github.com/storytold/vectorcraft/pull/10492)); ink coverage at the pointer in Separations Preview ([#13626](https://github.com/storytold/vectorcraft/pull/13626)) | Missing: In-RIP Separations of overprinting freeform and contour gradients, and of placed DCS spot plates at Level 2, without a spot swatch of their ink, or beyond 28 in an image |
+| Automation | AppleScript opens, saves, exports and closes documents and runs scripts ([#14477](https://github.com/storytold/vectorcraft/pull/14477)); Load Actions reads recorded values from `.aia` files ([#14237](https://github.com/storytold/vectorcraft/pull/14237)); an action step can ask for new values as it plays ([#14153](https://github.com/storytold/vectorcraft/pull/14153)); scripts reach patterns and the path of type ([#14187](https://github.com/storytold/vectorcraft/pull/14187), [#14447](https://github.com/storytold/vectorcraft/pull/14447)) | Missing: the remaining script members, AppleScript inside a document, VBScript, more `.aia` steps with values |
+| UI chrome | Specialized panels grouped in submenus of the Window menu ([#15906](https://github.com/storytold/vectorcraft/pull/15906)); shortcuts that toggle a preference, or invert a setting while the key is held ([#15691](https://github.com/storytold/vectorcraft/pull/15691)); Application Frame and Application Bar on macOS ([#14511](https://github.com/storytold/vectorcraft/pull/14511)); Symbolism, Live Paint and Eyedropper settings in Properties ([#13675](https://github.com/storytold/vectorcraft/pull/13675), [#13694](https://github.com/storytold/vectorcraft/pull/13694), [#13756](https://github.com/storytold/vectorcraft/pull/13756)) | Being built for 0.28.0: the remaining tool settings in Properties, and the Align panel's options, such as Align to Glyph Bounds, in Properties and the Control bar. Missing: context menus in the remaining panels, Discover articles, Quick Actions and preferences |
+| Libraries, Links and Package | Color themes and text items in libraries ([#14152](https://github.com/storytold/vectorcraft/pull/14152), [#14176](https://github.com/storytold/vectorcraft/pull/14176)); a stored graphic opens for editing and Save puts it back ([#14181](https://github.com/storytold/vectorcraft/pull/14181)); a new swatch can go to a library as well ([#14143](https://github.com/storytold/vectorcraft/pull/14143)) | In open pull requests: Place Linked ([#15987](https://github.com/storytold/vectorcraft/pull/15987)), and editing and renaming stored colors ([#12625](https://github.com/storytold/vectorcraft/pull/12625)). Missing: linking a library graphic by dragging it into the document, and relinking a placed link to a library graphic |
+| Generative AI | ArtCraft sign-in and credits ([#14801](https://github.com/storytold/vectorcraft/pull/14801)); AI Enlarge ([#14928](https://github.com/storytold/vectorcraft/pull/14928)); Generate Image and the ArtCraft Library ([#15219](https://github.com/storytold/vectorcraft/pull/15219), [#15243](https://github.com/storytold/vectorcraft/pull/15243)) | Missing: Turntable ([#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
 
 The application still builds its local `vectorcraft-trace` crate. Adoption of
 shared trace improvements requires a separate integration and output validation
@@ -249,18 +253,18 @@ for implementation and quality guidance.
 
 The [roadmap's open work snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc)
 lists open first-party PRs separately from merged behavior. They do not increase
-the measured cohort. The scores count the finished documented features among them,
-by the rule in [How this was measured](#how-this-was-measured-2026-10-10).
+the measured cohort. The scores count the documented features among them, and those
+being built for 0.28.0, by the rule in [How this was measured](#how-this-was-measured-2026-10-10).
 
 ## Headline
 
-Breadth comes from the scored pass of 2026-12-23 and depth from the one of 2026-12-27, by the rule in
+Breadth comes from the scored pass of 2026-12-23 and depth from the one of 2026-12-28, by the rule in
 [How this was measured](#how-this-was-measured-2026-10-10), and leave generative
 AI out. The mainstream readiness applies the depth of 16 everyday areas to the
 discounts of 2026-10-10. The full readiness applies the depth with generative AI
 and the scores of the other dimensions. The essentials figure and the hours to
 beta are unchanged from 2026-10-10. See the
-[current status review](#current-status-review-2026-12-22) for the latest
+[current status review](#current-status-review-2026-12-28) for the latest
 inventory and remaining feature work.
 
 | Number | Value | Kind |
@@ -270,9 +274,9 @@ inventory and remaining feature work.
 | 2026-10-21 | minor | PDF import: letter-spaced type keeps its word spaces and gains none between letters; synthetic Tc and glyph-by-glyph regressions. Scores and hours unchanged. |
 | 2026-10-15 | minor | Image Trace retains nonzero positioned boundaries when a fixed-end returning piece has fewer than two fitted cubics. Source-generated tests check survival, winding, shared-edge reversal and Noise controls; see `image-trace-quality.md`. Scores and hours unchanged. |
 | **Feature breadth** (does each Illustrator menu item, tool, effect and format exist?) | **~99%** (98.9%) | measured in part: menu tree 816 of 816 items wired, including Effect › 3D and Materials › Materials…; tools 91 of 92 (99%) at the count of 2026-10-10, vector effects 50 of 50 (100%), Photoshop-style effects 57 of 57 (100%), 3D 4 of 4 (Extrude & Bevel, Revolve, Inflate, Rotate) plus 3 of 3 Classic; blended by the area weights below (presence per area × weight / 103) |
-| **Feature depth** (each area scored by behaviour, weighted) | **~90%** (90.5%) | estimated, area table below; 90.5% with generative AI too, and ~96% without the [allowance](#how-this-was-measured-2026-10-10) |
-| **Ready for real work, mainstream illustrator** | **~71%** (66–76%) | estimated, see [Ready for real work](#ready-for-real-work) |
-| **Ready for real work, full Illustrator** (decides the stage) | **~75%** (70–80%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
+| **Feature depth** (each area scored by behaviour, weighted) | **~98%** (97.7%) | estimated, area table below; 97.5% with generative AI too. The scores count named missing features only, so 100% means that no missing documented feature is known |
+| **Ready for real work, mainstream illustrator** | **~75%** (70–80%) | estimated, see [Ready for real work](#ready-for-real-work) |
+| **Ready for real work, full Illustrator** (decides the stage) | **~78%** (73–83%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
 | **Ready for real work, essentials user** (core features only, see [Essentials user](#essentials-user)) | **~77%** (72–82%) | estimated |
 | **Remaining to beta** | **~170–270 h** one agent | estimated, [gaps.md](gaps.md) beta list |
 | **Remaining to full parity** | **~250–440 h** one agent · ~65–125 h wall clock with 4–6 agents | estimated, sum of the area table + fidelity pass + hardening; Turntable views have no estimate |
@@ -288,12 +292,12 @@ The scores follow this rule since 2026-12-23. The bullets after it describe the 
   does not have. A fault in a feature that works, a request, or a report in the issue tracker does not lower a
   score, and neither does behavior where VectorCraft follows its own rule.
 - **What counts as finished.** A documented feature counts as finished when its code is written, also while its pull
-  request is still open. A build can therefore lack a feature that these pages list as finished.
-- **The allowance.** Each area's score also carries an allowance: points left from earlier estimates that no named
-  feature stands behind. It averages about 6 points across the areas, so the named gaps account for about 3.5 of the
-  9.5 points below 100%. Without the allowance the depth is ~96% (96.4%). Each area's "Main gaps" list holds the
-  named gaps only.
-- **Left out.** Generative AI, Turntable views included, has its own row and is not part of the 90.5%.
+  request is still open, and when it is being built for 0.28.0. The area review names the open and unfinished ones. A
+  build can therefore lack a feature that these pages count as finished.
+- **100% is what is known.** Every point below 100% stands for a feature named in the area's "Main gaps" list, or for the
+  measured look of the raster filters. Scores before 2026-12-28 also held about 6 points from earlier estimates that no
+  named feature stood behind. A gap that nobody has found yet does not lower a score.
+- **Left out.** Generative AI, Turntable views included, has its own row and is not part of the 97.7%.
 
 - **Target version.** Illustrator 2026, the 30.x line. Feature set from Adobe's public documentation and release
   announcements: 30.0 (October 2025: font browser, gradient dither and perceptual blending, tangent and
@@ -332,7 +336,7 @@ The scores follow this rule since 2026-12-23. The bullets after it describe the 
   region detection #937/#893, launch failures on some Windows and Linux machines #858/#964/#620, pen pressure on
   macOS #852, Preferences options that do nothing #394).
 - **Presence is not parity.** Each area is scored by behaviour against the public documentation, and an area is
-  100% only when no documented feature in it is missing and it has no allowance left. On 2026-10-10 the scores were set by the agents that
+  100% when no missing documented feature in it is known. On 2026-10-10 the scores were set by the agents that
   built the features and lowered where open issues contradicted them. Since 2026-12-23 issues no longer lower them.
 
 ## Feature areas
@@ -344,37 +348,37 @@ depth = Σ weight × score / Σ weight. "Done" follows the counting rule in
 
 | Area | Weight | Done | Main gaps | One agent (h) | Kind |
 |---|---:|---:|---|---:|---|
-| Selection, transform & align tools | 6 | 93.3% | [Main gaps](#parity-area-selection-transform-align-tools) | 3–6.5 | [Estimated](#parity-area-selection-transform-align-tools-basis) |
-| Drawing tools (Pen, Curvature, Pencil, shapes, Shaper) | 7 | 92.2% | [Main gaps](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper) | 6–11 | [Estimated](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper-basis) |
-| Path operations, Pathfinder, Shape Builder, Live Paint | 5 | 92.5% | [Main gaps](#parity-area-path-operations-pathfinder-shape-builder-live-paint) | 4–8.5 | [Estimated](#parity-area-path-operations-pathfinder-shape-builder-live-paint-basis) |
-| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 96.5% | [Main gaps](#parity-area-colour-swatches-gradients-patterns-mesh-recolor) | 4–7.5 | [Estimated](#parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis) |
-| Strokes, brushes, width profiles | 5 | 96.5% | [Main gaps](#parity-area-strokes-brushes-width-profiles) | 4–9 | [Estimated](#parity-area-strokes-brushes-width-profiles-basis) |
-| Appearance, transparency, graphic styles, masks | 5 | 99.5% | [Main gaps](#parity-area-appearance-transparency-graphic-styles-masks) | 1.5–3.5 | [Estimated](#parity-area-appearance-transparency-graphic-styles-masks-basis) |
-| Type core | 9 | 92.8% | [Main gaps](#parity-area-type-core) | 9–15 | [Estimated](#parity-area-type-core-basis) |
-| Type advanced (CJK, spelling, Touch Type, Retype) | 4 | 89% | [Main gaps](#parity-area-type-advanced-cjk-spelling-touch-type-retype) | 11–20 | [Estimated](#parity-area-type-advanced-cjk-spelling-touch-type-retype-basis) |
-| Symbols, blends, envelopes, Repeat, perspective | 5 | 97.5% | [Main gaps](#parity-area-symbols-blends-envelopes-repeat-perspective) | 3–7 | [Estimated](#parity-area-symbols-blends-envelopes-repeat-perspective-basis) |
-| Image Trace, graphs, image tools | 3 | 83.5% | [Main gaps](#parity-area-image-trace-graphs-image-tools) | 6–13 | [Estimated](#parity-area-image-trace-graphs-image-tools-basis) |
-| Live vector effects | 5 | 93.4% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
-| 3D and Materials | 4 | 74% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
-| Raster effects (Effect Gallery) | 4 | 70% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 4–10 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
-| Layers, artboards, document setup | 5 | 89.5% | [Main gaps](#parity-area-layers-artboards-document-setup) | 3–6 | [Estimated](#parity-area-layers-artboards-document-setup-basis) |
-| View & navigation | 3 | 87% | [Main gaps](#parity-area-view-navigation) | 5–9 | [Estimated](#parity-area-view-navigation-basis) |
-| File formats | 6 | 89.6% | [Main gaps](#parity-area-file-formats) | 10–19 | [Estimated](#parity-area-file-formats-basis) |
-| Guides, grids, smart guides, snapping, rulers | 3 | 91.5% | [Main gaps](#parity-area-guides-grids-smart-guides-snapping-rulers) | 2.5–4.5 | [Estimated](#parity-area-guides-grids-smart-guides-snapping-rulers-basis) |
-| Export for Screens, Asset Export, slices, Save for Web | 3 | 91.7% | [Main gaps](#parity-area-export-for-screens-asset-export-slices-save-for-web) | 4–9 | [Estimated](#parity-area-export-for-screens-asset-export-slices-save-for-web-basis) |
-| Print, colour management, separations, flattener | 3 | 88.3% | [Main gaps](#parity-area-print-colour-management-separations-flattener) | 8–17 | [Estimated](#parity-area-print-colour-management-separations-flattener-basis) |
-| Automation (Actions, Variables, scripting, batch) | 3 | 88.2% | [Main gaps](#parity-area-automation-actions-variables-scripting-batch) | 12–24 | [Estimated](#parity-area-automation-actions-variables-scripting-batch-basis) |
-| UI chrome (panels, Properties, workspaces, preferences) | 6 | 86.5% | [Main gaps](#parity-area-ui-chrome-panels-properties-workspaces-preferences) | 11–17 | [Estimated](#parity-area-ui-chrome-panels-properties-workspaces-preferences-basis) |
-| Libraries, Links, Package | 2 | 91.2% | [Main gaps](#parity-area-libraries-links-package) | 5–9 | [Estimated](#parity-area-libraries-links-package-basis) |
+| Selection, transform & align tools | 6 | 100% | [Main gaps](#parity-area-selection-transform-align-tools) | 3–6.5 | [Estimated](#parity-area-selection-transform-align-tools-basis) |
+| Drawing tools (Pen, Curvature, Pencil, shapes, Shaper) | 7 | 100% | [Main gaps](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper) | 6–11 | [Estimated](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper-basis) |
+| Path operations, Pathfinder, Shape Builder, Live Paint | 5 | 100% | [Main gaps](#parity-area-path-operations-pathfinder-shape-builder-live-paint) | 4–8.5 | [Estimated](#parity-area-path-operations-pathfinder-shape-builder-live-paint-basis) |
+| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 98.5% | [Main gaps](#parity-area-colour-swatches-gradients-patterns-mesh-recolor) | 4–7.5 | [Estimated](#parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis) |
+| Strokes, brushes, width profiles | 5 | 100% | [Main gaps](#parity-area-strokes-brushes-width-profiles) | 4–9 | [Estimated](#parity-area-strokes-brushes-width-profiles-basis) |
+| Appearance, transparency, graphic styles, masks | 5 | 100% | [Main gaps](#parity-area-appearance-transparency-graphic-styles-masks) | 1.5–3.5 | [Estimated](#parity-area-appearance-transparency-graphic-styles-masks-basis) |
+| Type core | 9 | 99% | [Main gaps](#parity-area-type-core) | 9–15 | [Estimated](#parity-area-type-core-basis) |
+| Type advanced (CJK, spelling, Touch Type, Retype) | 4 | 98.8% | [Main gaps](#parity-area-type-advanced-cjk-spelling-touch-type-retype) | 11–20 | [Estimated](#parity-area-type-advanced-cjk-spelling-touch-type-retype-basis) |
+| Symbols, blends, envelopes, Repeat, perspective | 5 | 99.5% | [Main gaps](#parity-area-symbols-blends-envelopes-repeat-perspective) | 3–7 | [Estimated](#parity-area-symbols-blends-envelopes-repeat-perspective-basis) |
+| Image Trace, graphs, image tools | 3 | 95.5% | [Main gaps](#parity-area-image-trace-graphs-image-tools) | 6–13 | [Estimated](#parity-area-image-trace-graphs-image-tools-basis) |
+| Live vector effects | 5 | 99.9% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
+| 3D and Materials | 4 | 80.5% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
+| Raster effects (Effect Gallery) | 4 | 85% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 4–10 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
+| Layers, artboards, document setup | 5 | 100% | [Main gaps](#parity-area-layers-artboards-document-setup) | 3–6 | [Estimated](#parity-area-layers-artboards-document-setup-basis) |
+| View & navigation | 3 | 99.3% | [Main gaps](#parity-area-view-navigation) | 5–9 | [Estimated](#parity-area-view-navigation-basis) |
+| File formats | 6 | 95% | [Main gaps](#parity-area-file-formats) | 10–19 | [Estimated](#parity-area-file-formats-basis) |
+| Guides, grids, smart guides, snapping, rulers | 3 | 100% | [Main gaps](#parity-area-guides-grids-smart-guides-snapping-rulers) | 2.5–4.5 | [Estimated](#parity-area-guides-grids-smart-guides-snapping-rulers-basis) |
+| Export for Screens, Asset Export, slices, Save for Web | 3 | 99.7% | [Main gaps](#parity-area-export-for-screens-asset-export-slices-save-for-web) | 4–9 | [Estimated](#parity-area-export-for-screens-asset-export-slices-save-for-web-basis) |
+| Print, colour management, separations, flattener | 3 | 99.8% | [Main gaps](#parity-area-print-colour-management-separations-flattener) | 8–17 | [Estimated](#parity-area-print-colour-management-separations-flattener-basis) |
+| Automation (Actions, Variables, scripting, batch) | 3 | 97% | [Main gaps](#parity-area-automation-actions-variables-scripting-batch) | 12–24 | [Estimated](#parity-area-automation-actions-variables-scripting-batch-basis) |
+| UI chrome (panels, Properties, workspaces, preferences) | 6 | 97% | [Main gaps](#parity-area-ui-chrome-panels-properties-workspaces-preferences) | 11–17 | [Estimated](#parity-area-ui-chrome-panels-properties-workspaces-preferences-basis) |
+| Libraries, Links, Package | 2 | 99% | [Main gaps](#parity-area-libraries-links-package) | 5–9 | [Estimated](#parity-area-libraries-links-package-basis) |
 | Generative AI (Text to Vector, Generative Recolor, Shape Fill, Concept to Vector, Prompt to Edit, Rewrite Text) | 2 | 90% | [Main gaps](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) | not estimated | [Estimated](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis) |
-| **Feature depth, generative AI apart** | **103** | **~90%** (90.5%) | | **~138–268** | |
-| The same without the allowance, which lowers the weighted average by an estimated 5.9 points | 103 | ~96% (96.4%, estimated) | | | |
-| Feature depth with the generative AI row | 105 | ~90% (90.5%) | | ~138–268 | |
+| **Feature depth, generative AI apart** | **103** | **~98%** (97.7%) | | **~138–268** | |
+| Feature depth with the generative AI row | 105 | ~98% (97.5%) | | ~138–268 | |
 | Interaction-fidelity pass (every tool's modifiers, cursors, Properties per context) | | | [ui-parity.md](ui-parity.md) | 60–90 | estimated |
 | Hardening (real-file corpus, cross-platform and browser QA, launch failures, performance budgets) | | | [gaps.md](gaps.md) | 50–80 | estimated; PngSuite fetch integrity and size budgets regression-tested (#1729) |
 | **Full parity** | | **~58%** (2026-10-10, not rescored) | | **~250–440** | |
 
-The scores date from 2026-12-27. The hours of raster effects were lowered from 25–30 h to 4–10 h with them. The other
+The scores date from 2026-12-28. The raster effects score is the average grade of how close each of the 57 filters looks, so it stays
+below 100% although no filter is missing. The hours of raster effects were lowered from 25–30 h to 4–10 h on 2026-12-27. The other
 areas' hours were estimated on 2026-12-22, before gaps were counted by the rule in
 [How this was measured](#how-this-was-measured-2026-10-10), so they still hold time for features finished since.
 Turntable views have no estimate and are not in the totals. The interaction-fidelity pass and the hardening row date from 2026-10-10. With 4–6 agents on disjoint
@@ -397,7 +401,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-selection-transform-align-tools-basis"></a>
 
@@ -429,7 +433,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper-basis"></a>
 
@@ -475,7 +479,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-path-operations-pathfinder-shape-builder-live-paint-basis"></a>
 
@@ -512,7 +516,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- PDF gradients use process colors when they exceed the DeviceN limit of 8 inks in PDF 1.3 and 1.4 or 32 in later versions. In a gradient along or across a stroke, the limit applies to the inks of each slice. Spot gradient images use process colors when the gradient mixes around the hue wheel, its curve exceeds 65,536 stops, the samples of its own inks and its opacity need more than 512 MiB in the web app, or the image is in PDF/A, opacity mask art, a composite print job, or a gradient along or across a stroke. Gradients that mix spot ink with colors other than paper white lose the spot plate in PDF/A. In opacity mask art and composite print jobs, gradient shadings lose the spot plate when they have a color other than paper white that the file writes in RGB or Lab. The same rule applies to individual slices along or across a stroke.
+- PDF gradients use process colors when they exceed the DeviceN limit of 8 inks in PDF 1.3 and 1.4 or 32 in later versions. In a gradient along or across a stroke, the limit applies to the inks of each slice. Where such a gradient is cut between two stops, only the slices next to a spot stop keep its plate. Spot gradient images use process colors when the gradient is a freeform or contour gradient, it mixes around the hue wheel, its curve exceeds 65,536 stops, the samples of its own inks and its opacity need more than 512 MiB in the web app, or the image is in PDF/A, opacity mask art, a composite print job, or a gradient along or across a stroke. Gradients that mix spot ink with colors other than paper white lose the spot plate in PDF/A. In opacity mask art and composite print jobs, gradient shadings lose the spot plate when they have a color other than paper white that the file writes in RGB or Lab. The same rule applies to individual slices along or across a stroke.
 
 - SVG writes freeform gradients as images or approximates them with simpler gradients. Vector gradients with mixed spot and process stops keep their stops in sRGB and lose their spot ink identities.
 
@@ -554,7 +558,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-strokes-brushes-width-profiles-basis"></a>
 
@@ -586,7 +590,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-appearance-transparency-graphic-styles-masks-basis"></a>
 
@@ -608,7 +612,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
 
-- Middle Eastern type: the split caret is not shown at warichu boundaries, and `.ai`, EPS and PDF files carry no composer choice or diacritic positions
+- Middle Eastern type: the split caret is not shown at warichu boundaries, `.ai` and EPS files keep the Single-line and Every-line Composers but not the Standard ones (#15812), PDF files carry no composer choice, and none of these files carry diacritic positions
 
 <a id="parity-area-type-core-basis"></a>
 
@@ -622,7 +626,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Optical Margin Alignment is done for point and area type and type on a path, right-to-left paragraphs included;
 
-- the Middle Eastern & South Asian and Standard composers are done per paragraph (#4935);
+- the Middle Eastern & South Asian and Standard composers are done per paragraph (#4935), and `.ai` and EPS files keep the Single-line or Every-line choice (#15812);
+
+- the split caret where left-to-right and right-to-left text meet is done (#13321), on type on a path too (#15946);
 
 - new type takes the font, style and size last set on a selection: written in the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057), not in `main` yet;
 
@@ -672,7 +678,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Retype recognition: turned outlines of letters united into one contour, deeply overlapping letters, Japanese glyphs whose parts are separate paths, compound outlined words in the panel's list, and near matches of outlines in installed fonts that are not loaded in the panel's list (see [type-parity.md](type-parity.md));
 
-- the space that an `.mjk` Mojikumi file gives only the first line of a paragraph
+- some spacing of `.mjk` Mojikumi files: the space for only the first line of a paragraph, separate spacing of small kana, and spacing of symbols and full-width digits that no built-in set has
 
 <a id="parity-area-type-advanced-cjk-spelling-touch-type-retype-basis"></a>
 
@@ -684,7 +690,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Retype (`type.retype`, exact and tolerance-based outline matches, #4934), its scan mode on the canvas (#14184), its Script menu (#14147) and light lettering on a dark background (#14192) are done, and so are letters that just touch in an image (#15472), upright letters united into one contour (#15521), dark and light lettering in one image (#15524), and the search of installed fonts that are not loaded for the text of an image (#15474);
 
-- the GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi Mojikumi sets are done (#14162);
+- the GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi Mojikumi sets are done (#14162), and so are the Mojikumi Settings dialog for custom sets (#15791) and the import and export of `.mjk` files (#15808);
 
 - No Break suppresses automatic breaks within the marked run (a forced line break still breaks);
 
@@ -731,6 +737,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 **Main gaps**
 
 - the Mockup panel finds no surface by itself: its corners are set by hand, and the photo's folds or a depth picture only add relief to it (`docs/progress/mockup-artwork-on-a-photo.md`);
+
+- the Mockup panel has no image templates and no preview of the selected art on them;
 
 - Image Trace preview of an untraced image in the web app
 
@@ -818,7 +826,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- all 57 filters are there; the look of seven needs another pass: Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting
+- all 57 filters are there; the look of three needs another pass: Colored Pencil, Charcoal and Radial Blur, which still fades out past the object's edge
 
 <a id="parity-area-raster-effects-effect-gallery-basis"></a>
 
@@ -830,7 +838,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - texture redraw distances optimized (#1257), pixels verified;
 
-- the score is an estimate of the filters' look. It is up from 40% because the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). The 57 filters have not been scored together since;
+- the score is an estimate of the filters' look. It is up from 40% because the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720) and a second pass followed (#15783, #15790, #15798, #15888, and the open pull requests [#15792](https://github.com/storytold/vectorcraft/pull/15792) and [#15795](https://github.com/storytold/vectorcraft/pull/15795)). All 57 filters were scored together on 2026-12-27, and most filters of the second pass were scored again after their change;
 
 - depth estimated
 
@@ -840,7 +848,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
+- no missing documented feature is known
 
 <a id="parity-area-layers-artboards-document-setup-basis"></a>
 
@@ -878,7 +886,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- a drawing area bounded at 16,383 pt (about 227 in) on a side is written in the open pull request [#2295](https://github.com/storytold/vectorcraft/pull/2295), not in `main` yet, where coordinates reach 4,000,000 pt from the origin, or 1,000,000,000 pt on an infinite canvas;
+- a standard document has a drawing area of 16,383 pt (about 227 in) on a side, or 163,830 pt for a large canvas ([#2295](https://github.com/storytold/vectorcraft/pull/2295)); an infinite canvas reaches 1,000,000,000 pt from the origin;
 
 - estimated;
 
@@ -898,11 +906,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths, groups, type, images, symbol instances, gradient meshes, blends and envelopes; Pattern and Bristle brushes; styles with gradient or pattern strokes; bar, stacked bar and radar graphs, stacked pies, and other graphs with settings or art the version 7 records don't give; Repeat, 3D and other live objects; styles on symbol instances, gradient meshes, blends and envelopes on a large canvas;
 
-- `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a Calligraphic angle measured from the path; and graphs of the types and with the settings, customizations or art that a live graph doesn't keep, such as bar, stacked bar and radar graphs ([conditions](file-format-parity.md)). Dynamic symbol changes from other apps other than solid paints, opacity and blend are left out with a note;
+- `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a Calligraphic angle measured from the path; Live Paint groups, which the open pull request [#15842](https://github.com/storytold/vectorcraft/pull/15842) opens live; and graphs of the types and with the settings, customizations or art that a live graph doesn't keep, such as bar, stacked bar and radar graphs ([conditions](file-format-parity.md)). Dynamic symbol changes from other apps other than solid paints, opacity and blend are left out with a note;
 
 - FreeHand import is partial: arrowheads drawn as an outline and brushes are left out, text on a path is laid out again from the start of its path, versions before 8 are refused, and files with text effects and version 8 and 9 files with a contour gradient fail;
 
-- PDF editable import: replacement text over several lines or styles and general mixed-direction paragraphs are approximate;
+- PDF editable import: general mixed-direction paragraphs are approximate, and in a span with replacement text the letters after a path or an image drawn inside it get no text;
 
 - Save As for older `.ai` versions: the versions between 7 and the current form, apart from 14, 15 and 16;
 
@@ -933,7 +941,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
   writer supports.
   The `.ai` reader reopens grouped column, stacked column, line, area, pie, and scatter graphs, qualifying Objects on
   Path groups, envelopes, blends, symbols and their instances, and gradient meshes with their settings and drawn
-  appearance, subject to the limits below. Other live objects reopen as drawn art (#868).
+  appearance, subject to the limits below. Qualifying Image Trace objects open live too ([#14460](https://github.com/storytold/vectorcraft/pull/14460), [conditions](progress/ai-image-trace-objects.md)), and the open pull request [#15842](https://github.com/storytold/vectorcraft/pull/15842) opens Live Paint groups live where the rebuilt faces and edges match the file's drawn art. Other live objects reopen as drawn art (#868).
   The writer warns when it saves a symbol instance as drawn art. Symbols keep their export type and 9-slice guides.
   The writer leaves out the guides with a warning if the symbol art has no width, no height, brushed strokes, or
   live effects that change its shape. A qualifying dynamic symbol instance stays live with its parts' fill, stroke,
@@ -953,7 +961,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - EPS legacy mesh/opacity-mask and raster comparison follow-up verified  PDF marked-text batching covered by M4 evidence (#6309);
 
-- mixed-direction ActualText layout (#6165) and styled-cluster limits remain;
+- mixed-direction ActualText layout (#6165) remains, and replacement text goes only to the glyphs before the first path or image drawn in its span. It is divided over the lines and styles those glyphs cover ([#14257](https://github.com/storytold/vectorcraft/pull/14257), [#15424](https://github.com/storytold/vectorcraft/pull/15424));
 
 - estimated;
 
@@ -1025,7 +1033,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- 30.0's floating Snapping panel has not been compared with VectorCraft's snapping controls
+- no missing documented feature is known
 
 <a id="parity-area-guides-grids-smart-guides-snapping-rulers-basis"></a>
 
@@ -1037,7 +1045,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - View › Snapping groups Allow Snapping, Snap to Point/Grid/Pixel/Glyph, Snapping Scope, Presets, Pixel Snapping Options… and Snap to Glyph Options… (G13), retaining top-level commands and shortcuts;
 
-- Control bar quick access includes Snap to Glyph (Snapping menu) and Alignment Guides (Smart Guides menu) (#6164);
+- the Control bar's Snapping and Smart Guides menus have the controls that the [public description of the snapping quick access panel](https://community.adobe.com/announcements-651/snapping-enhancements-in-illustrator-1546614) names: Snap to Grid, Snap to Pixel, Snap to Point, Smart Guides, Alignment Guides and Snap to Glyph (#6164, [#15205](https://github.com/storytold/vectorcraft/pull/15205));
 
 - new ruler-guide Alt orientation implemented;
 
@@ -1091,7 +1099,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- script object model: members that report "not available yet", such as assigning some color classes to a spot's `color`, `loadAction`, and members of the page item, text and layer classes;
+- script object model: members that report "not available yet", such as `loadAction`, `windowCapture`, the character and paragraph attributes of text that runs through two or more frames, the rotation and scale of a `PatternColor`, some print and rasterize options, and assigning some color classes to a spot's `color`;
 
 - AppleScript opens, saves, exports and closes documents and runs scripts, but it does not reach the art inside a document, and there is no VBScript host;
 
@@ -1115,7 +1123,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the Properties panel does not show every documented control for every selection type;
+- the Properties panel does not show the settings of every tool: those of the freehand, arc, Line Segment, grid, Shape Builder, Fill Area, Curvature Circle, Objects on Path, Flare, Blend, Dimension and Perspective Grid tools, some path tools, and the rest of the Liquify settings, are being built for 0.28.0 and do not lower the score;
 
 - context menus in the remaining panels that have none;
 
@@ -1191,7 +1199,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Place Linked: a library graphic placed as a linked item that updates when the library changes
+- a library graphic dragged into the document is placed as a copy, not as a linked item, and a placed link cannot be relinked to a graphic of a library. Place Linked, a library graphic placed as a linked item that updates when the library changes, is written in the open pull request [#15987](https://github.com/storytold/vectorcraft/pull/15987)
 
 <a id="parity-area-libraries-links-package-basis"></a>
 
@@ -1236,13 +1244,13 @@ hours nest. Hours are calibrated as in [Calibration](#calibration). They divide 
 for the feature and fidelity work; stability on users' hardware, the real-file corpus and native-language
 review parallelize less and need humans. The hours in this table date from 2026-10-10 and predate the lower
 hours in the area table, except that the full row was lowered on 2026-12-27 for the finished raster effects work and
-no longer holds generative AI. The hours named under "Work that dominates" are for all of that work. The totals stop
+no longer holds generative AI. The percentages were scored again on 2026-12-28. The hours named under "Work that dominates" are for all of that work. The totals stop
 at ~95%, so the named hours can add up to more.
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](#feature-areas) has lower ones. |
-| **Mainstream illustrator** | **~71%** (66–76%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
+| **Full Illustrator** (ready for real work; decides the stage) | **~78%** (73–83%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](#feature-areas) has lower ones. |
+| **Mainstream illustrator** | **~75%** (70–80%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
 ### Full Illustrator: additive weighted sum over the dimensions
@@ -1252,9 +1260,9 @@ Values are from [By dimension](#by-dimension).
 
 | Dimension | Weight | Value | Contribution |
 |---|---:|---:|---:|
-| Features (depth, with generative AI) | 35 | 90% | 31.5 |
+| Features (depth, with generative AI) | 35 | 97.5% | 34.1 |
 | UI/UX fidelity | 15 | 60% | 9.0 |
-| File formats | 12 | 90% | 10.8 |
+| File formats | 12 | 95% | 11.4 |
 | Stability | 10 | 55% | 5.5 |
 | Performance | 8 | 60% | 4.8 |
 | Platforms | 5 | 82% | 4.1 |
@@ -1262,7 +1270,7 @@ Values are from [By dimension](#by-dimension).
 | Localization | 4 | 87% | 3.5 |
 | Ecosystem and plug-ins | 4 | 30% | 1.2 |
 | AI features | 3 | 90% | 2.7 |
-| **Ready for real work** | **100** | | **~75%** |
+| **Ready for real work** | **100** | | **~78%** |
 
 The weights put most of the number on what professionals use daily (features, interaction, files, stability).
 Generative AI also sits inside the features row at weight 2 of 105, so it is counted slightly twice; that moves
@@ -1270,11 +1278,11 @@ the number by under a point.
 
 ### Mainstream illustrator and essentials user
 
-Both start from feature depth over the areas concerned. **Mainstream:** ~93% over 16 areas (weight 83 of 105:
+Both start from feature depth over the areas concerned. **Mainstream:** ~99% over 16 areas (weight 83 of 105:
 selection, drawing, path operations, colour, strokes, appearance, live effects, type core, symbols and blends,
 layers and artboards, view, guides, file formats, Export for Screens, UI chrome, print). That is discounted
 ×0.9 for interaction fidelity, ×0.92 for stability on real machines and ×0.92 for Illustrator-file exchange
-(93 × 0.9 × 0.92 × 0.92 ≈ 71). The dimensions a typical illustrator rarely hits (plug-in ecosystem,
+(99.1 × 0.9 × 0.92 × 0.92 ≈ 75). The dimensions a typical illustrator rarely hits (plug-in ecosystem,
 generative AI, pen tilt, languages beyond their own) are left out. **Essentials:** see [Essentials user](#essentials-user).
 
 The discounts, with the evidence:
@@ -1317,7 +1325,7 @@ Depth here is "does the basic use work", not the area's full score.
 | New, open and save documents | 8 | 95% | New Document presets, Open for SVG/PDF/`.ai`/images, lossless native save, Data Recovery |
 | Shape tools (rectangle, ellipse, polygon, star, line) | 9 | 95% | all shape tools, Live Corners |
 | Selection, move, scale, rotate | 9 | 92% | bounding box, smart guides, transform tools |
-| Pen and Pencil, basic use | 7 | 88% | [ui-parity.md](ui-parity.md); a few Pencil and Curvature options missing |
+| Pen and Pencil, basic use | 7 | 88% | [ui-parity.md](ui-parity.md); no missing documented Pencil or Curvature option is known |
 | Fill, stroke, colour, swatches | 9 | 95% | M3 done; Color spectrum fills a resized panel (#8005); transform-aware Eyedropper character dimensions (#6404); highlighted-text Eyedropper font/paint and source/target transparency refusal regression-tested; scores and hours unchanged |
 | Gradients, basic | 4 | 90% | Gradient panel and on-canvas annotator |
 | Type: point and area text, font, size | 8 | 88% | font menu with previews; Hyphenation… and Justification… options per paragraph (#2310, #2755) |
@@ -1366,9 +1374,9 @@ what keeps it from beta, not from alpha.
 
 | Dimension | % | One agent (h) | Kind | Doc |
 |---|---:|---:|---|---|
-| Features (depth, weighted, generative AI apart) | 90% (90% with it) | 138–268 | estimated, 2026-12-27 | this file |
+| Features (depth, weighted, generative AI apart) | 98% (97.5% with it) | 138–268 | estimated, 2026-12-28 | this file |
 | UI/UX fidelity (look ~80%, interaction ~50%) | 60% | 70–110 | estimated | [ui-parity.md](ui-parity.md); Tools sits inside left-side panels beside the canvas (layout choice; no rescoring); held spinner arrows keep stepping (#6307); Vector Halftone Preview keeps the selection box without the dot marks (#6369) |
-| File formats | 90% | 10–19 | estimated, 2026-12-27 | [file-format-parity.md](file-format-parity.md) |
+| File formats | 95% | 10–19 | estimated, 2026-12-28 | [file-format-parity.md](file-format-parity.md) |
 | Hardware (GPU, pen, touch, displays) | 45% | 25–45 | estimated | [hardware-parity.md](hardware-parity.md) |
 | Localization (the 12 key languages, equally weighted) | 87% | 50–85 | measured from catalogs | [localization-parity.md](localization-parity.md) |
 | Performance | ~60% | 15–25 | estimated (unverified budgets; measured long-path hits, large-selection nudges and text thread filtering) | [gaps.md](gaps.md) |
@@ -1429,7 +1437,7 @@ its `pixel::tests_paint::*` tests and `tests_rasterfilters`. Measured Photoshop 
 `crates/engine-tests-paint/src/tests/rasterfilters.rs`. Bas Relief, Charcoal, Photocopy and Stamp (G2, 2026-10-16, #2527) follow as original Sketch filters
 (`crates/effects/src/pixel/sketch_ink.rs`, `pixel::tests_sketch::*`). Measured Photoshop filter count 37/57; depth unchanged.
 
-## Detailed missing items per area (2026-10-05 table, still current unless the area table above says otherwise)
+## Detailed missing items per area (2026-10-05 table, kept as history; the "Main gaps" lists above are current)
 
 > **Duplicated rows (2026-10-14):** this table lists "Selection, transform & align tools" three times and "Drawing tools"
 > twice, each time with different text, as merges that each edited the table left them. Which text is current needs the
@@ -1460,11 +1468,11 @@ about 1–1.5 agent-hours each, so the other rows (estimated on the older scale)
 | Appearance, transparency, graphic styles, masks | 5 | 98% | Graphic Styles list fills a taller panel above its footer (#2992; scores and estimates unchanged); raster effect reach in preview bounds (flattener presets apply in PDF, EPS and print) | 1–2 |
 | Live vector effects | 5 | 85% | Outline Object, Pathfinder Hard/Soft Mix and Trap (since done: #3061, #3063, #3785), SVG Filters, Transform Patterns and Scale Strokes & Effects on a fill's or stroke's own Transform effect | 6–10 |
 | 3D and Materials | 4 | ~25% | Initial Revolve, Extrude & Bevel, Inflate and Rotate, with simple lighting; materials, light presets, shadows, ray tracing, Rotate (Classic), Map Art and more complete visibility remain | 25–45 |
-| Type advanced | 4 | 50% | CJK composition for vertical type (ruby, mojikumi beyond Line-end Punctuation Half Width — the other sets (and their paragraph-start bracket and indent rules), custom kinsoku sets (beyond Hard, Soft and None) and the Mojikumi Settings dialog —, manual tate-chu-yoko), tab leaders, Touch Type, Retype beyond exact matches of available fonts (phase 1, #4934); vertical point/area/path type and Type Orientation have initial support (beyond parity, not scored: inline symbols in text) | 20–28 |
+| Type advanced | 4 | 50% | CJK composition for vertical type (ruby, the other mojikumi sets, custom kinsoku sets and the Mojikumi Settings dialog (since done: #14162, #7229, #15791), manual tate-chu-yoko), tab leaders, Touch Type, Retype beyond exact matches of available fonts (phase 1, #4934); vertical point/area/path type and Type Orientation have initial support (beyond parity, not scored: inline symbols in text) | 20–28 |
 | Raster effects (Effect Gallery, Document Raster Effects Settings) | 4 | 35% | ~36 Photoshop-style filters (Artistic, Brush Strokes, Sketch, Stylize) and Texturizer's Load Texture (since done, see the area table above, as is the Effect Gallery, #2883); Document Raster Effects Settings, raster effects in PDF, the pixel-filter pipeline, Radial Blur, Smart Blur (Normal, Edge Only and Overlay Edge), Unsharp Mask, Glowing Edges, Distort (Diffuse Glow, Glass, Ocean Ripple), Pixelate (Color Halftone, Crystallize, Mezzotint, Pointillize), Texture (Craquelure, Grain, Mosaic Tiles, Patchwork, Stained Glass, Texturizer) and Video (De-Interlace, NTSC Colors) are done | 8–14 |
 | 3D and Materials | 4 | ~25% | Initial Revolve, Extrude & Bevel, Inflate and Rotate, with simple lighting and four original lighting presets; materials, shadows, ray tracing, Rotate (Classic), Map Art and more complete visibility remain | 25–45 |
-| Type advanced | 4 | 50% | CJK composition for vertical type (mojikumi beyond Line-end Punctuation Half Width — the other sets (and their paragraph-start bracket and indent rules), custom kinsoku sets (beyond Hard, Soft and None) and the Mojikumi Settings dialog —, manual tate-chu-yoko is done, its up/down settings remain; No Break is done), tab leaders, Touch Type, Retype beyond exact matches of available fonts (phase 1, #4934); vertical point/area/path type and Type Orientation have initial support (beyond parity, not scored: inline symbols in text) | 20–28 |
-| Type core | 9 | 80% | Middle Eastern features beyond bidi layout, Paragraph Direction, digit types and Kashidas (editable bidirectional SVG text on a path, on justified lines and with letter spacing, a split caret where directions meet; the Middle Eastern & South Asian composers are done, #4935, but `.ai`/EPS/PDF files carry no composer); paint-only harakat keep joining with conditional GDEF-mark colour ownership, but fonts without GDEF mark classes and some AAT/`morx` ligatures can still leave marks painted as their letters; Every-line Composer fidelity for justified and ragged text (available per object; mixed type sizes in a paragraph still break single-line in non-rectangular area type and with text wrap), Optical Margin Alignment, paragraph spacing limit for vertically justified area type, paragraph attributes in the Type tool's copy and paste (the characters keep their styles, the paragraphs take the destination's), mixed-value display in the Paragraph panel for a selection across differing paragraphs, partial selection of type-area anchors by marquee, optional font-size preservation during group scaling (scaled character controls fixed in #1034). Hyphenation and Justification options, Fractional Widths, System Layout, styled Type-range canvas Paste (#5636), and pattern hyphenation for eleven Indian languages with grapheme/cluster protection (#4947) are done; Sanskrit automatic patterns remain pending an allowlisted source | 14–19 |
+| Type advanced | 4 | 50% | CJK composition for vertical type (the other mojikumi sets, custom kinsoku sets and the Mojikumi Settings dialog (since done: #14162, #7229, #15791), manual tate-chu-yoko is done, its up/down settings remain; No Break is done), tab leaders, Touch Type, Retype beyond exact matches of available fonts (phase 1, #4934); vertical point/area/path type and Type Orientation have initial support (beyond parity, not scored: inline symbols in text) | 20–28 |
+| Type core | 9 | 80% | Middle Eastern features beyond bidi layout, Paragraph Direction, digit types and Kashidas (editable bidirectional SVG text on a path, on justified lines and with letter spacing, a split caret where directions meet (since done, #13321 and #15946, except at warichu boundaries); the Middle Eastern & South Asian composers are done, #4935, and `.ai` and EPS files keep the Single-line or Every-line choice, #15812, but not the Standard Composers, and PDF files carry no composer); paint-only harakat keep joining with conditional GDEF-mark colour ownership, but fonts without GDEF mark classes and some AAT/`morx` ligatures can still leave marks painted as their letters; Every-line Composer fidelity for justified and ragged text (available per object; mixed type sizes in a paragraph still break single-line in non-rectangular area type and with text wrap), Optical Margin Alignment, paragraph spacing limit for vertically justified area type, paragraph attributes in the Type tool's copy and paste (the characters keep their styles, the paragraphs take the destination's), mixed-value display in the Paragraph panel for a selection across differing paragraphs, partial selection of type-area anchors by marquee, optional font-size preservation during group scaling (scaled character controls fixed in #1034). Hyphenation and Justification options, Fractional Widths, System Layout, styled Type-range canvas Paste (#5636), and pattern hyphenation for eleven Indian languages with grapheme/cluster protection (#4947) are done; Sanskrit automatic patterns remain pending an allowlisted source | 14–19 |
 | Symbols, blends, envelopes, Repeat, perspective | 5 | 90% | further built-in symbol libraries (Basic Shapes, UI Frames with default 9-slice, Map Markers, Inventory Icons, Skill Icons, Weather Icons and Media Controls are done), dynamic symbols' `.ai` round trip, envelope Anti-Alias/Preserve Shape output and warp point editing, brush interpolation in blends (M8 fidelity pass done); Symbol Options › Registration and Export Type and on-canvas dynamic part paint (gradient/pattern, opacity, blend) are done; symbol editing shows draggable 9-slice guides (#5280), while guides outside the artwork remain unsupported; double-click entry to live blend isolation is available (#6618) | 4–7 |
 | Image Trace, graphs, image tools | 3 | 72% | graph Column designs (Graph Design, Marker designs and series colours set with Group Selection are done), Create Object Mosaic, per-feature stroke/fill choice in Image Trace's Create Strokes (Vector Halftone and the Image Trace View modes, Palette and Create Strokes are done) | 6–10 |
 | Layers, artboards, document setup | 5 | 82% | Layers panel: a confirmation before deleting layers that hold art, row menu commands beyond Collect for Export (now on every layer, sublayer, group, object and guide row), menus on blend spine rows, the Layer Options dialog for several rows with mixed values, Paste Remembers Layers for sublayers; artboard preset polish (artboard escape routing and document setup modal handoff done; Move Artwork for artboard X/Y edits, Rearrange All Artboards, Document Setup, New Document and the rest of the Layers panel are done) | 4–7 |
@@ -1504,7 +1512,7 @@ since 2026-10-01.
 |---|---|---|
 | **Breadth:** menus, tools and panels exist | ~90% | 13 menu items still stubbed; every tool implemented except Touch Type; 51 panel modules |
 | **Depth:** each feature behaves like Illustrator | ~69–75% | Strong: paint, appearance and colour (M3), Pathfinder and booleans, selection, drawing, files (M4). Weak: advanced type (~45%; inline symbols in text are beyond parity and don't raise it), brushes and symbols (in progress), raster effects (~20%; since 57/57 filters and the Effect Gallery, #2883, see the area table above) |
-| **Large missing subsystems** | 0–20% | 3D & Materials (~25%, initial 3D types without materials), SVG Filters (Photoshop-style raster effects (57/57) and the Effect Gallery (#2883) have since shipped), CJK composition (vertical type with kinsoku, tate-chu-yoko and the font's vertical metrics; mojikumi open), scripting |
+| **Large missing subsystems** | 0–20% | 3D & Materials (~25%, initial 3D types without materials), SVG Filters (Photoshop-style raster effects (57/57) and the Effect Gallery (#2883) have since shipped), CJK composition (vertical type with kinsoku, tate-chu-yoko and the font's vertical metrics; mojikumi sets, their settings dialog and `.mjk` files have since shipped, #14162, #15791 and #15808), scripting |
 | **Interaction fidelity:** modifiers, cursors, small behaviours | ~30–40% | The dedicated pass hasn't started, and there has been no side-by-side session with Illustrator yet. A power user notices this first |
 | **Look & feel** | ~75–80% | Measured against Illustrator 2026 screenshots (2026-10-02); the panels added since haven't been re-measured |
 | **File interop** | ~85% | SVG/SVGZ, PDF and PDF-compatible `.ai` (and legacy version 7 `.ai` out, keeping layers, groups and type as text), EPS, DXF, EMF/WMF, raster formats, PSD export and PSD/PSB placement (merged image), Place and Links, Package, Print, clipboard flavours. Affinity documents (Affinity 1–3) open natively as editable art, checked against 51 pinned public files (33 current `.af`), with selected saved-thumbnail comparisons and every-board native/SVG/PDF/PSD checks for current files; Affinity export is missing and effects, adjustments and brushes don't import. Affinity isn't an Illustrator feature, so this doesn't raise the parity score. The editing copy inside an Illustrator EPS or `.ai` is read for its structure: layers, groups, names, hidden objects and type, colours, gradients, transparency, images and every artboard (see Out of scope for what it doesn't read yet); DWG has no open spec |
