@@ -790,6 +790,28 @@ fn a_picture_that_fills_a_text_box_of_a_doc_is_placed_with_its_text() {
     assert_eq!(warnings, ["the Word document's text boxes were placed after its text"]);
 }
 
+#[test]
+fn a_blank_word_text_box_with_a_visible_shape_reports_that_the_shape_was_left_out() {
+    let visible = shape(1025, 0, &[FILLED], &[]);
+    let hidden = shape(1025, 0, &[FILLED, (0x03BF, 0x2_0002)], &[]);
+    for (name, drawing_shape, hide_anchor, warns) in
+        [("visible", visible.clone(), false, true), ("hidden shape", hidden, false, false), ("hidden anchor", visible, true, false)]
+    {
+        let chpx = if hide_anchor { vec![(1, 2, prls(&[(0x083C, &[1])]))] } else { vec![] };
+        let doc = Word97 {
+            ccp_text: Some(4),
+            stories: [0, 0, 0, 0, 2, 0],
+            box_cps: vec![0, 1, 2],
+            boxes: vec![(0, 1025), (1, 0)],
+            chpx,
+            ..floating("a\u{8}b\r\r\r", &[], &[drawing_shape])
+        };
+        let (text, warnings) = place(&mut session(), &doc);
+        assert_eq!(text.plain_text(), "ab", "{name}");
+        assert_eq!(warnings.iter().any(|note| note == SHAPES), warns, "{name}: {warnings:?}");
+    }
+}
+
 /// A text box keeps its text and warns when its shape is damaged or isn't in the document's drawings.
 #[test]
 fn a_text_box_of_a_doc_with_a_damaged_shape_is_placed_with_a_warning() {

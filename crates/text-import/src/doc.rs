@@ -1800,9 +1800,14 @@ impl<'a> Reader<'a> {
             self.pending = Some(last);
         }
         match self.part {
-            Part::TextBox { kind, index } if !blank => {
-                self.seen.text_boxes = true;
-                self.seen.unread_anchors |= self.boxes.get(kind).and_then(|b| b.get(index)).is_some_and(|b| b.unread_anchor);
+            Part::TextBox { kind, index } => {
+                let textbox = self.boxes.get(kind).and_then(|boxes| boxes.get(index));
+                if blank {
+                    self.pictures.shapes |= textbox.is_some_and(|b| b.shown && !b.covered && self.floating.omits_box_shape(b.anchor, b.shape));
+                } else {
+                    self.seen.text_boxes = true;
+                    self.seen.unread_anchors |= textbox.is_some_and(|b| b.unread_anchor);
+                }
             }
             Part::Note { kind, .. } if !blank => set(&mut self.seen.notes, kind),
             Part::Header if !blank => self.seen.headers = true,
