@@ -147,7 +147,7 @@ fn version(file: Source<'_>) -> Option<&[u8]> {
 fn count_pages(file: Source<'_>) -> Step<usize> {
     version(file).ok_or(Stop::Whole)?;
     let table = Table::read(file, MAX_ENTRIES)?;
-    let mut objects = PageObjects { file, table: &table, packs: HashMap::new() };
+    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: MAX_DECODED };
     let catalog = objects.get(table.root)?;
     let (tree, 0) = catalog.pages.ok_or(Stop::Whole)? else { return Err(Stop::Whole) };
     Ok(pages(tree, |number| objects.get((number, 0)).map(|object| object.kind))?.len())
@@ -869,6 +869,8 @@ struct PageObjects<'a, 't> {
     file: Source<'a>,
     table: &'t Table,
     packs: HashMap<u32, DecodedPack>,
+    /// This limits how many more decoded stream bytes the cache can hold.
+    room: usize,
 }
 
 impl PageObjects<'_, '_> {
@@ -889,13 +891,17 @@ impl PageObjects<'_, '_> {
     fn packed(&mut self, stream: u32, number: u32, index: u32) -> Step<Object> {
         let decoded = match self.packs.entry(stream) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Self::decode(self.file, self.table, stream)?),
+            Entry::Vacant(entry) => {
+                let decoded = Self::decode(self.file, self.table, stream, self.room)?;
+                self.room -= decoded.data.len();
+                entry.insert(decoded)
+            }
         };
         decoded.pack.object(&decoded.data, &decoded.index, number, index).ok_or(Stop::Whole)
     }
 
     /// Reads the stream and its length object when the length is indirect.
-    fn decode(file: Source<'_>, table: &Table, number: u32) -> Step<DecodedPack> {
+    fn decode(file: Source<'_>, table: &Table, number: u32, room: usize) -> Step<DecodedPack> {
         let Some(&Place::At { offset, generation: 0 }) = table.places.get(&number) else { return Err(Stop::Whole) };
         let (_, body, limit) = Body::at(file, table, (number, 0), offset)?;
         let (Some(stream), Some(pack)) = (body.stream, body.pack) else { return Err(Stop::Whole) };
@@ -904,7 +910,7 @@ impl PageObjects<'_, '_> {
             Length::Of(id) => Self::pack_length(file, table, id)?,
         };
         stream.end(file, limit, length)?;
-        let data = pack.coding.decoded(file, stream.data, length, MAX_DECODED)?;
+        let data = pack.coding.decoded(file, stream.data, length, room)?;
         let index = pack.index(&data)?;
         Ok(DecodedPack { pack, data, index })
     }

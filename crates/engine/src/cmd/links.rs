@@ -537,7 +537,8 @@ pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
 }
 
 /// [`link_info`] of the file `file`, which was read from `path`. One on disk is read a chunk at a time for
-/// its hash, unless its reader holds all of it. Without `kept`, for art that is embedded, the link has no hash and the file isn't read.
+/// its hash, unless its reader holds all of it. Without `kept`, for art that is embedded or only described,
+/// the link has no hash and the file isn't read.
 pub(crate) fn link_info_of(path: &str, file: Source<'_>, kept: bool) -> Result<LinkInfo> {
     let hash = match file {
         _ if !kept => None,

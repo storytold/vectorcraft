@@ -229,8 +229,12 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     }
     let is_psd = |name: &str, head: &[u8]| fileio::detect(name, head).is_some_and(|f| wanted(f.id));
     if let Some((path, file, origin)) = on_disk_to_ask(app, p, is_psd) {
-        let Some(question) = question(file.source()) else { return false };
-        return ask(app, &path, Some(path.clone()), question, Target::Place(p.clone(), file, origin));
+        if let Some(question) = question(file.source()) {
+            return ask(app, &path, Some(path.clone()), question, Target::Place(p.clone(), file, origin));
+        }
+        if file.source().finish().is_ok() {
+            return false;
+        }
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, wanted) else {
         return false;
@@ -388,6 +392,30 @@ pub(super) mod tests {
         let refused = host::confirm(&mut app, KIND).err();
         assert!(refused.unwrap_or_else(|| app.ui.status.clone()).contains(&changed), "{}", app.ui.status);
         assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn placing_a_large_psd_that_was_replaced_asks_about_the_replacement() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced-on-disk");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        let replacement = dir.join("replacement.psd");
+        let original = dir.join("original.psd");
+        let mut large = layered();
+        large.resize(crate::placing::MAX_HELD as usize + 1, 0);
+        std::fs::write(&path, &large).unwrap();
+        std::fs::write(&replacement, layered()).unwrap();
+        let mut app = host::app();
+        app.services.open_source = Some(Box::new(move |p| {
+            let file = OpenFile::open(std::path::Path::new(p)).unwrap();
+            std::fs::rename(p, &original).unwrap();
+            std::fs::rename(&replacement, p).unwrap();
+            Ok(file)
+        }));
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
+        assert!(host::is_open(&app, KIND));
     }
 
     #[test]

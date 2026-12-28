@@ -288,11 +288,42 @@ fn deflated(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+#[test]
+fn counting_pages_limits_the_combined_decoded_size_of_object_streams() {
+    let first = b"3 0 << /Type /Page >>";
+    let second = b"4 0 << /Type /Page >>";
+    let mut bytes = Vec::new();
+    let mut table = Table { places: BTreeMap::new(), bounds: BTreeSet::new(), root: (1, 0), info: None };
+    for (number, data) in [(5, first), (6, second)] {
+        let offset = bytes.len() as u64;
+        table.places.insert(number, Place::At { offset, generation: 0 });
+        table.bounds.insert(offset);
+        let compressed = deflated(data);
+        write!(bytes, "{number} 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length {} >>\nstream\n", compressed.len()).unwrap();
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    table.bounds.insert(bytes.len() as u64);
+    let file = Source::Borrowed(&bytes);
+    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: first.len() + second.len() - 1 };
+    assert!(matches!(objects.packed(5, 3, 0).unwrap().kind, Kind::Page));
+    assert!(matches!(objects.packed(5, 3, 0).unwrap().kind, Kind::Page));
+    assert_eq!(objects.room, second.len() - 1);
+    assert!(matches!(objects.packed(6, 4, 0), Err(Stop::Whole)));
+    objects.room += 1;
+    assert!(matches!(objects.packed(6, 4, 0).unwrap().kind, Kind::Page));
+    assert_eq!(objects.room, 0);
+}
+
 const PNG_XREF: &str = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 >>";
 
 /// A PDF whose dictionaries are in an object stream, and whose cross-reference stream has the predictor
 /// that writers use. Its two pages draw an image each.
 fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    compressed_with_length(parms, encode_xref, None)
+}
+
+fn compressed_with_length(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>, length_generation: Option<u16>) -> Vec<u8> {
     let packed = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
@@ -305,7 +336,8 @@ fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8
         objects += &format!("{object} ");
     }
     let data = deflated(format!("{index}{objects}").as_bytes());
-    let mut stream = format!("<< /Type /ObjStm /N {} /First {} /Filter /FlateDecode /Length {} >>\nstream\n", packed.len(), index.len(), data.len());
+    let length = length_generation.map_or_else(|| data.len().to_string(), |generation| format!("9 {generation} R"));
+    let mut stream = format!("<< /Type /ObjStm /N {} /First {} /Filter /FlateDecode /Length {length} >>\nstream\n", packed.len(), index.len());
     let mut file = b"%PDF-1.5\n".to_vec();
     let mut rows: Vec<[u8; 6]> = vec![[0; 6]];
     rows.extend((0..4u8).map(|i| [2, 0, 0, 0, 5, i]));
@@ -325,7 +357,12 @@ fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8
         rows.push(place(&file));
         write!(file, "{} 0 obj\n{body}\nendobj\n", i + 6).unwrap();
     }
+    if length_generation.is_some() {
+        rows.push(place(&file));
+        write!(file, "9 0 obj\n{}\nendobj\n", data.len()).unwrap();
+    }
     let xref = file.len();
+    let xref_number = rows.len();
     rows.push(place(&file));
     let mut above = [0; 6];
     let mut predicted = vec![];
@@ -335,7 +372,8 @@ fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8
         above = *row;
     }
     let data = encode_xref(&predicted);
-    write!(file, "9 0 obj\n<< /Type /XRef /Size 10 /W [1 4 1] /Root 1 0 R {parms} /Length {} >>\nstream\n", data.len()).unwrap();
+    write!(file, "{xref_number} 0 obj\n<< /Type /XRef /Size {} /W [1 4 1] /Root 1 0 R {parms} /Length {} >>\nstream\n", rows.len(), data.len())
+        .unwrap();
     file.extend_from_slice(&data);
     write!(file, "\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").unwrap();
     file
@@ -350,6 +388,18 @@ fn pages_in_an_object_stream_are_read() {
     assert_eq!(&part[..8], b"%PDF-1.7");
     assert!(holds(&part, "bbbb") && !holds(&part, "aaaa"));
     assert_eq!(imported(&part, 1), imported(&file, 1));
+}
+
+#[test]
+fn pages_in_an_object_stream_with_an_indirect_length_are_counted() {
+    let file = compressed_with_length(PNG_XREF, deflated, Some(0));
+    assert_eq!(count_of(&file), Some(2));
+}
+
+#[test]
+fn an_object_stream_whose_length_reference_names_another_generation_has_no_page_count() {
+    let file = compressed_with_length(PNG_XREF, deflated, Some(1));
+    assert_eq!(count_of(&file), None);
 }
 
 /// A compressed entry must point to the index of its own object.

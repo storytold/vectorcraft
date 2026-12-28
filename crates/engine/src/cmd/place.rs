@@ -713,6 +713,7 @@ pub(super) struct PlacedFile<'a> {
     pub name: &'a str,
     /// Where it is, when it was read from a file.
     pub path: Option<&'a str>,
+    /// The file's contents are in memory or on disk.
     pub file: FileSource<'a>,
 }
 
