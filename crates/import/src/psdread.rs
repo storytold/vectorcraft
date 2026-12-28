@@ -1282,11 +1282,9 @@ pub(super) fn decode_cmyk(file: &PsdSource<'_>, max_alloc: u64) -> Result<Option
 /// Both resources list saved alpha and spot names. Only the merged image holds these samples,
 /// after its color channels.
 fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> {
-    if h.mode == Mode::Multichannel {
-        return Ok(Vec::new());
-    }
     use craft_psd::channel_resources::{DisplayInfo, display_info};
-    let colors = h.mode.colors();
+    let multichannel = h.mode == Mode::Multichannel;
+    let colors = if multichannel { 0 } else { h.mode.colors() };
     let extras = h.channels - colors;
     if extras == 0 {
         return Ok(vec![]);
@@ -1323,6 +1321,9 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
     let unicode = resource(&h.resources, 1045)?;
     let mut unicode_names = craft_psd::unicode_names::records(unicode.unwrap_or_default());
     let legacy = if unicode.is_none() { resource(&h.resources, 1006)? } else { None };
+    if multichannel && unicode.is_none() && legacy.is_none() {
+        return Ok(vec![]);
+    }
     let mut legacy_names = Reader::new(legacy.unwrap_or_default());
     let mut result = vec![];
     for (i, DisplayInfo { space, components: values, kind, .. }) in records.enumerate() {
@@ -1369,9 +1370,10 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
             return Err("the PSD spot channel names are too long or repeated".into());
         }
     }
-    for (index, name, _) in &mut result {
+    for (index, name, color) in &mut result {
         let base = match name.as_str() {
             "" => format!("Spot Color {}", *index - first + 1),
+            n if multichannel && is_multichannel_process_ink(n, color) => continue,
             n if PROCESS_PLATES.contains(&n) || matches!(n, "[None]" | vectorcraft_color::swatch::REGISTRATION) => format!("{n} Spot"),
             _ => continue,
         };
@@ -1384,6 +1386,16 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
         *name = candidate;
     }
     Ok(result)
+}
+
+/// A converted CMYK file can still name its process inks. A spot ink with the same name and a
+/// different equivalent remains separate from the process plate.
+fn is_multichannel_process_ink(name: &str, color: &Color) -> bool {
+    let Some(index) = PROCESS_PLATES.iter().position(|&process| process == name) else { return false };
+    let mut pure = [0.0; 4];
+    pure[index] = 1.0;
+    let [c, m, y, k] = pure;
+    *color == Color::cmyk(c, m, y, k)
 }
 
 pub(super) struct SpotImage<'a> {
@@ -1425,24 +1437,21 @@ impl SpotError {
     }
 }
 
-/// The process and spot plates of an 8-bit opaque RGB, grayscale or CMYK PSD or PSB. Keep spot
+/// The process and spot plates of an 8-bit opaque RGB, grayscale, CMYK or named Multichannel PSD or PSB. Keep spot
 /// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
 pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
     let h = file.header().map_err(SpotError::Unavailable)?;
-    // Multichannel has no process base. Its inks use the separate composite reader.
-    if h.mode == Mode::Multichannel {
-        return Ok(None);
-    }
     let spots = spot_channels(h).map_err(SpotError::Unavailable)?;
     let Some((last, _, _)) = spots.last() else {
         return Ok(None);
     };
-    if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk) || merged_alpha(h) {
-        return Err(SpotError::Unavailable("these PSD spot channels require an opaque 8-bit RGB, CMYK or grayscale image".into()));
+    if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk | Mode::Multichannel) || merged_alpha(h) {
+        return Err(SpotError::Unavailable("these PSD spot channels require an opaque 8-bit RGB, CMYK, grayscale or Multichannel image".into()));
     }
     let read = last + 1;
     let pixels = u64::from(h.width) * u64::from(h.height);
-    let plates = spots.len() + PROCESS_PLATES.len();
+    let process: &[&str] = if h.mode == Mode::Multichannel { &[] } else { &PROCESS_PLATES };
+    let plates = spots.len() + process.len();
     let icc = cmyk_profile(h).ok().flatten().map(|profile| profile.bytes);
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
         return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
@@ -1467,12 +1476,14 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     };
     let icc = icc.filter(|_| usable);
     let mut equivalents = Vec::new();
-    let mut inks = Vec::with_capacity(4 + spots.len());
-    for name in PROCESS_PLATES {
+    let mut inks = Vec::with_capacity(plates);
+    for &name in process {
         let data = zeroed(pixels as usize).map_err(|e| SpotError::Unavailable(e.to_string()))?;
         inks.push(InkPlate { name: name.into(), cmyk: [0.0; 4], data });
     }
     match h.mode {
+        // Every stored channel is described by its named ink or is a saved selection.
+        Mode::Multichannel => {}
         Mode::Cmyk => {
             for (plate, plane) in inks.iter_mut().zip(planes.by_ref()) {
                 for (amount, &sample) in plate.data.iter_mut().zip(plane) {
