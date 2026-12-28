@@ -33,8 +33,8 @@ the first-party PRs that were in review at that time.
 
 Feature depth and readiness below come from the scored pass of 2026-12-28, and
 breadth from the one of 2026-12-23. The scores count a feature as
-finished when its code is written, also while its pull request is open, so a
-build can lack it. A documented behavior that VectorCraft replaces with a rule
+finished when its code is written, also while its pull request is open, and
+when it is being built for 0.28.0, so a build can lack it. A documented behavior that VectorCraft replaces with a rule
 of its own counts as finished too. The hours to beta and the
 hours per audience date from 2026-10-10; the full row was lowered on 2026-12-27
 for the finished raster effects work and no longer holds generative AI. The nine-request closure count
