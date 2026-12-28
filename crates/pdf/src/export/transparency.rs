@@ -17,6 +17,7 @@ use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 use super::exporter::address;
 use super::nodes::character_overprints;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
+use super::parts::marker_runs;
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
@@ -618,7 +619,7 @@ impl<'s, 'a> Search<'s, 'a> {
         // A symbol instance's fill stains its art and is not drawn.
         let rows = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
         rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(i))
-            || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| self.run_overprints(r))))
+            || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if self.type_overprints(t)))
             || (ex.overprint
                 && n.colorize_overprints()
                 && n.extras().colorize.as_deref().is_some_and(|p| !self.discards_white(p))
@@ -644,13 +645,29 @@ impl<'s, 'a> Search<'s, 'a> {
         ex.overprint && !row.paint().is_none() && !self.discards_white(row.paint())
     }
 
-    /// Whether the fill or stroke of the characters `r` overprints where they are drawn
+    /// Whether the characters or a list marker of `t` overprint. The paints of an inline graphic's run
+    /// draw only the marker of a paragraph that starts with the graphic.
+    fn type_overprints(&mut self, t: &TextObject) -> bool {
+        let mut graphics = false;
+        for r in t.runs.iter().filter(|r| self.style_overprints(&r.style)) {
+            if r.inline.is_none() {
+                return true;
+            }
+            graphics = true;
+        }
+        if !graphics || std::iter::once(&t.para).chain(&t.paras).all(|p| p.list.is_none()) {
+            return false;
+        }
+        let (text, layout) = super::text_layout(self.ex.doc, t);
+        marker_runs(&layout).any(|run| text.runs.get(run).is_some_and(|r| self.style_overprints(&r.style)))
+    }
+
+    /// Whether the fill or stroke of characters in style `c` overprints where they are drawn
     /// ([`Exporter::char_overprinting`]).
-    fn run_overprints(&mut self, r: &vectorcraft_doc::TextRun) -> bool {
+    fn style_overprints(&mut self, c: &vectorcraft_doc::CharStyle) -> bool {
         let ex = self.ex;
         let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
-        let c = &r.style;
-        r.inline.is_none() && (inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke)))
+        inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.

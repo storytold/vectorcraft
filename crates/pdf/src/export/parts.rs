@@ -343,11 +343,9 @@ impl Exporter<'_> {
     /// Counts list marker paints for runs whose character paints have yet to be counted.
     fn marker_parts(&self, t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
         let mut checked = HashSet::new();
-        for marker in &layout.markers {
-            let Some(glyphs) = layout.glyphs.get(marker.glyphs.clone()) else { continue };
-            let Some(g) = glyphs.iter().find(|g| !g.off_path && !g.outline.elements().is_empty()) else { continue };
-            if let Some(r) = t.runs.get(g.run)
-                && checked.insert(g.run)
+        for run in marker_runs(layout) {
+            if let Some(r) = t.runs.get(run)
+                && checked.insert(run)
                 && !run_paints(r)
             {
                 self.character_parts(&r.style, false, parts);
@@ -393,6 +391,15 @@ impl Exporter<'_> {
         }
         parts.inline_depth -= 1;
     }
+}
+
+/// The run that paints each list marker of `layout` that shows: that of its paragraph's first character,
+/// which can be an inline graphic.
+pub(super) fn marker_runs(layout: &TextLayout) -> impl Iterator<Item = usize> {
+    layout.markers.iter().filter_map(|marker| {
+        let glyphs = layout.glyphs.get(marker.glyphs.clone())?;
+        glyphs.iter().find(|g| !g.off_path && !g.outline.elements().is_empty()).map(|g| g.run)
+    })
 }
 
 /// Whether a run has characters or decorations that can paint without a list marker.
@@ -586,6 +593,26 @@ mod tests {
         assert_eq!(group("   ", Paint::solid(Color::BLACK)), Whole::Isolated);
         assert_eq!(group("   ", Paint::None), Whole::No);
         assert_eq!(group("A", Paint::None), Whole::No);
+    }
+
+    /// The run of an inline graphic paints the list marker of the paragraph that it starts, and nothing
+    /// else, so its overprint counts only with a marker.
+    #[test]
+    fn an_overprinting_marker_before_an_inline_graphic_is_kept_apart() {
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square()) });
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        ex.overprint = true;
+        let groups = [false, true].map(|listed| {
+            let style = CharStyle { overprint_fill: true, ..Default::default() };
+            let mut t = TextObject::point(Point::new(20.0, 40.0), "", CharStyle::default());
+            t.runs = vec![TextRun::inline(InlineArt::new("Art"), style)];
+            t.para.list = listed.then(|| ParaList::bulleted(Bullet::Dot));
+            let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+            ex.object_group(&Node { isolate: true, ..n }, false, false)
+        });
+        assert_eq!(groups, [Whole::No, Whole::Isolated]);
     }
 
     #[test]
