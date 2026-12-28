@@ -2438,6 +2438,7 @@ mod tests {
 
     #[test]
     fn batch_artboard_export_keeps_existing_output() {
+        vectorcraft_cad::dwg::allow_in_process();
         for (command, ext, joiner) in [("document.export", "png", "-"), ("document.exportEps", "eps", "_"), ("document.exportDxf", "dwg", "-")] {
             let dest = vectorcraft_testkit::TempDir::new("choice-existing-artboard-export");
             let file = |stem, board| format!("{stem}{joiner}Artboard-{board}.{ext}");
@@ -3282,27 +3283,31 @@ mod tests {
     /// existing folders and stems planned for other data sets before nesting later pages.
     #[test]
     fn batch_uses_a_free_sibling_for_a_web_folder_only_known_during_the_pass() {
-        for (names, folder) in [(&["Alpha"][..], "Alpha-2"), (&["Alpha", "Alpha-2"][..], "Alpha-3")] {
+        // Two images of `Alpha` are planned as `Alpha` and `Alpha-2`, so the other data set gets `Alpha-2-2`.
+        for (names, pages, folder, other) in [
+            (&["Alpha"][..], 2, "Alpha-2", None),
+            (&["Alpha", "Alpha-2"][..], 1, "Alpha-3", Some("Alpha-2")),
+            (&["Alpha", "Alpha-2"][..], 2, "Alpha-2", Some("Alpha-2-2")),
+        ] {
             let dest = vectorcraft_testkit::TempDir::new("batch-web-new-page-preset");
             std::fs::create_dir(dest.join("Alpha")).unwrap();
             std::fs::write(dest.join("Alpha").join("keep.txt"), b"keep").unwrap();
             let mut s = with_data_sets(names);
             s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
             let page = json!({"command": "document.exportForWeb", "params": {"preset": "Photo page"}});
+            let mut commands = vec![json!({"command": "webExport.presets.save", "params": {"name": "Photo page", "output": "html"}})];
+            commands.extend(std::iter::repeat_n(page, pages));
             let batch = json!({
                 "source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": (dest.to_string_lossy()),
-                "commands": [
-                    {"command": "webExport.presets.save", "params": {"name": "Photo page", "output": "html"}},
-                    page, page,
-                ],
+                "commands": commands,
             });
             let result = s.execute("action.batch", &batch).unwrap();
             assert_eq!(result["failed"], 0, "{result}");
             assert_eq!(file_names(&dest.join("Alpha")), ["keep.txt"], "{result}");
             assert!(dest.join(folder).join("Alpha.html").is_file(), "{result}");
-            assert!(dest.join(folder).join("Alpha-2").join("Alpha.html").is_file(), "{result}");
-            if names.len() == 2 {
-                assert!(dest.join("Alpha-2").join("Alpha-2.html").is_file(), "{result}");
+            assert_eq!(dest.join(folder).join("Alpha-2").join("Alpha.html").is_file(), pages == 2, "{result}");
+            if let Some(other) = other {
+                assert!(dest.join(other).join(format!("{other}.html")).is_file(), "{result}");
             }
         }
     }
