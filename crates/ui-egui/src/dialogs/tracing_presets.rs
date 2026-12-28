@@ -199,12 +199,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&Value>) -> Result
         }
     };
     let manager = Manager { list, selected, data: RowsData::of(app), action: None, import_owner: Arc::new(()) };
-    match app.dialogs() {
-        Some(dialogs) => {
-            dialogs.with(|host| host.open(manager));
-        }
-        None => app.status("no window".to_string()),
-    }
+    app.dialogs().ok_or("no window")?.with(|host| host.open(manager));
     Ok(())
 }
 
@@ -213,8 +208,8 @@ fn no_preset(name: &str) -> String {
     format!("no preset named `{name}`")
 }
 
-/// Gives the open manager the presets as they are now. A selected preset that was deleted or renamed elsewhere leaves
-/// [`DEFAULT`] selected.
+/// Gives the open manager the presets as they are now. When a command left no preset of the selected name
+/// ([`image_trace::find_preset`], which ignores case), [`DEFAULT`] is selected.
 pub(super) fn sync(app: &mut VectorcraftApp) {
     if with_manager(app, |_| ()).is_none() {
         return;

@@ -525,6 +525,7 @@ fn values_a_field_does_not_offer_are_refused() {
         ("6 pt. Flat", "sizeMode", json!("wobble")),
         ("6 pt. Flat", "angleMode", json!("stylusWheel")),
         ("6 pt. Flat", "sizeVariation", json!("wide")),
+        ("Bristle Round", "shape", json!("wobble")),
         ("Bristle Round", "density", json!("thick")),
         ("Confetti", "spacingMode", json!("wobble")),
         ("Confetti", "sizeMax", json!(null)),

@@ -133,6 +133,14 @@ fn an_unknown_preset_name_is_refused() {
     }
 }
 
+/// Without a window the command is an error.
+#[test]
+fn the_manager_needs_a_window() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.dialogs().is_none());
+    assert!(app.run("ui.tracingPresetsDialog", json!({})).is_err());
+}
+
 /// The open manager takes a preset saved by a command since the last frame, and shows Default as selected once a
 /// command deleted the selected one.
 #[test]
@@ -140,8 +148,8 @@ fn the_manager_follows_presets_that_commands_save_and_delete() {
     let (mut app, ctx) = windowed(Default::default());
     app.run("ui.tracingPresetsDialog", json!({})).unwrap();
     app.run("imageTrace.presets.save", json!({"name": "Ink"})).unwrap();
-    crate::dialogs::host::sync(&mut app);
-    app.dialogs().expect("a window").with(|h| h.set_json_field(&ctx, dialog_id(KIND), "selected", json!("Ink"))).unwrap();
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "selected", "value": "Ink"}));
+    assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(manager_fields(&app), Some(json!({"selected": "Ink"})));
     app.run("imageTrace.presets.delete", json!({"name": "Ink"})).unwrap();
     pass(&mut app, &ctx);

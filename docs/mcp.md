@@ -18115,8 +18115,9 @@ for example "no brush selected".
 In `ui.brushOptions`, art, scatter and pattern brushes in Hue Shift mode show a live brush preview. With
 the Key Color eyedropper active, click the preview artwork to sample its source color and return to the previous tool.
 In its dialog, `ui.dialog.set` refuses a value that a menu field does not offer: a pattern tile that is neither one of
-the menu's choices nor a pattern of the document, an unknown variation mode or an unknown direction. A number field
-refuses a value that is not a number, and OK keeps a number outside the field's range within it.
+the menu's choices nor a pattern the document had when the dialog opened, an unknown variation mode or an unknown
+direction. A menu field also takes the value it already holds, and an empty tile is the brush's own tile. A number field
+refuses a value that is not a number.
 
 `shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
 cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
