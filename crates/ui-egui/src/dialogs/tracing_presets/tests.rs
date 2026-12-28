@@ -11,14 +11,19 @@ use super::*;
 
 include!("../../tests/support/dialogs/tracing_presets/tests.rs");
 
-/// The selected preset's settings stand beside the list, and under it in a narrow window.
+/// The selected preset's settings move under the list in a narrow window, where selection and export still work.
 #[test]
 fn the_settings_show_beside_the_list_and_under_it_in_a_narrow_window() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
 
     for (window, beside) in [(1200.0, true), (420.0, false)] {
-        let (app, _) = windowed(Default::default());
+        let (mut app, ctx) = windowed(Default::default());
+        let files = Arc::new(ScriptedFiles::held());
+        let host = app.host.with_files(files.clone());
+        host.clone().install(&ctx);
+        app.host = Arc::new(host);
+        app.run("imageTrace.presets.save", json!({"name": "Ink"})).unwrap();
         let mut panel = Panel::new(app, |app, ui| {
             if let Some(dialogs) = app.dialogs() {
                 dialogs.with(|host| host.run(ui));
@@ -37,6 +42,29 @@ fn the_settings_show_beside_the_list_and_under_it_in_a_narrow_window() {
         assert!((seen.width() - mode.width()).abs() < 1.0, "a window {window} wide: {seen:?} of {mode:?}");
         assert_eq!(mode.left() >= list.right(), beside, "a window {window} wide: {list:?} {mode:?}");
         assert_eq!(mode.top() >= list.bottom(), !beside, "a window {window} wide: {list:?} {mode:?}");
+
+        if !beside {
+            assert!(panel.shows_role("Palette:", Role::COMBO_BOX));
+            panel.click("[Default]");
+            assert_eq!(selected(&panel.app()).as_deref(), Some("Default"));
+            assert!(!panel.shows_role("Palette:", Role::COMBO_BOX));
+            assert!(panel.shows_role("Threshold", Role::SLIDER));
+
+            let export_wraps = |panel: &Panel| panel.rect_role("Export…", Role::BUTTON).top() > panel.rect_role("New…", Role::BUTTON).bottom();
+            for width in [360.0, 320.0, 280.0] {
+                if export_wraps(&panel) {
+                    break;
+                }
+                panel.exact_window(egui::vec2(width, 1200.0));
+                panel.frame();
+                panel.frame();
+            }
+            assert!(export_wraps(&panel), "Export is on a wrapped line");
+            panel.click_role("Export…", Role::BUTTON);
+            let requests = files.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].kind, craft::host::PickKind::Save);
+        }
     }
 }
 

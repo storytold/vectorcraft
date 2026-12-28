@@ -802,13 +802,16 @@ fn long_names_keep_a_print_job_in_one_row_of_the_dialog() {
         panel.advance(0.1);
         panel.frame();
     }
-    let name = printer;
-    let ([document], [printer], [heading]) = (&panel.painted(title)[..], &panel.painted(printer)[..], &panel.painted("Pages")[..]) else {
-        panic!("the question lists one job: {:?}", panel.texts());
+    let painted_name = |name: &str| {
+        let (wrapped, _) = panel.texts().into_iter().find(|(text, _)| text.replace('\n', "") == name).expect("the name is painted whole");
+        assert!(wrapped.contains('\n'), "the name wraps inside its column");
+        let runs = panel.painted_runs(&wrapped);
+        let [(rect, clip, elided)] = runs.as_slice() else { panic!("expected one text run for {name}: {runs:?}") };
+        assert!(!elided && clip.bottom() >= rect.bottom() - 1.0, "every line shows: {rect:?} in {clip:?}");
+        *rect
     };
-    for (rect, clip, elided) in [title, name].into_iter().flat_map(|text| panel.painted_runs(text)) {
-        assert!(!elided && clip.bottom() >= rect.bottom() - 1.0, "every line of the name shows: {rect:?} in {clip:?}");
-    }
+    let (document, printer) = (painted_name(title), painted_name(printer));
+    let [heading] = panel.painted("Pages")[..] else { panic!("the question lists one job: {:?}", panel.texts()) };
     assert!((document.top() - printer.top()).abs() < 1.0, "{document:?} {printer:?}");
     assert!(document.right() <= printer.left() && printer.right() <= heading.left(), "{document:?} {printer:?} {heading:?}");
     let pages = panel.painted("1").into_iter().find(|pages| (pages.top() - document.top()).abs() < 1.0 && pages.left() >= heading.left() - 1.0);

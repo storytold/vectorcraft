@@ -5,7 +5,7 @@ use vectorcraft_engine::Session;
 
 include!("../../tests/support/dialogs/brush_options/tests.rs");
 
-/// The five tiles stand in one row of equal menus, and in a narrow window they go on in more rows with no menu cut.
+/// The tiles form one row of equal menus in a wide window, and the lower menus work in a narrow window.
 #[test]
 fn every_pattern_tile_shows_in_a_wide_and_in_a_narrow_dialog() {
     use crate::tests::panel_harness::Panel;
@@ -28,6 +28,21 @@ fn every_pattern_tile_shows_in_a_wide_and_in_a_narrow_dialog() {
         }
         let level = menus.iter().filter(|menu| (menu.top() - menus[0].top()).abs() < 1.0).count();
         assert_eq!(level, in_first_row, "a window {window} wide: {menus:?}");
+
+        if in_first_row < tiles.len() {
+            let tile = "innerCornerTile";
+            let mut expected = fields_of(&panel.app());
+            let (label, choice) = if brush_art_options::tile_choice(&expected, tile) == "autoCentered" {
+                ("Auto-Between", "autoBetween")
+            } else {
+                ("Auto-Centered", "autoCentered")
+            };
+            expected.set(tile, choice);
+            assert!(menus[2].top() > menus[0].bottom());
+            panel.click_role("Inner Corner Tile", Role::COMBO_BOX);
+            panel.click_menu_item(label);
+            assert_eq!(json!(fields_of(&panel.app())), json!(expected));
+        }
     }
 }
 

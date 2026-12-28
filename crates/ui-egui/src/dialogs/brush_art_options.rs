@@ -33,7 +33,7 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{CellMarks, Segmented, Swatch};
 use craft::ui::contract::{Bind, Entry, FieldLayout, LeastHeight, Outcome as _, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{FieldRefusal, StackDialog};
-use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::display::{Elide, Picture, Shade, Text};
 use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -764,7 +764,7 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                             Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
                         }
                         None => {
-                            Text::new(label.clone()).show(ui);
+                            Text::new(label.clone()).elide(Elide::End).show(ui);
                         }
                     });
                     Field::new(name).layout(FieldLayout::Above).show(ui, |ui, _| {
