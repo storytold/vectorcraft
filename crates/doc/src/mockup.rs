@@ -8,7 +8,7 @@
 //! turned, scaled or distorted.
 
 use craft_geom::{Affine, Point, Rect, Vec2};
-use craft_texture::relief::SurfaceOffsets;
+use craft_texture::relief::{MAX_GRID_SIDE, SurfaceOffsets};
 use serde::{Deserialize, Serialize};
 
 use crate::live::{EnvelopeKind, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, smooth_handles};
@@ -131,11 +131,16 @@ pub struct MockupSpec {
     pub placement: Placement,
 }
 
+/// The most values that a surface in a file holds: the offsets of the largest grid of relief there
+/// is, and room for the settings beside them.
+const FILE_VALUES: usize = 2 * MAX_GRID_SIDE * MAX_GRID_SIDE + 100;
+
 /// The surface a file holds for a group, and `None` for one that cannot be used, so that the group
-/// opens as plain art.
+/// opens as plain art. One of more than [`FILE_VALUES`] values is not kept in memory to look at it.
 pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<MockupSpec>>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value::<MockupSpec>(value).ok().filter(|m| m.check().is_ok()).map(Box::new))
+    let value = crate::skip::value_of_at_most(d, FILE_VALUES)?;
+    let spec = value.and_then(|v| serde_json::from_value::<MockupSpec>(v).ok());
+    Ok(spec.filter(|m| m.check().is_ok()).map(Box::new))
 }
 
 /// How far a bend of 1 moves the point at `t` along the other axis: nothing at the corners, half
@@ -570,6 +575,35 @@ mod tests {
             bad["relief"]["offsets"] = offsets;
             assert!(serde_json::from_value::<MockupSpec>(bad).is_err());
         }
+    }
+
+    /// The largest grid of relief there is is read from a file, and a surface with more
+    /// values than that is left out without losing what follows it.
+    #[test]
+    fn a_surface_with_too_many_values_is_left_out_of_a_file() {
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(deserialize_with = "from_file")]
+            mockup: Option<Box<MockupSpec>>,
+            next: u32,
+        }
+        let read = |mockup: &serde_json::Value| -> (Option<MockupSpec>, u32) {
+            let text = serde_json::json!({"mockup": mockup, "next": 7}).to_string();
+            let file: File = serde_json::from_str(&text).unwrap();
+            (file.mockup.map(|m| *m), file.next)
+        };
+        let offsets = SurfaceOffsets::new(MAX_GRID_SIDE, MAX_GRID_SIDE, vec![[0.25, -0.125]; MAX_GRID_SIDE * MAX_GRID_SIDE]).unwrap();
+        let spec = MockupSpec { relief: Some(Relief { offsets, strength: 40.0 }), ..spec() };
+        let mut json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(read(&json), (Some(spec), 7));
+        // A relief of another kind is not taken for a surface without one.
+        let mut text = json.clone();
+        text["relief"] = "folds".into();
+        assert_eq!(read(&text), (None, 7));
+        // A setting this version does not know, too long to be one.
+        json["more"] = serde_json::json!(vec![0; FILE_VALUES]);
+        assert_eq!(read(&json), (None, 7));
+        assert_eq!(read(&serde_json::json!(vec![0; 2 * FILE_VALUES])), (None, 7));
     }
 
     #[test]

@@ -30440,7 +30440,7 @@ surface, and its rotation in degrees clockwise. Original and replacement artwork
 long and thin that, in its own proportions, a side is less than 0.1% of the surface is an error.
 
 - `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
-  value left out stays, and a call that changes nothing records no undo step.
+  value left out stays, as does a corner given as `null`, and a call that changes nothing records no undo step.
 - `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
