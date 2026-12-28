@@ -449,7 +449,6 @@ impl StackDialog for DxfImportDialog {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         let refusal = self.held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
-        let preview_refused = self.shown_refusal();
         let ctx = ui.ctx().clone();
         let waiting = self.held.is_waiting();
         if !waiting {
@@ -459,6 +458,9 @@ impl StackDialog for DxfImportDialog {
         if !waiting {
             self.take_located(&ctx);
         }
+        // A located file changes the choices, so the preview is compared with them after it is taken.
+        let previewed = self.wanted_preview().is_none();
+        let preview_refused = self.shown_refusal();
         let locating = self.asked.pending();
         if locating {
             ctx.request_repaint_after(POLL);
@@ -2338,6 +2340,11 @@ pub(super) mod tests {
                 );
                 finish_conversions(&mut app);
                 assert_eq!(host::fields(&app, KIND)["mode"], "open");
+                // OK waits for the preview of a large drawing.
+                let ctx = app.ui_ctx.clone().unwrap();
+                pump(&mut app, &ctx);
+                finish_preview(&app).unwrap();
+                pump(&mut app, &ctx);
                 host::confirm(&mut app, KIND).unwrap();
                 assert_eq!(app.opening.pending.len(), usize::from(background), "read off the UI thread when it was asked for there");
                 crate::opening::wait_read(&mut app);
@@ -2395,22 +2402,21 @@ pub(super) mod tests {
             let ctx = app.ui_ctx.clone().unwrap();
             set(&app, "fit", json!(false));
             set(&app, "scale", json!(1e-6));
-            pump(&mut app, &ctx);
-            let run = jobs.clone();
-            std::thread::spawn(move || run.run_all()).join().unwrap();
-            finish_preview(&app).unwrap();
-            pump(&mut app, &ctx);
+            let run_preview = |app: &mut VectorcraftApp| {
+                pump(app, &ctx);
+                let run = jobs.clone();
+                std::thread::spawn(move || run.run_all()).join().unwrap();
+                finish_preview(app).unwrap();
+                pump(app, &ctx);
+            };
+            run_preview(&mut app);
             let refused = app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().shown_refusal()).unwrap();
             assert_eq!(host::confirm(&mut app, KIND), Err(refused));
             assert!(host::is_open(&app, KIND) && app.opening.pending.is_empty(), "nothing is read");
 
             // OK waits for the preview of the new scale.
             set(&app, "scale", json!(1.0));
-            pump(&mut app, &ctx);
-            let run = jobs.clone();
-            std::thread::spawn(move || run.run_all()).join().unwrap();
-            finish_preview(&app).unwrap();
-            pump(&mut app, &ctx);
+            run_preview(&mut app);
             host::confirm(&mut app, KIND).unwrap();
             assert_eq!(app.opening.pending.len(), 1);
             jobs.run_all();
