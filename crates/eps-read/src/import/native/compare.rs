@@ -767,12 +767,12 @@ impl PageView {
         self.drawn.clear();
     }
 
-    /// Count what lies in `areas` (as [`Self::restyled`] takes them) as type where the layers' type is
-    /// laid out again: the page's type that the layers have as outlines, and those outlines.
+    /// Counts outlined type areas as type when comparing reflowed text. Each page gets the areas
+    /// that touch its region, converted to its pixels.
     pub(super) fn outlined(&mut self, areas: &[Rect], region: Rect) {
         for (i, page) in self.pages.iter_mut().enumerate() {
             let region = if i == 0 { region } else { page.region };
-            page.outlined = areas.iter().map(|r| in_pixels(*r, region, page.scale)).collect();
+            page.outlined = areas.iter().filter(|r| region.overlaps(**r)).map(|r| in_pixels(*r, region, page.scale)).collect();
         }
         self.drawn.clear();
     }

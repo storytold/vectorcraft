@@ -850,8 +850,7 @@ pub(super) fn build_weighing(
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
     let mut page_type_outlined = OutlinedType::default();
-    let non_printing = page.includes_non_printing();
-    let outlined_in = |others: &[Vec<Arc<Node>>]| complete.then(|| outlined_type(others, &doc, non_printing)).flatten();
+    let outlined_in = |others: &[Vec<Arc<Node>>]| outlined_type(others, &doc, frame.as_ref().filter(|_| complete)?);
     let type_shown = (no_slots, none_shown);
     let as_outlines = page_type_elsewhere(type_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere, (outlined_in, &mut page_type_outlined))?;
     take_type_proportions(&mut doc.setup, texts);
@@ -3745,17 +3744,20 @@ struct OutlinedType {
     areas: Vec<Rect>,
 }
 
-/// Finds outlined text when each text object can claim one nearby painted glyph contour per two
-/// non-whitespace characters, rounded up. Objects with the fewest contours to spare go first, with
-/// ties ordered by vertical then horizontal position. Each takes the available contours closest
-/// to its vertical center. The returned areas include nearby contours below the minimum glyph size.
-/// `non_printing` follows [`Frame`].
-fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, non_printing: bool) -> Option<OutlinedType> {
+/// Finds outlined text when each text object can claim one nearby painted contour of glyph size per
+/// two non-whitespace characters, rounded up. The object's center picks its page, with the first
+/// page as a fallback. Contours must have their centers on that page. The page can have the same
+/// contours, under other art. Objects with the fewest contours to spare go first, with ties ordered by
+/// vertical then horizontal position. Each takes the available contours closest to its vertical
+/// center. The returned areas cover the text and nearby eligible contours.
+fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, frame: &Frame<'_>) -> Option<OutlinedType> {
     let mut contours = vec![];
-    painted_contours(&doc.layers, (false, non_printing, None), &mut contours);
+    painted_contours(&doc.layers, (false, frame.non_printing, None), &mut contours);
     if objects.len().saturating_mul(contours.len()) > MAX_PAIRS {
         return None;
     }
+    let pages: Vec<_> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    let first = *pages.first()?;
     let mut near = vec![false; contours.len()];
     let mut matches = vec![];
     for object in objects {
@@ -3771,16 +3773,16 @@ fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, non_printing: bool)
             continue;
         }
         let drawn = extent(object)?;
+        let page = pages.iter().copied().find(|p| p.contains(drawn.center())).unwrap_or(first);
         let reach = drawn.inflate(OUTLINE_REACH, OUTLINE_REACH + size * OUTLINES_APART_EMS);
         let (least, most) = (size * MIN_CONTOUR_EMS, size * MAX_CONTOUR_EMS);
         let mut candidates = vec![];
         for (i, contour) in contours.iter().enumerate() {
             let side = contour.width().max(contour.height());
-            if side <= most && reach.contains(contour.center()) {
+            let middle = contour.center();
+            if side >= least && side <= most && reach.contains(middle) && page.contains(middle) {
                 near[i] = true;
-                if side >= least {
-                    candidates.push(((contour.center().y - drawn.center().y).abs(), i));
-                }
+                candidates.push(((middle.y - drawn.center().y).abs(), i));
             }
         }
         let needed = characters.div_ceil(2);
@@ -3813,11 +3815,12 @@ fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, non_printing: bool)
     Some(found_type)
 }
 
-/// The boxes of the anchor points of each contour that the page draws in `nodes`, painted by its path or
-/// by a compound path it is in (`painted`), with its middle in the box of each clipping path that clips
-/// it (`clip`, those boxes' intersection). `non_printing` as [`on_page`] takes it.
+/// Collects anchor bounds of visible contours painted by their path or enclosing compound path
+/// (`painted`). Skips masked art and art under clips other than single-contour paths. For those
+/// clips, a contour's center must lie in the intersection of their bounds (`clip`).
+/// `non_printing` follows [`on_page`].
 fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (bool, bool, Option<Rect>), out: &mut Vec<Rect>) {
-    for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && on_page(n, non_printing)) {
+    for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && n.extras().mask.is_none() && on_page(n, non_printing)) {
         let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let painted = painted || (outline && paint_shows(n) == Some(true));
         match &n.kind {
@@ -3827,11 +3830,18 @@ fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (bool, b
                 out.extend(boxes.filter(|b| clip.is_none_or(|clip| clip.contains(b.center()))));
             }
             _ => {
-                if let Some(c) = n.children() {
-                    let own = n.clipping_path().and_then(|path| path.geometric_bounds());
-                    let clip = own.map(|own| clip.map_or(own, |clip| clip.intersect(own))).or(clip);
-                    painted_contours(c, (painted, non_printing_in(n, non_printing), clip), out);
-                }
+                let Some(c) = n.children() else { continue };
+                let clip = if let Some(path) = n.clipping_path() {
+                    let bounds = match &path.kind {
+                        NodeKind::Path { path: shape, .. } if shape.subpaths.len() == 1 => path.geometric_bounds(),
+                        _ => None,
+                    };
+                    let Some(own) = bounds else { continue };
+                    Some(clip.map_or(own, |clip| clip.intersect(own)))
+                } else {
+                    clip
+                };
+                painted_contours(c, (painted, non_printing_in(n, non_printing), clip), out);
             }
         }
     }
@@ -5083,10 +5093,27 @@ mod candidate_tests {
             doc
         };
         let outlines = |side: f64, change: &dyn Fn(&mut Node)| outlines_at(side, &[100.0], change);
-        let found = |objects: &[Vec<Arc<Node>>], doc: &Document| outlined_type(objects, doc, false).map(|found| found.objects);
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        let found = |objects: &[Vec<Arc<Node>>], doc: &Document| outlined_type(objects, doc, &frame).map(|found| found.objects);
         let plain = outlines(4.0, &|_| {});
         assert_eq!(found(&[words(100.0)], &plain), Some(1));
         assert_eq!(found(&[words(120.0)], &plain), Some(1), "two and a half times its size below");
+        let page_copy = Frame::alone(&plain, plain.artboards[0].rect);
+        assert!(outlined_type(&[words(100.0)], &plain, &page_copy).is_some(), "the page has the same contours");
+        let mut split = Frame::alone(&empty, Rect::new(0.0, 0.0, 200.0, 110.0));
+        split.pages.push((Rect::new(0.0, 200.0, 200.0, 290.0), Affine::translate(Vec2::new(0.0, -90.0))));
+        assert!(outlined_type(&[words(120.0)], &plain, &split).is_none());
+        let second = outlines_at(4.0, &[120.0], &|_| {});
+        assert!(outlined_type(&[words(120.0)], &second, &split).is_some());
+        let with_dots = outlines(4.0, &|n| {
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(15.0, 93.0, 16.0, 94.0)).subpaths);
+            }
+        });
+        let areas = |doc| outlined_type(&[words(100.0)], doc, &frame).map(|found| found.areas);
+        let Some(expected) = areas(&plain) else { panic!("the five glyph contours should match") };
+        assert_eq!(areas(&with_dots), Some(expected));
         assert_eq!(found(&[words(150.0)], &plain), None, "too far below");
         assert_eq!(found(&[words(100.0), words(110.0)], &plain), None, "five contours for twenty letters");
         assert_eq!(found(&[words(100.0)], &outlines(1.0, &|_| {})), None, "dots are too small");
@@ -5108,13 +5135,20 @@ mod candidate_tests {
             *printable = false;
         }
         assert_eq!(found(&[words(100.0)], &unprinted), None, "a layer that doesn't print");
+        let mut masked = plain.clone();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::group(masked.alloc_id(), vec![]), true);
+        Arc::make_mut(&mut masked.layers[0]).extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(found(&[words(100.0)], &masked), None);
         // A clip group whose clipping path lies at `x` holds the outlines.
-        let clipped = |x: f64| {
+        let clipped = |x: f64, extra_contour: bool| {
             let mut doc = plain.clone();
             let mut children = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
             let mut path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 90.0, x + 40.0, 110.0)), Appearance::default());
-            if let NodeKind::Path { clipping, .. } = &mut path.kind {
+            if let NodeKind::Path { clipping, path, .. } = &mut path.kind {
                 *clipping = true;
+                if extra_contour {
+                    path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(x + 5.0, 95.0, x + 30.0, 105.0)).subpaths);
+                }
             }
             children.insert(0, Arc::new(path));
             let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
@@ -5122,8 +5156,9 @@ mod candidate_tests {
             doc.insert(Some(layer), 0, group).unwrap();
             doc
         };
-        assert_eq!(found(&[words(100.0)], &clipped(0.0)), Some(1), "inside the clipping path");
-        assert_eq!(found(&[words(100.0)], &clipped(100.0)), None, "clipped away");
+        assert_eq!(found(&[words(100.0)], &clipped(0.0, false)), Some(1), "inside the clipping path");
+        assert_eq!(found(&[words(100.0)], &clipped(100.0, false)), None, "clipped away");
+        assert_eq!(found(&[words(100.0)], &clipped(0.0, true)), None);
         // Spaces draw nothing, so they need no outlines.
         let mut spaces = words(20.0);
         if let NodeKind::Text(t) = &mut Arc::make_mut(&mut spaces[0]).kind {
