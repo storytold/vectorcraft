@@ -9086,7 +9086,8 @@ The rest of this section is VectorCraft's own rules:
   folder should be, the status bar says that the folder cannot be read.
 - These two notes, the names of startup scripts that could not start, and the message of each startup script that
   failed or was stopped stay in the status bar after the last run ends: the status bar shows the first of them, and
-  its hover lists them all, then the last run's message.
+  its hover lists them all, then the last run's message. At launch, the notices about saved preferences, the graphics
+  and Safe Mode come before them, and the hover lists at most 30 lines of notices and notes.
 - The scripts run one at a time, sorted by name without regard to case, then by name. Each runs as `script.run` runs a
   file, with the same limits, and each that changes a document adds its own Run Script undo step. The chosen script
   runs after the last of them.
