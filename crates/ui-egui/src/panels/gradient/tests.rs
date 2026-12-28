@@ -2699,6 +2699,62 @@ fn the_midpoints_menu_sets_the_curve() {
     assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
 }
 
+/// The controls of the captioned settings start at one x.
+#[test]
+fn the_settings_line_up_after_their_captions() {
+    let rig = Rig::new(app(json!({"gradient": {}})));
+    let edges = ["Presets", "Method", "Midpoints", "Spread"].map(|name| rig.target(name).rect.left());
+    for edge in &edges[1..] {
+        assert!((edge - edges[0]).abs() <= 0.5, "{edges:?}");
+    }
+}
+
+/// The Opacity and Location fields of a stop are beside each other where they fit, and one under the other at one x in
+/// a narrow panel, with Delete Stop beside Location at both widths.
+#[test]
+fn the_stop_fields_stack_in_a_narrow_panel() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    for (width, stacked) in [(420.0, false), (200.0, true)] {
+        rig.fixture.room(vec2(width, 1200.0)).settle();
+        let [opacity, location, delete] = ["Opacity", "Location", "Delete Stop"].map(|name| rig.target(name).rect);
+        assert_eq!(location.top() >= opacity.bottom(), stacked, "at {width}: {opacity:?} {location:?}");
+        assert_eq!((location.left() - opacity.left()).abs() <= 0.5, stacked, "at {width}: {opacity:?} {location:?}");
+        assert!(delete.left() >= location.right() && delete.y_range().contains(location.center().y), "at {width}: {location:?} {delete:?}");
+    }
+}
+
+/// The type buttons stay on one line in a narrow panel, where they go under the thumbnail.
+#[test]
+fn the_type_buttons_keep_one_line_in_a_narrow_panel() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    rig.fixture.room(vec2(200.0, 1200.0)).settle();
+    let [thumbnail, first, last] = ["Gradient Fill", "Linear Gradient", "Freeform Gradient"].map(|name| rig.target(name).rect);
+    assert!((first.top() - last.top()).abs() <= 0.5, "{first:?} {last:?}");
+    assert!(first.top() >= thumbnail.bottom(), "{thumbnail:?} {first:?}");
+}
+
+/// The two percent fields of a freeform gradient's point have captions.
+#[test]
+fn the_point_fields_have_captions() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        let field = rig.target(name).rect;
+        let caption = rig.fixture.texts().iter().find(|run| run.text == name).unwrap_or_else(|| panic!("no caption `{name}`")).rect;
+        assert!(caption.right() <= field.left() && field.y_range().contains(caption.center().y), "{name}: {caption:?} {field:?}");
+    }
+}
+
+/// A caption's colon is not part of its control's name, and the type buttons read the caption's translation.
+#[test]
+fn a_control_is_named_by_its_caption_without_the_colon() {
+    for (caption, name) in [("Type:", "Type"), ("Type\u{a0}:", "Type"), ("类型：", "类型"), ("Direction", "Direction")] {
+        assert_eq!(named(caption), name);
+    }
+}
+
 /// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one
 /// the shown gradient already has sets it on the others too.
 #[test]

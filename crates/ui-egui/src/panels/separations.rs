@@ -17,10 +17,9 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, ToggleColumn, TooltipSpec, announce, clicked,
+    Bind, CollectionEvent, ColumnSpec, Entry, FieldLayout, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, ToggleColumn, TooltipSpec, announce, clicked,
 };
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
@@ -501,20 +500,21 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     // Profile Mismatches and Missing Profiles: what opening and pasting ask about.
-    let asks: [(&str, &str, &'static str, bool); 3] = [
-        ("askMismatchOpen", tl!("Profile Mismatches:"), tl!("Ask When Opening"), st.ask_mismatch_open),
-        ("askMismatchPaste", "", tl!("Ask When Pasting"), st.ask_mismatch_paste),
-        ("askMissingOpen", tl!("Missing Profiles:"), tl!("Ask When Opening"), st.ask_missing_open),
-    ];
-    for (key, heading, label, on) in asks {
-        if !heading.is_empty() {
-            Text::new(heading).show(ui);
-        }
-        // The two "Ask When Opening" boxes share a label: the key tells them apart.
-        let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
-        if let Some(on) = value {
-            act(app, "edit.colorSettings", json!({ key: on }));
-        }
+    let mismatches =
+        [("askMismatchOpen", tl!("Ask When Opening"), st.ask_mismatch_open), ("askMismatchPaste", tl!("Ask When Pasting"), st.ask_mismatch_paste)];
+    let missing = [("askMissingOpen", tl!("Ask When Opening"), st.ask_missing_open)];
+    for (caption, boxes) in [(tl!("Profile Mismatches:"), &mismatches[..]), (tl!("Missing Profiles:"), &missing[..])] {
+        Field::new(caption).layout(FieldLayout::Above).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for &(key, label, on) in boxes {
+                    // The two "Ask When Opening" boxes share a label: the key tells them apart.
+                    let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
+                    if let Some(on) = value {
+                        act(app, "edit.colorSettings", json!({ key: on }));
+                    }
+                }
+            });
+        });
     }
     Row::new().show(ui, |ui, _| {
         let load = tl!("Load Profile…");
@@ -622,18 +622,20 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
         vectorcraft_doc::ColorMode::Cmyk => tl!("Working CMYK: {name}"),
     };
     let working = crate::i18n::fmt(working, &[("name", &row.working)]);
-    let mut listed = None;
-    Text::new(tl!("Assign:")).show(ui);
-    let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
-        Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
-        Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
-        Row::new().show(ui, |ui, _| {
-            Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
-            let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
-            listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+    let (mut listed, mut chosen) = (None, None);
+    Field::new(tl!("Assign:")).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
+            Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
+            Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
+            Row::new().show(ui, |ui, _| {
+                Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
+                let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
+                listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+            });
         });
+        chosen = group.output.value().copied();
     });
-    let radio = group.output.value().copied().and_then(|c| row.params(c, shown));
+    let radio = chosen.and_then(|c| row.params(c, shown));
     if let Some(p) = listed.and_then(|n| row.params(AssignChoice::Profile, Some(&n))).or(radio) {
         act(app, "edit.assignProfile", p);
     }
