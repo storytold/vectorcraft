@@ -314,12 +314,12 @@ fn candidates<'a>(
         }
         true
     };
-    let name = Some(name).filter(|n| !unfollowed(n) && charge(n.len()));
+    let name = Some(name).filter(|n| !unfollowed(n) && charge(folder.len().saturating_add(n.len())));
     let first = name.and_then(|n| join(folder, n));
     let inside = name.into_iter().flat_map(move |n| {
         paths
             .iter()
-            .take_while(move |p| charge(p.len().saturating_add(n.len())))
+            .take_while(move |p| charge(folder.len().saturating_add(p.len()).saturating_add(n.len())))
             .filter(|p| !unfollowed(p))
             .filter_map(move |p| walk(folder, p))
             .filter_map(move |p| join(&p, n))
@@ -354,6 +354,15 @@ mod tests {
         assert!(cut.replace(false));
         assert!(candidates("", "/absolute", &paths, &examined, &cut).next().is_none());
         assert!(!cut.get());
+    }
+
+    #[test]
+    fn both_candidates_charge_the_including_directory() {
+        let examined = Cell::new(0);
+        let cut = Cell::new(false);
+        let paths = [".".to_string()];
+        let _ = candidates("deep/path", "x", &paths, &examined, &cut).count();
+        assert_eq!(examined.get(), 11 + 12);
     }
 
     #[test]
