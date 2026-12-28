@@ -1469,6 +1469,30 @@ fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process
     (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
 }
 
+/// A window started with `--control <port>` alone makes a token of its own: a connection that does not send it first is
+/// answered with a refusal, and its request does not reach the window.
+#[test]
+fn a_control_port_without_a_token_given_still_asks_every_connection_for_one() {
+    use std::io::{BufRead as _, Write as _};
+    let mut control = automation_args::ControlArg::default();
+    assert_eq!(control.consume("--control=0", &mut std::iter::empty()), Ok(true));
+    // Not `control_channel`, which also reads the environment of the test run.
+    let (port, token) = token_of(&control.options()).unwrap();
+    let (_, token) = token.expect("a token");
+    assert!(craft::automation::security::validate_token(&token).is_ok(), "the token is one a connection has to know");
+    let host = craft::ui::runtime::windows::WindowHost::of(&egui::Context::default());
+    let (requests, listening) = server::listen(port.unwrap(), token, host).unwrap();
+    let mut stream = std::net::TcpStream::connect(listening.addr).unwrap();
+    // Only stops a hung test.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    writeln!(stream, r#"{{"id": 1, "method": "app.quit", "params": {{}}}}"#).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!((&reply["ok"], &reply["error"]), (&serde_json::json!(false), &serde_json::json!("authentication required")));
+    assert!(requests.try_recv().is_err(), "the request did not reach the window");
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {

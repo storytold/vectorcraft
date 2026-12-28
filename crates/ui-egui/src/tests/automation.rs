@@ -890,43 +890,179 @@ fn record(seen: &Access) -> impl FnOnce(&mut VectorcraftApp) -> Result<Value, St
     }
 }
 
-/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does.
+/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does so
+/// only once the person has put another folder in place of the one the request gave.
 #[test]
-fn a_package_a_request_confirms_stays_inside_the_write_root() {
-    let (mut app, tx, base) = confined("confirm-package");
+fn a_package_a_request_fills_stays_inside_the_write_root_until_the_person_gives_the_folder() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-package");
+        changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+        app.run("file.save", json!({})).unwrap();
+        later_frames(&mut app);
+        app.run("ui.packageDialog", json!({})).unwrap();
+        let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
+        let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+        assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
+        assert!(r.to_string().contains("outside the write root"), "{r}");
+        assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+
+        let own = base.join("outside/own");
+        std::fs::create_dir_all(&own).unwrap();
+        let folder = [("folder", json!(s(own.clone())))];
+        person_confirms(&mut app, if by_person { &folder[..] } else { &[] });
+        assert!(!base.join("outside/pack").exists(), "the request's folder stays unwritten, by the person: {by_person}");
+        assert_eq!(own.join("pack/doc.vectorcraft").is_file(), by_person, "the person's folder is not confined");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does so only
+/// once the person has put other folders in place of those the request gave.
+#[test]
+fn a_batch_a_request_fills_stays_inside_the_write_root_until_the_person_gives_the_folders() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-batch");
+        let step = json!(["shape.rectangle", {"x": 1, "y": 1, "width": 5, "height": 5}]);
+        app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
+        crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
+        let fields = json!([
+            {"field": "folder", "value": s(base.join("in"))},
+            {"field": "destination", "value": "folder"},
+            {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
+        ]);
+        let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+        assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
+        assert!(r.to_string().contains("outside the write root"), "{r}");
+
+        std::fs::create_dir_all(base.join("person")).unwrap();
+        std::fs::copy(base.join("in/a.svg"), base.join("person/a.svg")).unwrap();
+        let folders = [("folder", json!(s(base.join("person")))), ("destinationFolder", json!(s(base.join("outside/own"))))];
+        person_confirms(&mut app, if by_person { &folders[..] } else { &[] });
+        assert!(!base.join("outside/batch").exists(), "the request's folder stays unwritten, by the person: {by_person}");
+        assert_eq!(base.join("outside/own").is_dir(), by_person, "the person's folder is not confined");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A path from automation confines the answer to its dialog and follows the path into a new dialog.
+#[test]
+fn a_path_automation_gave_a_dialog_confines_the_persons_answer_until_it_is_replaced() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let (mut app, tx, base) = confined("given-path");
     changed_document(&mut app, &base.join("out/doc.vectorcraft"));
     app.run("file.save", json!({})).unwrap();
     later_frames(&mut app);
-    app.run("ui.packageDialog", json!({})).unwrap();
-    let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
-    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
-    assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
-    assert!(r.to_string().contains("outside the write root"), "{r}");
-    assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+    let confined_now = |app: &mut VectorcraftApp| {
+        let mut seen = false;
+        app.with_dialog_origin(|_| seen = vectorcraft_engine::file_access::current().is_some());
+        seen
+    };
+    let top = |app: &VectorcraftApp| open_dialogs(app).pop().expect("an open dialog").id;
+    let person_types = |app: &mut VectorcraftApp, folder: &str| {
+        let id = top(app);
+        answer_dialog(app, id, &[("folder", json!(s(base.join(folder))))], false);
+    };
+    let request_sets = |app: &mut VectorcraftApp, field: &str, value: String| {
+        let r = request(app, &tx, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": "ui.packageDialog", "params": {}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!confined_now(&mut app), "the folder is the app's own");
 
-    person_confirms(&mut app, &[]);
-    assert!(base.join("outside/pack/doc.vectorcraft").is_file(), "the person's OK is not confined");
+    person_types(&mut app, "outside/person");
+    request_sets(&mut app, "name", "pack".into());
+    assert!(!confined_now(&mut app), "the request gave no path");
+
+    request_sets(&mut app, "folder", s(base.join("outside")));
+    assert!(confined_now(&mut app), "the dialog still holds the request's folder");
+    assert!(confined_now(&mut app), "a later pump can still act on the request's folder");
+    let (ctx, host) = (app.ui_ctx.clone().unwrap(), app.dialogs().unwrap());
+    let package = top(&app);
+    let other = HostedParamDialog::new(&ctx, "testOtherAnswer", DialogFields::new(), |_| ParamDialog::new("testOtherAnswer", "Other dialog", vec![]))
+        .held_ok();
+    let other = host.with(|h| h.open(other));
+    assert_eq!(top(&app), other);
+    host.with(|h| h.confirm_by_id(&ctx, other));
+    assert_eq!(host.with(|h| h.held_state(other)), Some(HeldOk::Waiting));
+    assert!(!confined_now(&mut app), "the other dialog's held OK uses the person's access");
+    assert!(host.with(|h| h.cancel_by_id(&ctx, other)));
+    assert!(!confined_now(&mut app), "the other dialog's closing answer uses the person's access");
+    assert!(confined_now(&mut app), "the underlying dialog still holds the request's folder");
+
+    host.with(|h| h.confirm_by_id(&ctx, package));
+    assert_eq!(host.with(|h| h.held_state(package)), Some(HeldOk::Waiting));
+    assert!(confined_now(&mut app), "the dialog's own held OK uses the roots");
+    host.with(|h| h.get_mut_by_id::<HostedParamDialog>(package).unwrap().answer_ok(Err("Try again".into())));
+    let mut save_confined = true;
+    app.with_dialog_origin(|app| save_confined = app.answered_access().0.is_confined());
+    assert!(!save_confined, "the answer to a save's own question is the person's");
+    person_types(&mut app, "outside/person");
+    assert!(!confined_now(&mut app), "the person's folder took its place");
+
+    app.ui.answering_control = true;
+    person_types(&mut app, "outside/typed");
+    app.ui.answering_control = false;
+    assert!(confined_now(&mut app), "injected input typed the folder");
+
+    assert!(host.with(|h| h.cancel_by_id(&ctx, package)));
+    let mut question = None;
+    app.with_dialog_origin(|_| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the closed dialog's answer uses the roots");
+        let mut fields = DialogFields::new();
+        fields.set("folder", s(base.join("outside/typed")));
+        let dialog = HostedParamDialog::new(&ctx, "testFollowUp", fields, |_| ParamDialog::new("testFollowUp", "Continue?", vec![]));
+        question = Some(host.with(|h| h.open(dialog)));
+    });
+    let question = question.expect("the follow-up question opened");
+    assert_eq!(top(&app), question);
+    app.with_dialog_origin(|_| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the follow-up question keeps the roots");
+        assert!(host.with(|h| h.confirm_by_id(&ctx, question)));
+    });
+    assert!(!confined_now(&mut app), "the previous pump finished the follow-up answer");
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does.
 #[test]
-fn a_batch_a_request_confirms_stays_inside_the_write_root() {
-    let (mut app, tx, base) = confined("confirm-batch");
-    let step = json!(["shape.rectangle", {"x": 1, "y": 1, "width": 5, "height": 5}]);
-    app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
-    crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
-    let fields = json!([
-        {"field": "folder", "value": s(base.join("in"))},
-        {"field": "destination", "value": "folder"},
-        {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
-    ]);
-    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
-    assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
-    assert!(r.to_string().contains("outside the write root"), "{r}");
+fn preferences_confine_the_folders_a_request_supplied() {
+    use crate::prefs_dialog;
 
-    person_confirms(&mut app, &[]);
-    assert!(base.join("outside/batch").is_dir(), "the person's OK is not confined");
+    let (mut app, tx, base) = confined("preferences-folders");
+    let before = app.session.prefs.to_json();
+    let outside = s(base.join("outside"));
+    let mine = base.join("outside/mine");
+    std::fs::create_dir(&mine).unwrap();
+    let mine = s(mine);
+    let inside = s(base.join("in"));
+    prefs_dialog::open(&mut app, Some("File Handling"));
+    let set = |app: &mut VectorcraftApp, fields: Value| request(app, &tx, "ui.dialog.set", json!({"dialog": "preferences", "fields": fields}));
+    let reply = set(
+        &mut app,
+        json!([
+            {"field": "templatesFolder", "value": outside},
+            {"field": "fontsFolder", "value": inside},
+            {"field": "pluginsFolder", "value": inside},
+        ]),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let error = prefs_dialog::confirm(&mut app).unwrap_err();
+    assert!(error.contains("outside the write root"), "{error}");
+    assert_eq!(app.session.prefs.to_json()["templatesFolder"], before["templatesFolder"]);
+    assert_eq!(app.session.prefs.to_json()["fontsFolder"], before["fontsFolder"]);
+    assert_eq!(app.session.prefs.to_json()["pluginsFolder"], before["pluginsFolder"]);
+    assert_eq!(prefs_dialog::fields(&app).unwrap()["templatesFolder"], json!(outside));
+
+    prefs_dialog::set_field(&mut app, "templatesFolder", json!(mine)).unwrap();
+    prefs_dialog::confirm(&mut app).unwrap();
+    let saved = app.session.prefs.to_json();
+    assert_eq!(saved["templatesFolder"], json!(mine));
+    for key in ["fontsFolderConfined", "pluginsFolderConfined"] {
+        assert_eq!(saved[key]["folder"], json!(inside));
+        assert_eq!(saved[key]["lifted"], Value::Null);
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -716,7 +716,11 @@ fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Resu
         }
         return Ok((None, None));
     }
-    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    token_of(&ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?)
+}
+
+/// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
+fn token_of(options: &ControlOptions) -> Result<ControlChannel, String> {
     let port = options.port;
     // Read before the window opens: a token file that can't be read keeps the app from starting
     // rather than leaving the channel open without one.

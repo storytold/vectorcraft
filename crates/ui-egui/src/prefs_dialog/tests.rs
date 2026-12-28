@@ -2763,6 +2763,51 @@ fn a_typed_folder_is_saved() {
     }
 }
 
+#[test]
+fn apply_confines_a_folder_typed_during_an_automated_pass() {
+    use egui::accesskit::{Action, Role};
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let (a, _picker) = with_picker("File Handling");
+    let base = temp_folder("automated-folder-input");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    let mine = base.join("mine");
+    for dir in [&root, &outside, &mine] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let roots = AutomationRoots::new(&[&root], &[&root]).unwrap();
+    let mut a = a.with_automation_roots(roots);
+    let key = "templatesFolder";
+    let before = a.session.prefs.to_json()[key].clone();
+    let (_, input) = folder_row(&mut a, key, "Templates Folder");
+    act(&mut a, input, Action::Focus);
+    let outside = outside.to_string_lossy().into_owned();
+    a.ui.answering_control = true;
+    app_tree(&mut a, vec![egui::Event::Text(outside.clone())]);
+    app_tree(
+        &mut a,
+        vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+    );
+    a.ui.answering_control = false;
+    assert_eq!(field(&a, key), json!(outside));
+
+    let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+    act(&mut a, apply, Action::Click);
+    assert_eq!(a.session.prefs.to_json()[key], before);
+    assert_eq!(field(&a, key), json!(outside));
+    let error = a.prefs.as_ref().unwrap().state.error.as_deref().unwrap();
+    assert!(error.contains("outside the write root"), "{error}");
+
+    let mine = mine.to_string_lossy().into_owned();
+    set_field(&mut a, key, json!(mine)).unwrap();
+    let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+    act(&mut a, apply, Action::Click);
+    assert_eq!(a.session.prefs.to_json()[key], json!(mine));
+    assert_eq!(a.prefs.as_ref().unwrap().state.error, None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
 #[test]
 fn restoring_the_saved_folder_skips_prefs_set() {
