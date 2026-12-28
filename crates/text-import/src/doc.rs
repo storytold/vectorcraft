@@ -2236,7 +2236,7 @@ impl<'a> Reader<'a> {
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![], pictures })
+        Ok(Story { runs, paras, right_markers: vec![], pictures, one_chunk: false })
     }
 }
 

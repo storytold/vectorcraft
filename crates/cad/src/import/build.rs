@@ -24,7 +24,6 @@ use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw
 use super::hatch::{Grad, Second};
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
-use crate::dwg::NO_MEMORY;
 use crate::{CAP_HEIGHT, MAX_NEST};
 
 /// Points per millimetre.
@@ -259,9 +258,8 @@ pub(crate) struct Build<'d, 'a> {
     d: &'d Drawing<'a>,
     o: &'d ImportOptions,
     most: Most,
-    /// How often the free memory was checked, and whether it ran out ([`Build::has_memory`]).
+    /// How often the free memory was checked ([`Build::keep_within_memory`]).
     memory_checks: usize,
-    no_memory: bool,
     conv: Converter,
     doc: Document,
     /// Block items by upper-case name.
@@ -380,7 +378,6 @@ impl<'d, 'a> Build<'d, 'a> {
             o,
             most: Most::of(Chunks::default()),
             memory_checks: 0,
-            no_memory: false,
             conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
@@ -436,34 +433,79 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// Whether there is memory for more objects. It is checked past the limits of one chunk only
-    /// ([`MEMORY_CHECKS`]); once it ran out nothing more is made, and [`Self::run`] fails.
-    fn has_memory(&mut self) -> bool {
-        if self.nodes > MAX_NODES || self.elements > MAX_ELEMENTS || self.text_bytes > MAX_TEXT_BYTES || self.dash_values > MAX_DASH_VALUES {
-            let made = (self.nodes / (MAX_NODES / MEMORY_CHECKS))
-                .saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS))
-                .saturating_add(self.text_bytes / (MAX_TEXT_BYTES / MEMORY_CHECKS))
-                .saturating_add(self.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS));
-            if made > self.memory_checks {
-                self.memory_checks = made;
-                self.no_memory = self.no_memory || need_memory(0).is_err();
+    /// Keeps to the limits of one chunk from here on when more was made and the memory runs out: what is
+    /// past them is left out with a warning, as in a drawing of one chunk. `more` objects are about to be made.
+    /// The memory is checked past those limits only ([`MEMORY_CHECKS`]).
+    fn keep_within_memory(&mut self, more: usize) {
+        let nodes = self.nodes.saturating_add(more);
+        let past = nodes > MAX_NODES || self.elements > MAX_ELEMENTS || self.text_bytes > MAX_TEXT_BYTES || self.dash_values > MAX_DASH_VALUES;
+        if !past || self.conv.chunks == Chunks::default() {
+            return;
+        }
+        let made = (nodes / (MAX_NODES / MEMORY_CHECKS))
+            .saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS))
+            .saturating_add(self.text_bytes / (MAX_TEXT_BYTES / MEMORY_CHECKS))
+            .saturating_add(self.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS));
+        if made > self.memory_checks {
+            self.memory_checks = made;
+            if need_memory(0).is_err() {
+                self.conv.keep_to_one_chunk();
+                self.follow_chunks();
             }
         }
-        !self.no_memory
     }
 
-    /// Charge `bytes` against the text budget and check available memory.
-    fn charge_text(&mut self, bytes: usize) -> bool {
-        match self.text_bytes.checked_add(bytes).filter(|t| *t <= self.most.text_bytes) {
-            Some(t) => {
-                self.text_bytes = t;
-                self.has_memory()
-            }
-            None => {
-                self.warn(TOO_MUCH_TEXT);
-                false
-            }
+    /// Takes over the limits of one chunk once the converter keeps to it.
+    fn follow_chunks(&mut self) {
+        if self.conv.chunks == Chunks::default() {
+            self.most = Most::of(self.conv.chunks);
         }
+    }
+
+    /// Charge `bytes` against the text budget; false (with a warning) when they don't fit.
+    fn charge_text(&mut self, bytes: usize) -> bool {
+        let before = self.text_bytes;
+        if let Some(t) = before.checked_add(bytes).filter(|t| *t <= self.most.text_bytes) {
+            self.text_bytes = t;
+            self.keep_within_memory(0);
+            if t <= self.most.text_bytes {
+                return true;
+            }
+            self.text_bytes = before;
+        }
+        self.warn(TOO_MUCH_TEXT);
+        false
+    }
+
+    /// Charge `elements` against the path point budget; false (with a warning) when they don't fit.
+    fn charge_elements(&mut self, elements: usize) -> bool {
+        let before = self.elements;
+        if let Some(n) = before.checked_add(elements).filter(|n| *n <= self.most.elements) {
+            self.elements = n;
+            self.keep_within_memory(0);
+            if n <= self.most.elements {
+                return true;
+            }
+            self.elements = before;
+        }
+        self.warn(TOO_MANY_POINTS);
+        false
+    }
+
+    /// Charge `copies` of a dash pattern of `values` against the dash budget; false (with a warning) when
+    /// they don't fit.
+    fn charge_dashes(&mut self, values: usize, copies: usize) -> bool {
+        let before = self.dash_values;
+        if let Some(n) = values.checked_mul(copies).and_then(|v| before.checked_add(v)).filter(|n| *n <= self.most.dash_values) {
+            self.dash_values = n;
+            self.keep_within_memory(0);
+            if n <= self.most.dash_values {
+                return true;
+            }
+            self.dash_values = before;
+        }
+        self.warn(TOO_MANY_DASHES);
+        false
     }
 
     /// What the import has taken from its limits so far.
@@ -537,26 +579,34 @@ impl<'d, 'a> Build<'d, 'a> {
     /// are converted a batch at a time.
     fn layout_art(&mut self, layout: &LayoutDef, parts: &Parts<'_>) -> Result<Art, String> {
         let mut art = Art::default();
+        let several_chunks = self.conv.chunks != Chunks::default();
         match parts.not_held() {
+            // The items of a drawing of several chunks have a limit, which is that of one once memory is short.
+            None if several_chunks => {
+                for records in self.d.layout_records(layout).chunks(HELD_BATCH) {
+                    self.add_art(&mut art, records);
+                    self.keep_items_within_memory();
+                }
+            }
             None => {
                 for records in self.d.layout_records(layout).chunks(HELD_BATCH) {
                     let items = self.conv.items(records);
                     self.held_cost = items.iter().fold(self.held_cost, |cost, it| cost.plus(item_cost(it)));
                     art.items.extend(items);
-                    Self::has_room_for_more(&self.conv, self.held_cost)?;
                 }
             }
             Some(parts) => {
                 let (paper, block) = self.d.layout_art(layout);
                 if let Some(paper) = paper {
                     parts.each_batch(|entities| {
-                        self.add_art(&mut art, &reader::records_in(entities, paper))?;
-                        Self::has_room_for_more(&self.conv, self.held_cost)
+                        self.add_art(&mut art, &reader::records_in(entities, paper));
+                        self.keep_items_within_memory();
+                        Ok(())
                     })?;
                 }
                 for records in block.chunks(HELD_BATCH) {
-                    self.add_art(&mut art, records)?;
-                    Self::has_room_for_more(&self.conv, self.held_cost)?;
+                    self.add_art(&mut art, records);
+                    self.keep_items_within_memory();
                 }
             }
         }
@@ -564,18 +614,25 @@ impl<'d, 'a> Build<'d, 'a> {
         Ok(art)
     }
 
-    /// Checks free memory once a drawing with multiple chunks exceeds one chunk's limits.
-    fn has_room_for_more(conv: &Converter, cost: Cost) -> Result<(), String> {
-        if conv.chunks == Chunks::default() {
-            return Ok(());
-        }
+    /// Keeps to the limits of one chunk from here on when the items held are past them and there isn't the
+    /// memory for another batch.
+    fn keep_items_within_memory(&mut self) {
+        Self::check_items(&mut self.conv, self.held_cost);
+        self.follow_chunks();
+    }
+
+    /// Has `conv` keep to one chunk when its items, which take `cost`, are past the limits of one and there
+    /// isn't the memory for another batch.
+    fn check_items(conv: &mut Converter, cost: Cost) {
         let past = cost.nodes > MAX_NODES || cost.elements > MAX_ELEMENTS || cost.text_bytes > MAX_TEXT_BYTES || conv.past_one_chunk();
-        if past { need_memory(CHUNK_MEMORY).map_err(|_| NO_MEMORY.to_string()) } else { Ok(()) }
+        if past && conv.chunks != Chunks::default() && need_memory(CHUNK_MEMORY).is_err() {
+            conv.keep_to_one_chunk();
+        }
     }
 
     /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
     /// import they only add to its bounds, which place the drawing.
-    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) -> Result<(), String> {
+    fn add_art(&mut self, art: &mut Art, records: &[EntityRecord<'_>]) {
         for it in self.conv.items(records) {
             let own = item_cost(&it);
             let cost = art.cost.plus(own);
@@ -587,16 +644,12 @@ impl<'d, 'a> Build<'d, 'a> {
             if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
                 self.warn(warning);
                 art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
-                if self.no_memory {
-                    return Err(NO_MEMORY.into());
-                }
                 continue;
             }
             art.cost = cost;
             self.held_cost = self.held_cost.plus(own);
             art.items.push(it);
         }
-        Ok(())
     }
 
     /// Import `layout`, whose entities `parts` gives; `natural` and `ratio` are points per drawing unit in
@@ -619,10 +672,8 @@ impl<'d, 'a> Build<'d, 'a> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
         }
+        let several_chunks = self.conv.chunks != Chunks::default();
         let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
-        if self.no_memory {
-            return Err(NO_MEMORY.into());
-        }
         let mut refused = None;
         let (k, size, offset) = match self.placement(bounds, natural, ratio, self.o.fit) {
             Err(why) if fit_on_refusal && !self.o.fit => {
@@ -638,10 +689,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if cancel::is_cancelled() {
             return Err(CANCELED.into());
         }
-        if self.no_memory {
-            return Err(NO_MEMORY.into());
-        }
-        let check_save = self.conv.chunks != Chunks::default() || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2;
+        let check_save = several_chunks || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2;
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -720,9 +768,6 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// A block's items (read once).
     fn block(&mut self, name: &str) -> Option<Rc<Vec<Item>>> {
-        if self.no_memory {
-            return None;
-        }
         if let Some(b) = self.blocks.get(name) {
             return Some(b.clone());
         }
@@ -734,13 +779,10 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut cost = self.held_cost;
         let mut items = self.conv.block_items(name, def.prefix.as_deref(), &def.records, def.refs.clone(), |conv, batch| {
             cost = batch.iter().fold(cost, |cost, it| cost.plus(item_cost(it)));
-            self.no_memory = Self::has_room_for_more(conv, cost).is_err();
-            !self.no_memory
+            Self::check_items(conv, cost);
         });
-        if self.no_memory {
-            return None;
-        }
         self.held_cost = cost;
+        self.follow_chunks();
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
@@ -1260,9 +1302,7 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// One item as an object, drawn by `map` (world coordinates to its parent's space).
     fn item(&mut self, it: &Item, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
-        if !self.has_memory() {
-            return None;
-        }
+        self.keep_within_memory(1);
         if self.nodes >= self.most.nodes {
             self.warn(TOO_MANY);
             return None;
@@ -1338,13 +1378,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// lineweight).
     fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
         let fill = matches!(look, Look::Fill | Look::Solid | Look::Gradient(_));
-        let n = bp.elements().len();
-        if self.elements.saturating_add(n) > self.most.elements {
-            self.warn(TOO_MANY_POINTS);
-            return None;
-        }
-        self.elements += n;
-        if !self.has_memory() {
+        if !self.charge_elements(bp.elements().len()) {
             return None;
         }
         let mut bp = bp.clone();
@@ -1383,19 +1417,11 @@ impl<'d, 'a> Build<'d, 'a> {
                 }
             } else if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
                 && let Some((dash, dots)) = self.dash(&self.linetype(p, inh), p, scale)
+                && self.charge_dashes(dash.pattern.len(), copies)
             {
-                match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= self.most.dash_values) {
-                    Some(n) => {
-                        self.dash_values = n;
-                        if !self.has_memory() {
-                            return None;
-                        }
-                        s.dash = Some(dash);
-                        if dots {
-                            s.cap = LineCap::Round;
-                        }
-                    }
-                    None => self.warn(TOO_MANY_DASHES),
+                s.dash = Some(dash);
+                if dots {
+                    s.cap = LineCap::Round;
                 }
             }
             ap.keep_strokes_in_range();
@@ -1407,6 +1433,7 @@ impl<'d, 'a> Build<'d, 'a> {
             // Several loops (a hatch with islands) paint as one compound path. Each loop is an
             // object of its own, so it counts against the node limit like any other (`item`
             // counts the compound path itself).
+            self.keep_within_memory(path.subpaths.len());
             if self.nodes.saturating_add(path.subpaths.len()) >= self.most.nodes {
                 self.warn(TOO_MANY);
                 return None;
@@ -2284,10 +2311,11 @@ mod tests {
         }
     }
 
-    /// Text, dash and path point charges check memory when they cross one chunk's limit.
+    /// Text, dashes, path points and objects past one chunk's limit are left out with its warning when the
+    /// memory runs out. The import goes on.
     #[test]
     #[cfg(not(target_family = "wasm"))]
-    fn text_dash_and_point_charges_check_memory_past_one_chunk() {
+    fn what_is_past_one_chunk_without_memory_is_left_out_with_a_warning() {
         let tags = craft_dxf::parse(EMPTY).unwrap();
         let mut d = Drawing::read(craft_dxf::model::Document::read(&tags));
         d.linetypes.insert("DASHED".into(), vec![1.0, -1.0]);
@@ -2307,12 +2335,30 @@ mod tests {
         vectorcraft_doc::source::with_free(Some(0), None, || {
             let mut undashed = || points.path(&line, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_some();
             assert_eq!([undashed(), undashed()], [true, false]);
-            assert!(points.no_memory, "the import fails, also when this was its last path");
+            assert_eq!((points.elements, points.warnings), (MAX_ELEMENTS, vec![TOO_MANY_POINTS.to_string()]));
             assert!(text.charge_text(MAX_TEXT_BYTES));
             assert!(!text.charge_text(1));
-            let mut draw = || dashes.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &Inherit::default());
-            assert!(draw().unwrap().appearance.stroke().unwrap().dash.is_some());
-            assert!(draw().is_none());
+            assert_eq!((text.text_bytes, text.warnings), (MAX_TEXT_BYTES, vec![TOO_MUCH_TEXT.to_string()]));
+            let mut dashed = || {
+                dashes.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &Inherit::default()).map(|n| n.appearance.stroke().unwrap().dash.is_some())
+            };
+            assert_eq!([dashed(), dashed()], [Some(true), Some(false)], "the second line is solid");
+            assert_eq!((dashes.dash_values, dashes.warnings), (MAX_DASH_VALUES, vec![TOO_MANY_DASHES.to_string()]));
+
+            let mut objects = Build::new(&d, &o).in_chunks(chunks);
+            objects.nodes = MAX_NODES - 1;
+            let item = Item::new(&props(), Geom::Path { bp: line.clone(), fill: false, width: 0.0 });
+            let mut drawn = || objects.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            assert_eq!([drawn(), drawn()], [true, false]);
+            assert_eq!(objects.warnings, [TOO_MANY]);
+
+            // The loops of one path are counted before they are made.
+            let mut loops = Build::new(&d, &o).in_chunks(chunks);
+            loops.nodes = MAX_NODES - 1;
+            let mut two = line.clone();
+            two.extend(line.iter());
+            assert!(loops.path(&two, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_none());
+            assert_eq!((loops.nodes, loops.warnings), (MAX_NODES - 1, vec![TOO_MANY.to_string()]));
         });
     }
 
