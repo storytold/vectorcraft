@@ -51,7 +51,8 @@ impl Parts {
         s.push_str("  0\nEOF\n");
         // Points at 1:1, not centred: drawing (x, y) lands at document (x, artboard height − y).
         let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..options };
-        import(s.as_bytes(), &o).unwrap()
+        // A leader looks up texts and styles anywhere in the drawing, however it is read.
+        if s.contains("\nLEADER\n") { super::tests_parts::alike(s.as_bytes(), &o) } else { import(s.as_bytes(), &o).unwrap() }
     }
 }
 

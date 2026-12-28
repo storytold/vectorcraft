@@ -711,8 +711,15 @@ pub(super) fn asks(name: &str, bytes: &[u8]) -> bool {
 
 /// What `bytes` holds when it is a DXF or DWG drawing that can be read.
 fn drawing_info(name: &str, bytes: &[u8]) -> Option<vectorcraft_cad::DxfInfo> {
-    fileio::detect(name, bytes).filter(|f| is_drawing_ext(f.id))?;
+    if !is_drawing(name, bytes) {
+        return None;
+    }
     vectorcraft_cad::info(bytes).ok()
+}
+
+/// Whether the file `name`, which starts with `head`, is a DXF or DWG drawing.
+pub(crate) fn is_drawing(name: &str, head: &[u8]) -> bool {
+    fileio::detect(name, head).is_some_and(|f| is_drawing_ext(f.id))
 }
 
 /// [`offer`] for a file the user opens or places where files are read off the UI thread: a DWG

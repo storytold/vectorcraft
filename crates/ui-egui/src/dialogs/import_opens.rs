@@ -379,6 +379,24 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().links_from.as_deref(), Some(flat.as_str()));
     }
 
+    /// The reader of a drawing takes it from disk in parts, but File › Open still asks for its options.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_drawing_on_disk_asks_before_it_opens() {
+        let folder = vectorcraft_testkit::TempDir::new("drawing-asks");
+        let path = folder.join("a.dxf").to_string_lossy().into_owned();
+        std::fs::write(&path, dxf_import::tests::drawing()).unwrap();
+        assert!(fileio::opens_in_parts(&path, &dxf_import::tests::drawing(), &Value::Null));
+        for background in [false, true] {
+            let mut app = dialog::app();
+            app.services.open_source = Some(Box::new(|path| fileio::OpenFile::open(std::path::Path::new(path))));
+            app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+            io::open_file(&mut app, &path, background).unwrap();
+            assert!(dialog::is_open(&app, dxf_import::KIND), "in the background: {background}");
+            assert_eq!(app.session.documents().len(), 0);
+        }
+    }
+
     #[test]
     fn files_of_different_kinds_ask_in_the_order_they_came() {
         let mut app = dialog::app();

@@ -1355,6 +1355,76 @@ fn a_canceled_picked_page_read_opens_no_document() {
     assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
 }
 
+/// A folder with the drawing of the DXF import tests as `plan.dxf` and, where this build converts DWG
+/// drawings, as `plan.dwg` and `plan.dwt`.
+fn drawings() -> (TempDir, Vec<String>) {
+    let dxf = super::tests_dxfimport::plan();
+    let mut files = vec![("plan.dxf", dxf.clone())];
+    if vectorcraft_cad::dwg::DECODES {
+        vectorcraft_cad::dwg::allow_in_process();
+        let (dwg, _) = vectorcraft_cad::dwg::from_dxf(&dxf, vectorcraft_cad::DxfVersion::R2000).unwrap();
+        files.extend([("plan.dwg", dwg.clone()), ("plan.dwt", dwg)]);
+    }
+    let dir = TempDir::new("reader-drawings");
+    let paths = files.into_iter().map(|(name, bytes)| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    });
+    let paths = paths.collect();
+    (dir, paths)
+}
+
+#[test]
+fn a_drawing_opens_from_disk_as_from_memory_without_being_read_whole() {
+    let (_dir, paths) = drawings();
+    let mut s = Session::new();
+    for path in &paths {
+        let read = |source| load_source_with(path, source, &LoadOptions::default()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let file = OpenFile::open(std::path::Path::new(path)).unwrap();
+        let (disk, memory) = (read(reader::Source::File(&file)), read(reader::Source::Borrowed(&bytes)));
+        assert!(!file.is_held_whole(), "{path}");
+        assert!(disk.doc.node_count() > 1, "{path}");
+        assert_eq!(serde_json::to_value(&disk.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "{path}");
+        assert_eq!((disk.format.id, &disk.warnings), (memory.format.id, &memory.warnings), "{path}");
+
+        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path})), [""; 0]);
+        assert_eq!(read_whole(&mut s, "document.dxfInfo", json!({"path": path})), [""; 0]);
+        // Import options are applied to the whole file.
+        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "dxf": {"fit": true}})), [path.as_str()]);
+    }
+}
+
+#[test]
+fn a_drawing_that_changes_or_is_canceled_while_it_opens_opens_no_document() {
+    let (_dir, paths) = drawings();
+    for path in &paths {
+        let bytes = std::fs::read(path).unwrap();
+        let mut s = Session::new();
+        // The change and the cancel both come with the first bytes read.
+        let at = path.clone();
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                std::fs::write(&at, b"0\nEOF\n").unwrap();
+            }
+        });
+        let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path})));
+        assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string(), "{path}");
+
+        let token = CancelToken::new();
+        let stop = token.clone();
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                stop.cancel();
+            }
+        });
+        let read = scope(&token, Some(sink), || load_source_with(path, reader::Source::Borrowed(&bytes), &LoadOptions::default()));
+        assert!(matches!(read, Err(EngineError::Cancelled)), "{path}: {:?}", read.err());
+        assert_eq!(s.documents().len(), 0);
+    }
+}
+
 #[test]
 fn a_canceled_read_of_a_file_on_disk_is_a_cancel() {
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);

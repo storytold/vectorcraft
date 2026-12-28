@@ -1,7 +1,7 @@
 use super::super::{place, unique_name};
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, in_order, json, load, metafile, native, pdf,
-    screens, svg, text, unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, dxfimport, eps, hpgl, in_order, json, load, metafile, native,
+    pdf, screens, svg, text, unsupported,
 };
 
 pub use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, FormatOption, RTF_EXTS, TEXT_EXTS, extension};
@@ -582,7 +582,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: dxf::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(dxfimport::read),
     },
     Format {
         id: "eps",
@@ -740,11 +740,11 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: dxf::DWG_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(dxfimport::read),
     },
     // `.dwt` drawing templates, DWG drawings read as `dwg` is; a template opens as a new untitled
     // document. Exports don't write them.
-    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false, Reader::WholeFile),
+    reader("dwt", "DWG Template", &["dwt"], "image/vnd.dwg", false, Reader::Source(dxfimport::read)),
 ];
 
 /// Is `id` a format read as a DWG drawing: `dwg` (also `.dws` files) or a `dwt` template?

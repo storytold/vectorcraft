@@ -22410,7 +22410,10 @@ place (see CGM import) but can't be written.
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
 places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
-(all optional). `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
+(all optional). `document.open` without `dxf` and `document.dxfInfo` read a drawing given by `path` in parts: its header,
+tables, objects and blocks are kept in memory, and entities that take more than about 256 MB are read a batch at a time.
+Both can be canceled while they read. File › Open shows the import options and reads the whole file, as do `file.place`
+and `document.open` with `dxf` options. `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
@@ -22498,7 +22501,7 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+pass 8 GiB, are refused. A DXF over 64 MiB goes to a temporary file. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
 frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
@@ -30452,6 +30455,42 @@ Envelope Options.
 ```json
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}
 {"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
+```
+
+## Mockups
+
+`object.mockup.make {ids?, photo?, corners?, bend?, placement?}` (Object › Mockup › Make, and the Mockup panel) lays
+artwork on a surface of a photo and keeps it editable. The photo and an envelope around the artwork go into one group,
+the Mockup. `photo` names the image; without it the lowest image of the objects is the photo and the rest is the
+artwork. `corners` are the surface's corners in the document, top left, top right, bottom right and bottom left. Without
+them the surface is the artwork's box when all of it lies on the photo, so the artwork stays where it is, and the
+middle of the photo otherwise. `bend` is `[down, across]` from -100 to 100: how far the middle of the surface bows out
+of its corners. `placement` is `{x, y, width, height, rotation}`: the artwork's center and size in percent of the
+surface, and its rotation in degrees clockwise. Original and replacement artwork need a width and a height. Artwork so
+long and thin that, in its own proportions, a side is less than 0.1% of the surface is an error.
+
+- `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
+  value left out stays, and a call that changes nothing records no undo step.
+- `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
+  reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
+  the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
+  surface smooth. Without `strength`, the command tries lower strengths to avoid folds. If none works, it returns an
+  error without changing the Mockup. Make the artwork or the bend smaller.
+- `object.mockup.replaceArtwork {id?, ids?}` puts other artwork at the same center and rotation, with its own
+  proportions. Without `ids` it takes the objects selected besides the Mockup.
+- `object.mockup.release {id?}` gives the photo and the flat artwork back.
+- `object.mockup.info {id?}` answers the photo's and the envelope's ids and the settings.
+
+`id` names a Mockup or an object in it; without it the selected Mockup is used. The artwork itself is edited with
+`object.envelope.editContents` on the envelope, and follows the photo when the photo is moved, scaled, stretched or turned.
+Moving a mesh point of that envelope is refused, since the surface shapes it. Corners that do not make a convex shape in
+order, and a surface that the artwork would fold over on or reach past the vanishing line of, are errors that change
+nothing. A group that is no longer a photo with an envelope on it stops being a Mockup. To reuse a Mockup, add it to a
+library or save the document as a template, and replace its artwork.
+
+```json
+{"name":"run_command","arguments":{"command":"object.mockup.make","params":{"photo":12,"ids":[20],"corners":[[140,120],[320,135],[315,330],[145,320]],"bend":[15,0]}}}
+{"name":"run_command","arguments":{"command":"object.mockup.relief","params":{"source":"photo","strength":40}}}
 ```
 
 ## Picking several mesh points

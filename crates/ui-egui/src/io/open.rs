@@ -1150,7 +1150,7 @@ fn document_in_parts(path: &str, file: &OpenFile, p: &Value) -> Result<bool, Str
 
 /// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
 /// or an importer plug-in takes it in parts ([`probe`]). If `ask_options` is true, a text file that needs
-/// import options is read whole so the dialog can keep its bytes.
+/// import options and a DXF or DWG drawing are read whole so the dialog can keep their bytes.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     // An importer that was named reads the file whatever else it could open as.
     let named = p.get("importer").is_some_and(|importer| !importer.is_null());
@@ -1160,7 +1160,8 @@ fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool)
             return Ok(false);
         }
         let imports = (named || opens_as_content(path, head).is_none()) && fileio::imports_in_parts(path, head, file.len(), p);
-        Ok(imports || document_in_parts(path, file, p)?)
+        let asks = || ask_options && dialogs::dxf_import::is_drawing(path, head);
+        Ok(imports || (!asks() && document_in_parts(path, file, p)?))
     })
 }
 
