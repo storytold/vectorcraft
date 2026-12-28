@@ -70,7 +70,8 @@ pub(crate) fn read_fonts(path: &Path) -> Vec<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_fonts_within(path: &Path, max_len: u64) -> (Vec<Vec<u8>>, u64, bool) {
     let max_len = max_len.min(MAX_FORK);
-    let Some(fork) = read_fork_within(path, max_len.saturating_add(1)) else { return (vec![], 0, false) };
+    let Some(fork) = read_fork_within(path, max_len) else { return (vec![], 0, false) };
+    let Some(fork) = fork else { return (vec![], max_len.saturating_add(1), true) };
     let n = fork.len() as u64;
     if n > max_len {
         return (vec![], n, true);
@@ -97,16 +98,22 @@ pub(crate) fn fork_len(path: &Path) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn read_fork(path: &Path) -> Option<Vec<u8>> {
-    read_fork_within(path, MAX_FORK)
+    read_fork_within(path, MAX_FORK)?
 }
 
-/// The first `max` bytes of the resource fork of the file at `path`.
+/// Read an authorized fork. Some(None) reports a fork exceeding the allowance.
 #[cfg(target_os = "macos")]
-fn read_fork_within(path: &Path, max: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut fork = Vec::new();
-    std::fs::File::open(fork_path(path)).ok()?.take(max).read_to_end(&mut fork).ok()?;
-    Some(fork)
+fn read_fork_within(path: &Path, max: u64) -> Option<Option<Vec<u8>>> {
+    // Read the resource fork from the same authorized handle as the font data.
+    let file = crate::fontdb::dirs::open_font_file(path).ok()?;
+    let size = rustix::fs::fgetxattr_query(&file, "com.apple.ResourceFork").ok()?;
+    if size as u64 > max {
+        return Some(None);
+    }
+    let mut fork = vec![0; size];
+    let read = rustix::fs::fgetxattr(&file, "com.apple.ResourceFork", fork.as_mut_slice()).ok()?;
+    fork.truncate(read);
+    Some(Some(fork))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -121,7 +128,7 @@ fn read_fork(_: &Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
-fn read_fork_within(_: &Path, _: u64) -> Option<Vec<u8>> {
+fn read_fork_within(_: &Path, _: u64) -> Option<Option<Vec<u8>>> {
     None
 }
 

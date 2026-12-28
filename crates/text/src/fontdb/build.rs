@@ -39,7 +39,17 @@ fn mark_sets_within_budget(font: &skrifa::FontRef<'_>) -> bool {
     for coverage in sets.coverages().iter().flatten() {
         entries += match coverage {
             CoverageTable::Format1(t) => u64::from(t.glyph_count()),
-            CoverageTable::Format2(t) => u64::from(t.range_count()),
+            CoverageTable::Format2(t) => {
+                for range in t.range_records() {
+                    let start = u64::from(range.start_glyph_id().to_u32());
+                    let end = u64::from(range.end_glyph_id().to_u32());
+                    entries += end.saturating_sub(start) + 1;
+                    if entries > MAX_MARK_SET_ENTRIES {
+                        return false;
+                    }
+                }
+                0
+            }
         };
         if entries > MAX_MARK_SET_ENTRIES {
             return false;

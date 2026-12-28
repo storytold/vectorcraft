@@ -10,6 +10,8 @@ pub(super) struct SysFallback {
     /// Characters that went on to read every cataloged font file (and found nothing, or a face).
     /// Each such search rereads the catalog, so only [`MAX_FILE_SEARCHES`] are made per scan.
     pub(super) file_searches: u32,
+    #[cfg(test)]
+    pub(super) coverage_reads: usize,
     /// The characters each cataloged font file covers, as ranges of code points, kept with the
     /// stamp of the file they were read from: a character that missed before is looked up here,
     /// and only the files that cover it are read again.
@@ -17,9 +19,11 @@ pub(super) struct SysFallback {
 }
 
 /// A file's stamp when it was read, and the ranges of code points its faces cover.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) type FileCoverage = (Option<super::face::FileStamp>, std::sync::Arc<Vec<(u32, u32)>>);
 
 /// Whether the sorted, disjoint inclusive `ranges` hold `c`.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn ranges_hold(ranges: &[(u32, u32)], c: char) -> bool {
     let c = c as u32;
     let at = ranges.partition_point(|&(_, hi)| hi < c);
@@ -27,6 +31,7 @@ pub(super) fn ranges_hold(ranges: &[(u32, u32)], c: char) -> bool {
 }
 
 /// `codes` (any order, repeats allowed) as sorted, disjoint inclusive ranges.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn code_ranges(mut codes: Vec<u32>) -> Vec<(u32, u32)> {
     codes.sort_unstable();
     codes.dedup();

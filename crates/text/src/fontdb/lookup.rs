@@ -722,8 +722,13 @@ impl FontDb {
         let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
         paths.sort();
         paths.dedup();
+        let mut complete = true;
         for p in paths {
-            if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
+            let Ok(metadata) = std::fs::metadata(&p) else {
+                complete = false;
+                continue;
+            };
+            if metadata.len() > 40 << 20 {
                 continue;
             }
             let stamp = file_stamp(&p);
@@ -740,13 +745,29 @@ impl FontDb {
                 continue;
             }
             let mut codes: Vec<u32> = vec![];
-            for data in font_files(&p) {
+            #[cfg(test)]
+            {
+                self.sys.lock().unwrap().coverage_reads += 1;
+            }
+            let files = font_files(&p);
+            if files.is_empty() {
+                complete = false;
+                continue;
+            }
+            for data in files {
                 let mut hit = false;
+                // Named instances share their face's character map.
+                let mut seen = std::collections::HashSet::new();
                 for (i, _) in enumerate_faces(&data) {
+                    if !seen.insert(i) {
+                        continue;
+                    }
                     let Ok(f) = skrifa::FontRef::from_index(&data, i) else { continue };
                     let charmap = f.charmap();
                     hit |= charmap.map(c).is_some();
                     if known.is_none() {
+                        // Symbol fonts can answer a low-byte alias absent from mappings().
+                        codes.extend((0..=255u32).filter(|&code| charmap.map(code).is_some()));
                         codes.extend(charmap.mappings().map(|(code, _)| code));
                     }
                 }
@@ -760,7 +781,7 @@ impl FontDb {
             }
         }
         let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-        if sys.scans == scans {
+        if complete && sys.scans == scans {
             sys.misses.insert(c);
         }
         false

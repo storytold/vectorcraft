@@ -23,7 +23,7 @@ mod build;
 mod cache;
 mod composite;
 mod db;
-mod dirs;
+pub(crate) mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
@@ -255,10 +255,13 @@ mod alias_tests {
         let db = FontDb::with_font_dirs(vec![dir.clone()]);
         assert!(!db.system_fallback('\u{E200}'));
         let held = db.sys.lock().unwrap().coverage.len();
-        // Gone from disk: a character it does not cover is answered without reading it.
-        std::fs::remove_dir_all(&dir).unwrap();
+        // The file still passes the metadata guard: only the coverage cache can skip the read.
+        let read = db.sys.lock().unwrap().coverage_reads;
+        assert!(read > 0);
         assert!(!db.system_fallback('\u{E201}'));
+        assert_eq!(db.sys.lock().unwrap().coverage_reads, read);
         assert!(held >= 1 && db.sys.lock().unwrap().coverage.len() == held, "the coverage was kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

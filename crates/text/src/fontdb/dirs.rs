@@ -161,7 +161,12 @@ fn follow_app_dirs() {
 /// Folders the user adds to the font scan (Preferences › Type › Additional Fonts Folder, #683),
 /// read with their subfolders after the platform's.
 #[cfg(not(target_arch = "wasm32"))]
-static USER_FONT_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+struct UserDirs {
+    chosen: Vec<PathBuf>,
+    confined: Option<Vec<PathBuf>>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+static USER_FONT_DIRS: std::sync::RwLock<UserDirs> = std::sync::RwLock::new(UserDirs { chosen: Vec::new(), confined: None });
 
 /// Have [`system_font_dirs`] also read `dirs` (#683), so the fonts in them are listed and used as
 /// if installed. The next check for installed fonts ([`FontDb::installed_fonts_changed`]) then
@@ -176,26 +181,19 @@ pub fn set_user_font_dirs(dirs: Vec<PathBuf>) {
 pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        *USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = dirs;
-        USER_FONT_DIRS_CONFINED.store(confined, std::sync::atomic::Ordering::Relaxed);
+        let roots = confined.then(|| dirs.iter().filter_map(|p| p.canonicalize().ok()).collect());
+        *USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = UserDirs { chosen: dirs, confined: roots };
         follow_app_dirs();
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (dirs, confined);
 }
 
-/// Whether [`USER_FONT_DIRS`] were chosen by a confined caller ([`set_user_font_dirs_confined`]).
-#[cfg(not(target_arch = "wasm32"))]
-static USER_FONT_DIRS_CONFINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The folders, as found on disk, that the scan reads only the inside of
-/// ([`set_user_font_dirs_confined`]).
+/// The roots captured when the caller chose them. Re-resolving them on each read could
+/// authorize a folder that has since replaced a configured path with a link.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn confined_font_dirs() -> Vec<PathBuf> {
-    if !USER_FONT_DIRS_CONFINED.load(std::sync::atomic::Ordering::Relaxed) {
-        return vec![];
-    }
-    user_font_dirs().iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+    USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).confined.clone().unwrap_or_default()
 }
 
 /// Open the font file at `path` for reading. A file the catalog found in a folder a confined caller
@@ -204,14 +202,12 @@ pub(super) fn confined_font_dirs() -> Vec<PathBuf> {
 /// then, or one a folder on the way was swapped for, is refused, and a file that changed under
 /// the check is too. Any other path opens as `File::open` does.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn open_font_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let confined = confined_font_dirs();
-    if confined.is_empty() {
-        return std::fs::File::open(path);
-    }
+pub(crate) fn open_font_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let dirs = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(confined) = &dirs.confined else { return std::fs::File::open(path) };
     let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "a font file outside the folders it was confined to");
     let inside = |p: &Path| confined.iter().any(|dir| p.starts_with(dir));
-    let chosen = user_font_dirs();
+    let chosen = &dirs.chosen;
     let resolved = std::fs::canonicalize(path);
     let listed_inside = chosen.iter().any(|dir| path.starts_with(dir)) || inside(path) || resolved.as_deref().is_ok_and(inside);
     if !listed_inside {
@@ -221,31 +217,56 @@ pub(super) fn open_font_file(path: &Path) -> std::io::Result<std::fs::File> {
     if !inside(&resolved) {
         return Err(denied());
     }
-    let file = std::fs::File::open(&resolved)?;
-    // What was opened is still what the path leads to, and it is a file, not a device or pipe.
-    let (opened, now) = (file.metadata()?, std::fs::metadata(&resolved)?);
-    if !opened.is_file() || std::fs::canonicalize(path)? != resolved || !same_file(&opened, &now) {
+    let file = open_resolved_font(&resolved)?;
+    if !file.metadata()?.is_file() {
         return Err(denied());
     }
     Ok(file)
 }
 
-/// Whether `a` and `b` describe one file.
+/// Walk the authorized canonical name from an open directory at every step. A
+/// replacement symlink is never followed, even when replaced again after opening.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
+fn open_resolved_font(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut dir = open("/", flags | OFlags::DIRECTORY, Mode::empty())?;
+    let mut parts = path.components().skip(1).peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else { return Err(std::io::ErrorKind::PermissionDenied.into()) };
+        let mode = if parts.peek().is_some() { flags | OFlags::DIRECTORY } else { flags };
+        dir = openat(&dir, name, mode, Mode::empty())?;
+    }
+    Ok(dir.into())
 }
 
-#[cfg(all(not(unix), not(target_arch = "wasm32")))]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    a.len() == b.len() && a.modified().ok() == b.modified().ok()
+/// Hold ancestors without delete sharing and refuse reparse points on the handles themselves.
+#[cfg(windows)]
+fn open_resolved_font(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const REPARSE: u32 = 0x400;
+    const BACKUP_SEMANTICS: u32 = 0x02000000;
+    const OPEN_REPARSE_POINT: u32 = 0x00200000;
+    let mut held = Vec::new();
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev().filter(|p| p.file_name().is_some()) {
+        let file = std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT).open(part)?;
+        if file.metadata()?.file_attributes() & REPARSE != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        held.push(file);
+    }
+    held.pop().ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn open_resolved_font(_: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::PermissionDenied.into())
 }
 
 /// The folders [`set_user_font_dirs`] added (none on wasm).
 pub fn user_font_dirs() -> Vec<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
-    return USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    return USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).chosen.clone();
     #[cfg(target_arch = "wasm32")]
     Vec::new()
 }
@@ -313,7 +334,14 @@ mod open_tests {
         set_user_font_dirs_confined(vec![inside.clone()], true);
         let opened = |p: std::path::PathBuf| open_font_file(&p).is_ok();
         let results = (opened(inside.join("ok.ttf")), opened(inside.join("file.ttf")), opened(inside.join("dir/secret.ttf")));
+        let saved = root.join("saved");
+        std::fs::rename(&inside, &saved).unwrap();
+        std::os::unix::fs::symlink(&outside, &inside).unwrap();
+        let replaced = opened(inside.join("secret.ttf"));
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::rename(saved, &inside).unwrap();
         set_user_font_dirs_confined(vec![], false);
+        assert!(!replaced);
         // Not confined, a link is followed as it always was.
         let free = opened(inside.join("file.ttf"));
         let _ = std::fs::remove_dir_all(&root);
