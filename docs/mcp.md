@@ -3940,11 +3940,12 @@ and `flattener` options over it (the preset fields of `object.flattenTransparenc
 General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). An opaque image at the bottom of overlapping art stays in the file as it is, with
-the image settings of the export, when one rectangle around all the art over it lies wholly on the image, with room for
-the pixels at its edge, and has at most half the area of the image's bounds: only the parts under that art are flattened
-with it. This needs an image whose colors the file writes as it writes the flattened art: one without
+the image settings of the export, when one rectangle around all the art over it lies wholly on the image and inside the
+clipping paths of the image, with room for the pixels at its edge, and has at most half the area of the image's bounds:
+only the parts under that art are flattened with it. This needs an image whose colors the file writes as it writes the flattened art: one without
 an ICC profile of its own (or with the document's CMYK profile, or sRGB in a file that converts to CMYK), without spot
-plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the area under that art. A
+plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the samples under that art.
+The samples are a grid of 64 by 64 cells over the image, and one whose channels are less than 4 of 255 apart counts as gray. A
 CMYK image stays in a CMYK document, and an RGB one also there when the export converts it to the document's CMYK
 profile. The image becomes part of the flattened art when color downsampling would reduce the image on its own and leave
 the flattened art sharper. At least one axis of the placed image must exceed `abovePpi`, and the effective line-art
