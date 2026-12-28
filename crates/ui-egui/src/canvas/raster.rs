@@ -1315,7 +1315,7 @@ pub(super) fn cache_key(
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
         clipped_art: st.isolation.is_some() && app.session.prefs.show_clipped_art_in_isolation,
-        isolation_dim: (app.session.prefs.isolation_dim_opacity.clamp(0.0, 100.0) * 10.0).round() as u16,
+        isolation_dim: (app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0) * 10.0).round() as u16,
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).

@@ -1408,6 +1408,10 @@ pub struct UiState {
     /// Last egui pass in which the Parallel Offset panel was rendered (for Live Preview). Not saved.
     #[serde(skip)]
     pub(crate) parallel_offset_shown_pass: Option<u64>,
+    /// Live drag preview value (`0.0..=100.0`) for the isolation bar's `Dim others` slider, kept
+    /// apart from `session.prefs` until the drag commits. Not saved.
+    #[serde(skip)]
+    pub(crate) isolation_dim_drag: Option<f64>,
     /// Cached Parallel Offset panel preview paths, recomputed only when doc/selection/options change.
     #[serde(skip)]
     pub(crate) parallel_offset_preview: Option<crate::addons::pathtools::parallel_offset::PreviewCache>,
@@ -2076,6 +2080,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             parametric_shape_resize: None,
             parallel_offset_shown_pass: None,
+            isolation_dim_drag: None,
             parallel_offset_preview: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),

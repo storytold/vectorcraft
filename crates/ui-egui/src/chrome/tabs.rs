@@ -405,11 +405,13 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     } else {
         tl!("Exit Isolation Mode")
     };
+    let mask_editing = st.doc.mask_edit.is_some();
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
-    let dim_now = app.session.prefs.isolation_dim_opacity.clamp(0.0, 100.0);
+    let dim_now = app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0);
     let mut dim_update: Option<(f64, bool)> = None;
+    let mut dim_dragging = false;
     let mut dim_interacted = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -437,44 +439,49 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                 }
             });
             Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
-                    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                        let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
-                            .short(true)
-                            .step(1.0)
-                            .label(tl!("Dim others"))
-                            .id_salt("isolation-dim-slider")
-                            .show(ui);
-                        if let Some(x) = slid.events.committed() {
-                            dim_update = Some((x.clamp(0.0, 100.0), true));
-                            dim_interacted = true;
-                        } else if let Some(x) = slid.events.value() {
-                            dim_update = Some((x.clamp(0.0, 100.0), false));
-                            dim_interacted = true;
-                        } else if let Some(x) = slid.events.landed() {
-                            dim_update = Some((x.clamp(0.0, 100.0), true));
-                            dim_interacted = true;
-                        }
-                        if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
-                            dim_interacted = true;
-                        }
-                        let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
-                            .size(ControlSize::Sm)
-                            .range(0.0..=100.0)
-                            .unit("%")
-                            .id_salt("isolation-dim-pct")
-                            .show(ui);
-                        if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
-                            dim_update = Some((x.clamp(0.0, 100.0), true));
-                            dim_interacted = true;
-                        }
-                        if pct.response.clicked() || pct.response.hovered() || pct.response.has_focus() {
-                            dim_interacted = true;
-                        }
+                if !mask_editing {
+                    let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
+                        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                            let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                                .short(true)
+                                .step(1.0)
+                                .label(tl!("Dim others"))
+                                .id_salt("isolation-dim-slider")
+                                .show(ui);
+                            if let Some(x) = slid.events.committed() {
+                                dim_update = Some((x.clamp(0.0, 100.0), true));
+                                dim_interacted = true;
+                            } else if let Some(x) = slid.events.value() {
+                                dim_update = Some((x.clamp(0.0, 100.0), false));
+                                dim_interacted = true;
+                            } else if let Some(x) = slid.events.landed() {
+                                dim_update = Some((x.clamp(0.0, 100.0), true));
+                                dim_interacted = true;
+                            }
+                            if slid.response.dragged() {
+                                dim_dragging = true;
+                            }
+                            if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                                dim_interacted = true;
+                            }
+                            let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                                .size(ControlSize::Sm)
+                                .range(0.0..=100.0)
+                                .unit("%")
+                                .id_salt("isolation-dim-pct")
+                                .show(ui);
+                            if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
+                                dim_update = Some((x.clamp(0.0, 100.0), true));
+                                dim_interacted = true;
+                            }
+                            if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
+                                dim_interacted = true;
+                            }
+                        });
                     });
-                });
-                if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
-                    dim_interacted = true;
+                    if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
+                        dim_interacted = true;
+                    }
                 }
                 if pattern_edit.is_some() {
                     for (label, cmd) in
@@ -488,13 +495,18 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
             });
         });
     });
-    if let Some((val, save)) = dim_update {
+    if mask_editing {
+        app.ui.isolation_dim_drag = None;
+    } else if let Some((val, save)) = dim_update {
         if save {
+            app.ui.isolation_dim_drag = None;
             app.run("prefs.set", json!({ "key": "isolationDimOpacity", "value": val })).ok();
             app.prefs_changed = true;
-        } else if (app.session.prefs.isolation_dim_opacity - val).abs() > 1e-6 {
-            app.session.prefs.isolation_dim_opacity = val;
+        } else {
+            app.ui.isolation_dim_drag = Some(val);
         }
+    } else if !dim_dragging {
+        app.ui.isolation_dim_drag = None;
     }
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
@@ -583,5 +595,60 @@ mod tests {
         assert!(app.session.active().unwrap().isolation.is_some(), "committing the field stays in isolation mode");
         assert!((app.session.prefs.isolation_dim_opacity - 25.0).abs() < 1e-6, "got {}", app.session.prefs.isolation_dim_opacity);
         assert!(app.prefs_changed, "committing the field marks prefs_changed");
+    }
+
+    #[test]
+    fn dim_others_drag_stays_out_of_prefs_until_released() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let from = egui::pos2(slider.center().x, slider.center().y);
+        let to = egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y);
+        panel.drag_hold_between(from, to);
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 45.0), "drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 45.0, "release commits to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
+    }
+
+    #[test]
+    fn bar_background_click_exits_isolation_even_when_pct_field_has_focus() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking field stays in isolation mode");
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        // Click empty bar space well to the left of the controls.
+        panel.click_at(egui::pos2(slider.left() - 250.0, slider.center().y));
+        assert!(panel.app().session.active().unwrap().isolation.is_none(), "clicking empty bar exits isolation mode");
+    }
+
+    #[test]
+    fn dim_others_hidden_while_editing_opacity_mask() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 50, "height": 50 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("transparency.makeOpacityMask", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.mask_edit.is_some());
+
+        let mut panel = Panel::new(app, draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "hidden during opacity mask editing");
+        assert!(!panel.shows_role("Dim others", Role::SPIN_BUTTON), "hidden during opacity mask editing");
     }
 }
