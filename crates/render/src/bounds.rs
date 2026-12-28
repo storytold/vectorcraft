@@ -427,6 +427,11 @@ pub fn rasterize_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
 }
 
+/// Does the brush art of `n` meet `meets_area`? The gaps between plain group members are empty.
+pub fn brush_art_meets_with(symbols: &SymbolBoxes, n: &Node, meets_area: impl Fn(Rect) -> bool) -> bool {
+    fx::brush_art_meets_without(symbols, n, crate::view_items::ViewItems::EXPORT, meets_area)
+}
+
 /// Does art that [`rasterize_bounds`] of `n` measures lie in `area`? The gap between the members of a
 /// plain group or layer holds none; any other object fills its box.
 pub fn rasterizes_in(doc: &Document, n: &Node, area: Rect) -> bool {
