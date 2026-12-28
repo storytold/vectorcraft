@@ -23886,7 +23886,8 @@ another format's signature, such as a PDF header, that format's reader reads the
   `subOver`) are drawn in Normal. A white copy of a shape in Difference, Lighten or Screen goes under all of the art, as
   the paper it is drawn on. A picture opens in an RGB document, where these blending modes give its colors, except for
   the drawings that are only approximated (see the warnings below): those can differ in any document. Placed in a CMYK
-  document, the blending modes blend the inks, and black ink apart from the others, so the other colors can differ too.
+  document, the blending modes blend the inks, and black ink apart from the others. For a picture that uses a
+  blending mode, Place warns that the colors can differ.
 
 `file.place` places the picture as one group clipped to its frame. When one of its objects has a blending mode, the group
 has Isolate Blending on, so the picture doesn't blend with the art below it. What isn't read or is only close comes back in
