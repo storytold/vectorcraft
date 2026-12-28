@@ -271,6 +271,7 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
         (execute("ui.findFontsInFolder", json!({"folder": list})), "`folder` must be a string"),
         (execute("file.place", json!({"paths": s(base.join("in/a.svg"))})), "`paths` must be a list"),
         (execute("file.place", json!({"paths": [s(base.join("in/a.svg")), 5]})), "paths must be strings"),
+        (execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": [5]})), "paths must be strings"),
         (execute("file.place", json!({"path": s(base.join("in/a.txt")), "name": 5})), "`name` must be a string"),
         (("app.open", json!({"path": list})), text),
         (("app.save", json!({"path": list})), text),
@@ -280,6 +281,15 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
         let r = request(&mut app, &tx, method, params.clone());
         assert!(r["error"].as_str().is_some_and(|e| e.contains(says)), "{method} {params}: {r}");
         assert!(open_dialogs(&app).is_empty(), "{method} {params}: no dialog opens");
+    }
+    // Check file validation with full parameter checking disabled, then exercise the app entry point.
+    for (command, params) in [("file.open", json!({"path": list})), ("file.save", json!({"path": list})), ("file.print", json!({"path": list}))] {
+        let e = crate::menus::check_call(&app.session, command, &params, false).unwrap_err();
+        assert_eq!(e, text, "{command}");
+        assert!(crate::menus::check_call(&app.session, command, &json!({"path": null, "noSuchKey": 1}), false).is_ok(), "{command}");
+        let error = app.run(command, params).unwrap_err();
+        assert!(error.contains(text), "{command}: {error}");
+        assert!(open_dialogs(&app).is_empty(), "{command}: no dialog opens");
     }
     assert_eq!(app.session.documents().len(), 1);
     assert!(app.session.active().unwrap().is_dirty(), "nothing is saved over the document's own file");

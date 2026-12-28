@@ -86,8 +86,8 @@ pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, i
 pub(crate) use labels::{action_state, actions, flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
+pub(crate) use run::{check_call, check_request_path, normalize_panel, only_params, opt_bool, opt_index, opt_number};
 pub use run::{check_params, run_ui_command};
-pub(crate) use run::{check_request_path, normalize_panel, only_params, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]

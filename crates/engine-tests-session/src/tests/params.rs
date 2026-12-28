@@ -113,8 +113,8 @@ fn a_command_does_not_run_with_params_that_are_not_an_object() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
 }
 
-/// Every command refuses a file or a folder that isn't a string (or a list, under `paths` and `files`), so a command
-/// added later is covered. A key that names part of the document keeps its own type.
+/// Check the file and folder parameters declared by built-in commands. A key that names part of the document keeps
+/// its own type.
 #[test]
 fn every_command_refuses_a_file_of_the_wrong_type() {
     let mut checked = 0;
@@ -141,6 +141,8 @@ fn every_command_refuses_a_file_of_the_wrong_type() {
         ("document.open", json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
         ("document.psdInfo", json!({"dataBase64": list}), "`dataBase64` must be a string"),
         ("swatch.library.load", json!({"data": list}), "`data` must be a string"),
+        ("dataset.import", json!({"path": "a.csv", "csv": 5}), "`csv` must be a string"),
+        ("variable.loadLibrary", json!({"path": "a.xml", "xml": 5}), "`xml` must be a string"),
         ("file.place.queue", json!({"paths": "a.svg", "files": []}), "`paths` must be a list"),
     ] {
         assert_eq!(refusal(id, params), says, "{id}");
@@ -156,6 +158,22 @@ fn every_command_refuses_a_file_of_the_wrong_type() {
     }
 }
 
+/// A plug-in command takes a number as its `path` when its manifest says so.
+#[test]
+fn a_plugin_command_uses_its_manifest_type_for_path() {
+    let mut s = Session::new();
+    let id = "test.engine.params.path";
+    let manifest = json!({
+        "id": id, "name": "Path Parameter Test", "version": "1", "kind": "filter",
+        "commands": [{"id": "count", "label": "Count", "params": {"path": {"type": "number", "min": 0, "max": 10, "default": 0}}}],
+    });
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let command = find_command(&crate::cmd::plugin::command_id(id, "count")).unwrap();
+    assert!(check_params(command.id, &json!({"path": 5})).is_ok());
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
 /// Save with a list as its path writes no file, returns no bytes and leaves the document modified, and a batch with such a
 /// step runs none of its steps.
 #[test]
@@ -168,6 +186,8 @@ fn a_save_does_not_run_with_a_path_that_is_a_list() {
     let save = json!({"path": ["/x/a.svg"]});
     let steps = json!([{"command": "shape.rectangle", "params": rectangle}, {"command": "document.save", "params": save}]);
     for (id, params) in [("document.save", save), ("command.batch", json!({"commands": steps}))] {
+        // The check that runs before a batch's first step refuses it.
+        assert!(check_params(id, &params).is_err(), "{id}");
         let error = s.execute(id, &params).unwrap_err().to_string();
         assert!(error.contains("`path` must be a string"), "{id}: {error}");
         let st = s.active().unwrap();

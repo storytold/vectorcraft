@@ -5029,9 +5029,12 @@ that meaning, and so does a parameter whose schema allows null (see [Parameter s
 steps played from a journal, the Actions panel or a batch read an explicit `null` as the key left out, so actions
 recorded by earlier versions still play.
 
-A `path`, `folder` or other key that names a file is a string, and so are `dataBase64` and the `data` and `name` beside
-it; `paths` and `files` are lists. Any other type, such as `"path": ["a.svg"]`, is an error (`` `path` must be a string ``)
-in every command, the app's own included: the command doesn't run as if the key were left out.
+A `path`, `folder` or other key that names a file is a string, and so are `dataBase64` and the `data`, `csv`, `svg`, `xml`
+and `name` beside it; `paths` and `files` are lists. A value of another type, such as `"path": ["a.svg"]`, is an error
+(`` `path` must be a string ``) in every command, the app's own included: the command doesn't run as if the key were left
+out. Two values are left to the command: an explicit `null`, which some file commands (`document.open`) read as the key
+left out, and a plug-in parameter given at the top level of `plugin.run` or one of the plug-in's own commands. The
+plug-in's manifest defines the types of its parameters.
 
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`

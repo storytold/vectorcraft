@@ -290,6 +290,14 @@ pub(crate) fn within_asked_roots<T>(
     vectorcraft_engine::file_access::confine(Some(&roots), || run(app))
 }
 
+/// The files `paths` lists in `file.place`'s params `p`: none when it is left out, and an error when one of them is not a
+/// string.
+fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
+    let Some(list) = p.get("paths").and_then(Value::as_array) else { return Ok(None) };
+    let paths: Option<Vec<String>> = list.iter().map(|path| path.as_str().map(str::to_owned)).collect();
+    paths.map(Some).ok_or_else(|| "paths must be strings".into())
+}
+
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
     crate::placing::check_given(app)?;
     let show = match p.get("showImportOptions") {
@@ -298,6 +306,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
         Some(_) => return Err("`showImportOptions` must be true or false".into()),
     };
     let ask = show.unwrap_or(true);
+    let paths = given_paths(p)?;
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
@@ -321,13 +330,8 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
         return Ok(crate::dialogs::text_import::open(app, &p));
     }
     if p.get("path").is_none() && p.get("dataBase64").is_none() {
-        let files: Vec<Value> = match p.get("paths").and_then(Value::as_array) {
-            Some(a) => {
-                let paths = a.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or("paths must be strings")?;
-                paths.into_iter().map(|path| with_importer(json!({ "path": path }), &p)).collect()
-            }
-            None => return Ok(pick(app, &p)),
-        };
+        let Some(paths) = paths else { return Ok(pick(app, &p)) };
+        let files: Vec<Value> = paths.into_iter().map(|path| with_importer(json!({ "path": path }), &p)).collect();
         if files.is_empty() {
             return Err("paths: give at least one file".into());
         }

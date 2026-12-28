@@ -637,10 +637,10 @@ impl VectorcraftApp {
     fn run_now(&mut self, id: &str, params: Value, for_download: bool, saving_draft: bool, ended: &mut Vec<String>) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
         // Save validates its parameters before it can apply a draft. In debug builds, validate
-        // the app's other calls here too (#1442). Saved steps keep their historical keys.
-        if (cfg!(debug_assertions) || saving_draft)
-            && !self.session.replaying()
-            && let Err(e) = menus::check_params(&self.session, id, &params)
+        // the app's other calls here too (#1442); in other builds, only the files they name. Saved
+        // steps keep their historical keys.
+        if !self.session.replaying()
+            && let Err(e) = menus::check_call(&self.session, id, &params, cfg!(debug_assertions) || saving_draft)
         {
             if id == "file.newProfiles.applyDefaults" {
                 self.set_profile_defaults_status(&e);

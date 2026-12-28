@@ -116,16 +116,32 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
 /// that is of the wrong type is an error ([`check_file_values`]).
 /// `file.save` and `file.exportForScreens` take the params of the engine command they run.
 pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Value) -> Result<(), String> {
-    let id = match id {
+    let id = engine_command(id);
+    if UI_COMMANDS.iter().any(|c| c.0 == id) {
+        return check_files(id, params);
+    }
+    session.check_params(id, params).map_err(|e| e.to_string())
+}
+
+/// The engine command whose params `file.save` and `file.exportForScreens` take, else `id` itself.
+fn engine_command(id: &str) -> &str {
+    match id {
         "file.save" => "document.save",
         "file.exportForScreens" => "document.exportForScreens",
         id => id,
-    };
-    let Some(&(_, _, _, doc)) = UI_COMMANDS.iter().find(|c| c.0 == id) else {
-        return session.check_params(id, params).map_err(|e| e.to_string());
-    };
+    }
+}
+
+/// [`check_params`] for a command the app runs, in full when `full`, and only its file values ([`check_files`]) otherwise.
+pub(crate) fn check_call(session: &vectorcraft_engine::Session, id: &str, params: &Value, full: bool) -> Result<(), String> {
+    if full { check_params(session, id, params) } else { check_files(engine_command(id), params) }
+}
+
+/// The files and folders `params` of command `id` name are of the type the command reads ([`check_file_values`]).
+fn check_files(id: &str, params: &Value) -> Result<(), String> {
     // `file.place` passes its params on to the engine command of that id, whose description names them all.
-    let doc = vectorcraft_engine::find_command(id).map_or(doc, |spec| spec.params);
+    let engine = vectorcraft_engine::find_command(id).map(|spec| spec.params);
+    let Some(doc) = engine.or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3)) else { return Ok(()) };
     check_file_values(id, doc, params).map_err(|e| match e {
         // As the UI's own commands word their errors.
         EngineError::BadParams { msg, .. } => msg,

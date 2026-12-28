@@ -337,11 +337,12 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
 /// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
 /// which file to use: a list under `paths` and `files`, and a string under every other key that
 /// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
-/// place of a file, with the `data` (text) and `name` beside it. `None` for any other key.
+/// place of a file, with its text (`data`, `csv`, `svg` or `xml`) and `name` beside it. `None` for
+/// any other key.
 fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
     let text = match key {
         "dataBase64" => true,
-        "data" | "name" => takes_key(doc, "dataBase64"),
+        "data" | "csv" | "svg" | "xml" | "name" => takes_key(doc, "dataBase64"),
         _ => {
             super::key_location(key)?;
             // A key that names part of the document in this command is the command's to read.
@@ -352,13 +353,12 @@ fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static st
     text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
 }
 
-/// The files and folders `params` of command `id`, described by `doc`, name are of the type the
-/// command reads ([`file_value_type`]), or the parameter error naming the first that isn't: a
-/// `path` given as a list doesn't count as left out. A null is the command's to read, and so is
-/// every key of `plugin.run`: a plug-in's manifest says what its parameters of these names hold.
+/// Checks top-level file parameter types for command `id` using `doc` ([`file_value_type`]).
+/// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
+/// manifests define parameter types for `plugin.run` and the plug-in's own commands.
 pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
-    if id == "plugin.run" {
+    if id == "plugin.run" || super::plugin::is_command_id(id) {
         return Ok(());
     }
     for (key, v) in given {
