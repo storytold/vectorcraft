@@ -33,7 +33,7 @@ use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Sampler as _, Se
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{HAlign, IconSpec, TextRun};
 use craft::ui::runtime::env::{Env, Label, LengthUnits};
@@ -65,8 +65,6 @@ const CMD: &str = "text.setFormat";
 const TABS: [&str; 2] = ["bullets", "numbers"];
 /// The `listAlign` values, in the order Alignment lists them.
 const ALIGNS: [&str; 2] = ["left", "right"];
-/// The side of a preset tile, wide enough for the longest number style.
-const PRESET_SIDE: ThumbSize = ThumbSize::Custom(ThumbPoints::new(60));
 /// The indents `text.setFormat` keeps (points): a value typed outside them becomes the nearer end.
 const INDENTS: std::ops::RangeInclusive<f64> = -1296.0..=1296.0;
 
@@ -337,7 +335,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Bullets tab: the bullet presets in a row, None first, the one the dialog applies selected.
+    /// The Bullets tab: the bullet presets, None first, the one the dialog applies selected.
     fn bullet_tab(&mut self, ui: &mut Ui) {
         let presets = crate::panels::paragraph::bullet_presets();
         let shown = self.fields.get("bullet").and_then(Value::as_str);
@@ -359,7 +357,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Numbers tab: None and the number styles in a row, each shown by its first two numbers, the
+    /// The Numbers tab: None and the number styles, each shown by its first two numbers, the
     /// one the dialog applies selected.
     fn number_tab(&mut self, ui: &mut Ui) {
         let shown = self.fields.get("number").and_then(|v| serde_json::from_value::<NumberStyle>(v.clone()).ok());
@@ -430,14 +428,15 @@ impl BulletsDialog {
     }
 }
 
-/// The caption `label` over a row of preset tiles that it names, `current` selected, one tile of each of `presets`.
+/// The caption `label` over the preset tiles that it names, one of each of `presets` in as many rows as they need,
+/// `current` selected.
 /// Returns the tile the user picked this pass, never the one already selected.
 fn preset_row(ui: &mut Ui, label: &'static str, presets: &[Preset], current: Option<usize>) -> Option<usize> {
     let mut selection = current.map_or_else(Selection::default, Selection::single);
     let source = keyed(presets, |p: &Preset| p.at);
     Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
         let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
-        let _ = grid.thumb_size(PRESET_SIDE).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
+        let _ = grid.thumb_size(ThumbSize::Large).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
             let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
             let face = preset.face.clone();
             Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
@@ -927,6 +926,27 @@ mod tests {
         assert_eq!(panel.focus_name().as_deref(), Some("Level:"));
         panel.click_at(caption.center());
         assert_eq!(panel.focus_name().as_deref(), Some("None"));
+    }
+
+    /// In a narrow window, the tile of the longest number style shows its two numbers whole, and a click picks it.
+    #[test]
+    fn the_longest_number_style_fits_its_tile_and_is_picked() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(app().0, crate::tests::picks::dialogs);
+        panel.exact_window(egui::vec2(360.0, 1000.0));
+        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+        panel.frame();
+        set(&mut panel.app(), "tab", json!("numbers"));
+        panel.frame();
+        let runs = panel.painted_runs("001 002");
+        assert_eq!(runs.len(), 1);
+        let (text, clip, elided) = runs[0];
+        assert!(!elided && clip.expand(0.5).contains_rect(text), "{text} in {clip}");
+
+        panel.click("001, 002, 003");
+        let fields = fields(&panel.app());
+        assert_eq!((&fields["list"], &fields["number"]), (&json!("number"), &serde_json::to_value(NumberStyle::ThreeDigits).unwrap()));
     }
 
     #[test]
