@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
-use vectorcraft_doc::links::hash_bytes;
+use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::placed::group;
@@ -177,9 +178,7 @@ fn opened_document_art(
     if !pdf && !is_native(name, bytes) && !is_postscript(bytes) {
         return Err(bad(cmd, format!("`{file}` isn't a VectorCraft document, a PDF or a PDF-compatible .ai file")));
     }
-    if bytes.len() > MAX_FILE {
-        return Err(bad(cmd, format!("`{file}` is over {} MB", MAX_FILE >> 20)));
-    }
+    check_size(&file, bytes.len() as u64, cmd)?;
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
         return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
@@ -189,17 +188,40 @@ fn opened_document_art(
     // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
     // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
     let l = Box::new(fileio::load(name, bytes)?);
-    loaded_art(l, &file, bytes, base, page, bounding, cmd)
+    loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), page, bounding, cmd)
 }
 
-/// The art of the document `l`, read from the file `file` (`bytes`), as [`opened_document_art`]
-/// gives it.
+/// [`document_art`] of the VectorCraft document at `path`, whose reader takes the parts it needs of the
+/// open `file`.
+pub(crate) fn native_art(path: &str, file: FileSource<'_>, page: u32, bounding: bool, cmd: &str) -> Result<DocumentArt> {
+    let name = fileio::file_name(path);
+    check_size(&name, file.len(), cmd)?;
+    let read = fileio::load_source(path, file).and_then(|l| {
+        // The hash stops a document whose links lead back to it: one without links needs none.
+        let hash = if super::super::links::has_links(&l.doc) { hash_reader(file.reader(0)).map_err(SourceError::from)? } else { String::new() };
+        Ok((Box::new(l), hash))
+    });
+    // A file that changed while it was read is the error, whatever the reader made of it.
+    file.finish()?;
+    let (l, hash) = read?;
+    loaded_art(l, &name, Some((LinkBase::file(Some(path)), hash)), page, bounding, cmd)
+}
+
+/// Fails for the file `name` of `len` bytes when it is larger than [`MAX_FILE`].
+fn check_size(name: &str, len: u64, cmd: &str) -> Result<()> {
+    if len > MAX_FILE as u64 {
+        return Err(bad(cmd, format!("`{name}` is over {} MB", MAX_FILE >> 20)));
+    }
+    Ok(())
+}
+
+/// The art of the document `l`, read from the file `file`, as [`opened_document_art`] gives it.
+/// `base`: where its links are looked for from, and the hash of the file.
 #[inline(never)]
 fn loaded_art(
     mut l: Box<fileio::Loaded>,
     file: &str,
-    bytes: &[u8],
-    base: Option<LinkBase<'_>>,
+    base: Option<(LinkBase<'_>, String)>,
     page: u32,
     bounding: bool,
     cmd: &str,
@@ -208,8 +230,9 @@ fn loaded_art(
     // stored bytes are lost, when resolving reads their files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
     // left as stored.
-    if let Some(base) = base
-        && let Some(_reading) = Reading::enter(bytes)
+    let keeps_layers = base.is_none();
+    if let Some((base, hash)) = base
+        && let Some(_reading) = Reading::enter_hashed(hash)
     {
         let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
@@ -242,7 +265,7 @@ fn loaded_art(
     let (nodes, bounds) = super::on_artboard(&symbols, &layers, board, !bounding);
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
-    let source_layers = if base.is_none() { layers } else { vec![] };
+    let source_layers = if keeps_layers { layers } else { vec![] };
     Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
 }
 
@@ -260,7 +283,11 @@ pub(super) struct Reading;
 impl Reading {
     /// `None` when the document of `bytes` is already being read, or [`MAX_NESTED_READS`] are.
     pub(super) fn enter(bytes: &[u8]) -> Option<Self> {
-        let hash = hash_bytes(bytes);
+        Self::enter_hashed(hash_bytes(bytes))
+    }
+
+    /// [`Self::enter`] for the document whose bytes have the hash `hash` ([`hash_bytes`]).
+    fn enter_hashed(hash: String) -> Option<Self> {
         READING.with_borrow_mut(|r| (r.len() < MAX_NESTED_READS && !r.contains(&hash)).then(|| r.push(hash))).map(|()| Reading)
     }
 }

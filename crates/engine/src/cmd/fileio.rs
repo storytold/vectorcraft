@@ -120,6 +120,7 @@ pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
 pub(crate) use load::load_shared_with;
+pub(crate) use load::load_source;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
@@ -157,6 +158,7 @@ pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
+pub(crate) use reader::read_library_file;
 pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, opens_in_parts};
 pub(crate) use save::job_for;
 pub(crate) use save::save as save_document;
@@ -234,6 +236,7 @@ pub(crate) use access::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
+pub(crate) use access::{can_read, file_sha256, same_contents};
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
 #[cfg(test)]

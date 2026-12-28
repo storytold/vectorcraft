@@ -3,7 +3,7 @@
 //! Formats with a [`Reader::Source`] or [`Reader::Image`] reader can take the parts they need from a
 //! shared [`Source`].
 //! The source checks for cancellation, reports progress, and detects changes to files on disk.
-//! Library load commands read the whole file before decoding it.
+//! A placed document that stays linked holds its whole file, so that file is read whole.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -183,31 +183,56 @@ impl FileInput {
 /// a reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the whole
 /// file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
 ///
-/// Import options other than those for layers and slices, and importer plug-ins, generally require the
-/// whole file up front. For a [`Reader::Excerpt`] reader, the caller leaves the file on disk when `p`
-/// picks pages. Also `false` for a file of another format with the name of a text file.
+/// `false` for a named importer plug-in, linked pages and a text file with import options, which need the
+/// whole file, and for a file of another format with the name of a text file. For a [`Reader::Excerpt`]
+/// reader, the caller leaves the file on disk when `p` picks pages.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     use crate::cmd::place::{opens_as_text, text_in_parts};
     if opens_as_text(name, head) {
-        return !load::gives_whole_file_options(p) && text_in_parts(name, head);
+        return !load::gives_import_options(p) && text_in_parts(name, head);
     }
     match load::read_in_parts(name, head).map(|format| load::reader_of(format, head)) {
         Some(Reader::Excerpt(_)) => load::picks_pages(p),
-        Some(_) => !load::gives_whole_file_options(p),
+        Some(_) => !needs_whole(p),
         None => false,
     }
 }
 
+/// Whether `p` names an importer plug-in or asks for linked pages that hold the whole file.
+fn needs_whole(p: &serde_json::Value) -> bool {
+    p.get("importer").is_some_and(|id| !id.is_null()) || p.get("linkPages").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts
-/// it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options other than those for
-/// layers and slices, `whole` runs first so it can check the importer's size limit before opening the
-/// file, unless they pick pages without naming an importer.
+/// it ([`opens_in_parts`]), otherwise as `whole` reads it. `whole` runs first for a named
+/// importer or linked pages. This lets an importer check its size limit before opening the file.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
-    if load::gives_whole_file_options(p) && !load::picks_pages(p) {
+    if needs_whole(p) {
         return whole().map(Into::into);
     }
-    match super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)) {
+    match in_parts(path, p)? {
         Some(file) => Ok(file.into()),
         None => whole().map(Into::into),
     }
+}
+
+/// The file at `path` on disk, when a read with `document.open`'s params `p` takes parts of it
+/// ([`opens_in_parts`]). `None` also for one that can't be opened, which a read of the whole file
+/// reports.
+pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
+    Ok(super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)))
+}
+
+/// Runs `read` on the library file at `path`: on disk when it is a document whose reader takes parts of
+/// it, whatever its name, else all of it. A file of more than `max` bytes is an error.
+pub(crate) fn read_library_file<T>(path: &str, max: Option<usize>, read: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
+    let open = || match super::access::open_document_file(path)?.filter(|file| load::read_in_parts(path, file.head()).is_some()) {
+        Some(file) => Ok(FileInput::from(file)),
+        None => super::read_document_file(path).map(FileInput::from),
+    };
+    let file = match max {
+        Some(max) => super::with_read_limit(max, open),
+        None => open(),
+    };
+    file?.read(read)
 }

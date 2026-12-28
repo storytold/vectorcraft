@@ -300,10 +300,18 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
 /// [`load`] for the document a library load command reads with its params `p`: their `path` finds
 /// the files it links to (an SVG's images, a DXF or DWG drawing's external references). An image an
 /// SVG links to is read up to [`crate::cmd::place::document::MAX_FILE`] bytes; a larger one is a
-/// placeholder with a note.
-pub(crate) fn load_library_document(name: &str, bytes: &[u8], p: &Value) -> Result<Loaded> {
+/// placeholder with a note. The errors are those of command `cmd`, but for a cancel, which stays one.
+pub(crate) fn load_library_document(name: &str, file: FileSource<'_>, p: &Value, cmd: &str) -> Result<Loaded> {
     let opts = LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() };
-    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_with(name, bytes, &opts))
+    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_source_with(name, file, &opts)).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad(cmd, e.to_string()),
+    })
+}
+
+/// [`load`] of a file in memory or on disk.
+pub(crate) fn load_source(name: &str, file: FileSource<'_>) -> Result<Loaded> {
+    load_source_with(name, file, &LoadOptions::default())
 }
 
 /// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
@@ -2969,24 +2977,9 @@ pub fn gives_import_options(p: &Value) -> bool {
     gives_any(p, &IMPORT_OPTIONS)
 }
 
-/// The [`IMPORT_OPTIONS`] for the layers and slices of a file, which its reader follows when it takes
-/// parts of the file.
-const LAYER_OPTIONS: [&str; 4] = ["layers", "hiddenLayers", "layerComp", "importSlices"];
-
-/// Whether `p` gives import options ([`gives_import_options`]) that may take the whole file: any but
-/// [`LAYER_OPTIONS`].
-pub(super) fn gives_whole_file_options(p: &Value) -> bool {
-    IMPORT_OPTIONS.iter().any(|key| !LAYER_OPTIONS.contains(key) && gives(p, key))
-}
-
-/// Whether `p` has a value for `key`: `null` and `{}` are none.
-fn gives(p: &Value, key: &str) -> bool {
-    p.get(key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
-}
-
 /// Whether `p` has a value for one of `keys`: `null` and `{}` are none.
 fn gives_any(p: &Value, keys: &[&str]) -> bool {
-    keys.iter().any(|key| gives(p, key))
+    keys.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
 }
 
 /// Whether the `document.open` params `p` pick pages for a built-in reader to import. An importer
