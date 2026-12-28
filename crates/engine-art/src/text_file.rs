@@ -86,8 +86,9 @@ enum Quotes {
 /// For each of the first `count` lines of `text` that aren't blank, read with `separator` between
 /// cells: whether it has a `separator`, and whether it has one of `others`, outside quotes. A cell
 /// that starts with a straight quote (`quotes`) runs to its closing quote, line breaks included.
-/// Leave out an unfinished line when a quoted cell never closes. For a graph sheet, count
-/// separator-only lines and return no lines if a quote never closes or any unquoted tab is found.
+/// When a quoted cell never closes, leave out its unfinished line, except the first one, whose
+/// separator the reader needs to report the open quote. For a graph sheet, count separator-only
+/// lines and return no lines if a quote never closes or any unquoted tab is found.
 fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quotes, count: usize) -> Vec<(bool, bool)> {
     let sheet = quotes != Quotes::AtStart;
     let mut lines = Vec::new();
@@ -135,8 +136,11 @@ fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quo
         }
         start = false;
     }
-    if in_quotes {
-        return if sheet { Vec::new() } else { lines };
+    if in_quotes && sheet {
+        return Vec::new();
+    }
+    if in_quotes && !lines.is_empty() {
+        return lines;
     }
     if !blank && lines.len() < count {
         lines.push(line);
@@ -167,6 +171,16 @@ mod tests {
         }
         for text in ["1, 5;2", "a,5;2\n3;4", "1,b;2", "1,5\n2,5"] {
             assert!(!semicolon_separated_sheet(text, true), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_header_with_an_open_quote_keeps_its_separator() {
+        assert!(tab_separated("Name\t\"City\nAnn\tParis"));
+        assert!(semicolon_separated("\nName;\"City\nAnn;Paris"));
+        assert!(!semicolon_separated_sheet("Name;\"City\nAnn;1", false));
+        for text in ["Name,\"City\nAnn\tParis", "\"Name\tCity\nAnn\tParis"] {
+            assert!(!tab_separated(text), "{text:?}");
         }
     }
 

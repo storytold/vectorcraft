@@ -11135,9 +11135,9 @@ already walks Image Trace. Short agent entry points:
   character other than a straight quote) and is not a row. In a file without that line, tabs separate the cells when
   the header has a tab and no comma, and semicolons do when the header has a semicolon and no comma or tab and one of the
   ten rows after it has a semicolon too, or there are no data rows. Commas also take precedence over the semicolon
-  guess when the first line reads as one comma-separated header cell that names an existing variable under the
+  guess, and over a first line such as `sep=;` (not `sep=` and a tab), when every line reads as one comma-separated cell and the first one names an existing variable under the
   usual prefix rules. This keeps older one-column exports such as `Product;Variant` intact in their document.
-  Commas separate the cells in any other file. Characters inside quoted cells don't count.
+  Commas separate the cells in any other file. Characters inside quoted cells don't count. A quote that never closes is an error.
   A decimal comma in a semicolon-separated file stays in its cell
   (`1,5`). `dataset.export` writes commas, and quotes a header that holds a semicolon or starts with `sep=`. These rules
   are VectorCraft's own. Every header cell is a variable, whatever its case (`name` and `Name` included). The
@@ -11522,6 +11522,8 @@ already walks Image Trace. Short agent entry points:
   unavailable when the step runs. This also applies when an earlier step saves the HTML preset and the batch
   only then learns that the export needs a folder. Batch skips names planned or used by other passes. Later pages
   go inside the folder this pass created for Save for Web, in subfolders named `<stem>-2`, `<stem>-3`, and so on.
+  With `copyBackground: false`, a page looks for a `backgroundImage` with a relative path in its new folder. A whole path
+  or a URL gives every page the same background.
   A `css.export` or `file.print` step keeps its own path.
   With `overrideExport` off, a recorded export with a `path` writes the same file for every
   source file or data set, and a Data Sets batch warns about it as it does for the other exports.

@@ -1355,6 +1355,30 @@ fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)
 }
 
+/// The folder an export writes its images into. When the export made the folder and no file went
+/// into it, as when the page could not be written, dropping this removes the folder again.
+struct ImagesFolder {
+    path: String,
+    made: bool,
+}
+
+impl ImagesFolder {
+    /// The folder at `path`, made when nothing is there.
+    fn make(path: String) -> Result<Self> {
+        let made = super::fileio::create_dir_noted(&path)?;
+        Ok(Self { path, made })
+    }
+}
+
+impl Drop for ImagesFolder {
+    fn drop(&mut self) {
+        if self.made {
+            // Fails, as it should, for a folder that holds a file.
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
@@ -1409,9 +1433,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
-    if let Some((folder, _)) = files.iter().find_map(|f| f.name.split_once('/')) {
-        super::fileio::create_dir(&format!("{dir}{folder}"))?;
-    }
+    let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
+    let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
         if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {

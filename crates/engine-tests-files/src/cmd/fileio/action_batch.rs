@@ -3224,6 +3224,18 @@ mod tests {
         assert_eq!(result["failed"], 1, "{result}");
         assert!(result["processed"][0]["error"].as_str().unwrap().contains("no selected slice"), "{result}");
         assert!(file_names(&dest).is_empty(), "{result}");
+
+        // The folder's name fits. The page's name in it, five bytes longer, does not, and the page is
+        // written after the export has made its images folder.
+        let mut s = with_data_sets(&["a".repeat(252).as_str()]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let batch = json!({
+            "source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": dest.to_string_lossy(),
+            "commands": [{"command": "document.exportForWeb", "params": {"output": "html"}}],
+        });
+        let result = s.execute("action.batch", &batch).unwrap();
+        assert_eq!(result["failed"], 1, "{result}");
+        assert!(file_names(&dest).is_empty(), "{result}");
     }
 
     /// A second page of the same action goes into a folder inside the first one's, and a step without

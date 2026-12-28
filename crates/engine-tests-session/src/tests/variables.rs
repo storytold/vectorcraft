@@ -1813,7 +1813,13 @@ fn datasets_csv_reads_tab_separated_files() {
     let imp = one.execute("dataset.import", &json!({"csv": csv})).unwrap();
     assert_eq!(imp["defined"], json!([]), "{imp}");
     assert_eq!(value(&one, "Data Set 1", "Tab\tName"), text_value("v"));
-    for csv in ["Title\t\"Show\nx\ttrue", "Title;Show\nx;y\n\"open", "sep=;\nTitle;Show\nx;\"open", "Name;City\nAnn;Paris\nBob;\"Oslo"] {
+    for csv in [
+        "Title\t\"Show\nx\ttrue",
+        "Title;\"Show\nx;true",
+        "Title;Show\nx;y\n\"open",
+        "sep=;\nTitle;Show\nx;\"open",
+        "Name;City\nAnn;Paris\nBob;\"Oslo",
+    ] {
         let unclosed = s.execute("dataset.import", &json!({"csv": csv})).unwrap_err().to_string();
         assert!(unclosed.contains("unclosed quote"), "{unclosed}");
     }
@@ -1877,6 +1883,31 @@ fn datasets_csv_keeps_a_legacy_semicolon_in_an_existing_header() {
     let reply = s.execute("dataset.import", &json!({"csv": format!("sep=;\n{csv}")})).unwrap();
     assert_eq!(reply["separator"], ";");
     assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values["Variant"], vectorcraft_doc::DataValue::Text("Large".into()));
+}
+
+/// An older one-column export of a variable named like a separator line fills that variable. In a
+/// document without the variable the line names the separator.
+#[test]
+fn datasets_csv_keeps_a_legacy_header_that_looks_like_a_separator_line() {
+    let csv = "sep=;\nName;City\nAnna;Paris\n";
+    let mut s = session();
+    s.execute("variable.define", &json!({"name": "sep=;", "kind": "text"})).unwrap();
+    let reply = s.execute("dataset.import", &json!({"csv": csv})).unwrap();
+    assert_eq!((&reply["separator"], &reply["imported"], &reply["defined"]), (&json!(","), &json!(2), &json!([])), "{reply}");
+    let values: Vec<_> = s.doc().unwrap().doc.variables.datasets.iter().map(|d| d.values["sep=;"].clone()).collect();
+    assert_eq!(values, ["Name;City", "Anna;Paris"].map(|v| vectorcraft_doc::DataValue::Text(v.into())));
+    // An export of one column writes neither a comma nor a quote outside quotes.
+    for (row, price) in [("Anna;1,5", "1,5"), ("Anna;\"15\"", "15")] {
+        let mut s = session();
+        s.execute("variable.define", &json!({"name": "sep=;", "kind": "text"})).unwrap();
+        let reply = s.execute("dataset.import", &json!({"csv": format!("sep=;\nName;Price\n{row}\n")})).unwrap();
+        assert_eq!((&reply["separator"], &reply["defined"]), (&json!(";"), &json!(["Name", "Price"])), "{row}: {reply}");
+        assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values["Price"], vectorcraft_doc::DataValue::Text(price.into()));
+    }
+
+    let (reply, rows) = imported_rows(csv);
+    assert_eq!(reply["separator"], ";", "{reply}");
+    assert_eq!(rows, [[("City", "Paris"), ("Name", "Anna")].map(|(n, v)| (n.to_string(), v.to_string())).to_vec()]);
 }
 
 /// The line that names the separator counts in the line an error gives.
