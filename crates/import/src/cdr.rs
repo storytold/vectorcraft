@@ -254,7 +254,7 @@ pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
 }
 
 /// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
-/// layer. This frees the art of `d`.
+/// layer. `d` holds only what the file will hold: no hidden layers. This frees its art.
 pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
     for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
         l.objects = Vec::new();
