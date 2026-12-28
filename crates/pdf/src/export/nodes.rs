@@ -1598,12 +1598,19 @@ impl Exporter<'_> {
         let (mut pushes, isolation) = if unpainted { (0, Isolation::None) } else { transparency(s, &self.symbols, n, page, whole, knockout) };
         let outer_cover = self.inkless_covers;
         self.inkless_covers |= !matches!(isolation, Isolation::None);
+        // The isolated group of an object that blends as a whole has no inks below for the overprint of
+        // the brush stroke or tile around it to keep.
+        let tiles_overprint = self.tiles_overprint;
+        if n.blend != BlendMode::Normal && !n.isolate && !draws_members(n) && matches!(isolation, Isolation::Node) {
+            self.tiles_overprint = false;
+        }
         if let Some(m) = mask.filter(|_| in_mask) {
             let area = measured.map_or_else(|| self.painted_box(n), |m| m.bounds).filter(|_| !self.brushed(n));
             if !self.push_soft_mask(s, m, page, area) {
                 self.symbol_nodes -= charged;
                 self.knockout = enclosing;
                 self.inkless_covers = outer_cover;
+                self.tiles_overprint = tiles_overprint;
                 for _ in 0..pushes {
                     s.pop();
                 }
@@ -1644,6 +1651,7 @@ impl Exporter<'_> {
         self.linked.enter(outside);
         self.knockout = enclosing;
         self.inkless_covers = outer_cover;
+        self.tiles_overprint = tiles_overprint;
         for _ in 0..pushes {
             s.pop();
         }

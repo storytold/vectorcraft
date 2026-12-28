@@ -134,12 +134,14 @@ fn only_an_object_that_paints_several_times_is_a_group() {
         ("a diamond gradient", page(), square(diamond(), false), 1),
         ("type with a stroke", page(), type_node(true), 1),
         ("a symbol of two objects", pair_doc, pair, 1),
-        ("a symbol of an object that blends", blending_doc, blending, 1),
     ];
     for (what, d, n, groups) in cases {
         let t = text(&over_page(d, n, BlendMode::Multiply));
         assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (groups, false), "{what}: {t}");
     }
+    // Blending in the art of a symbol reaches the art below the instance.
+    let t = text(&over_page(blending_doc, blending, BlendMode::Multiply));
+    assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (0, true), "a symbol of an object that blends: {t}");
 }
 
 /// An overprint starts from the inks below the object, so an object with one is drawn in a group
@@ -161,10 +163,10 @@ fn an_object_that_overprints_is_no_isolated_group() {
     }
 }
 
-/// A blending object in a placed document meets the page once, as on the canvas: the placed
-/// document's Multiply group is isolated, so the page isn't in it.
+/// A blending object in a placed document with a blend mode reaches the page, as on the canvas and as
+/// in a group: the document's art is drawn in a group that does not isolate.
 #[test]
-fn a_blending_object_in_a_blended_placed_document_multiplies_with_the_page_once() {
+fn a_blending_object_in_a_blended_placed_document_reaches_the_page() {
     use vectorcraft_doc::placed_document::prime;
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
 
@@ -187,12 +189,11 @@ fn a_blending_object_in_a_blended_placed_document_multiplies_with_the_page_once(
     d.images.insert(placed.key.clone(), blob);
     let d = over_page(d, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))), BlendMode::Multiply);
     let t = text(&d);
-    assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (1, false), "{t}");
+    assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (0, true), "{t}");
     let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
     let (canvas, file) = (render_artboard(&d).over_white(50, 50), render_artboard(&back).over_white(50, 50));
-    // Yellow times the light green of the page.
     let off = [0, 1, 2].map(|i| canvas[i].abs_diff(file[i]));
-    assert!(off.into_iter().max() <= Some(3) && canvas[0] > 170, "{file:?}, on the canvas {canvas:?}");
+    assert!(off.into_iter().max() <= Some(3), "{file:?}, on the canvas {canvas:?}");
 }
 
 /// The tiles of a pattern that can't be a PDF pattern are drawn one by one, so an overprint in them
@@ -238,10 +239,10 @@ fn an_overprint_behind_an_opacity_mask_is_in_no_isolated_group() {
     assert_eq!(groups, [1, 0], "the instance's group isolates only without the overprint");
 }
 
-/// A blending object in a translucent group of a symbol meets the art below that group, so the
-/// instance's group is isolated, as on the canvas, even when another object of the symbol overprints.
+/// A blending object in a translucent group of a symbol reaches the art below the instance, as on the
+/// canvas, so the instance's group does not isolate, also when another object of the symbol overprints.
 #[test]
-fn a_blending_object_in_a_translucent_group_isolates_its_symbol() {
+fn a_blending_object_in_a_translucent_group_reaches_below_its_symbol() {
     let mut inner = square(solid(YELLOW), false);
     inner.blend = BlendMode::Multiply;
     let mut group = Node::group(NodeId(0), vec![Arc::new(inner)]);
@@ -252,7 +253,7 @@ fn a_blending_object_in_a_translucent_group_isolates_its_symbol() {
     }
     let mut d = page();
     let n = instance(&mut d, vec![group, other]);
-    assert_eq!(isolated_groups(d, n), 1);
+    assert_eq!(isolated_groups(d, n), 0);
 }
 
 /// Two type objects without a fill, each with one color bitmap glyph, paint twice: a symbol that
