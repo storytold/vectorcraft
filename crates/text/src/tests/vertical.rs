@@ -1158,6 +1158,18 @@ fn tate_chu_yoko_controls_keep_letter_spacing_at_the_block_edges() {
         let b = first.len() + second.len() - 1;
         let y = |l: &TextLayout| l.glyphs.iter().find(|g| g.byte == b).unwrap().origin.y;
         assert!(y(&spaced) > y(&original) + 1.0, "{first:?} {second:?}: the column gap stays outside the block");
+
+        t.para.kinsoku = vectorcraft_doc::Kinsoku::Hard;
+        t.para.kinsoku_set = Some(std::sync::Arc::new(vectorcraft_doc::KinsokuSet {
+            name: "Keep together".into(),
+            inseparable: vec![format!("{first}{second}")],
+            ..Default::default()
+        }));
+        t.para.bunri_kinshi = true;
+        let kept = layout(FontDb::global(), &t);
+        t.para.justification.letter_spacing = [0.0; 3];
+        let fixed = layout(FontDb::global(), &t);
+        assert!((y(&kept) - y(&fixed)).abs() < 1e-6, "{first:?} {second:?}: an inseparable boundary takes no gap");
     }
 }
 

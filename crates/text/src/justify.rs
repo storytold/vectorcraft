@@ -141,8 +141,11 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         let scans = carries_gap || !format;
         let next =
             if scans { sg.get(k + 1..).and_then(|rest| rest.iter().find(|n| !is_format_control(n.ch) || n.ch == ZERO_WIDTH_SPACE)) } else { None };
-        let space_gap =
-            if carries_gap && !inside_tcy && continues_word(&sg[k], next) { owner.and_then(|o| sg.get(o)).map(space_width) } else { None };
+        let space_gap = if carries_gap && !inside_tcy && !sg[k].keeps_next && continues_word(&sg[k], next) {
+            owner.and_then(|o| sg.get(o)).map(space_width)
+        } else {
+            None
+        };
         let gap = !format && !inside_tcy && letter_gap(&sg[k], next);
         if !format {
             owner = None;
