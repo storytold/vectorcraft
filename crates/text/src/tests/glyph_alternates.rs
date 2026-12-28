@@ -631,7 +631,7 @@ fn a_glyph_outside_its_frame_is_found() {
     use kurbo::Shape;
     let (db, face) = typed_db();
     let mut text = TextObject::point(Point::ZERO, "a\nx/m5 p u", style(crate::test_fonts::TYPED_LIGATURES_FAMILY, &[]));
-    let frame = craft_geom::PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 400.0, 130.0).to_path(0.1));
+    let frame = craft_geom::PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 400.0, 160.0).to_path(0.1));
     text.kind = vectorcraft_doc::TextKind::Area { frame };
     let laid_out = layout(&db, &text).glyphs;
     assert!(!laid_out.is_empty());
