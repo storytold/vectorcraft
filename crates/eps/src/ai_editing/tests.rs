@@ -27798,6 +27798,24 @@ fn a_graphic_style_with_a_brick_pattern_keeps_its_place() {
     assert!((tile.width() - 10.0).abs() < 1e-6 && (tile.height() - 20.0).abs() < 1e-6, "{tile:?}");
 }
 
+#[test]
+fn graphic_styles_with_gradient_or_pattern_strokes_come_back() {
+    let mut doc = Document::new(200.0, 100.0);
+    let dots = dot_pattern(&mut doc, "Dots");
+    doc.patterns.push(dots);
+    let style = |name: &str, stroke| vectorcraft_doc::GraphicStyle::new(name, Appearance::basic(black_fill(), stroke, 3.0));
+    let linear = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 35.0)));
+    let radial = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Radial, 0.0)));
+    let patterned = patterned("Dots", Affine::translate((3.0, 7.0)) * Affine::scale(0.5));
+    *doc.graphic_styles = vec![style("Linear", linear), style("Dots", patterned), style("Radial", radial)];
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(style_looks(&back), style_looks(&doc));
+    assert!(back.pattern("Dots").is_some_and(|p| !p.art.is_empty()));
+}
+
 /// Graphic styles whose gradient or pattern the editing data can't hold, or the reader wouldn't read,
 /// are left out with one warning and leave no gradient or pattern definition behind; the others are
 /// kept.
@@ -27845,8 +27863,8 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
         ("a gradient with a midpoint at 5%", filled(Paint::Gradient(Box::new(early)))),
         ("a gradient with a midpoint at 88%", filled(Paint::Gradient(Box::new(late)))),
         ("a pattern the document doesn't have under a gradient", over_missing),
-        ("a gradient stroke", Appearance::basic(black_fill(), graded(GradientKind::Linear), 2.0)),
-        ("a pattern stroke", Appearance::basic(black_fill(), pattern("Dots"), 2.0)),
+        ("a placed gradient stroke", Appearance::basic(black_fill(), placed_gradient(), 2.0)),
+        ("a missing pattern stroke", Appearance::basic(black_fill(), pattern("Missing"), 2.0)),
         ("a pattern without art", filled(pattern("Bare"))),
         ("a pattern the document doesn't have", filled(pattern("Missing"))),
         ("a pattern under Scribble", scribbled),
@@ -28256,12 +28274,13 @@ fn a_pattern_with_a_tile_height_the_file_rounds_keeps_its_place() {
     }
 }
 
-/// An object linked to a graphic style with a gradient or pattern fill keeps its look; its link is
-/// left out with a warning, and the style is written.
+/// A plain path keeps its look and its panel style link after the gradient fit or pattern
+/// placement has been checked during the round trip.
 #[test]
 fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_look() {
     let graded = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Linear, 30.0)));
-    for paint in [graded, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
+    let radial = Paint::Gradient(Box::new(fitted_gradient(GradientKind::Radial, 90.0)));
+    for paint in [graded, radial, Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }] {
         let mut doc = Document::new(200.0, 100.0);
         let grid = dot_pattern(&mut doc, "Dots");
         doc.patterns.push(grid);
@@ -28273,13 +28292,61 @@ fn an_object_linked_to_a_graphic_style_with_a_gradient_or_a_pattern_keeps_its_lo
         n.extras_mut().graphic_style = Some(9);
         put(&mut doc, n);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
         assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
         let back = read_back(&doc);
         assert_eq!(style_looks(&back), style_looks(&doc));
         assert_eq!(art_looks(&back), art_looks(&doc));
-        assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+        assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), Some("Filled"));
+        let again = read_back(&back);
+        assert_eq!(art_looks(&again), art_looks(&back));
+        assert_eq!(linked_style(&again, &again.layers[0].children().unwrap()[0]), Some("Filled"));
     }
+}
+
+#[test]
+fn a_pattern_style_link_does_not_replace_the_paths_own_pattern_placement() {
+    let mut doc = Document::new(200.0, 100.0);
+    let dots = dot_pattern(&mut doc, "Dots");
+    doc.patterns.push(dots);
+    let fill = |x| Appearance::basic(patterned("Dots", Affine::translate((x, 4.0))), Paint::None, 0.0);
+    let mut style = vectorcraft_doc::GraphicStyle::new("Filled", fill(3.0));
+    style.id = 9;
+    doc.graphic_styles.push(style);
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), fill(17.0));
+    n.extras_mut().graphic_style = Some(9);
+    put(&mut doc, n);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(style_looks(&back), style_looks(&doc));
+    assert_eq!(art_looks(&back), art_looks(&doc));
+    assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), None);
+}
+
+#[test]
+fn a_pattern_whose_definition_name_is_shortened_keeps_its_style_link() {
+    let mut doc = Document::new(200.0, 100.0);
+    let long = "Dots with a long pattern definition name that needs shortening";
+    let dots = dot_pattern(&mut doc, long);
+    doc.patterns.push(dots);
+    let transform = Affine::translate((3.0, 4.0));
+    let appearance = Appearance::basic(patterned(long, transform), Paint::None, 0.0);
+    let mut style = vectorcraft_doc::GraphicStyle::new("Filled", appearance.clone());
+    style.id = 9;
+    doc.graphic_styles.push(style);
+    let mut path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), appearance);
+    path.extras_mut().graphic_style = Some(9);
+    put(&mut doc, path);
+
+    let back = read_back(&doc);
+    let object = &back.layers[0].children().unwrap()[0];
+    let Paint::Pattern { pattern, xf } = object.appearance.fill_paint() else { panic!("the linked path must still paint with its pattern") };
+    assert_ne!(pattern, long);
+    assert!(back.pattern(&pattern).is_some());
+    assert_eq!(xf, transform);
+    assert_eq!(linked_style(&back, object), Some("Filled"));
 }
 
 /// A path or compound path with no points writes nothing, with or without a style; a group with no
