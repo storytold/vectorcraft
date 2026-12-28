@@ -33,6 +33,9 @@ pub enum ReadError {
 
 /// The text of the SVG or SVGZ `file`, as [`crate::text_of`] gives it. A file in memory that is UTF-8
 /// and not compressed lends its text.
+///
+/// This does not call [`Source::finish`]. The caller does that, even after an error, to find out if
+/// the file on disk changed.
 pub fn read_text(file: Source<'_>) -> Result<Cow<'_, str>, ReadError> {
     text_up_to(file, usize::try_from(MAX_SVGZ).unwrap_or(usize::MAX))
 }
@@ -244,6 +247,7 @@ mod tests {
             ("compressed, in many parts", compress_bytes(large.as_bytes()), Some(large.as_str())),
             ("two members", two.clone(), Some(SVG)),
             ("bytes after the last member", [&packed[..], &[0x1f, 0x8b, 0xff, 0xff, 0xff]].concat(), Some(SVG)),
+            ("a malformed first header", b"\x1f\x8b\xff\xff\xff".into(), None),
             ("a damaged second member", wrong_sum, None),
             ("a member cut short", two[..two.len() - 4].into(), None),
             ("compressed twice", compress_bytes(&packed), None),
@@ -290,6 +294,23 @@ mod tests {
         assert_eq!(up_to(1000).unwrap(), 1000);
         assert!(matches!(up_to(999), Err(ReadError::Svg(SvgError::TooBig(_)))));
         assert!(matches!(up_to(599), Err(ReadError::Svg(SvgError::TooBig(_)))));
+    }
+
+    #[test]
+    fn a_cancel_stops_unpacking_in_progress() {
+        thread_local! {
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        let packed = compress_bytes(&vec![b' '; 5 * STEP]);
+        let check: Check = || {
+            let calls = CALLS.get() + 1;
+            CALLS.set(calls);
+            if calls == 3 { Err(SourceError::Cancelled) } else { Ok(()) }
+        };
+        let read = unpacked(Source::Borrowed(&packed), 5 * STEP, check);
+        assert!(matches!(read, Err(ReadError::Source(SourceError::Cancelled))), "{read:?}");
+        assert_eq!(CALLS.get(), 3);
     }
 
     /// A cancel or a change of the file isn't taken for damaged data, wherever it comes.
