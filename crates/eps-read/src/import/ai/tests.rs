@@ -852,9 +852,9 @@ const INK_RGB: Color = Color::Rgb { r: 0.733333, g: 0.0, b: 0.078431 };
 const CMYK_MODEL: &str = "%AI9_ColorModel: 2\n";
 
 /// A named color defined in RGB (type 1) takes the CMYK values the file gives beside its RGB ones in
-/// a CMYK document (#13740): art at any tint, a stroke, a global process color, a gradient's stop,
-/// a pattern's tile and the palette's swatch. In an RGB document, and in one that doesn't give its
-/// color model, it keeps its RGB values.
+/// a CMYK document (#13740): art, a stroke, a global process color, a gradient's stop, a pattern's
+/// tile and the palette's swatch. A tint of the ink is its RGB color mixed with white (#15996). In an
+/// RGB document, and in one that doesn't give its color model, it keeps its RGB values.
 #[test]
 fn a_color_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
     let gradient =
@@ -873,7 +873,7 @@ fn a_color_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
         assert_eq!(doc.color_mode, mode, "{model}");
         let a = art(&doc);
         assert_eq!(fill(&a[0]), Paint::Solid { color: ink, swatch: Some("Ink Red".into()), tint: 1.0 }, "{model}");
-        assert_eq!(fill(&a[1]), Paint::Solid { color: ink.tinted(0.5), swatch: Some("Ink Red".into()), tint: 0.5 }, "{model}: at its tint");
+        assert_eq!(fill(&a[1]), Paint::Solid { color: INK_RGB.tinted(0.5), swatch: Some("Ink Red".into()), tint: 0.5 }, "{model}: at its tint");
         assert_eq!(a[1].appearance.stroke().unwrap().paint.color(), Some(ink), "{model}: a stroke");
         assert_eq!(fill(&a[2]).color(), Some(ink), "{model}: a global process color");
         let swatch = |name: &str| doc.swatch(name).unwrap_or_else(|| panic!("{model}: no swatch {name}"));
@@ -886,14 +886,67 @@ fn a_color_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
         }
         assert_eq!(dots, [ink], "{model}: a pattern's tile");
     }
-    // The gradient is read whether or not the art uses it: its stop takes the same values.
-    for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
+    // The gradient is read whether or not the art uses it: its stop takes the same values. Without the
+    // ink at 100%, nothing gives its CMYK values.
+    for model in [CMYK_MODEL, ""] {
         let filled = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
         let doc = read_ok(&format!("{model}{gradient}{}", layer(&filled))).doc;
         let Paint::Gradient(g) = fill(&art(&doc)[0]) else { panic!("{:?}", fill(&art(&doc)[0])) };
         let stop = g.gradient.stops.iter().find(|s| s.swatch.as_deref() == Some("Ink Red")).unwrap();
-        assert_eq!((stop.color, stop.tint), (ink.tinted(0.5), 0.5), "{model}");
-        assert_eq!(doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{model}: the swatch a stop makes");
+        assert_eq!((stop.color, stop.tint), (INK_RGB.tinted(0.5), 0.5), "{model}");
+        assert_eq!(doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB), "{model}: the swatch a stop makes");
+    }
+}
+
+/// A gradient stop names a global process color as it does an ink. Its tint is scaled from the CMYK
+/// values, as in art.
+#[test]
+fn a_stops_tint_of_a_global_process_color_is_scaled_from_its_cmyk_values() {
+    let global = RGB_INK.replace("Ink Red", "House Red");
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_1 0 1 6 50 100 Bs\n%_{global} 0.5 1 4 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    let art_ = format!("{global} 0.5 1 Xk\n{square}f\nBb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
+    let doc = read_ok(&format!("{CMYK_MODEL}{gradient}{}", layer(&art_))).doc;
+    let a = art(&doc);
+    let Paint::Gradient(g) = fill(&a[1]) else { panic!("{:?}", fill(&a[1])) };
+    assert_eq!((g.gradient.stops[0].color, fill(&a[0]).color()), (INK_CMYK.tinted(0.5), Some(INK_CMYK.tinted(0.5))));
+    assert_eq!(vectorcraft_doc::inks::shown_gradient(&doc, &g.gradient), None);
+}
+
+/// The CMYK values beside a tint of an ink defined in RGB are the tint's own (#15996). They give
+/// neither the tint's color, which is the RGB one mixed with white, nor the ink's, whichever comes first.
+#[test]
+fn the_cmyk_values_of_an_rgb_inks_tint_are_not_the_inks() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let tint = format!("{} 0.75 1 Xx\n{square}f\n", RGB_INK.replace("0.18 1 1 0.1 ", "0.04 0.24 0.12 0 "));
+    let full = format!("{RGB_INK} 0 1 Xx\n{square}f\n");
+    for (art_, at, ink) in [(tint.clone() + &full, 0, INK_CMYK), (full + &tint, 1, INK_CMYK), (tint, 0, INK_RGB)] {
+        let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&art_))).doc;
+        assert_eq!(fill(&art(&doc)[at]), Paint::Solid { color: INK_RGB.tinted(0.25), swatch: Some("Ink Red".into()), tint: 0.25 }, "{art_}");
+        assert_eq!(doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{art_}");
+    }
+}
+
+/// A gradient of an ink defined in RGB in a CMYK document starts in the ink's CMYK values and goes
+/// through the tints of its RGB color, to white and over another such ink (#15996).
+#[test]
+fn a_gradient_of_an_ink_defined_in_rgb_shows_the_tints_of_its_rgb_color() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let black = "0.75 0.68 0.67 0.9 0 0 0 (Ink Black) 0 1 4";
+    for (end, over) in [("1 0", [1.0; 3]), ("0 0 0 0 1 1 1 (Ink White) 0 1 4", [1.0; 3]), (black, [0.5; 3])] {
+        let gradient =
+            format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_{end} 1 6 50 100 Bs\n%_{RGB_INK} 0 1 4 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+        let filled = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
+        let doc = read_ok(&format!("{CMYK_MODEL}{gradient}{}", layer(&filled))).doc;
+        let Paint::Gradient(g) = fill(&art(&doc)[0]) else { panic!("{:?}", fill(&art(&doc)[0])) };
+        assert_eq!(g.gradient.stops.len(), 2, "{end}");
+        let shown = vectorcraft_doc::inks::shown_gradient(&doc, &g.gradient).unwrap_or_else(|| panic!("{end}: no stops added"));
+        assert_eq!(shown.stops[0].color, INK_CMYK, "{end}");
+        let (middle, half) = (shown.sample(0.5).0.to_rgb(), INK_RGB.tinted(0.5).to_rgb());
+        for i in 0..3 {
+            assert!((middle[i] - half[i] * over[i]).abs() < 0.08, "{end}: {middle:?}, not {half:?} over {over:?}");
+        }
     }
 }
 

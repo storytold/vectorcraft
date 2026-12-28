@@ -255,6 +255,44 @@ fn two_spot_inks_overlap_in_the_given_inks() {
     assert!(matches!(added, Color::Cmyk { .. }) && apart(added.to_cmyk(), want) < 1.0 / 255.0, "{added:?} against {want:?}");
 }
 
+/// The tints of an ink with a source are those of the source, separated, in a gradient to white, to
+/// another tint and over another such ink. The gradient's ends keep the ink's own amounts.
+#[test]
+fn tints_with_a_source_are_mixed_from_it_and_separated() {
+    let own = Color::cmyk(0.85, 0.55, 0.0, 0.0);
+    let source = Color::rgb(0.08, 0.43, 0.82);
+    let with_source = |s: &mut GradientStop| s.tints = Some(TintSource { stop: s.color, ink: source });
+    let over = |v: f32| source.tinted(1.0 - v).to_rgb();
+    let mut white = two_swatches(own, Color::WHITE);
+    white.stops[1].swatch = None;
+    let mut tint = two_swatches(own, source.tinted(0.2));
+    tint.stops[1] = GradientStop { tint: 0.2, swatch: Some("First".into()), ..tint.stops[1].clone() };
+    let mut inks = two_swatches(own, own);
+    for g in [&mut white, &mut tint, &mut inks] {
+        with_source(&mut g.stops[0]);
+    }
+    with_source(&mut tint.stops[1]);
+    with_source(&mut inks.stops[1]);
+    let both = over(0.5).map(|v| v * v);
+    for (what, g, want) in [("white", &white, over(0.5)), ("a tint", &tint, over(0.4)), ("another ink", &inks, both)] {
+        let mixed = g.with_spot_mixes(|_| Some(own), SpotMix::Inks(&ink_amounts)).unwrap();
+        let got = mixed.sample_keep_model(0.5).0;
+        // Compared in the inks, which the test separates without a profile.
+        let [amounts, start, end] = [&got, &g.stops[0].color, &g.stops[1].color].map(ink_amounts);
+        let even: [f32; 4] = std::array::from_fn(|i| (start[i] + end[i]) / 2.0);
+        let [separated, linear] =
+            [ink_amounts(&Color::rgb(want[0], want[1], want[2])), even].map(|c| amounts.iter().zip(c).map(|(a, b)| (a - b).abs()).sum::<f32>());
+        assert!(separated < 0.8 * linear, "to {what}: {got:?} is {separated} from the source's mix and {linear} from the even one");
+        assert_eq!(mixed.stops[0].color, own, "to {what}");
+        let last = mixed.stops.last().unwrap().color;
+        assert!(apart(ink_amounts(&last), ink_amounts(&g.stops[1].color)) < 1e-6, "to {what}: {last:?}");
+        assert_eq!(g.with_spot_mixes(|_| None, SpotMix::Color), None, "to {what}, outside a CMYK document");
+    }
+    // Another color takes the place of the ink's: its source doesn't count.
+    white.stops[0].color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    assert_eq!(white.with_spot_mixes(|_| Some(own), SpotMix::Inks(&ink_amounts)), None);
+}
+
 #[test]
 fn only_two_spot_inks_side_by_side_in_a_classic_gradient_are_mixed() {
     let g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);

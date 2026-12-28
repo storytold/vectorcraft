@@ -116,6 +116,14 @@ impl Palette {
         })
     }
 
+    /// The names of the global process colors among the swatches.
+    pub fn process_names(&self) -> impl Iterator<Item = String> {
+        self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter_map(|e| match &e.cell {
+            Cell::Color { global: true, spot: false, .. } => Some(e.name.clone()),
+            _ => None,
+        })
+    }
+
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {

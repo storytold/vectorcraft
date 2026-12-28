@@ -182,7 +182,8 @@ pub struct SpotInks {
 
 impl SpotInks {
     /// The spot inks of `doc` among the stops of gradient `g`, side by side or not, so they still
-    /// serve once the stops are moved; `None` when it has fewer than two.
+    /// serve once the stops are moved; `None` when it has fewer than two and mixes no tints of one
+    /// ([`Gradient::mixes_inks`]).
     pub fn of(doc: &Document, g: &Gradient) -> Option<Self> {
         Self::among(g, doc.color_mode == ColorMode::Cmyk, |name| spot_color(doc, name))
     }
@@ -199,7 +200,7 @@ impl SpotInks {
                 inks.push((name.clone(), color));
             }
         }
-        (inks.len() > 1).then_some(Self { inks, cmyk })
+        (inks.len() > 1 || g.mixes_inks()).then_some(Self { inks, cmyk })
     }
 
     /// Whether the document draws the mixed gradient in CMYK ink planes.
@@ -220,9 +221,9 @@ impl SpotInks {
 }
 
 /// Gradient `g` as `doc` shows it, with two spot inks side by side printed over each other
-/// ([`SpotInks`]); `None` when it shows as it is.
+/// and tints mixed as their ink is defined ([`SpotInks`]); `None` when it shows as it is.
 pub fn shown_gradient(doc: &Document, g: &Gradient) -> Option<Gradient> {
-    if !g.links_two_inks() {
+    if !g.mixes_inks() {
         return None;
     }
     SpotInks::of(doc, g)?.mixed(g)

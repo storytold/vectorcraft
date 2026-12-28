@@ -363,7 +363,7 @@ impl crate::Frame<'_> {
     /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
     /// tint runs straight, and plates that are hidden take no part.
     pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
-        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+        if self.ink.base() == Ink::BlackCoverage || !g.mixes_inks() {
             return None;
         }
         let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);

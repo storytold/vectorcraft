@@ -158,6 +158,10 @@ private editing data. VectorCraft:
   A spot or global process color that the file defines in RGB, with CMYK values beside them, takes its CMYK values in a CMYK
   document and its RGB values in an RGB one (#13740): its swatch, and the art, type, gradient stops, patterns, images and
   gradient meshes in it. One without CMYK values keeps its RGB values in both.
+  A tint of such a spot color in art, type and gradient
+  stops is its RGB color mixed with white, and so are the colors of its gradients to white, to another tint and over
+  another such ink (#15996). Tints made after opening, and those of images, gradient meshes and global process colors, are
+  scaled from the CMYK values.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.

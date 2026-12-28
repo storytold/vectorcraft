@@ -416,7 +416,7 @@ impl MeshReader {
                         self.named_inks |= self.pending_named_inks;
                         for (name, color, spot) in self.pending_named.drain(..) {
                             if self.linked.insert(name.clone()) {
-                                self.named.push(Named { name: name.to_string(), color, tint: 1.0, spot });
+                                self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
                             }
                         }
                         // A patch past the caps leaves no cell: its anchors would take memory for a
