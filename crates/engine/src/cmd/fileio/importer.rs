@@ -293,9 +293,10 @@ fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value
     let mut warnings = Vec::new();
     let (ids, artboards) = if imported.paths_only() {
         let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
-        (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| failed(mode, name, e))?, Vec::new())
+        (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| textures.admission_error(e, |e| failed(mode, name, e)))?, Vec::new())
     } else {
-        let ids = build(&mut doc, imported.objects, imported.layers, path, &admit, &mut warnings).map_err(|e| failed(mode, name, e))?;
+        let ids = build(&mut doc, imported.objects, imported.layers, path, &admit, &mut warnings)
+            .map_err(|e| textures.admission_error(e, |e| failed(mode, name, e)))?;
         (ids, imported.artboards)
     };
     warnings.splice(0..0, imported.warnings);

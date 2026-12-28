@@ -628,7 +628,7 @@ impl FilterRun {
             let before = (!may_write).then(|| d.layers.clone());
             let textures = TextureBudget::new();
             let admit = |fx: &[Effect], n: &Node| admit_effects_with("plugin.run", fx, n, &textures);
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
+            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(|e| textures.admission_error(e, err))?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -1391,18 +1391,27 @@ pub(crate) fn run_command(s: &mut Session, id: &str, p: &Value) -> Result<Value>
 pub(crate) const MAX_TEXTURE_CHARS: usize = 128 << 20;
 
 /// What is left of [`MAX_TEXTURE_CHARS`] for the effects of one plug-in output ([`admit_effects_with`]).
-pub(crate) struct TextureBudget(std::cell::Cell<usize>);
+pub(crate) struct TextureBudget {
+    remaining: std::cell::Cell<usize>,
+    cancelled: std::cell::Cell<bool>,
+}
 
 impl TextureBudget {
     pub(crate) fn new() -> Self {
-        Self(std::cell::Cell::new(MAX_TEXTURE_CHARS))
+        Self { remaining: std::cell::Cell::new(MAX_TEXTURE_CHARS), cancelled: std::cell::Cell::new(false) }
+    }
+
+    /// The objects adapter accepts string refusals only. Keep the checkpoint outcome alongside
+    /// the per-output budget so we never need to interpret a plug-in's error text.
+    pub(crate) fn admission_error<E>(&self, e: E, ordinary: impl FnOnce(E) -> EngineError) -> EngineError {
+        if self.cancelled.get() { EngineError::Cancelled } else { ordinary(e) }
     }
 
     /// Take `chars` from the budget; false (and none taken) when they are more than is left.
     fn take(&self, chars: usize) -> bool {
-        match self.0.get().checked_sub(chars) {
+        match self.remaining.get().checked_sub(chars) {
             Some(left) => {
-                self.0.set(left);
+                self.remaining.set(left);
                 true
             }
             None => false,
@@ -1444,7 +1453,10 @@ pub(crate) fn admit_effects_with(cmd: &str, fx: &[Effect], n: &Node, budget: &Te
             if !budget.take(text.len()) {
                 return Err(refuse(format!("the textures of the output are more than {} MiB of text", MAX_TEXTURE_CHARS >> 20)));
             }
-            crate::cancel::check().map_err(|e| e.to_string())?;
+            crate::cancel::check().map_err(|e| {
+                budget.cancelled.set(true);
+                e.to_string()
+            })?;
             if effects::pixel::texture(text).is_none() {
                 return Err(refuse("`textureImage` must be a texture as effect.list gives it".into()));
             }
@@ -2975,10 +2987,26 @@ mod texture_budget_tests {
     }
 
     #[test]
+    fn admission_keeps_cancellation_distinct_from_invalid_output() {
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let budget = TextureBudget::new();
+        let n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        let fx = Effect { id: "texture.texturizer".into(), params: json!({"textureImage": "AAAAAAAA"}), visible: true };
+        let output = || vectorcraft_plugins::Error::Output("cancelled".to_string());
+        assert!(matches!(budget.admission_error(output(), err), EngineError::Other(_)));
+        vectorcraft_doc::cancel::scope(&token, None, || {
+            assert!(admit_effects_with("plugin.run", &[fx], &n, &budget).is_err());
+        });
+        assert!(matches!(budget.admission_error(output(), err), EngineError::Cancelled));
+    }
+
+    #[test]
     fn admission_refuses_the_texture_that_overruns_the_budget_without_decoding_it() {
         let n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
         let texture = |t: &str| Effect { id: "texture.texturizer".into(), params: json!({"textureImage": t}), visible: true };
-        let used = TextureBudget(std::cell::Cell::new(4));
+        let used = TextureBudget::new();
+        assert!(used.take(MAX_TEXTURE_CHARS - 4));
         let e = admit_effects_with("plugin.run", &[texture("AAAAAAAA")], &n, &used).unwrap_err();
         assert!(e.contains("textures of the output"), "{e}");
     }
