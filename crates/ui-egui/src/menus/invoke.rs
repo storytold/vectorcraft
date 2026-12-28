@@ -56,6 +56,7 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         return Some(Ok(Value::Null));
     }
     Some(match id {
+        crate::dialogs::registration_marks::CMD => crate::dialogs::registration_marks::open(app),
         crate::dialogs::halftone::CMD => crate::dialogs::halftone::open(app),
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),

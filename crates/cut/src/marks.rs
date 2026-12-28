@@ -8,6 +8,10 @@
 use std::ops::RangeInclusive;
 
 use crate::{Camm, Error, Language};
+mod paired;
+#[cfg(test)]
+mod paired_tests;
+pub use paired::{FeedEdge, Paired};
 
 /// The side of the filled square at the first mark, mm.
 pub const SQUARE_MM: f64 = 5.0;
@@ -44,10 +48,12 @@ pub enum MarkSystem {
     RolandThree,
     /// Four filled 10 mm circles, one at each corner, for the Roland GX-300 to GX-640.
     RolandFour,
+    /// Printable paired squares; no cutter program searches for them.
+    Paired,
 }
 
 impl MarkSystem {
-    pub const ALL: [Self; 4] = [Self::Silhouette, Self::SilhouetteFour, Self::RolandThree, Self::RolandFour];
+    pub const ALL: [Self; 5] = [Self::Silhouette, Self::SilhouetteFour, Self::RolandThree, Self::RolandFour, Self::Paired];
 
     /// The `system` param value.
     pub fn id(self) -> &'static str {
@@ -55,6 +61,7 @@ impl MarkSystem {
             Self::Silhouette => "silhouette",
             Self::SilhouetteFour => "silhouette-4",
             Self::RolandThree => "roland-3",
+            Self::Paired => "paired",
             Self::RolandFour => "roland-4",
         }
     }
@@ -64,10 +71,11 @@ impl MarkSystem {
         Self::ALL.into_iter().find(|m| m.id() == s)
     }
 
-    /// How many marks the system prints.
+    /// Default mark count; use the placed geometry for variable pairs.
     pub fn count(self) -> usize {
         match self {
             Self::Silhouette | Self::RolandThree => 3,
+            Self::Paired => 2 * Paired::DEFAULT_PAIRS,
             Self::SilhouetteFour | Self::RolandFour => 4,
         }
     }
@@ -82,6 +90,7 @@ impl MarkSystem {
         match self {
             Self::Silhouette | Self::SilhouetteFour => matches!(language, Language::Silhouette(_)),
             Self::RolandThree => language == Language::Camm(Camm::Gx24),
+            Self::Paired => false,
             Self::RolandFour => language == Language::Camm(Camm::GxPro),
         }
     }
@@ -91,6 +100,7 @@ impl MarkSystem {
         match self {
             Self::Silhouette | Self::SilhouetteFour => Language::Silhouette(crate::Generation::Cameo4),
             Self::RolandThree => Language::Camm(Camm::Gx24),
+            Self::Paired => Language::Dmpl,
             Self::RolandFour => Language::Camm(Camm::GxPro),
         }
     }
@@ -100,6 +110,7 @@ impl MarkSystem {
         match self {
             Self::Silhouette | Self::SilhouetteFour => "a Silhouette language",
             Self::RolandThree => "CAMM-GL III for the Roland GX-24 (cammGx24)",
+            Self::Paired => "external registration software (DMPL has no mark search)",
             Self::RolandFour => "CAMM-GL III for the Roland GX-300 to GX-640 (cammGxPro)",
         }
     }
@@ -110,6 +121,8 @@ impl MarkSystem {
 pub enum Mark {
     /// A filled square `[x0, y0, x1, y1]`.
     Square([f64; 4]),
+    /// Leading reference rectangle.
+    Bar([f64; 4]),
     /// A stroked corner: the end of one arm, the corner, the end of the other arm.
     Corner([(f64, f64); 3]),
     /// A filled circle [`CIRCLE_MM`] across, by its center.
@@ -120,7 +133,7 @@ impl Mark {
     /// The box of the mark's outline, before its stroke: `[x0, y0, x1, y1]`.
     pub fn bounds(&self) -> [f64; 4] {
         match self {
-            Self::Square(r) => *r,
+            Self::Square(r) | Self::Bar(r) => *r,
             Self::Circle((x, y)) => [x - CIRCLE_RADIUS_MM, y - CIRCLE_RADIUS_MM, x + CIRCLE_RADIUS_MM, y + CIRCLE_RADIUS_MM],
             Self::Corner(pts) => pts.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, &(x, y)| {
                 [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
@@ -134,6 +147,7 @@ impl Mark {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marks {
     system: MarkSystem,
+    grid: Option<paired::Grid>,
     /// The point the cut is measured from: for the Silhouette systems the top-left corner of the
     /// first mark, for the Roland systems the bottom-left corner of the square around the
     /// bottom-left circle.
@@ -180,12 +194,17 @@ impl Marks {
         if !MARGIN_MM.contains(&margin_mm) {
             return Err(Error::Invalid("the margin must be from 0.25 to 100 mm".into()));
         }
+        if system == MarkSystem::Paired {
+            let config = Paired { pairs: Some(Paired::DEFAULT_PAIRS), ..Paired::default() };
+            let inset = margin_mm + config.size + config.clearance;
+            return config.on_artwork([width_mm, length_mm], [inset, inset, width_mm - inset, length_mm - inset]);
+        }
         let (origin_mm, inset) = if system.is_roland() {
             ((margin_mm, length_mm - margin_mm), 2.0 * margin_mm + CIRCLE_MM)
         } else {
             ((margin_mm, margin_mm), 2.0 * margin_mm)
         };
-        let mut marks = Self { system, origin_mm, width_mm: width_mm - inset, length_mm: length_mm - inset, printed_mm: [0.0; 4] };
+        let mut marks = Self { system, grid: None, origin_mm, width_mm: width_mm - inset, length_mm: length_mm - inset, printed_mm: [0.0; 4] };
         marks.printed_mm = printed(&marks.marks(), std::iter::repeat(STROKE_MM));
         marks.check().map_err(|_| {
             Error::Invalid(format!(
@@ -210,9 +229,13 @@ impl Marks {
 
     /// Read the marks' shapes and positions in page millimeters, in any order.
     pub fn from_marks(marks: &[Mark]) -> Result<Self, Error> {
+        if marks.len() >= 4 && marks.iter().all(|m| matches!(m, Mark::Square(_) | Mark::Bar(_))) {
+            return paired::read(marks);
+        }
         let boxes: Vec<[f64; 4]> = marks.iter().map(Mark::bounds).collect();
         for mark in marks {
             match mark {
+                Mark::Bar(_) => return Err(Error::Invalid("a leading bar needs paired squares".into())),
                 Mark::Square(b) => {
                     if !b.iter().all(|v| v.is_finite()) || (b[2] - b[0] - SQUARE_MM).abs() > 0.01 || (b[3] - b[1] - SQUARE_MM).abs() > 0.01 {
                         return Err(Error::Invalid("a registration square must have 5 mm axis-aligned sides".into()));
@@ -261,6 +284,7 @@ impl Marks {
         let first = boxes[nearest];
         let marks = Self {
             system,
+            grid: None,
             origin_mm: (first[0], first[1]),
             width_mm: boxes[right][2] - first[0],
             length_mm: boxes[below][3] - first[1],
@@ -309,6 +333,7 @@ impl Marks {
         let (bl, br, tl) = (centers[bottom_left], centers[bottom_right], centers[top_left]);
         let marks = Self {
             system,
+            grid: None,
             origin_mm: (bl.0 - CIRCLE_RADIUS_MM, bl.1 + CIRCLE_RADIUS_MM),
             width_mm: br.0 - bl.0,
             length_mm: bl.1 - tl.1,
@@ -349,6 +374,7 @@ impl Marks {
         // A corner at (x, y) with arms running `dx` across and `dy` down.
         let corner = |x: f64, y: f64, dx: f64, dy: f64| Mark::Corner([(x + dx * ARM_MM, y), (x, y), (x, y + dy * ARM_MM)]);
         let mut out = vec![match self.system {
+            MarkSystem::Paired => return self.grid.map_or_else(Vec::new, |g| g.draw(self)),
             MarkSystem::Silhouette => Mark::Square([x0, y0, x0 + SQUARE_MM, y0 + SQUARE_MM]),
             MarkSystem::SilhouetteFour => corner(x0, y0, 1.0, 1.0),
             MarkSystem::RolandThree | MarkSystem::RolandFour => return self.circles(),
@@ -400,7 +426,8 @@ impl Marks {
             return [x0, y1 - self.length_mm, x0 + self.width_mm, y1];
         }
         let (x0, y0) = self.origin_mm;
-        [x0, y0, x0 + self.width_mm, y0 + self.length_mm]
+        let pad = self.grid.map_or(0.0, |g| g.size);
+        [x0 + pad, y0 + pad, x0 + self.width_mm - pad, y0 + self.length_mm - pad]
     }
 
     /// The registration craft-plotter encodes: an automatic search for the marks.

@@ -230,6 +230,7 @@ pub mod hpgl_options;
 pub mod hyphenation;
 pub(crate) mod import_opens;
 pub mod import_pdf;
+pub(crate) mod registration_marks;
 pub mod indexed_color {
     pub use vectorcraft_ui_dialogs::indexed_color::*;
 

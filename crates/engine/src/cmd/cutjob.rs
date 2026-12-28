@@ -4,8 +4,8 @@
 //! can be set up for. None of them changes the document or talks to a device. [`program`] gives the
 //! Cut dialog the program it sends.
 //!
-//! `cut.marks` adds registration marks for print and cut on a locked top-level layer named
-//! [`MARKS_LAYER`] that carries [`MARKS_KEY`]. While that layer is visible and holds marks, the cut
+//! `cut.marks` adds registration marks for print and cut on a locked top-level layer
+//! that carries [`MARKS_KEY`]. While that layer is visible and holds marks, the cut
 //! commands read the marks from where they lie: the cut follows the printed page and the program
 //! searches for the marks. The layer's objects are never cut.
 
@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_cut::marks::{self, Mark};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_cut::marks::{self, FeedEdge, Mark, Paired};
 use vectorcraft_cut::{
     Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Program, Tool, Tooling,
 };
@@ -29,6 +29,7 @@ use super::{
 
 /// The name of the top-level layer `cut.marks` makes for the registration marks.
 pub(crate) const MARKS_LAYER: &str = "Registration Marks";
+const PAIRED_LAYER: &str = "Regmark";
 
 /// The time estimate's speed by default, mm per second.
 const DEFAULT_SPEED: f64 = 100.0;
@@ -80,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\"|\"roland-3\"|\"roland-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search; roland-3: 10 mm filled circles at the bottom-left, bottom-right and top-left, for the Roland GX-24; roland-4: 10 mm filled circles at all four corners, for the Roland GX-300 to GX-640; the roland circles have not been tried on a machine), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask, effects, or a drawn fill or stroke of its own, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the marks' origin, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner (the first mark's top-left corner, or for roland the bottom-left corner of the square around the bottom-left circle), width: mm between the marks across, length: mm between the marks down (for roland, between the circles' centers), changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\"|\"roland-3\"|\"roland-4\"|\"paired\", size?: mm (3), clearance?: mm (12), pitch?: maximum spacing mm (200), pairs?: 2–491 overriding pitch, side?: bottom|top|left|right, bar?: bool (false). Paired squares surround selected artwork in black, with an optional leading bar. No cutter output including DMPL searches for paired marks. Other systems use the artboard (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search; roland-3: 10 mm filled circles at the bottom-left, bottom-right and top-left, for the Roland GX-24; roland-4: 10 mm filled circles at all four corners, for the Roland GX-300 to GX-640; the roland circles have not been tried on a machine), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds paired marks around the selection in process black or other marks around the artboard in [Registration], on the locked top-level marks layer this command made, or on a new layer named Regmark for paired squares or Registration Marks for other systems above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask, effects, or a drawn fill or stroke of its own, kept for the same artboard, and holds the same marks. For systems with cutter search, while that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the marks' origin, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner (the first mark's top-left corner, or for roland the bottom-left corner of the square around the bottom-left circle), width: mm between the marks across, length: mm between the marks down (for roland, between the circles' centers), changed}",
             has_doc,
             add_marks
         ),
@@ -204,13 +205,13 @@ fn page_point(origin: Point, (x, y): (f64, f64)) -> Point {
 }
 
 /// `mark` as a path on the page at `origin`: a square or circle filled in Registration, a corner
-/// stroked in it, so that the marks print on every plate.
-fn mark_node(id: NodeId, origin: Point, mark: &Mark) -> Node {
+/// stroked in it. Paired squares and their bar use process black only.
+fn mark_node(id: NodeId, origin: Point, mark: &Mark, paired: bool) -> Node {
     let mut n = match mark {
-        Mark::Square([x0, y0, x1, y1]) => Node::path(
+        Mark::Square([x0, y0, x1, y1]) | Mark::Bar([x0, y0, x1, y1]) => Node::path(
             id,
             shapes::rectangle(Rect::from_points(page_point(origin, (*x0, *y0)), page_point(origin, (*x1, *y1)))),
-            Appearance::basic(Paint::registration(), Paint::None, 0.0),
+            Appearance::basic(if paired { Paint::solid(Color::cmyk(0., 0., 0., 1.)) } else { Paint::registration() }, Paint::None, 0.0),
         ),
         Mark::Circle(_) => {
             let [x0, y0, x1, y1] = mark.bounds();
@@ -250,7 +251,37 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let given = artboard_at(&st.doc, p, "artboard", C)?;
     let index = given.unwrap_or_else(|| active_artboard(st));
     let Some((board, board_id)) = st.doc.artboards.get(index).map(|a| (a.rect, a.id)) else { return Err(bad(C, "no such artboard")) };
-    let wanted = Marks::on_page(system, board.width() * MM_PER_PT, board.height() * MM_PER_PT, margin).map_err(|e| bad(C, e.to_string()))?;
+    let page = [board.width() * MM_PER_PT, board.height() * MM_PER_PT];
+    let wanted = if system == MarkSystem::Paired {
+        let config = Paired {
+            edge: match text_param(p, "side", C)?.unwrap_or("bottom") {
+                "top" => FeedEdge::Top,
+                "bottom" => FeedEdge::Bottom,
+                "left" => FeedEdge::Left,
+                "right" => FeedEdge::Right,
+                _ => return Err(bad(C, "side must be top, bottom, left or right")),
+            },
+            size: number_or(p, "size", 3., C)?,
+            clearance: number_or(p, "clearance", 12., C)?,
+            pitch: number_or(p, "pitch", 200., C)?,
+            pairs: index_opt(p, "pairs", C)?,
+            bar: switch_or(p, "bar", false, C)?,
+        };
+        let layer = marks_layer(&st.doc, C)?;
+        let art = selected_roots(s)?
+            .into_iter()
+            .filter(|&id| st.doc.is_visible(id) && layer.is_none_or(|l| st.doc.layer_of(id) != Some(l)))
+            .filter_map(|id| st.doc.node(id)?.geometric_bounds())
+            .reduce(|bounds, next| bounds.union(next))
+            .ok_or_else(|| bad(C, "Select the artwork to surround with paired squares."))?;
+        config.on_artwork(
+            page,
+            [(art.x0 - board.x0) * MM_PER_PT, (art.y0 - board.y0) * MM_PER_PT, (art.x1 - board.x0) * MM_PER_PT, (art.y1 - board.y0) * MM_PER_PT],
+        )
+    } else {
+        Marks::on_page(system, page[0], page[1], margin)
+    }
+    .map_err(|e| bad(C, e.to_string()))?;
     if given.is_none() {
         s.note_journal("artboard", json!(index));
     }
@@ -268,10 +299,14 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let origin = board.origin();
     let d = &s.doc()?.doc;
     let existing = marks_layer(d, C)?;
+    let (name, previous) = if system == MarkSystem::Paired { (PAIRED_LAYER, MARKS_LAYER) } else { (MARKS_LAYER, PAIRED_LAYER) };
+    // Only switch between the two built-in names on the tagged layer.
+    let rename = existing.and_then(|id| d.node(id)).is_some_and(|layer| layer.name.as_deref() == Some(previous));
     // The same marks for the same artboard already on a locked, shown and printed layer without
     // clipping or altered appearance: nothing to do.
     if let Some(layer) = existing.and_then(|id| d.node(id)).filter(|l| {
-        l.locked
+        !rename
+            && l.locked
             && l.visible
             && marks_artboard(l) == Some(board_id)
             && matches!(l.kind, NodeKind::Layer { clip: false, printable: true, template: false, .. })
@@ -283,17 +318,21 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     }) {
         // Every part of each mark but its id: a mark altered in any way is put back.
         let current = layer.children().map(|c| c.iter().map(|n| Node { id: NodeId(0), ..(**n).clone() }).collect::<Vec<_>>());
-        let new: Vec<_> = wanted.marks().iter().map(|m| mark_node(NodeId(0), origin, m)).collect();
+        let new: Vec<_> = wanted.marks().iter().map(|m| mark_node(NodeId(0), origin, m, system == MarkSystem::Paired)).collect();
         if current.as_ref() == Some(&new) {
             let ids: Vec<NodeId> = layer.children().into_iter().flatten().map(|n| n.id).collect();
             return Ok(reply(layer.id, &ids, false));
         }
     }
     let (layer, ids) = s.edit("Add Registration Marks", |d, _| {
-        let layer = existing.unwrap_or_else(|| d.add_layer(Some(MARKS_LAYER)));
-        let nodes: Vec<Arc<Node>> = wanted.marks().iter().map(|m| Arc::new(mark_node(d.alloc_id(), origin, m))).collect();
+        let layer = existing.unwrap_or_else(|| d.add_layer(Some(name)));
+        let nodes: Vec<Arc<Node>> =
+            wanted.marks().iter().map(|m| Arc::new(mark_node(d.alloc_id(), origin, m, system == MarkSystem::Paired))).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let Some(n) = d.node_mut(layer) else { return Err(bad(C, "the registration marks layer is gone")) };
+        if rename {
+            n.name = Some(name.into());
+        }
         n.locked = true;
         n.visible = true;
         if let NodeKind::Layer { printable, template, .. } = &mut n.kind {
@@ -342,7 +381,7 @@ fn paints_own(appearance: &Appearance) -> bool {
 
 /// The registration marks the document's marks layer `marks` ([`marks_layer`]) holds, with the
 /// page they lie on, when the layer is visible and holds any. An error when it holds anything but
-/// 3 or 4 marks on one artboard.
+/// a supported registration pattern on one artboard.
 fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Option<PrintAndCut>> {
     let Some(layer) = marks.filter(|&id| d.is_visible(id)).and_then(|id| d.node(id)) else { return Ok(None) };
     let children = layer.children().map(Vec::as_slice).unwrap_or_default();
@@ -373,6 +412,9 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
     }
     if paints_own(&layer.appearance) {
         return Err(bad(cmd, "the Registration Marks layer has a fill or stroke of its own, which changes the printed marks"));
+    }
+    if children.len() > 2 * Paired::MAX_PAIRS + 1 {
+        return Err(bad(cmd, "too many registration marks on one layer"));
     }
     let mut found = Vec::with_capacity(children.len());
     // The width of each mark's widest printed stroke, mm: a square's is 0.
@@ -540,7 +582,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
             let b = mark.bounds();
             let r = Rect::new(b[0], b[1], b[2], b[3]);
             match mark {
-                Mark::Square(_) => r,
+                Mark::Square(_) | Mark::Bar(_) => r,
                 Mark::Circle((x, y)) => {
                     // These centers are still in document points; Mark::bounds uses millimeters.
                     let radius = marks::CIRCLE_RADIUS_MM / MM_PER_PT;
@@ -569,10 +611,10 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
     let found: Vec<Mark> = found
         .iter()
         .map(|mark| match mark {
-            Mark::Square([x0, y0, x1, y1]) => {
+            Mark::Square([x0, y0, x1, y1]) | Mark::Bar([x0, y0, x1, y1]) => {
                 let (x0, y0) = mm((*x0, *y0));
                 let (x1, y1) = mm((*x1, *y1));
-                Mark::Square([x0, y0, x1, y1])
+                if ((x1 - x0) - (y1 - y0)).abs() > 0.01 { Mark::Bar([x0, y0, x1, y1]) } else { Mark::Square([x0, y0, x1, y1]) }
             }
             Mark::Corner(pts) => Mark::Corner(pts.map(mm)),
             Mark::Circle(center) => Mark::Circle(mm(*center)),
@@ -582,9 +624,15 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
     Ok(Some(PrintAndCut { page_origin_pt: (page.x0, page.y0), marks }))
 }
 
+const PAIRED_WARNING: &str =
+    "Paired squares are for printing. DMPL and the other cutter outputs cannot search for these marks. Use external registration software.";
+
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
-    let (plan, speed) = planned(s, p, C)?;
+    let (mut plan, speed) = planned(s, p, C)?;
+    if plan.marks.is_some_and(|m| m.system() == MarkSystem::Paired) {
+        plan.warnings.push(PAIRED_WARNING.to_owned());
+    }
     vectorcraft_cut::check_rounded_fit(&plan).map_err(|e| bad(C, e.to_string()))?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * craft_geom::Point::new(x, y);
@@ -764,6 +812,12 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
 /// marks, the CAMM-GL III of the GX-24 or of the GX-300 to GX-640 for the Roland circles). An error
 /// when `p` names a language that does not search for these marks.
 fn marked_language(p: &Value, options: &Options, system: MarkSystem, cmd: &str) -> Result<Language> {
+    if system == MarkSystem::Paired {
+        if cmd == "cut.preview" {
+            return Ok(options.language);
+        }
+        return Err(bad(cmd, PAIRED_WARNING));
+    }
     let searches = |l: &Language| system.searched_in(*l);
     if text_param(p, "language", cmd)?.is_some() {
         if !searches(&options.language) {
