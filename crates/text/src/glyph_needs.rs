@@ -3,10 +3,10 @@
 
 use std::collections::HashSet;
 
-use vectorcraft_doc::{CharStyle, Digits, TextRun};
+use vectorcraft_doc::{CharStyle, Digits, TextObject, TextRun};
 
-use crate::FontFace;
 use crate::shape::{Piece, cluster_chars, drawn_chars, shaped_pieces};
+use crate::{FontDb, FontFace};
 
 /// The characters and grapheme clusters that type is drawn with, each once: in its numeral system, and
 /// in capitals for All Caps and Small Caps. White space is left out, since the layout can take it from
@@ -61,9 +61,43 @@ impl GlyphNeeds {
         self.chars.iter().all(|&c| has(c)) && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, has).iter().all(|c| c.is_whitespace()))
     }
 
+    /// Does `face`, a font that [`FontDb::keep_file_font`] keeps, draw all the type of `texts` in the font
+    /// `family` and `style`, whose needs these are? It has the needed glyphs ([`Self::met_by`]), and no
+    /// letter is drawn with the empty glyph that the font has for it as a part of a ligature
+    /// ([`FontFace::file_ligature_components`]).
+    pub fn drawn_by(&self, face: &FontFace, family: &str, style: &str, texts: &[&TextObject]) -> bool {
+        if !self.met_by(face) {
+            return false;
+        }
+        let Some(components) = face.file_ligature_components() else { return true };
+        let matches = |run: &TextRun| run.inline.is_none() && run.style.font_family == family && run.style.font_style == style;
+        let typed = texts.iter().flat_map(|t| &t.runs).filter(|r| matches(r)).flat_map(|r| r.text.chars());
+        if !self.drawn_in(face).chain(typed.filter(|c| c.is_whitespace())).any(|ch| components.contains(&face.glyph_for(ch))) {
+            return true;
+        }
+        // A part of a ligature is only drawn as such where the ligature does not form.
+        texts.iter().all(|text| {
+            let runs: Vec<_> = text.runs.iter().filter(|run| !run.text.is_empty()).collect();
+            runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(|run| matches(run))).all(|runs| {
+                let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+                probe.para = text.para.clone();
+                probe.vertical = text.vertical;
+                probe.runs = runs.iter().copied().cloned().collect();
+                for run in &mut probe.runs {
+                    run.style.file_font_id = Some(face.id());
+                    run.style.font_style = face.style.clone();
+                    run.style.font_version = None;
+                    run.style.font_axes.clear();
+                }
+                let laid = crate::layout(FontDb::global(), &probe);
+                !laid.glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
+            })
+        })
+    }
+
     /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, and
     /// those of [`FontFace::composed_in_cluster`].
-    pub fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
+    fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(move |c| visible_chars(c).chain(face.composed_in_cluster(c)));
         let split_compositions = self.split_clusters.iter().flat_map(move |c| face.composed_in_cluster(c));
         self.chars.iter().copied().chain(clusters).chain(split_compositions)
@@ -130,6 +164,30 @@ mod tests {
         let same = [TextRun::new("e", typed.clone()), TextRun::new("e\u{301}", red.clone())];
         assert!(needs(&same).met_by(&face));
         assert!(!needs(&[TextRun::new("e", typed), TextRun::new("\u{301}", red)]).met_by(&face));
+    }
+
+    /// A font that has é and f only for its éf ligature draws texts where the ligature forms, and no text
+    /// with one of them alone.
+    #[test]
+    fn a_letter_a_font_has_only_for_a_ligature_is_not_drawn_alone() {
+        use kurbo::Shape as _;
+        use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
+
+        let (family, style) = ("Glyph Needs Ligature", "Regular");
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let info = crate::FileFontInfo { family: family.into(), style: style.into(), ..Default::default() };
+        let glyphs = ['c', 'e'].map(|ch| crate::FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligature = crate::FileLigature { text: "éf".into(), outline, advance: 850.0 };
+        let bytes = crate::build_merged_file_font(&info, &[], &glyphs, &[ligature]).expect("the font builds");
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        let face = FontDb::global().keep_file_font(&blob).expect("the font is kept");
+        let set_in = CharStyle { font_family: family.into(), font_style: style.into(), ..Default::default() };
+        for (other, drawn) in [("ce", true), ("é", false), ("f", false), ("e\u{301}", false), ("a", false)] {
+            let [first, second] = ["éf", other].map(|text| TextObject::point(kurbo::Point::ORIGIN, text, set_in.clone()));
+            let mut all = needs(&first.runs);
+            all.extend(needs(&second.runs));
+            assert_eq!(all.drawn_by(&face, family, style, &[&first, &second]), drawn, "éf and {other:?}");
+        }
     }
 
     #[test]
