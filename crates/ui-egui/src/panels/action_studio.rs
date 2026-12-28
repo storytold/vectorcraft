@@ -2056,8 +2056,9 @@ mod tests {
     fn opening_the_panel_keeps_the_documents_playback() {
         let (mut app, group) = grouped_app();
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        let entries = entry_ids(&app, "shape.rectangle");
-        run(&mut app, PLAY_ENTRY, json!({ "id": group }));
+        let entries: Vec<u64> = app.session.active().unwrap().action_studio.find_group(group).unwrap().children.iter().map(|e| e.id).collect();
+        assert_eq!(entries.len(), 2);
+        app.run(PLAY_ENTRY, json!({ "id": group })).unwrap();
         let mut panel = Panel::new(app, show);
         assert_eq!(panel.app().ui.action_studio_ui.playing.as_ref().map(|playing| playing.entries.clone()), Some(entries));
         run(&mut panel.app(), "file.new", json!({ "width": 100, "height": 100 }));
@@ -2420,11 +2421,12 @@ mod tests {
     fn playback_reports_placed_file_notes_in_the_status_bar() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("placed.svg");
+        // The import keeps the filter as a live effect, except on art skewed as far as this.
         std::fs::write(
             &file,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
-                <filter id="noise"><feTurbulence/></filter>
-                <rect x="1" y="1" width="10" height="10" filter="url(#noise)"/>
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <filter id="noise"><feTurbulence baseFrequency="0.05"/></filter>
+                <rect x="0.1" y="0.02" width="0.06" height="0.06" transform="skewX(89.95)" filter="url(#noise)"/>
             </svg>"##,
         )
         .unwrap();
