@@ -16,8 +16,8 @@ use super::slots::{
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made,
+    take_symbol_type, without_instance_type,
 };
 use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
 use super::{
@@ -330,10 +330,9 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too, or their instances need no page art.
-    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, false);
-    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, (&structure.slot_frames, template), &waiting) else {
-        return false;
-    };
+    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, None);
+    let space = SymbolSpace { frames: &structure.slot_frames, template, scale: structure.symbol_scale };
+    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, space, &waiting) else { return false };
     broken.extend(stories_broken_by_keys(&infos, &frames));
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     let in_tiles = MaskPlaces { to_doc: Affine::FLIP_Y, ..places };
@@ -404,7 +403,8 @@ fn page_scale_alone(structure: &Structure, pages: &[(f64, f64)], unit: f64) -> O
 /// The areas left out of the comparisons with `page`: the `restyled` looks', and on a PostScript
 /// page, which draws nothing for them, the linked images' `placeholders`. A PDF part draws those
 /// images' pixels, which the placeholders don't match. Each area goes with its object in `doc`: one
-/// that draws nothing on the page ([`ai::undrawn`]) leaves no area out.
+/// that draws nothing on the page ([`ai::undrawn`]) or is on a layer that the page doesn't draw
+/// ([`without_undrawn`]) leaves no area out.
 fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId, Rect)>, placeholders: Vec<(NodeId, Rect)>) -> Vec<Rect> {
     if page.of_art() {
         restyled.extend(placeholders);
@@ -412,7 +412,8 @@ fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId
     if restyled.is_empty() {
         return vec![];
     }
-    let undrawn = ai::undrawn(doc);
+    let drawn = without_undrawn(doc, page.includes_non_printing());
+    let undrawn = ai::undrawn(drawn.as_deref().unwrap_or(doc));
     restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
 }
 
@@ -622,6 +623,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_scale,
         symbol_guides,
         template_layers_flagged: _,
         xml_ids,
@@ -804,8 +806,9 @@ pub(super) fn build_weighing(
     let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
-    let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
+    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().map(|f| f.non_printing));
+    let space = SymbolSpace { frames: &slot_frames, template: center, scale: symbol_scale };
+    let source = SymbolSource { space, names: &slot_names, outlined, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
@@ -918,8 +921,8 @@ pub(super) fn build_weighing(
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
-    // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
-    // other live envelopes, one opens live only where the layers with it draw as the page.
+    // Waiting envelopes keep their drawn art unless the layers have a page for comparison or
+    // a previous comparison identified envelopes that can open live without a page.
     let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
@@ -1072,13 +1075,15 @@ pub(super) fn build_weighing(
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let kept = kept.chain(in_masks.iter().copied());
-        // The type of symbols and of patterns' tiles is made without the art's scale, which the styles are
-        // defined at.
+        // The symbols' type is made at their own scale and that of patterns' tiles without one, and the
+        // styles are defined at the art's. On a large canvas VectorCraft wrote, whose symbols are at
+        // their own size, the styles are in the units of the canvas whatever type in a symbol they set.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+        let styles_of_symbols = !(symbols_own_size && canvas_scale != 1.0);
+        let in_symbols = symbol_made.iter().filter(|_| styles_of_symbols).filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)?, &**t))
+            Some((read.own_scale(*story, *frame)? * symbol_scale, &**t))
         });
         let in_tiles = tile_type.in_tiles(&doc, &read);
         let unscaled = in_symbols.chain(in_tiles.iter().copied()).map(|(own, t)| (own / scale, t));
@@ -5720,8 +5725,60 @@ mod candidate_tests {
         }
     }
 
+    /// A template layer in a group, in its groups and layers too, adds nothing to the box left out for
+    /// the group, also where a fill of the group is drawn along its members. A layer that only has its
+    /// Print option off does: the page draws it in a group. So does a template layer in a clipping object,
+    /// which adds to the region that object clips to.
+    #[test]
+    fn a_groups_box_leaves_out_its_template_layers() {
+        // GUARDS: the box hid a difference of other art under the template layer from the page check.
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for round in ["the group", "a group in it", "a layer in it", "a clipping object in it"] {
+            for painted in [false, true] {
+                for is_template in [true, false] {
+                    let mut doc = Document::new(100.0, 100.0);
+                    let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+                    doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+                    let xf = Affine::translate((40.0, 30.0));
+                    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+                    let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                    let traced = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                    let mut layer = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+                    let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+                    (*template, *printable, *children) = (is_template, false, vec![Arc::new(traced)]);
+                    let held = match round {
+                        "a group in it" => Node::group(doc.alloc_id(), vec![Arc::new(layer)]),
+                        "a layer in it" => {
+                            let mut outer = Node::layer(doc.alloc_id(), "Outer", vectorcraft_doc::LayerColor::Preset(0));
+                            outer.children_mut().unwrap().push(Arc::new(layer));
+                            outer
+                        }
+                        "a clipping object in it" => {
+                            let clip = Node::group(doc.alloc_id(), vec![Arc::new(layer)]);
+                            let clipped = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true })
+                        }
+                        _ => layer,
+                    };
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(held)]);
+                    if painted {
+                        let fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK));
+                        group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+                    }
+                    let id = group.id;
+                    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+                    let left_out = is_template && round != "a clipping object in it";
+                    let want = if left_out { alone } else { alone.union(far) };
+                    let boxes = super::instance_boxes(&doc, &[id], false);
+                    assert_eq!(boxes, [want], "in {round}, painted: {painted}, template: {is_template}");
+                }
+            }
+        }
+    }
+
     /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
-    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// and there is none for one in a hidden group or layer, or clipped by a path without anchors. A
+    /// clipping path with live effects, on it or
     /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
     /// hold, leave the box whole.
     #[test]
@@ -5730,6 +5787,7 @@ mod candidate_tests {
         for (case, want) in [
             ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
             ("clipped away", None),
+            ("clip of an empty path", None),
             ("clip with an effect", Some(whole)),
             ("clip with a fill's effect", Some(whole)),
             ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
@@ -5764,6 +5822,7 @@ mod candidate_tests {
                         fill.effects.push(effect());
                         Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
                     }
+                    "clip of an empty path" => clip = Arc::new(Node::path(clip.id, Default::default(), Default::default())),
                     "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
                     "clip of type on a path" | "clip of point type" => {
                         let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
@@ -5822,6 +5881,10 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+            // The boxes of looks there go the same way.
+            let looks = || [id, inner].map(|id| (id, Rect::new(0.0, 0.0, 10.0, 10.0))).to_vec();
+            let left_out = [Page::Artboard, Page::ExportedArt].map(|page| super::left_out_of_comparisons(page, &doc, looks(), vec![]).len());
+            assert_eq!(left_out, drawn, "looks, template: {is_template}, prints: {prints}");
         }
     }
 

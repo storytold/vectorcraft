@@ -114,8 +114,8 @@ pub(super) fn go_on(app: &mut VectorcraftApp, step: Step, drawing: (u64, u64), t
 fn place(app: &mut VectorcraftApp, picture: PlaceRead, trace: bool) -> Result<(), String> {
     crate::font_menu::dismiss_preview(app);
     let board = app.session.active().and_then(|open| open.doc.artboards.first()).map(|board| board.rect);
-    let picture = if let Some(board) = board { picture.shrunk_into(board) } else { picture };
-    let placed = app.session.place_read(picture);
+    let picture = if let Some(board) = board { picture.shrunk_into(board) } else { Ok(picture) };
+    let placed = picture.and_then(|picture| app.session.place_read(picture));
     app.sync_views();
     let reply = placed.map_err(|error| error.to_string())?;
     let warnings = crate::placing::warnings(&reply);
