@@ -1253,12 +1253,13 @@ fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
 
 #[test]
 fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
+    // The filters' own regions have room for all they paint, so only the mask's region cuts.
     let (doc, warnings) = open(
         r##"<defs>
-        <filter id="inner" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+        <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
           <feDropShadow dx="50" dy="0" stdDeviation="2"/>
         </filter>
-        <filter id="outer" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+        <filter id="outer" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
           <feGaussianBlur stdDeviation="1"/>
         </filter>
         <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="120">
@@ -1273,6 +1274,44 @@ fn an_opacity_mask_region_clips_a_retained_childs_shadow() {
     let image = render_artboard(&doc);
     assert!(image.over_white(95, 50)[0] < 230, "the shadow shows inside the mask region");
     assert_eq!(image.over_white(105, 50), [255, 255, 255], "the mask region cuts the shadow");
+}
+
+/// Only the alpha of an alpha mask's art counts (<https://www.w3.org/TR/css-masking-1/#the-mask-type>),
+/// so its black shadows and glows show the masked object as white ones would, whatever their blend mode.
+#[test]
+fn shadows_and_glows_in_an_alpha_mask_count_by_their_alpha() {
+    let shadow = r#"<feDropShadow dx="50" dy="0" stdDeviation="2"/>"#;
+    // The object's own colors with all of them taken away.
+    let darkness = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/><feOffset dx="50"/><feComponentTransfer result="p"><feFuncR type="linear" slope="0"/><feFuncG type="linear" slope="0"/><feFuncB type="linear" slope="0"/></feComponentTransfer><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let outer = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="4" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in" result="p"/><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let inner = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="2" result="b"/><feFlood flood-color="black"/><feComposite in2="b" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="p"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="p"/></feMerge>"#;
+    // The shadow lies at x 90 to 110, its left half over a rectangle of the mask.
+    for (id, blend, filter, points) in [
+        ("stylize.dropShadow", "normal", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "difference", shadow, [(95, 50), (105, 50)]),
+        ("stylize.dropShadow", "normal", darkness, [(95, 50), (105, 50)]),
+        ("stylize.outerGlow", "normal", outer, [(38, 50), (62, 50)]),
+        ("stylize.innerGlow", "normal", inner, [(50, 50), (55, 50)]),
+    ] {
+        let body = format!(
+            r##"<defs><filter id="f" data-vc-blend="{blend}" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320" color-interpolation-filters="sRGB">{filter}</filter>
+            <mask id="m" mask-type="alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">
+              <rect x="90" y="40" width="10" height="20"/><rect x="40" y="40" width="20" height="20" filter="url(#f)"/>
+            </mask></defs><rect width="200" height="120" mask="url(#m)"/>"##
+        );
+        let (doc, warnings) = open(&body);
+        assert!(warnings.is_empty(), "{id} {blend}: {warnings:?}");
+        let mut ids = vec![];
+        let mask = art(&doc)[0].extras().mask.as_ref().expect("a mask");
+        mask.art.walk(&mut |n| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(ids, [id], "{blend}");
+        let (canvas, reference) = (render_artboard(&doc), resvg_render(&svg(&body), 200, 120));
+        for (x, y) in points {
+            let (got, want) = (canvas.over_white(x, y)[0], reference.over_white(x, y)[0]);
+            assert!(want < 200, "{id} {blend} shows at {x}, {y}: {want}");
+            assert!(got.abs_diff(want) <= 16, "{id} {blend} at {x}, {y}: {got}, want {want}");
+        }
+    }
 }
 
 #[test]

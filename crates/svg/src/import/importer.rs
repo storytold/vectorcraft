@@ -62,8 +62,9 @@ fn image_pixel_size(bytes: &[u8], image: &usvg::Image) -> (u32, u32) {
 }
 
 /// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
-/// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
-/// some blend modes make white art dark.
+/// Images, patterns, symbols, type (it may have color glyphs) and effects other than shadows and
+/// glows can keep their colors, so art with any effect counts as one that does. Some blend modes
+/// make white art dark.
 fn can_whiten(n: &Node) -> bool {
     let kind = match &n.kind {
         NodeKind::Group { children, .. } => children.iter().all(|c| can_whiten(c)),
@@ -953,8 +954,8 @@ impl Importer {
     }
 
     /// `<mask>` → opacity mask. An alpha mask's art comes in white with its opacity kept, so its
-    /// luminance is its alpha (images in it keep their colours, with a warning). A mask our export wrote gets its
-    /// options back ([`mask_flags`]) and its art without what stands for them: the inverting
+    /// luminance is its alpha, shadows and glows included (images in it keep their colours, with a
+    /// warning). A mask our export wrote gets its options back ([`mask_flags`]) and its art without what stands for them: the inverting
     /// filter group, the backdrop rectangle and the isolated group over it.
     fn opacity_mask(&mut self, m: &usvg::Mask, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         if m.mask().is_some() {
