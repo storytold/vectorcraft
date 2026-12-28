@@ -953,6 +953,15 @@ pub(super) fn paints_nothing(n: &Node) -> bool {
         }
 }
 
+/// Is `n` a path without points, or a compound path without a visible member that has some?
+pub(super) fn shapeless(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.is_empty(),
+        NodeKind::Compound { children, .. } => visible_compound_paths(children).next().is_none(),
+        _ => false,
+    }
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -1434,7 +1443,7 @@ impl Writer<'_> {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
             let mixes = item_mixes(it);
-            let (filters, _) = self.open_filters(n, it.effects(), &mut None, mixes);
+            let (filters, _) = self.open_filters(n, Some(it), &mut None, mixes);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -2187,28 +2196,42 @@ impl Writer<'_> {
         let knocks_out = art.knocks_out(false) && art.extras().mask.as_deref().is_none_or(|m| m.disabled);
         let isolates = |n: &Node| n.isolate || knocks_out && std::ptr::eq(n, art);
         let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
-        self.holds_in(&[art], self.opts.hidden_layers, false, found, |n| !isolates(n))
+        self.holds_in(&[art], false, found, |n| !isolates(n), |n| n.visible || self.opts.hidden_layers)
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
-    /// art their live objects are written as? `hidden` and `drawn` are those of [`Self::holds_in`].
+    /// art their live objects are written as? Include hidden art only with `hidden`. See
+    /// [`Self::holds_in`] for `drawn`.
     pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool) -> bool {
-        self.holds_in(nodes, hidden, drawn, found, |_| true)
+        self.holds_in(nodes, drawn, found, |_| true, |n| n.visible || hidden)
+    }
+
+    /// Whether the drawn art contains a node matching `found`, skipping transparent subtrees and what
+    /// paints nothing.
+    pub(super) fn holds_painted(&self, nodes: &[&Node], found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, true, found, |_| true, |n| !paints_nothing(n) && !shapeless(n) && super::glow::written_opacity(n.opacity) > 0.0)
     }
 
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
-    /// Hidden objects, with the art in them, are looked at only with `hidden`. With `drawn`, the members
+    /// Objects and their subtrees are visited only when `eligible` accepts the object. With `drawn`, the members
     /// of compound paths, which only give them their shape, are left out and the inline graphics of
     /// type are looked at too.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds_in(&self, nodes: &[&Node], hidden: bool, drawn: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
+    fn holds_in(
+        &self,
+        nodes: &[&Node],
+        drawn: bool,
+        found: impl Fn(&Node) -> bool,
+        enters: impl Fn(&Node) -> bool,
+        eligible: impl Fn(&Node) -> bool,
+    ) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
         let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
-            if !(n.visible || hidden) {
+            if !eligible(n) {
                 return false;
             }
             if found(n) {
@@ -4060,7 +4083,7 @@ impl Writer<'_> {
 }
 
 /// The visible, nonempty member paths that SVG paints as a compound path.
-fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
+pub(super) fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
     children.iter().filter(|child| child.visible).filter_map(|child| Some((child.as_ref(), child.path_data().filter(|p| !p.is_empty())?)))
 }
 

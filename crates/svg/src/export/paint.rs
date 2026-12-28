@@ -1,12 +1,13 @@
+use super::glow::{inner_glow_filter, written_opacity};
 use super::nodes::{
     MASK, UNDECODED, doc_path, holds_warp_pieces, item_paints, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
 };
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
-    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
-    LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
-    base64_encode, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag,
+    LineCap, LineJoin, LinkedImage, Node, Paint, PathData, PatternNesting, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer,
+    Written, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
 use vectorcraft_doc::cmyk::TooLarge;
@@ -1204,7 +1205,7 @@ impl Writer<'_> {
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
         let mixes = self.wrapper_mixes(n);
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
+        let (opened, live_filter_written) = self.open_filters(n, None, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
@@ -1233,13 +1234,14 @@ impl Writer<'_> {
         live.filter(|f| !f.moves_only() && !self.tiny()).map(|f| self.xf * f.to_doc())
     }
 
-    /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
+    /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
+    /// outermost last effect. The outermost one takes `fade`, the opacity and
     /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
     /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
     /// SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
+    pub(super) fn open_filters(&mut self, n: &Node, item: Option<&AppearanceItem>, fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
+        let effects = item.map_or(n.appearance.effects.as_slice(), |i| i.effects().as_slice());
         let fx = vectorcraft_effects::raster_effects_of(effects, n.id.0);
         if self.tiny() {
             if !fx.is_empty() {
@@ -1257,7 +1259,7 @@ impl Writer<'_> {
         let mut opened = 0;
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
-        let whole = std::ptr::eq(effects, n.appearance.effects.as_slice());
+        let whole = item.is_none();
         let live = if whole { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
         // How many of the next effects the Feather after them has written with itself.
@@ -1357,6 +1359,11 @@ impl Writer<'_> {
             let flood = |c: &vectorcraft_color::Color, o: f32| {
                 format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
             };
+            let gain = match f {
+                RasterFx::InnerGlow { .. } => self.glow_gain(n, item, fx.get(..k).unwrap_or_default()).map(|gain| fmt_num(gain, 6)),
+                _ => None,
+            };
+            let gain_attr = gain.as_ref().map(|gain| format!(" {}=\"{gain}\"", crate::import::GLOW_GAIN)).unwrap_or_default();
             let body = match f {
                 // Subtract in sRGB before blur, preserving coverage and separate opacity.
                 RasterFx::DropShadow { opacity, dx, dy, blur, darkness: Some(darkness), .. } => format!(
@@ -1382,52 +1389,11 @@ impl Writer<'_> {
                     flood(color, *opacity)
                 ),
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    // Remove only the solid fill's paint opacity. Saturating SourceAlpha would
-                    // also saturate the fractional coverage of antialiased pixels at its edge.
-                    // Don't normalize images, patterns or the pixels of a preceding raster effect.
-                    let mut paints = n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i));
-                    let fill_opacity = match paints.next() {
-                        Some(vectorcraft_doc::AppearanceItem::Fill(fill))
-                            if k == 0
-                                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                                && matches!(fill.paint, Paint::Solid { .. })
-                                && fill.opacity > 0.0
-                                && fill.opacity < 1.0
-                                && (!std::ptr::eq(effects, n.appearance.effects.as_slice()) || !has_raster(&fill.effects))
-                                && paints.next().is_none() =>
-                        {
-                            // Match the fill-opacity written by fill_props, including its rounding.
-                            fmt_num(f64::from(fill.opacity), 3).parse::<f64>().ok().filter(|o| *o > 0.0 && *o < 1.0)
-                        }
-                        _ => None,
-                    };
-                    let (silhouette, alpha) = if let Some(opacity) = fill_opacity {
-                        (
-                            format!(
-                                "<feComponentTransfer in=\"SourceAlpha\" result=\"silhouette\"><feFuncA type=\"linear\" slope=\"{}\"/></feComponentTransfer>",
-                                fmt_num(1.0 / opacity, 6)
-                            ),
-                            "silhouette",
-                        )
-                    } else {
-                        (String::new(), "SourceAlpha")
-                    };
-                    // Edge: the blurred inverse silhouette; Center: the blurred silhouette; both clipped to the shape.
-                    let src = if *center {
-                        format!("<feGaussianBlur in=\"{alpha}\" stdDeviation=\"{}\" result=\"glow\"/>", sd(*blur))
-                    } else {
-                        format!(
-                            "<feComponentTransfer in=\"{alpha}\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
-                            sd(*blur)
-                        )
-                    };
-                    format!(
-                        "{silhouette}{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
-                        flood(color, *opacity)
-                    )
+                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
                 }
                 RasterFx::Feather { radius } => {
-                    let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), whole && self.holds_blur(n));
+                    let soft = self.filter_input_holds(n, item, |f| blurs(f) || has_halo(f));
+                    let (filter, held) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), soft);
                     written = held;
                     filter
                 }
@@ -1443,7 +1409,7 @@ impl Writer<'_> {
                 }
                 _ => String::new(),
             };
-            self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
+            self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode}{gain_attr} color-interpolation-filters=\"sRGB\">{body}</filter>"));
             self.open_filter(n, &fid, fade.take(), mixes);
             opened += 1;
         }
@@ -1516,14 +1482,61 @@ impl Writer<'_> {
         }
     }
 
-    /// Whether a fill, stroke or member of `n` that is drawn has a Gaussian Blur of its own.
-    fn holds_blur(&self, n: &Node) -> bool {
-        let blurred = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(blurs);
+    /// Whether the artwork entering an object or item filter draws an effect matching `found`.
+    pub(super) fn filter_input_holds(&self, n: &Node, item: Option<&AppearanceItem>, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        if let Some(i) = item {
+            return self.paint_holds_effect(n, i, found);
+        }
         let mut art = n.clone();
+        art.opacity = 1.0; // The object's own opacity applies after its filter.
         art.appearance.effects.clear();
-        self.holds(&[&art], false, true, |c| {
-            node_appearances(c).any(|ap| blurred(&ap.effects) || ap.items.iter().any(|i| item_paints(i) && blurred(i.effects())))
+        self.holds_effect(&art, found, true)
+    }
+
+    /// Whether `n`, a drawn fill or stroke, or a member draws an effect matching `found`. The art of
+    /// brushes and patterns is looked at with `paints`.
+    fn holds_effect(&self, n: &Node, found: fn(&vectorcraft_effects::RasterFx) -> bool, paints: bool) -> bool {
+        let matches = |fx: &[vectorcraft_doc::Effect]| vectorcraft_effects::raster_effects(fx).iter().any(found);
+        self.holds_painted(&[n], |c| {
+            node_appearances(c).any(|ap| {
+                matches(&ap.effects)
+                    || ap
+                        .items
+                        .iter()
+                        .filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0)
+                        .any(|i| matches(i.effects()) || paints && self.paint_holds_effect(c, i, found))
+            })
         })
+    }
+
+    /// Whether the pattern or brush that the fill or stroke `i` of `n` paints with carries a matching effect.
+    fn paint_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        let pattern = match i.paint() {
+            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern),
+            _ => None,
+        };
+        pattern.is_some_and(|p| p.art.iter().any(|tile| self.holds_effect(tile, found, false))) || self.brush_holds_effect(n, i, found)
+    }
+
+    /// Whether the tiles drawn by a painted stroke carry a matching effect.
+    fn brush_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
+        brush
+            .drawn_art(n, s, || match &n.kind {
+                NodeKind::Compound { children, .. } => {
+                    let paths: Vec<_> = super::nodes::visible_compound_paths(children).map(|(_, path)| path).collect();
+                    Some(doc_path(&paths))
+                }
+                _ => n.stroke_path(),
+            })
+            .into_iter()
+            .any(|(_, tile)| {
+                vectorcraft_brush::drawn_tile(self.doc, tile).is_some_and(|mut tile| {
+                    tile.visible = true;
+                    self.holds_effect(&tile, found, false)
+                })
+            })
     }
 }
 
@@ -1745,7 +1758,7 @@ fn outlined(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 }
 
 /// The `stdDeviation` of a blur of `blur` points.
-fn sd(blur: f64) -> String {
+pub(super) fn sd(blur: f64) -> String {
     fmt_num((blur / 2.0).max(0.0), 3)
 }
 
@@ -1760,14 +1773,19 @@ fn blurs(f: &vectorcraft_effects::RasterFx) -> bool {
     matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
 }
 
+/// Whether the effect adds a shadow or glow outside the source silhouette.
+pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
+    matches!(f, vectorcraft_effects::RasterFx::DropShadow { .. } | vectorcraft_effects::RasterFx::OuterGlow { .. })
+}
+
 /// The primitives of a Feather after the effects `before`: the blurred object, faded out to nothing at
 /// its outline as the canvas does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid
 /// silhouette (alpha × 255 makes any alpha full), so faint art doesn't fade out whole. A Gaussian Blur
 /// right before the Feather would make its halo solid, so the filter blurs the object itself, after
 /// taking the silhouette. The second value is how many effects right before it the filter holds that
-/// way: that blur, and those of radius 0 after it. Over another blur, or art that is
-/// `blurred` in the object, the Feather only blurs the object and cuts it along its alpha.
-fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred: bool) -> (String, usize) {
+/// way: that blur, and those of radius 0 after it. Over a blur or halo already in the input
+/// (`soft`), the Feather uses the input's raw alpha for its fade and clip.
+fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], soft: bool) -> (String, usize) {
     use vectorcraft_effects::RasterFx;
     let still = |f: &&RasterFx| matches!(f, RasterFx::GaussianBlur { .. }) && !blurs(f);
     let unmoved = before.iter().rev().take_while(still).count();
@@ -1777,7 +1795,7 @@ fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred
         _ => None,
     };
     let held = if blur.is_some() { unmoved + 1 } else { 0 };
-    if blurred || before.iter().rev().skip(held).any(blurs) {
+    if soft || before.iter().rev().skip(held).any(|f| blurs(f) || has_halo(f)) {
         let cut = format!(
             "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
             sd(radius)
@@ -1798,7 +1816,7 @@ fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred
     }
     let source = if blur.is_some() { "" } else { " in=\"SourceGraphic\"" };
     xml.push_str(&format!(
-        "<feMerge result=\"fade\">{steps}</feMerge>{}<feGaussianBlur{source} stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
+        "<feMerge result=\"steps\">{steps}</feMerge><feComposite in=\"steps\" in2=\"shape\" operator=\"in\" result=\"fade\"/>{}<feGaussianBlur{source} stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
         blur.as_deref().unwrap_or_default(),
         sd(radius)
     ));

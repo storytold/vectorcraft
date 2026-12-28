@@ -777,7 +777,7 @@ impl Importer {
         if filters.is_empty() {
             return vec![];
         }
-        if let Some(effects) = fx::exact_effects(g, ts, &self.blends) {
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata) {
             return effects;
         }
         let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
@@ -786,7 +786,7 @@ impl Importer {
         if !fits {
             self.warn(super::files::LINKED_FROM_FILTER.into());
         }
-        let imported = fits.then(|| fx::fallback_effects(g, ts,&self.blends, &self.filter_sources)).flatten();
+        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources)).flatten();
         if !matches!(imported, Some((_, false))) {
             self.files.set_held_by_objects(held_before);
         }
@@ -858,7 +858,7 @@ impl Importer {
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. A filter that didn't import (drawn without it) clips nothing.
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::live(g, ts, &self.blends, &self.filter_sources) {
+        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources) {
             return Some(n);
         }
         let id = n.id;
@@ -1508,7 +1508,7 @@ mod tests {
             symbol_suffixes: HashMap::new(),
             pattern_names: HashSet::new(),
             pattern_suffixes: HashMap::new(),
-            blends: HashMap::new(),
+            filter_metadata: HashMap::new(),
             filter_sources: HashMap::new(),
             files: Files::default(),
             image_keys: HashMap::new(),

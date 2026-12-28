@@ -24,6 +24,9 @@ use vectorcraft_doc::{Document, Effect};
 /// (filters composite normally; the mode comes back on import).
 pub(crate) const BLEND: &str = "data-vc-blend";
 
+/// Attribute our export writes on an Inner Glow filter to record its silhouette's alpha gain.
+pub(crate) const GLOW_GAIN: &str = "data-vc-glow-gain";
+
 /// How our export's Feather fades an object in from its outline. Each step blurs the object's
 /// silhouette by a share of the feather's σ (the first number) and maps the blurred alpha to how
 /// much of the object shows: none up to one half, where the outline is, then these values in equal
@@ -42,15 +45,27 @@ pub(crate) fn feather_table(shown: &[f32; 21]) -> impl Iterator<Item = f32> {
     std::iter::repeat_n(0.0, shown.len() - 1).chain(shown.iter().copied())
 }
 
-/// The blend modes our export recorded ([`BLEND`]), by filter id. `markers` is the text with its
-/// data URLs left out ([`super::depth::prescan`]).
-pub(super) fn blends(xml: &roxmltree::Document, markers: &str) -> HashMap<String, String> {
-    if !markers.contains(BLEND) {
+/// Editor metadata recorded on an exported filter for reopening it as a live effect.
+pub(super) struct FilterMetadata {
+    blend: Option<String>,
+    glow_gain: Option<f32>,
+}
+
+/// The blend modes and silhouette gains our export recorded, by filter id. `markers` is the text
+/// with its data URLs left out ([`super::depth::prescan`]).
+pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> HashMap<String, FilterMetadata> {
+    if !markers.contains(BLEND) && !markers.contains(GLOW_GAIN) {
         return HashMap::new();
     }
     xml.descendants()
         .filter(|n| n.tag_name().name() == "filter")
-        .filter_map(|n| Some((n.attribute("id")?.to_string(), n.attribute(BLEND)?.to_string())))
+        .filter_map(|n| {
+            let id = n.attribute("id")?;
+            let blend = n.attribute(BLEND).map(str::to_owned);
+            // usvg reads the slope as a double and then converts it to single precision.
+            let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok()).map(|v| v as f32);
+            (blend.is_some() || glow_gain.is_some()).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain }))
+        })
         .collect()
 }
 
@@ -289,8 +304,8 @@ struct Shape {
     inverted: bool,
     /// Made solid first: any alpha is full.
     solid: bool,
-    /// Alpha was divided by the least opacity of the paint in the object ([`least_opacity`]), which
-    /// keeps the coverage of the pixels at its edge.
+    /// Alpha was scaled by the recorded gain to preserve pixel coverage at the edge of the least
+    /// opaque paint.
     normalized: bool,
 }
 
@@ -306,9 +321,9 @@ impl Shape {
 enum V {
     /// `SourceGraphic`.
     Graphic,
-    /// The source blurred (σ), on linear RGB values when `true` for some blur in it, and the σ of the
-    /// blurs after the last of those.
-    Blurred(f64, bool, f64),
+    /// The source blurred (σ), with a flag for any linear RGB blur, and the σ of the blurs after the
+    /// last linear blur. The last value is `None` if sRGB blur preceded a linear blur.
+    Blurred(f64, bool, Option<f64>),
     /// A black silhouette.
     Alpha(Shape),
     Flood(Color, f32),
@@ -330,6 +345,8 @@ enum V {
     },
     /// The solid silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
     Fade(f64, usize),
+    /// The combined feather fade clipped to the solid, unblurred silhouette.
+    ClippedFade(f64),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
     /// Only fixed subtraction and the black endpoint map to live Darkness.
@@ -368,8 +385,10 @@ impl V {
         let add = |a: f64| (a * a + sd * sd).sqrt();
         Some(match self {
             v if sd <= 0.0 => v,
-            V::Graphic => V::Blurred(sd, linear, if linear { 0.0 } else { sd }),
-            V::Blurred(a, l, after) => V::Blurred(add(a), l || linear, if linear { 0.0 } else { add(after) }),
+            V::Graphic => V::Blurred(sd, linear, Some(if linear { 0.0 } else { sd })),
+            V::Blurred(a, l, after) => {
+                V::Blurred(add(a), l || linear, after.and_then(|after| if linear { (after == 0.0).then_some(0.0) } else { Some(add(after)) }))
+            }
             V::Alpha(s) => V::Alpha(Shape { sd: add(s.sd), ..s }),
             V::Paint { shape, color, opacity, clipped: false } => {
                 V::Paint { shape: Shape { sd: add(shape.sd), ..shape }, color, opacity, clipped: false }
@@ -417,19 +436,21 @@ impl V {
         };
         Some(match (self, mask) {
             (V::Flood(color, opacity), V::Alpha(shape)) => V::Paint { shape, color, opacity, clipped: false },
-            // A repeated normalized clip multiplies fractional coverage again; the live effect only clips once.
+            // A different mask changes the paint unless it is transparent. A repeated normalized
+            // clip multiplies fractional coverage again; the live effect only clips once.
             (V::Paint { shape, color, opacity, clipped }, V::Alpha(s))
-                if s.plain() && s.normalized == shape.normalized && (!s.normalized || !clipped) =>
+                if s.plain() && (opacity == 0.0 || s.solid == shape.solid && s.normalized == shape.normalized && (!s.normalized || !clipped)) =>
             {
                 V::Paint { shape, color, opacity, clipped: true }
             }
             (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted && !s.normalized => V::Feathered(s.sd),
             (f @ V::Feathered(_), V::Alpha(s)) if s.plain() && !s.normalized => f,
             (V::Graphic, V::Stack(steps)) if feather_sd(&steps)? == 0.0 => V::Feathered(0.0),
-            (V::Blurred(all, linear, after), V::Stack(steps)) => {
+            (V::Stack(steps), V::Alpha(s)) if s == (Shape { solid: true, ..Shape::default() }) => V::ClippedFade(feather_sd(&steps)?),
+            (V::Graphic, V::ClippedFade(0.0)) => V::Feathered(0.0),
+            (V::Blurred(all, linear, Some(after)), V::ClippedFade(sd)) => {
                 // Blurs add up as variances: what the feather's own leaves is a blur before it. The
                 // feather's blurs sRGB values, so one on linear values comes whole before it.
-                let sd = feather_sd(&steps)?;
                 if linear && (after - sd).abs() > 1e-6 {
                     return None;
                 }
@@ -524,78 +545,32 @@ fn even_space(ts: Affine) -> bool {
     (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c))
 }
 
-/// The filters of `group` (in the order they apply) as the live effects they draw as ([`effects`]), in
-/// user space mapped to the document by `ts`; `None` when they draw as none.
-pub(super) fn exact_effects(group: &usvg::Group, ts: Affine, blends: &HashMap<String, String>) -> Option<Vec<Effect>> {
-    effects(group, ts, blends, Blurs::Exact)
+/// `filters` (in the order they apply) as the live effects they draw as ([`effects`]), in user space
+/// mapped to the document by `ts`; `None` when they draw as none.
+pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>) -> Option<Vec<Effect>> {
+    effects(filters, ts, metadata, Blurs::Exact)
 }
 
-/// The filters of `group` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their
-/// XML ([`kept`]), else as the live effects nearest them (a blur that differs by direction drawn as an
-/// even one). With whether they are live effects. `None` when neither takes them.
+/// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
+/// else as the live effects nearest them (a blur that differs by direction drawn as an even one). With
+/// whether they are live effects. `None` when neither takes them.
 pub(super) fn fallback_effects(
-    group: &usvg::Group,
+    filters: &[Arc<Filter>],
     ts: Affine,
-    blends: &HashMap<String, String>,
+    metadata: &HashMap<String, FilterMetadata>,
     sources: &HashMap<String, Source>,
 ) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = kept(group.filters(), ts, sources) {
+    if let Some(fx) = kept(filters, ts, sources) {
         return Some((fx, false));
     }
-    effects(group, ts, blends, Blurs::Nearest).map(|fx| (fx, true))
+    effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true))
 }
 
-/// The least opacity of the fills and strokes in `group`, with the opacity of the groups in it. An
-/// image counts as opaque, and what draws nothing is left out. `None` when a filter or a mask in it
-/// changes the alpha, when it holds text, and when nothing in it draws.
-fn least_opacity(group: &usvg::Group) -> Option<f64> {
-    let mut least: Option<f64> = None;
-    let mut groups = vec![(group, 1.0)];
-    while let Some((g, around)) = groups.pop() {
-        for child in g.children() {
-            let paints = match child {
-                usvg::Node::Group(g) => {
-                    if !g.filters().is_empty() || g.mask().is_some() {
-                        return None;
-                    }
-                    let opacity = f64::from(g.opacity().get());
-                    if opacity > 0.0 {
-                        groups.push((g, around * opacity));
-                    }
-                    continue;
-                }
-                usvg::Node::Path(p) if p.is_visible() => {
-                    [p.fill().map(|f| (f.paint(), f.opacity())), p.stroke().map(|s| (s.paint(), s.opacity()))].map(|paint| {
-                        let (paint, opacity) = paint?;
-                        let opacity = f64::from(opacity.get());
-                        (opacity > 0.0).then(|| opacity * least_stop(paint))
-                    })
-                }
-                usvg::Node::Image(image) if image.is_visible() => [Some(1.0), None],
-                usvg::Node::Path(_) | usvg::Node::Image(_) => continue,
-                usvg::Node::Text(_) => return None,
-            };
-            least = paints.into_iter().flatten().map(|o| o * around).chain(least).reduce(f64::min);
-        }
-    }
-    least
-}
-
-/// The least opacity of the stops of `paint`; 1 without stops.
-fn least_stop(paint: &usvg::Paint) -> f64 {
-    let stops = match paint {
-        usvg::Paint::LinearGradient(g) => g.stops(),
-        usvg::Paint::RadialGradient(g) => g.stops(),
-        usvg::Paint::Color(_) | usvg::Paint::Pattern(_) => return 1.0,
-    };
-    stops.iter().map(|s| f64::from(s.opacity().get())).fold(1.0, f64::min)
-}
-
-/// Does the import make live effects of the filters of `group` ([`exact_effects`],
-/// [`fallback_effects`])? No filter's XML is copied to find out.
-pub(super) fn live(group: &usvg::Group, ts: Affine, blends: &HashMap<String, String>, sources: &HashMap<String, Source>) -> bool {
-    let draws = |blurs| effects(group, ts, blends, blurs).is_some();
-    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(group.filters(), ts, sources)
+/// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
+/// XML is copied to find out.
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>, sources: &HashMap<String, Source>) -> bool {
+    let draws = |blurs| effects(filters, ts, metadata, blurs).is_some();
+    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)
 }
 
 fn color(c: usvg::Color) -> Color {
@@ -603,8 +578,7 @@ fn color(c: usvg::Color) -> Color {
 }
 
 /// Transfer functions on the source or its silhouette, separately from filter graph traversal.
-/// `source`: the group whose own alpha they apply to, when no other primitive or filter is before them.
-fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, source: Option<&usvg::Group>) -> Option<V> {
+fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain: Option<f32>) -> Option<V> {
     let identity = [r, g, b].iter().all(|f| matches!(f, TransferFunction::Identity));
     let invert = match a {
         TransferFunction::Table(t) => t.as_slice() == [1.0, 0.0],
@@ -622,7 +596,7 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, source: O
     };
     let normalized = matches!(a, TransferFunction::Linear { slope, intercept }
         if *slope > 1.0 && *slope < 255.0 && *intercept == 0.0
-            && source.and_then(least_opacity).is_some_and(|least| (f64::from(*slope) * least - 1.0).abs() <= 1e-4));
+            && glow_gain == Some(*slope));
     let solid = matches!(a,TransferFunction::Linear {slope,intercept} if *slope>=255.0 && *intercept==0.0);
     let subtract = |f: &TransferFunction| match f {
         TransferFunction::Linear { slope, intercept } if *slope == 1.0 && (-1.0..=0.0).contains(intercept) => Some(-*intercept),
@@ -658,9 +632,9 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, source: O
 
 /// Evaluate one filter's primitives, `k` the scale from its user space to the document, `even`
 /// when that scale is the same in every direction ([`even_space`]), blurs read as `blurs` says.
-/// `source`: the group that `f` is the first filter of. `None` when a primitive does something the
-/// effects cannot represent.
-fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, source: Option<&usvg::Group>) -> Option<V> {
+/// `glow_gain` is the recorded gain for this filter. Returns `None` when a primitive does
+/// something the effects cannot represent.
+fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) -> Option<V> {
     let mut results: HashMap<&str, V> = HashMap::new();
     let mut last = V::Graphic;
     for (index, p) in f.primitives().iter().enumerate() {
@@ -729,9 +703,9 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, source: Option<&usvg::Grou
                 _ => return None,
             },
             Kind::ComponentTransfer(c) => {
-                let source = source.filter(|_| index == 0 && matches!(c.input(), Input::SourceAlpha));
+                let glow_gain = glow_gain.filter(|_| index == 0 && matches!(c.input(), Input::SourceAlpha));
                 let srgb = p.color_interpolation() == ColorInterpolation::SRGB;
-                transferred(input(c.input())?, [c.func_r(), c.func_g(), c.func_b(), c.func_a()], srgb, source)?
+                transferred(input(c.input())?, [c.func_r(), c.func_g(), c.func_b(), c.func_a()], srgb, glow_gain)?
             }
             // Our Outer Glow's silhouette grown by a quarter raster pixel (`export`): a dilation of a
             // plain silhouette by up to that much at 72 ppi is that step.
@@ -758,31 +732,38 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, source: Option<&usvg::Grou
     Some(last)
 }
 
-/// The live effects the filters of `group` (in the order they apply) stand for, in user space mapped
-/// to the document by `ts`; `blends`: the modes our export recorded ([`blends`]); `blurs`: how a blur
-/// that differs by direction reads ([`Blurs`]). `None` when one of them isn't an effect the
-/// canvas draws.
-fn effects(group: &usvg::Group, ts: Affine, blends: &HashMap<String, String>, blurs: Blurs) -> Option<Vec<Effect>> {
+/// The live effects for `filters` in the order they apply, mapped to the document by `ts`.
+/// `metadata` holds the values recorded by [`filter_metadata`], and `blurs` controls how to read
+/// a blur that differs by direction. Returns `None` when the canvas cannot draw one of the effects.
+fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>, blurs: Blurs) -> Option<Vec<Effect>> {
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
     let [a, b, c, d, _, _] = ts.as_coeffs();
     let along = |dx: f64, dy: f64| Vec2::new(a * dx + c * dy, b * dx + d * dy);
     let num = |v: f64| (v * 1000.0).round() / 1000.0;
     let mut out = vec![];
-    for (index, f) in group.filters().iter().enumerate() {
-        let blur =|sd: f64| num(2.0 * sd * k);
-        let mode = blends.get(f.id()).map_or("normal", String::as_str);
+    let blur = |sd: f64| num(2.0 * sd * k);
+    // Keep filters the live effects would clamp to a different radius.
+    let radius = |sd, max| {
+        let r = blur(sd);
+        (0.0..=max).contains(&r).then_some(r)
+    };
+    for f in filters {
+        let recorded = metadata.get(f.id());
+        let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
+        let glow_gain = recorded.and_then(|m| m.glow_gain);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
-        let (id, params) = match eval(f, k, even, blurs, (index == 0).then_some(group))? {
+        let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
             V::Blurred(sd, true, _) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
             V::Blurred(sd, false, _) => ("blur.gaussian", json!({ "radius": blur(sd) })),
-            V::Feathered(sd) => ("stylize.feather", json!({ "radius": blur(sd) })),
+            V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd, 1000.0)? })),
             V::BlurFeathered { before, linear, sd } => {
-                let params = if linear { json!({ "radius": blur(before), "linear": true }) } else { json!({ "radius": blur(before) }) };
+                let before = radius(before, vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS)?;
+                let params = if linear { json!({ "radius": before, "linear": true }) } else { json!({ "radius": before }) };
                 out.push(Effect { id: "blur.gaussian".into(), params, visible: true });
-                ("stylize.feather", json!({ "radius": blur(sd) }))
+                ("stylize.feather", json!({ "radius": radius(sd, 1000.0)? }))
             }
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
