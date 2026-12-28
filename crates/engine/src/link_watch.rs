@@ -122,8 +122,7 @@ impl PlateContent {
     }
 
     fn read(links: Vec<PlateLink>, base: LinkBase, mut fingerprints: PlateFingerprints) -> Arc<Self> {
-        let read_bytes =
-            links.iter().flat_map(|link| &link.files).filter(|file| file.hash.is_some()).map(|file| file.size).fold(0u64, u64::saturating_add);
+        let read_bytes = crate::cmd::links::plate_bytes(&links, base);
         let checks = crate::cmd::links::check_plate_links(&links, base, (read_bytes >= 8 * 1024 * 1024).then_some(&mut fingerprints));
         Arc::new(Self { links, checks, read_bytes, fingerprints })
     }

@@ -905,7 +905,7 @@ pub(crate) fn keep_paint_places(doc: &mut Document, frames: &[(NodeId, craft_geo
         let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
         for p in t.runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]).filter(|p| placed(p)) {
             match p {
-                Paint::Pattern { xf, .. } => *xf = *to_frame * *xf,
+                Paint::Pattern { xf, .. } => *xf = vectorcraft_doc::pattern::moved_placement(*to_frame, *xf),
                 Paint::Gradient(g) => g.transform(*to_frame),
                 _ => {}
             }
@@ -1086,7 +1086,7 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
 fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
-    t.kind = TextKind::Area { frame: path.clone() };
+    t.set_new_frame(path.clone());
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
@@ -1281,6 +1281,8 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
         }
     }
     t.kind = kind;
+    // The frame is new, whichever way the lines of `src` are measured.
+    t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
     t.xf = xf;
     refresh_bounds(&mut t);
     t

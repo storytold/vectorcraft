@@ -11,6 +11,63 @@ use super::*;
 
 include!("../../tests/support/dialogs/tracing_presets/tests.rs");
 
+/// The selected preset's settings move under the list in a narrow window, where selection and export still work.
+#[test]
+fn the_settings_show_beside_the_list_and_under_it_in_a_narrow_window() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (window, beside) in [(1200.0, true), (420.0, false)] {
+        let (mut app, ctx) = windowed(Default::default());
+        let files = Arc::new(ScriptedFiles::held());
+        let host = app.host.with_files(files.clone());
+        host.clone().install(&ctx);
+        app.host = Arc::new(host);
+        app.run("imageTrace.presets.save", json!({"name": "Ink"})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            crate::dialogs::host::pump(app, ui.ctx());
+        });
+        panel.exact_window(egui::vec2(window, 1200.0));
+        panel.app().run("ui.tracingPresetsDialog", json!({"selected": "6 Colors"})).unwrap();
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let list = panel.rect_role("Presets", Role::LIST);
+        let mode = panel.rect_role("Mode:", Role::COMBO_BOX);
+        let seen = panel.seen_rect_role("Mode:", Role::COMBO_BOX).unwrap_or(egui::Rect::NOTHING);
+        assert!((seen.width() - mode.width()).abs() < 1.0, "a window {window} wide: {seen:?} of {mode:?}");
+        assert_eq!(mode.left() >= list.right(), beside, "a window {window} wide: {list:?} {mode:?}");
+        assert_eq!(mode.top() >= list.bottom(), !beside, "a window {window} wide: {list:?} {mode:?}");
+
+        if !beside {
+            assert!(panel.shows_role("Palette:", Role::COMBO_BOX));
+            panel.click("[Default]");
+            assert_eq!(selected(&panel.app()).as_deref(), Some("Default"));
+            assert!(!panel.shows_role("Palette:", Role::COMBO_BOX));
+            assert!(panel.shows_role("Threshold", Role::SLIDER));
+
+            let export_wraps = |panel: &Panel| panel.rect_role("Export…", Role::BUTTON).top() > panel.rect_role("New…", Role::BUTTON).bottom();
+            for width in [360.0, 320.0, 280.0] {
+                if export_wraps(&panel) {
+                    break;
+                }
+                panel.exact_window(egui::vec2(width, 1200.0));
+                panel.frame();
+                panel.frame();
+            }
+            assert!(export_wraps(&panel), "Export is on a wrapped line");
+            panel.click_role("Export…", Role::BUTTON);
+            let requests = files.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].kind, craft::host::PickKind::Save);
+        }
+    }
+}
+
 /// Press a manager button, as its click files it.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context, act: Action) {
     assert!(with_manager(app, |m| m.action = Some(act)).is_some(), "the manager is open");
@@ -107,6 +164,53 @@ fn new_and_edit_save_through_the_editor_and_cancel_saves_nothing() {
     // New… from a saved preset starts from its settings.
     press(&mut app, &ctx, Action::New);
     assert_eq!((field(&app, "name"), field(&app, "params")), (json!("Tracing Preset 1"), edited));
+}
+
+/// The values of the open manager, as automation reads them.
+fn manager_fields(app: &VectorcraftApp) -> Option<Value> {
+    with_manager(app, |m| m.json_fields()).flatten()
+}
+
+/// A `selected` that names no preset is refused by the command, which opens nothing, and by the field, which keeps the
+/// selection. One left out opens Default.
+#[test]
+fn an_unknown_preset_name_is_refused() {
+    let (mut app, ctx) = windowed(Default::default());
+    assert_eq!(app.run("ui.tracingPresetsDialog", json!({"selected": "Missing"})).unwrap_err(), no_preset("Missing"));
+    assert!(app.run("ui.tracingPresetsDialog", json!({"selected": 6})).is_err());
+    assert_eq!(manager_fields(&app), None, "nothing opened");
+
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    assert_eq!(manager_fields(&app), Some(json!({"selected": DEFAULT})));
+    let set = |value: Value| app.dialogs().expect("a window").with(|h| h.set_json_field(&ctx, dialog_id(KIND), "selected", value));
+    set(json!("[6 colors]")).unwrap();
+    for bad in [json!("Missing"), json!(6), json!(null)] {
+        assert_eq!(set(bad.clone()), Err(FieldRefusal::Rejects(&bad).message("selected")));
+        assert_eq!(manager_fields(&app), Some(json!({"selected": "[6 colors]"})));
+    }
+}
+
+/// Without a window the command is an error.
+#[test]
+fn the_manager_needs_a_window() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(app.dialogs().is_none());
+    assert!(app.run("ui.tracingPresetsDialog", json!({})).is_err());
+}
+
+/// The open manager takes a preset saved by a command since the last frame, and shows Default as selected once a
+/// command deleted the selected one.
+#[test]
+fn the_manager_follows_presets_that_commands_save_and_delete() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    app.run("imageTrace.presets.save", json!({"name": "Ink"})).unwrap();
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "selected", "value": "Ink"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(manager_fields(&app), Some(json!({"selected": "Ink"})));
+    app.run("imageTrace.presets.delete", json!({"name": "Ink"})).unwrap();
+    pass(&mut app, &ctx);
+    assert_eq!(manager_fields(&app), Some(json!({"selected": DEFAULT})));
 }
 
 #[test]

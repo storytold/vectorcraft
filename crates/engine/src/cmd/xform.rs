@@ -187,8 +187,11 @@ fn warp_node(
             warp_children(children, pr, measure, warp_child, scope, |_| false)?;
             None
         }
-        // A clip group is bounded by its clip path.
-        NodeKind::Group { children, clip: true } => warp_children(children, pr, measure, warp_child, scope, |i| i == 0)?,
+        // A clip group is bounded by its clipping path.
+        NodeKind::Group { children, clip: true } => {
+            let clip_at = vectorcraft_doc::clipping_path_in(children);
+            warp_children(children, pr, measure, warp_child, scope, |i| clip_at == Some(i))?
+        }
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
             warp_children(children, pr, measure, warp_child, scope, |i| i >= skip)?
         }

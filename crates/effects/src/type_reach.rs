@@ -281,7 +281,7 @@ impl Kept {
 
     /// What is kept in `n` and its members.
     fn within(self, n: &Node) -> Self {
-        let paint = self.paint || crate::reshape::outlines_stroke(&n.appearance.effects);
+        let paint = self.paint || crate::reshape::keeps_strokes(&n.appearance.effects);
         match n.kind {
             // Its shape is placed by the box of its contents with their bars.
             NodeKind::Envelope { .. } => Self { bars: |_| true, paint },

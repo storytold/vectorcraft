@@ -7,6 +7,7 @@ pub(crate) mod blend_options;
 pub(crate) mod brush_delete;
 pub(crate) mod brush_options;
 pub(crate) mod brush_replace_art;
+pub(crate) mod bullets_numbering;
 pub(crate) mod check_spelling;
 pub(crate) mod color_balance;
 pub(crate) mod color_group_options;

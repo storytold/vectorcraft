@@ -12,7 +12,8 @@ use crate::{VectorcraftApp, menus};
 
 include!("../../../../ui-egui/src/tests/support/addons/pathtools/tests.rs");
 
-/// In a wide panel as in a narrow one, the full-width buttons end inside the panel, at the edge the fields above them end at.
+/// In a wide panel as in a narrow one, every button is inside the panel, and the full-width buttons end at the edge the
+/// fields above them end at. The buttons of the anchor edits are as wide as their labels.
 #[test]
 fn the_anchor_inspectors_buttons_end_at_the_panels_edge() {
     let mut panel = Panel::new(app_with_smooth_anchor(), super::show);
@@ -20,9 +21,14 @@ fn the_anchor_inspectors_buttons_end_at_the_panels_edge() {
         panel.room(egui::vec2(width, 1600.0)).frame();
         panel.frame();
         let field = panel.rect("Angle: Outgoing handle");
-        for name in ["Make Smooth", "Remove Points, Keep Shape", "Apply to Selected Anchors", "Set Corners…"] {
+        let (own_width, full_width) = (["Make Smooth", "Remove Points, Keep Shape"], ["Apply to Selected Anchors", "Set Corners…"]);
+        for name in own_width.into_iter().chain(full_width) {
             let button = panel.rect(name);
             assert!(button.left() >= -0.5 && button.right() <= width + 0.5, "{name} is inside the {width} pt panel: {button:?}");
+        }
+        panel.assert_whole(&own_width, width);
+        for name in full_width {
+            let button = panel.rect(name);
             assert!((button.right() - field.right()).abs() <= 0.5, "{name} ends where the fields end at {width} pt: {button:?}, {field:?}");
         }
     }

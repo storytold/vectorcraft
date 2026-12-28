@@ -111,7 +111,8 @@ fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
 /// operator procedures, `rectclip` and `cm`, gradients as `shfill` with stitched functions whose
 /// `Encode` a loop builds, tiling patterns, a Type 42 font with text set through `Tm`/`Tf`/`Tj`,
 /// images with a 1-bit mask interleaved by row (`ImageType 3`), stencil masks, images flushed with
-/// `status`/`flushfile`, and mesh gradients from a reusable stream.
+/// `status`/`flushfile`, and mesh gradients from a reusable stream. The Type 42 font has no
+/// outlines, so it names a font that every build carries.
 #[test]
 fn cairo_files_read_as_vectors() {
     // Mask rows (1: paint, `Decode [1 0]`) before each image row.
@@ -145,7 +146,7 @@ fn cairo_files_read_as_vectors() {
 %%EndProlog
 %%BeginSetup
 11 dict begin
-/FontType 42 def /FontName /DejaVuSans def /PaintType 0 def
+/FontType 42 def /FontName /SourceSans3-Regular def /PaintType 0 def
 /FontMatrix [ 1 0 0 1 0 0 ] def /FontBBox [ 0 0 0 0 ] def
 /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for
 Encoding 72 /H put Encoding 105 /i put

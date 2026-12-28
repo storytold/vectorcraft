@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -48,6 +48,7 @@ use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::appearance::ON_ART;
 use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
@@ -1144,13 +1145,35 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
         .trailing_icon(fx_icon(), Label::Empty)
         .tooltip(tl!("Double-click to edit"));
     if cx.open.contains(&key) {
-        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e));
+        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e, row_values(cx.app, cx.mix, list, k, e)));
     }
     row
 }
 
+/// The values the row of effect `e`, number `k` of list `item`, edits ([`editor_params`]). An effect
+/// that takes `onArt` lists it, off when it stores none, except when a selected object doesn't take it
+/// there or when the objects that share the row in selection `mix` differ in it.
+fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k: usize, e: &Effect) -> serde_json::Map<String, Value> {
+    let mut values = editor_params(e);
+    if vectorcraft_effects::takes_on_art(&e.id) {
+        let on_art = |e: &Effect| e.params.get(ON_ART) == Some(&Value::Bool(true));
+        let same = |i: usize, n: &Node| {
+            mix.is_none_or(|mix| {
+                let other = mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at));
+                other.is_some_and(|other| on_art(other) == on_art(e))
+            })
+        };
+        if app.session.appearance_selection().enumerate().all(|(i, n)| n.accepts_on_art(item) && same(i, n)) {
+            values.insert(ON_ART.into(), on_art(e).into());
+        } else {
+            values.remove(ON_ART);
+        }
+    }
+    values
+}
+
 /// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
-/// over its current values ([`editor_params`]), or "No options". Each edit sends the parameters it
+/// over its current `values` ([`row_values`]), or "No options". Each edit sends the parameters it
 /// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
 /// where its corners are dragged.
 fn effect_editor<'r>(
@@ -1160,8 +1183,8 @@ fn effect_editor<'r>(
     item: Option<usize>,
     k: usize,
     e: &Effect,
+    mut values: serde_json::Map<String, Value>,
 ) -> impl FnOnce(&mut Ui) + 'r {
-    let mut values = editor_params(e);
     let rasterize = e.id == vectorcraft_effects::RASTERIZE;
     // Other stays picked for the effect it was picked for.
     if rasterize && app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|other| other_resolution(app, key).as_ref() == Some(other)) {
@@ -1221,7 +1244,17 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
         rows.retain(|row| row.key != "texturePath");
     }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
-    if rows.is_empty() { stored_params(&effect, values) } else { rows }
+    if rows.is_empty() {
+        rows = stored_params(&effect, values);
+    }
+    // The effect dialogs have no row for `onArt`.
+    if vectorcraft_effects::takes_on_art(&e.id)
+        && let Some(on) = values.get(ON_ART).and_then(Value::as_bool)
+    {
+        rows.retain(|row| row.key != ON_ART);
+        rows.push(Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on)));
+    }
+    rows
 }
 
 /// What the inline editor of effect `id` sends for `rows` edited from `before` to `after`: the
@@ -1460,7 +1493,7 @@ fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     }
     let aps: Vec<&vectorcraft_doc::Appearance> = nodes.iter().map(|n| &*n.appearance).collect();
     let fills_differ = rest.iter().any(|n| n.appearance.fill_paint() != first.appearance.fill_paint());
-    let object_effects_match = rest.iter().all(|n| n.appearance.effects == first.appearance.effects);
+    let object_effects_match = rest.iter().all(|n| n.appearance.same_effect_rows(&first.appearance));
     Some(Mixed {
         shared: vectorcraft_doc::appearance::SharedStack::of(&aps),
         transparency,

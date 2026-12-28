@@ -42,9 +42,6 @@ const GLYPH_ROWS: std::ops::RangeInclusive<u16> = 3..=6;
 /// The faces of a collection that show before their list scrolls.
 const FACE_ROWS: usize = 6;
 
-/// The columns of a line with a control at its end.
-pub(super) const LINE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
-
 /// The store of the pictures of the glyphs.
 const STORE: &str = "create-font-import";
 

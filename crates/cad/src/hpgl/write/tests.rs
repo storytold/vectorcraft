@@ -1713,6 +1713,24 @@ fn a_zoom_blur_in_a_symbol_is_measured_from_the_square_as_placed() {
     }
 }
 
+/// The blurred stroke of a clipping path reaches as far when the path lies above its art.
+#[test]
+fn the_stroke_of_a_clipping_path_on_top_of_its_art_reaches_as_far() {
+    let mut d = Document::new(200.0, 100.0);
+    let art = filled(&mut d, rect(0.0, 0.0, 50.0, 50.0), Color::BLACK);
+    let mut mask = stroked(&mut d, rect(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true };
+    mask.appearance.stroke_mut().unwrap().effects.push(blur);
+    mask.set_clipping_path(true);
+    let (art, mask) = (Arc::new(art), Arc::new(mask));
+    let id = d.alloc_id();
+    let walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    let reach = |children: Vec<Arc<Node>>| walk.inner_effects_reach(&Node::new(id, NodeKind::Group { children, clip: true }), 0, 0);
+    let (first, on_top) = (reach(vec![mask.clone(), art.clone()]), reach(vec![art, mask]));
+    assert!(first > 1.0, "{first}");
+    assert!((first - on_top).abs() < 1e-9, "{first} first, {on_top} on top");
+}
+
 /// The points of a line shorter than a plotter unit come off the plot's budget, though the line is not
 /// kept to be written.
 #[test]

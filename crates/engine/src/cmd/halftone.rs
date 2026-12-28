@@ -12,7 +12,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node, TextWrap, cancel};
+use vectorcraft_doc::{Document, Node, NodeKind, TextWrap, cancel};
 use vectorcraft_render::addons::halftone::{Read, UNCUT_STROKES_WARNING, read, read_outline, uncut_strokes};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::addons::halftone::{
@@ -162,6 +162,36 @@ fn read_art(doc: &Document, nodes: &[Node], ht: &Halftone, (region, scale): (Rec
     Ok(sample(incomplete))
 }
 
+/// Whether contour paint, that of the symbols `n` shows too, needs bounds measured after geometry
+/// effects.
+fn needs_drawn_bounds(doc: &Document, n: &Node, reshaped_by_container: bool) -> bool {
+    let outward = |paint: &vectorcraft_color::Paint| paint.contour().is_some_and(|c| c.outset() > 0.0);
+    let rows = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| outward(item.paint()));
+    let row_geometry = |appearance: &vectorcraft_doc::Appearance| appearance.items.iter().any(|item| effects::has_geometry(item.effects()));
+    let reshaped = reshaped_by_container || effects::has_geometry(&n.appearance.effects);
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_appearance(),
+        _ => None,
+    };
+    let characters = |t: &vectorcraft_doc::TextObject| t.runs.iter().any(|r| outward(&r.style.fill) || outward(&r.style.stroke));
+    let in_symbol = |name: &str| {
+        doc.symbol(name).is_some_and(|symbol| {
+            let mut found = false;
+            symbol.art.walk(&mut |n| found |= rows(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if characters(t)));
+            found
+        })
+    };
+    let contour = rows(&n.appearance)
+        || type_path.is_some_and(rows)
+        || match &n.kind {
+            NodeKind::Text(t) => characters(t) || (reshaped && t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(&i.symbol))),
+            _ => false,
+        };
+    let reshapes_members = reshaped && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    (contour && (reshaped || row_geometry(&n.appearance) || type_path.is_some_and(row_geometry)))
+        || n.children().into_iter().flatten().any(|child| needs_drawn_bounds(doc, child, reshapes_members))
+}
+
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.vectorHalftone";
     let styled = match p.get("style") {
@@ -200,7 +230,18 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
 
     let roots = selected_roots(s)?;
     let st = s.doc()?;
-    let b = st.doc.bounds_of(&roots, true).ok_or_else(|| bad(C, "the selection has no bounds"))?;
+    let symbols = st.doc.symbol_boxes();
+    let b = roots
+        .iter()
+        .filter_map(|id| st.doc.node(*id))
+        .filter_map(|n| {
+            needs_drawn_bounds(&st.doc, n, false)
+                .then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n))
+                .flatten()
+                .or_else(|| n.visual_bounds_with(&symbols))
+        })
+        .reduce(|a, b| a.union(b))
+        .ok_or_else(|| bad(C, "the selection has no bounds"))?;
     if b.width() <= 0.0 || b.height() <= 0.0 || !b.area().is_finite() {
         return Err(bad(C, "the selection has no area"));
     }
@@ -260,6 +301,7 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
             let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
             d.insert(par, idx + 1, g)?;
         } else {
+            super::object::mark_replacement(d, &roots, &mut g);
             d.wrap(&roots, |_| g)?;
         }
         if let Some(before) = before {

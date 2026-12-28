@@ -21,8 +21,10 @@ pub struct OpenedFile {
 }
 
 impl OpenedFile {
-    /// `file`, opened by `path`, with the real path the system gives the open file. What `path` leads
-    /// to by now doesn't matter.
+    /// `file`, opened by `path`, with the real path of the open file
+    /// ([`opened_path`](vectorcraft_plugins::registry::opened_path)). What `path` leads to by now doesn't
+    /// matter where the system names an open file. Elsewhere, as on FreeBSD, `path` is looked up again, and
+    /// the real path isn't known when it no longer leads to `file`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(file: std::fs::File, path: &str) -> Self {
         let real = vectorcraft_plugins::registry::opened_path(&file, std::path::Path::new(path)).ok();

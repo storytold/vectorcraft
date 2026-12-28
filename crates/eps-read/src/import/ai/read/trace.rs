@@ -265,6 +265,7 @@ impl Reader<'_> {
         let unread = self.unread.any_in(source) || self.unread.any_in(drawn);
         // The name and state after the `XP` are the tracing's, live or not.
         self.after_object = true;
+        self.after_unread_object = false;
         let settings = trace.params.and_then(|p| serde_json::to_value(p).ok());
         let (Some(mut image), Some(settings), false, true) = (image, settings, unread, matches!(drawn.kind, NodeKind::Group { clip: false, .. }))
         else {
