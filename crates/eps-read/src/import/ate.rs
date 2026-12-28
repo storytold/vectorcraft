@@ -3983,7 +3983,7 @@ mod tests {
         }
         let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "/0 0");
         assert_eq!(settings(&bare, "/5 << >> /6 0"), (false, false, Composer::EveryLine));
-        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
         assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
         assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
