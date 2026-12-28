@@ -4626,7 +4626,7 @@ pub(crate) mod tests {
         let frame = Rect::new(0.0, 0.0, 120.0, 100.0);
         let tile = Arc::new(Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(25.0, 25.0, 47.0, 34.0)), Appearance::default_art()));
         let mut grid = crate::RepeatSpec::grid(vec![tile], 12.0, 8.0);
-        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { unreachable!() };
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a Grid Repeat") };
         (*rows, *cols) = (2, 2);
         let mut clipped = Node::path(NodeId(43), craft_geom::shapes::rectangle(frame), Appearance::default());
         clipped.set_clipping_path(true);
