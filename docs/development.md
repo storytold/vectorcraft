@@ -760,6 +760,7 @@ The rule follows the imports of the file and takes a scope from the closure of `
 ### Random values
 
 A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.
+To build for `wasm32`, a program must select a `getrandom` source, as the web app does with the `wasm_js` feature.
 
 `random-source` reads the code that ships and reports two things:
 

@@ -1819,6 +1819,7 @@ Every patch names the document its client's copy came from: `uid`, `revision` an
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
 File › Revert, is refused; so is one from an older revision (after an edit or a selection change of the user's), unless
 it carries `keep`.
+When the system gives no random numbers, `document.inspect` returns `identity: null` and patches are refused.
 
 `keep` names what changed in the document since the client read it, which the patch leaves out. The reply's `skipped`
 lists the objects left out and the parents whose order was, `skippedPatterns` and `skippedSymbols` the names of those, and

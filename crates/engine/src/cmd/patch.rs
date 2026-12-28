@@ -166,7 +166,8 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     based(s, result)
 }
 
-/// `result` with the document's `uid`, `revision` and `identity`, the base of the next patch.
+/// Adds the document's `uid`, `revision` and `identity` to the result for the next patch.
+/// The identity is null without random numbers.
 fn based(s: &Session, mut result: Value) -> Result<Value> {
     let st = s.doc()?;
     result["uid"] = json!(st.uid);

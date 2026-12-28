@@ -1,6 +1,6 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use craft_geom::{PathData, Point};
 use serde::Deserialize;
@@ -19,13 +19,12 @@ const EDIT: &str = "document.editSvgSource";
 const NO_SCOPE: &str = "the system gave no random numbers when VectorCraft started, so an edit can't be matched to its drawing";
 const OTHER_DRAWING: &str = "This SVG Source action belongs to its original open drawing";
 
-// Document IDs start again in a new process. Drafts and recordings belong to the original open drawing.
-// `None` when the system gives no random numbers.
-static ACTION_SCOPE: LazyLock<Option<String>> = LazyLock::new(|| super::clipboard::process_tag().map(|tag| format!("{tag:016x}")));
+/// Drafts and recordings belong to the original open drawing. The scope is absent when the system gives no random numbers.
+fn action_scope() -> Option<String> {
+    super::clipboard::process_tag().map(|tag| format!("{tag:016x}"))
+}
 
-/// The `scope` of this process, for `cmd`. Without one, `cmd` can't tell its own drafts and recordings from
-/// those of another process.
-fn known_scope<'a>(cmd: &str, scope: Option<&'a str>) -> Result<&'a str> {
+fn require_scope<T>(cmd: &str, scope: Option<T>) -> Result<T> {
     scope.ok_or_else(|| crate::EngineError::Disabled(cmd.into(), NO_SCOPE.into()))
 }
 
@@ -81,23 +80,24 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    known_scope(QUERY, ACTION_SCOPE.as_deref())?;
+    let identity = require_scope(QUERY, st.svg_source_draft_identity())?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":identity,"source":source}))
 }
 
 impl crate::DocState {
-    /// Whether `identity`, from the draft or the patch that `cmd` got, is this document's
-    /// [`Self::svg_source_draft_identity`]. An error when the system gives no random numbers, because
-    /// another process can then have the same.
+    /// Checks whether the draft or patch identifies this document.
+    /// Returns an error when the system gives no random numbers.
     pub(super) fn has_draft_identity(&self, cmd: &str, identity: Option<&str>) -> Result<bool> {
-        known_scope(cmd, ACTION_SCOPE.as_deref())?;
-        Ok(identity == Some(self.svg_source_draft_identity().as_str()))
+        let current = require_scope(cmd, self.svg_source_draft_identity())?;
+        Ok(identity == Some(current.as_str()))
     }
 
-    /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
-    pub fn svg_source_draft_identity(&self) -> String {
-        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_deref().unwrap_or("none"), self.uid, self.reverts, self.history_restores, self.rollbacks)
+    /// Identifies an SVG Source draft's node IDs across document replacements and rollbacks.
+    /// Returns `None` when the system gives no random numbers.
+    pub fn svg_source_draft_identity(&self) -> Option<String> {
+        let scope = action_scope()?;
+        Some(format!("{scope}:{}:{}:{}:{}", self.uid, self.reverts, self.history_restores, self.rollbacks))
     }
 }
 
@@ -147,7 +147,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let recorded = json!({
-        "scope": ACTION_SCOPE.as_deref(), "uid": st.uid, "reverts": st.reverts,
+        "scope": action_scope(), "uid": st.uid, "reverts": st.reverts,
         "targets": targets, "patches": patches, "peer_paths": peer_paths, "peer_opacities": peer_opacities, "global_edit": global_edit
     });
     s.note_journal("recorded", recorded);
@@ -157,8 +157,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     let recorded = RecordedEdit::deserialize(value).map_err(|e| bad(EDIT, e.to_string()))?;
     let st = s.doc()?;
-    let scope = known_scope(EDIT, ACTION_SCOPE.as_deref())?;
-    if recorded.scope.as_deref() != Some(scope) || recorded.uid != st.uid || recorded.reverts != st.reverts {
+    let scope = require_scope(EDIT, action_scope())?;
+    if recorded.scope.as_deref() != Some(scope.as_str()) || recorded.uid != st.uid || recorded.reverts != st.reverts {
         return Err(bad(EDIT, OTHER_DRAWING));
     }
     if recorded.patches.iter().map(|patch| patch.node).chain(recorded.peer_paths.keys().copied()).chain(recorded.peer_opacities.keys().copied()).any(
@@ -1223,10 +1223,32 @@ mod tests {
     }
 
     #[test]
-    fn a_process_without_random_numbers_refuses_drafts_and_says_why() {
-        assert_eq!(known_scope(EDIT, Some("a")).unwrap(), "a");
-        let error = known_scope(EDIT, None).unwrap_err();
-        assert!(matches!(&error, crate::EngineError::Disabled(cmd, why) if cmd == EDIT && why == NO_SCOPE), "{error}");
+    fn commands_that_need_an_identity_fail_without_random_numbers() {
+        let mut session = editing_session();
+        let path = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let source = base["source"].as_str().unwrap().replace("L50 10", "L60 10");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, source.clone())["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, recorded)] = action.as_slice() else { panic!("Expected one recorded edit.") };
+        assert_eq!(command, EDIT);
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "source": source});
+        let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [path["id"]]});
+        let revision = session.doc().unwrap().revision;
+
+        let _no_tag = super::super::clipboard::WithoutProcessTag::new();
+        for (id, params) in [(QUERY, json!({})), (EDIT, draft), (EDIT, recorded.clone()), ("document.patch", patch)] {
+            let error = session.execute(id, &params).unwrap_err();
+            assert!(matches!(&error, crate::EngineError::Disabled(cmd, why) if cmd == id && why == NO_SCOPE), "{error}");
+            assert_eq!(session.doc().unwrap().revision, revision);
+        }
+        let inspected = session.execute("document.inspect", &json!({})).unwrap();
+        assert_eq!(inspected.get("identity"), Some(&Value::Null));
+        assert_eq!(inspected["revision"], revision);
     }
 
     #[test]

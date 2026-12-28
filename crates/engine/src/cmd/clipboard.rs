@@ -98,12 +98,47 @@ pub fn looks_like_svg(text: &str) -> bool {
 /// ([`Clipboard::source_doc`]) are only unique within one. `None` when the system gives no random
 /// numbers: a copy then names no source document, and SVG Source edits and patches are refused.
 pub(super) fn process_tag() -> Option<u64> {
+    if process_tag_disabled_for_test() {
+        return None;
+    }
     static TAG: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
         getrandom::u64()
             .inspect_err(|e| log::warn!("copies name no source document, and SVG Source edits and patches are refused: no random numbers ({e})"))
             .ok()
     });
     *TAG
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_TEST_PROCESS_TAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn process_tag_disabled_for_test() -> bool {
+    NO_TEST_PROCESS_TAG.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn process_tag_disabled_for_test() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(super) struct WithoutProcessTag(bool);
+
+#[cfg(test)]
+impl WithoutProcessTag {
+    pub(super) fn new() -> Self {
+        Self(NO_TEST_PROCESS_TAG.replace(true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for WithoutProcessTag {
+    fn drop(&mut self) {
+        NO_TEST_PROCESS_TAG.set(self.0);
+    }
 }
 
 /// Whether `layer` changes how its art draws: hidden, or with a look of its own ([`layer_has_look`]).

@@ -24,11 +24,11 @@ use std::collections::BTreeMap;
 use super::empty_maximum::{call_end, last_value};
 use super::flow::{Callable, arguments, callables};
 use super::loops::shipped;
-use super::thread_spawn::{builds, ends_with_word, imports};
+use super::thread_spawn::{Import, builds, ends_with_word, imports};
 use super::unseeded_random::members_at;
 use super::{
-    CfgSpan, File, Hit, Rule, calls_at, cfg_spans_of, contains, enclosing_open, is_ident, let_pattern_end, matching, skip_ws, statement_end,
-    statement_start, words,
+    CfgSpan, File, Hit, Rule, angle_end, annotation_start, calls_at, cfg_spans_of, contains, enclosing_block, enclosing_open, inline_module_name,
+    is_ident, let_pattern_end, matching, skip_ws, statement_end, statement_start, words,
 };
 
 type Span = (usize, usize);
@@ -128,8 +128,11 @@ fn clocks(m: &[u8]) -> Vec<usize> {
 fn statics(m: &[u8], functions: &[Callable]) -> Vec<Callable> {
     let is_item = |&at: &usize| !m[..at].ends_with(b"'") && !functions.iter().any(|f| f.body.0 < at && at < f.body.1);
     let value = |at: usize| {
-        let (from, end) = (let_pattern_end(m, at), statement_end(m, at));
-        let (_, name) = names(m, (at + "static".len(), from)).find(|(_, name)| *name != b"mut")?;
+        let pattern = at + "static".len();
+        let equals = binding_equals(m, pattern)?;
+        let end = statement_end(m, equals);
+        let from = skip_ws(m, equals + 1);
+        let (_, name) = names(m, (pattern, equals)).find(|(_, name)| *name != b"mut")?;
         let name = String::from_utf8_lossy(name).into_owned();
         (from < end && end < m.len()).then(|| Callable { name, params: vec![], span: (at, end), body: (from, end), scope: None })
     };
@@ -161,10 +164,7 @@ impl<'a> Timed<'a> {
                 continue;
             }
             let pattern = at + "let".len();
-            let equals = let_pattern_end(m, pattern);
-            if m.get(equals) != Some(&b'=') {
-                continue;
-            }
+            let Some(equals) = binding_equals(m, pattern) else { continue };
             let condition = {
                 let before = m[..at].trim_ascii_end();
                 ends_with_word(before, "if") || ends_with_word(before, "while") || before.ends_with(b"&&")
@@ -172,7 +172,8 @@ impl<'a> Timed<'a> {
             let end = if condition { m[equals..].iter().position(|&c| c == b'{').map_or(m.len(), |i| equals + i) } else { statement_end(m, equals) };
             let block = if condition { Some(end) } else { enclosing_open(m, at) };
             let holds = (end, block.and_then(|open| matching(m, open)).unwrap_or(own.body.1));
-            let names = names(m, (pattern, equals)).map(|(_, name)| name).collect();
+            let annotation = annotation_start(m, pattern, equals);
+            let names = names(m, (pattern, annotation)).map(|(_, name)| name).collect();
             let clock = timed.reads((equals, end));
             timed.locals.push((names, holds, clock));
         }
@@ -278,6 +279,7 @@ fn is_of_hasher(m: &[u8], own: &Callable, at: usize) -> bool {
 fn value_of(m: &[u8], at: usize, name: &[u8]) -> Option<Span> {
     let next = skip_ws(m, at + name.len());
     match m.get(next)? {
+        b':' if m.get(next + 1) != Some(&b':') && is_binding_name(&m[..at]) => assigned(m, binding_equals(m, at)?),
         // The type of a closure's parameter ends at the `|`.
         b':' if m.get(next + 1) != Some(&b':') => Some((next, value_end(m, next + 1, b"|"))),
         b'(' => matching(m, next).map(|close| (next, close)),
@@ -287,6 +289,33 @@ fn value_of(m: &[u8], at: usize, name: &[u8]) -> Option<Span> {
         }
         _ => assigned(m, next),
     }
+}
+
+/// Checks whether the code before a name declares a local or a static.
+fn is_binding_name(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let before = if ends_with_word(before, "mut") { before[..before.len() - 3].trim_ascii_end() } else { before };
+    ends_with_word(before, "let") || ends_with_word(before, "static")
+}
+
+/// Finds the initializer after a binding's pattern and type.
+fn binding_equals(m: &[u8], pattern: usize) -> Option<usize> {
+    let end = let_pattern_end(m, pattern);
+    let annotation = annotation_start(m, pattern, end);
+    if annotation == end {
+        return (m.get(end) == Some(&b'=')).then_some(end);
+    }
+    let mut at = annotation + 1;
+    while let Some(&c) = m.get(at) {
+        at = match c {
+            b'=' => return Some(at),
+            b';' | b',' | b')' | b']' | b'}' | b'|' => return None,
+            b'<' => angle_end(m, at),
+            b'(' | b'[' | b'{' => matching(m, at)? + 1,
+            _ => at + 1,
+        };
+    }
+    None
 }
 
 /// The value after the `=`, the `^=` or the like at `at`.
@@ -315,13 +344,7 @@ fn value_end(m: &[u8], from: usize, ends: &[u8]) -> usize {
 
 /// The reads of the system's random numbers whose error nothing sees, with the name of each function.
 fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
-    let imported: Vec<(String, String)> = imports(m)
-        .into_iter()
-        .filter_map(|import| match &import.path[..] {
-            [owner, function] if owner == "getrandom" && SYSTEM.contains(&function.as_str()) => Some((import.name, function.clone())),
-            _ => None,
-        })
-        .collect();
+    let imported = imports(m);
     calls_at(m, 0, m.len())
         .into_iter()
         .filter_map(|(at, name, method)| {
@@ -329,13 +352,40 @@ fn dropped_errors(m: &[u8]) -> Vec<(usize, String)> {
             let called = if method {
                 (name == "try_fill_bytes").then_some(name)
             } else if let Some(owner) = path.strip_suffix(b"::") {
-                (ends_with_word(owner.trim_ascii_end(), "getrandom") && SYSTEM.contains(&name.as_str())).then(|| format!("getrandom::{name}"))
+                let owner = owner.trim_ascii_end();
+                if ends_with_word(owner, "TryRng") && name == "try_fill_bytes" {
+                    Some("TryRng::try_fill_bytes".to_owned())
+                } else {
+                    (ends_with_word(owner, "getrandom") && SYSTEM.contains(&name.as_str())).then(|| format!("getrandom::{name}"))
+                }
+            } else if ends_with_word(path, "fn") {
+                None
             } else {
-                imported.iter().find(|(own, _)| *own == name).map(|(_, function)| format!("getrandom::{function}"))
+                imported_function(m, &imported, at, &name).map(|function| format!("getrandom::{function}"))
             }?;
             drops_error(m, at).then_some((at, called))
         })
         .collect()
+}
+
+/// Finds the imported system random function visible at the call.
+fn imported_function<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a str> {
+    let mut named = imports.iter().filter(|import| import.name == name).peekable();
+    named.peek()?;
+    let mut block = enclosing_block(m, at).map(|(open, _)| open);
+    loop {
+        if let Some(import) = named.clone().find(|import| import.block == block) {
+            return match import.path.as_slice() {
+                [owner, function] if owner == "getrandom" && SYSTEM.contains(&function.as_str()) => Some(function),
+                _ => None,
+            };
+        }
+        let open = block?;
+        if inline_module_name(&m[..open]).is_some() {
+            return None;
+        }
+        block = enclosing_block(m, open).map(|(parent, _)| parent);
+    }
 }
 
 /// Whether nothing sees the error of the call at `at`.
@@ -365,20 +415,32 @@ fn drops_error(m: &[u8], at: usize) -> bool {
     }
     let next = skip_ws(m, end);
     match m.get(next) {
-        Some(b';') => {
-            let start = enclosing_open(m, at).map_or(0, |open| statement_start(m, open, at));
-            let before = m[start..at].trim_ascii();
-            match before.strip_prefix(b"let ") {
-                // `let _ = …;` and `let _unused = …;`
-                Some(pattern) => pattern.trim_ascii_start().starts_with(b"_"),
-                // `return getrandom::u64();` and `value = getrandom::u64();`
-                None => !before.contains(&b'=') && words(before, b"return", 0, before.len()).is_empty(),
-            }
-        }
+        Some(b';') => drops_statement(m, at, next + 1),
         // `drop(getrandom::fill(&mut salt));`
         Some(b')') => enclosing_open(m, at).is_some_and(|open| ends_with_word(m[..open].trim_ascii_end(), "drop")),
         _ => false,
     }
+}
+
+/// Checks whether the statement leaves the result unused.
+fn drops_statement(m: &[u8], at: usize, after: usize) -> bool {
+    let block = enclosing_open(m, at);
+    let start = skip_ws(m, block.map_or(0, |open| statement_start(m, open, at)));
+    let before = &m[start..at];
+    if before.strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+        let block_end = block.and_then(|open| matching(m, open)).unwrap_or(m.len());
+        return drops_binding(m, start + "let".len(), after, block_end);
+    }
+    !before.contains(&b'=') && words(before, b"return", 0, before.len()).is_empty()
+}
+
+/// A named binding loses its value only if the rest of the block never names it.
+fn drops_binding(m: &[u8], pattern: usize, after: usize, block_end: usize) -> bool {
+    let Some(equals) = binding_equals(m, pattern) else { return false };
+    let end = annotation_start(m, pattern, equals);
+    let name = m[pattern..end].trim_ascii();
+    let name = name.strip_prefix(b"mut").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)).map_or(name, <[u8]>::trim_ascii_start);
+    name == b"_" || name.starts_with(b"_") && name.iter().copied().all(is_ident) && words(m, name, after, block_end).is_empty()
 }
 
 #[cfg(test)]
@@ -400,6 +462,7 @@ mod tests {
         for (body, found) in [
             ("let salt = SystemTime::now().elapsed();", vec![1]),
             ("let now = std::time::SystemTime::now();\nlet nanos = now.elapsed();\nlet mut file_key: u128 = mix(nanos);", vec![3]),
+            ("let seed: Result<u64, E> = Ok(now_unix());", vec![1]),
             ("let nanos = now_unix();\nlet token = format!(\"{}-{nanos:x}\", 1);", vec![2]),
             ("let pid = std::process::id();\nStdRng::seed_from_u64(pid.into())", vec![2]),
             ("Header { version: 1, nonce: Utc::now().timestamp(), size }", vec![1]),
@@ -424,6 +487,7 @@ mod tests {
         }
         for item in [
             "static mut RUN_TOKEN: u32 = std::process::id();\n",
+            "static SEED: Result<u64, E> = Ok(now_unix());\n",
             "static TAG: LazyLock<u64> = LazyLock::new(|| {\n    let mut h = DefaultHasher::new();\n    h.write_u32(std::process::id());\n    h.finish()\n});\n",
         ] {
             assert_eq!(hits_in("crates/x/src/key.rs", item).len(), 1, "{item}");
@@ -475,18 +539,43 @@ mod tests {
     fn a_dropped_error_of_the_random_source_is_reported() {
         for (body, found) in [
             ("let _ = getrandom::fill(&mut salt);", vec![1]),
+            ("let _unused = getrandom::u64();", vec![1]),
             ("getrandom::fill(&mut salt).ok();", vec![1]),
             ("drop(getrandom::fill(&mut salt));", vec![1]),
             ("let id = getrandom::u64().unwrap_or_default();", vec![1]),
             ("let id = getrandom::u64().map(|n| n | 1).ok().unwrap_or(7);", vec![1]),
             ("let id = getrandom::u64().unwrap_or_else(|_| counter());", vec![1]),
             ("let _ = rng.try_fill_bytes(&mut salt);", vec![1]),
+            ("let _ = TryRng::try_fill_bytes(&mut rng, &mut salt);", vec![1]),
             ("getrandom::fill(&mut salt).or_else(|_| getrandom::fill(&mut salt)).ok();", vec![1]),
         ] {
             assert_eq!(lines(body), found, "{body}");
         }
         let imported = "use getrandom::{fill as random_bytes};\nfn f() {\n    let _ = random_bytes(&mut salt);\n}\n";
         assert_eq!(hits_in("crates/x/src/key.rs", imported).iter().map(|h| h.line).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn imported_random_functions_are_checked_where_they_are_in_scope() {
+        let source = concat!(
+            "fn first() {\n",
+            "    use getrandom::u64 as next;\n",
+            "    { let _ = next(); }\n",
+            "}\n",
+            "fn second() {\n",
+            "    fn next() -> u64 { 1 }\n",
+            "    let _ = next();\n",
+            "}\n",
+            "mod outer {\n",
+            "    use getrandom::u64 as next;\n",
+            "    fn first() { let _ = next(); }\n",
+            "    mod inner {\n",
+            "        fn next() -> u64 { 1 }\n",
+            "        fn second() { let _ = next(); }\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(hits_in("crates/x/src/key.rs", source).iter().map(|h| h.line).collect::<Vec<_>>(), [3, 11]);
     }
 
     #[test]
@@ -501,6 +590,7 @@ mod tests {
             "let id = getrandom::u64().or_else(|_| getrandom::u64())?;",
             "let id = getrandom::u64().or(getrandom::u64())?;",
             "let os = getrandom::fill(&mut salt).map(|()| salt);",
+            "let _value = getrandom::u64();\nlet value = _value?;",
             "getrandom::u64().ok()",
             "return getrandom::u64();",
             "if getrandom::fill(&mut salt).is_err() {\n    return None;\n}",

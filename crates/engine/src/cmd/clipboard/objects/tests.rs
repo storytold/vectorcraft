@@ -14,7 +14,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun,
 };
 
-use super::super::Clipboard;
+use super::super::{Clipboard, WithoutProcessTag};
 use super::{Requirement, from_objects, requirement, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
@@ -119,6 +119,16 @@ fn sample() -> Clipboard {
         source_artboard: Some(ARTBOARD),
         ..Clipboard::default()
     }
+}
+
+#[test]
+fn copied_objects_have_no_source_without_random_numbers() {
+    let clip = Clipboard { source_doc: Some(1), ..sample() };
+    assert!(to_objects(&clip).source.is_some());
+    let _no_tag = WithoutProcessTag::new();
+    let payload = to_objects(&clip);
+    assert!(payload.source.is_none());
+    assert_eq!(payload.nodes.len(), clip.nodes.len());
 }
 
 /// Every anchor of `n` and what it holds, in paint order.
