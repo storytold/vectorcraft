@@ -1362,8 +1362,9 @@ the ranges it needs with a host import from module `env`:
 - A file given as data (`dataBase64`), placed, or opened in the web app is held in memory, and the 128 MiB limit applies
   to it. A script's `document.open` reads no file over 128 MiB.
 - For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
-  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), or starts
-  with `WL` and could be a legacy CDR drawing.
+  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), starts
+  with `WL` and could be a legacy CDR drawing, or starts with escape sequences and printer job lines that take up all
+  of the 64 KiB and could come before an HP-GL plot.
 
 ### Command calls
 

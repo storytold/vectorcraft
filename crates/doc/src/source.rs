@@ -122,8 +122,16 @@ pub struct OpenFile {
     head: Vec<u8>,
     /// All of it, once a reader asked for that.
     whole: OnceLock<Arc<Vec<u8>>>,
+    read: Arc<Reads>,
+}
+
+/// What the reads of an open file came to, those of its detached readers included.
+#[derive(Debug, Default)]
+struct Reads {
     /// The bytes read so far, for the progress.
-    read: Arc<AtomicU64>,
+    bytes: AtomicU64,
+    /// The first error that the system gave for a read, which [`Source::finish`] gives again.
+    failed: OnceLock<(io::ErrorKind, String)>,
 }
 
 impl OpenFile {
@@ -203,11 +211,14 @@ impl OpenFile {
             cancel::check()?;
             read_exact_at(&self.file, part, at).map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => SourceError::Changed,
-                _ => SourceError::Io(e),
+                kind => {
+                    self.read.failed.get_or_init(|| (kind, e.to_string()));
+                    SourceError::Io(e)
+                }
             })?;
             let n = part.len() as u64;
             at += n;
-            let before = self.read.fetch_add(n, Ordering::Relaxed);
+            let before = self.read.bytes.fetch_add(n, Ordering::Relaxed);
             let read = before.saturating_add(n);
             if before / REPORT != read / REPORT || read >= self.len() {
                 // Bytes read twice don't take the count past the file.
@@ -373,14 +384,18 @@ impl<'a> Source<'a> {
         SourceReader { source: self, at }
     }
 
-    /// Checks whether the file changed during the read and reports final progress.
-    /// Call this after decoding, even if decoding fails.
+    /// Checks whether the file changed or a read of it failed, reports final progress, and checks for a
+    /// cancel that came with that report. Call this after decoding, even if decoding fails.
     pub fn finish(self) -> Result<(), SourceError> {
         match self {
             Self::File(file) => {
                 file.unchanged()?;
+                if let Some((kind, why)) = file.read.failed.get() {
+                    return Err(SourceError::Io(io::Error::new(*kind, why.as_str())));
+                }
                 // The parts that the reader left out don't keep the progress short of the end.
                 cancel::progress(file.len(), file.len(), READ_STEP);
+                cancel::check()?;
                 Ok(())
             }
             Self::Borrowed(_) | Self::Shared(_) => Ok(()),
@@ -569,6 +584,42 @@ mod tests {
         cancel::scope(&cancel::CancelToken::new(), Some(sink), || Source::File(&open).finish()).unwrap();
         let end = bytes.len() as u64;
         assert_eq!(last.get(), (end, end));
+    }
+
+    #[test]
+    fn a_cancel_at_the_final_report_cancels_the_read() {
+        let (_dir, path, _) = file_of(HEAD * 2);
+        let open = OpenFile::open(&path).unwrap();
+        let token = cancel::CancelToken::new();
+        let raised = token.clone();
+        let sink: cancel::ProgressSink = Rc::new(move |_, _, _| raised.cancel());
+        let finished = cancel::scope(&token, Some(sink), || Source::File(&open).finish());
+        assert!(matches!(finished, Err(SourceError::Cancelled)), "{finished:?}");
+    }
+
+    /// A reader can take a failed read for a damaged file and read the file another way. The error is
+    /// still that of the whole read, also when later reads succeed.
+    #[test]
+    fn a_read_that_failed_is_the_error_of_the_file() {
+        for detached in [false, true] {
+            let (_dir, path, bytes) = file_of(HEAD * 2);
+            let end = bytes.len() as u64;
+            let mut open = OpenFile::open(&path).unwrap();
+            // Nothing can be read through a handle that only writes.
+            let readable = std::mem::replace(&mut open.file, File::options().append(true).open(&path).unwrap());
+            let read = if detached {
+                open.detached().unwrap().read(&mut [0; 9]).map(drop).map_err(SourceError::from)
+            } else {
+                Source::File(&open).read_at(0, end).map(drop)
+            };
+            let Err(SourceError::Io(why)) = read else { panic!("detached {detached}: {read:?}") };
+            open.file = readable;
+            assert_eq!(Source::File(&open).read_at(0, end).unwrap(), Some(bytes), "detached {detached}");
+            let finished = Source::File(&open).finish();
+            let Err(SourceError::Io(kept)) = finished else { panic!("detached {detached}: {finished:?}") };
+            assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
+            assert!(Source::File(&open.again().unwrap()).finish().is_ok(), "detached {detached}: another read of the file");
+        }
     }
 
     #[test]

@@ -92,6 +92,28 @@ pub fn head_tells_hpgl(head: &[u8]) -> bool {
     start(&mut Lexer::new(head), false) == Start::Plot
 }
 
+/// Do the escape sequences and printer job lines that may come before a plot take up all of `head`, the
+/// first bytes of a longer file? The bytes after it then tell whether the file is a plot.
+pub fn ends_in_prolog(head: &[u8]) -> bool {
+    let mut lex = Lexer::new(head);
+    // The bytes that the lexer passes over before an instruction may come before the first sequence.
+    let passed = |c: u8| (c < 0x20 && c != 0x1b) || matches!(c, b' ' | b',' | b';');
+    let escaped = head.iter().find(|&&c| !passed(c)) == Some(&0x1b);
+    if !escaped || lex.op(true).is_some() {
+        return false;
+    }
+    // The first letter of an instruction may be the last byte.
+    lex.pos() + 1 >= head.len() as u64 || ends_in_device_control(head, lex.pos())
+}
+
+/// Does `head`, read up to `at`, end in the parameters of a device control sequence (`ESC.`, a letter and
+/// up to 80 bytes that a colon ends)? The lexer doesn't pass over them without the colon.
+fn ends_in_device_control(head: &[u8], at: u64) -> bool {
+    let Some(start) = head.iter().rposition(|&c| c == 0x1b).filter(|&start| (start as u64) < at) else { return false };
+    let Some((&[_, b'.', _], params)) = head.get(start..).and_then(|sequence| sequence.split_first_chunk()) else { return false };
+    params.len() < 80 && params.iter().all(|c| c.is_ascii_digit() || matches!(c, b';' | b' ' | b','))
+}
+
 /// Does `bytes` start like a file named as an HP-GL plot file ([`import`] reads it)? As
 /// [`is_hpgl`] checks, but any instruction may come first.
 pub fn is_named_hpgl(bytes: &[u8]) -> bool {

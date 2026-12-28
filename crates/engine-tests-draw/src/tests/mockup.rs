@@ -501,7 +501,12 @@ fn the_artwork_follows_the_folds_or_a_depth_picture() {
         s.execute("object.mockup.set", &json!({"id": id.0, "strength": 0})).unwrap();
         assert!(near(artwork(&mut s, id), flat), "{source}");
         s.execute("object.mockup.relief", &json!({"id": id.0, "source": "none"})).unwrap();
-        assert_eq!(info(&mut s, id)["strength"], Value::Null);
+        let at = info(&mut s, id);
+        assert_eq!(at["strength"], Value::Null);
+        // What is reported can be given back, and changes nothing.
+        let steps = undo_steps(&s);
+        s.execute("object.mockup.set", &json!({"id": id.0, "strength": at["strength"]})).unwrap();
+        assert_eq!((undo_steps(&s), info(&mut s, id)), (steps, at), "{source}");
     }
 }
 

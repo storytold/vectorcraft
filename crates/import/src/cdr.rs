@@ -165,9 +165,14 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
 }
 
 /// [`is_cdr`] for a file on disk. Of a zipped drawing it reads the directory at the end and the headers
-/// of its members.
+/// of its members. The answer holds for the file at the path: one that changed since it was opened is an
+/// error.
 pub fn is_cdr_file(file: &OpenFile) -> std::result::Result<bool, SourceError> {
-    Ok(craft_cdr::is_cdr_from(&InParts { file: Source::File(file), memory: None })?)
+    let source = Source::File(file);
+    let is = craft_cdr::is_cdr_from(&InParts { file: source, memory: None })?;
+    // The read of the drawing reports the progress.
+    vectorcraft_doc::cancel::quiet(|| source.finish())?;
+    Ok(is)
 }
 
 /// What `craft-cdr` calls the only limit it refuses a drawing for that doesn't grow with the chunks.

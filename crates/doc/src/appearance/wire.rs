@@ -265,6 +265,11 @@ mod tests {
             r#"{"kind":"fill","paint":{"type":"none"},"width":{"not":"a fill field"}}"#,
             r#"["fill",{"type":"none"}]"#,
             r#"["stroke",{"type":"none"},2]"#,
+            // A buffered variant without a value may have an empty object.
+            r#"{"kind":"fill","paint":{"type":"none"},"blend":{"Multiply":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"blend":{"Screen":{}},"gradient_mode":{"Along":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"cap":{"Round":{}},"join":{"Bevel":{}}}"#,
+            r#"{"kind":"stroke","paint":{"type":"none"},"width":2,"align":{"Inside":{}},"arrow_align":{"Tip":{}}}"#,
         ] {
             let old = buffered(json).unwrap();
             let new = serde_json::from_str::<AppearanceItem>(json).unwrap();

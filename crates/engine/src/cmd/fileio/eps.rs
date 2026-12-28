@@ -478,13 +478,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
     // Include available bytes while retaining missing, relinkable objects in the attachment.
-    let editing = if set.include_linked {
-        let mut d = original.clone();
-        d.images = doc.images.clone();
-        Cow::Owned(d)
-    } else {
-        Cow::Borrowed(original)
-    };
+    let editing = if set.include_linked { Cow::Owned(crate::cmd::place::document::with_files_of(original, doc)) } else { Cow::Borrowed(original) };
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;

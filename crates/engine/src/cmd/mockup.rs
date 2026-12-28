@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Mockup",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief, and null without one changes nothing)} change the surface and the artwork's place on it; values left out stay → {id}",
             has_doc,
             set
         ),
@@ -323,7 +323,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         height: unless_reported(at.height, to.height, PERCENT),
         rotation: unless_reported(at.rotation, to.rotation, 1.0),
     };
-    if p.get("strength").is_some() {
+    // `object.mockup.info` reports `null` for a Mockup without a relief.
+    if p.get("strength").is_some_and(|strength| !strength.is_null() || spec.relief.is_some()) {
         let relief = spec.relief.as_mut().ok_or_else(|| bad(C, "the Mockup has no relief; add it with object.mockup.relief first"))?;
         relief.strength = unless_reported(relief.strength, strength_param(p, relief.strength, C)?, 1.0);
     }
