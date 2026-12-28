@@ -132,18 +132,15 @@ fn palette_needs_one_mapping_per_column() {
     // Each component through its own column gives the same pixels.
     let mapped = with_header_boxes(&[pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 0, 0]])]);
     assert_eq!(pixels(&mapped), COLORS);
-    // 1,024 rows of three 8-byte values and a 24-byte list each (49,152 bytes) pass a 40,000-byte allowance and
-    // 256 rows do not. With no decomposition levels the decoder's own records (17,064 bytes) fit in it.
-    let too_large = |mut file: Vec<u8>| {
-        let cod = file.windows(2).position(|w| w == [0xff, 0x52]).unwrap();
-        file[cod + 9] = 0;
-        super::jp2read::decode(&file, 40_000).is_err_and(|e| e.contains("too large to draw"))
-    };
-    let mut long = vec![4, 0, 3, 7, 7, 7];
-    long.extend([0; 3 * 1024]);
-    let columns = cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2]]);
-    assert!(too_large(with_header_boxes(&[boxed(b"pclr", &long), columns.clone()])));
-    assert!(!too_large(with_header_boxes(&[pclr.clone(), columns])));
+    // An allowance of 90,000 bytes holds the decoder's own records (83,448 bytes). 256 rows of three 8-byte values and
+    // a 24-byte list each (12,288 bytes) are within it, and 2,048 rows (98,304 bytes) are not.
+    const ALLOWANCE: u64 = 90_000;
+    let decoded = super::jp2read::decode(&mapped, ALLOWANCE).unwrap().0;
+    assert_eq!(decoded.pixels().map(|p| p.0).collect::<Vec<_>>(), COLORS);
+    let mut long = vec![8, 0, 3, 7, 7, 7];
+    long.extend([0; 3 * 2048]);
+    let long = with_header_boxes(&[boxed(b"pclr", &long), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2]])]);
+    assert!(super::jp2read::decode(&long, ALLOWANCE).unwrap_err().contains("too large to draw"));
     for extra in [
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2], [0, 0, 1, 0]])],
         vec![pclr.clone(), cmap(&[[0, 0, 1, 0], [0, 1, 1, 1], [0, 9, 1, 2]])],

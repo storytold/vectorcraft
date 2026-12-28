@@ -5,14 +5,15 @@
 //! four corners of the surface on the photo, how the surface bends between them, the relief that
 //! the artwork follows, and where on the surface the artwork lies. Corners and relief are shares of
 //! the photo's width and height, so the artwork stays on its surface when the photo is moved,
-//! turned, scaled or distorted.
+//! turned, scaled or distorted. A crop changes what the shares refer to, so
+//! [`MockupSpec::cropped`] works them out again.
 
 use craft_geom::{Affine, Point, Rect, Vec2};
-use craft_texture::relief::SurfaceOffsets;
+use craft_texture::relief::{MAX_OFFSET, SurfaceOffsets};
 use serde::{Deserialize, Serialize};
 
 use crate::live::{EnvelopeKind, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_bounds, smooth_handles};
-use crate::{CanvasKind, Node, NodeKind};
+use crate::{CanvasKind, ImageObject, Node, NodeKind};
 
 /// How far past the photo's edges a corner of the surface may lie, as a share of the photo.
 pub const CORNER_REACH: f64 = 1.0;
@@ -82,6 +83,39 @@ pub struct Relief {
     pub offsets: SurfaceOffsets,
     /// How far the artwork follows it, 0 to 100.
     pub strength: f64,
+}
+
+impl Relief {
+    /// This relief on a photo of `size` pixels that was cut from one of `old_size`, so that the
+    /// artwork moves as far as before. `map` goes from the old photo's pixels to the new one's.
+    fn cropped(&self, old_size: (f64, f64), (w, h): (f64, f64), map: Affine) -> Result<Self, &'static str> {
+        let back = map.inverse();
+        // An offset is a share of the photo's shorter side.
+        let grown = old_size.0.min(old_size.1) / w.min(h);
+        let samples = |side: f64| ((RELIEF_GRID as f64 * side / w.max(h)).round() as usize).clamp(1, RELIEF_GRID);
+        let (columns, rows) = (samples(w), samples(h));
+        let mut offsets = Vec::with_capacity(columns * rows);
+        for row in 0..rows {
+            for column in 0..columns {
+                let at = Point::new((column as f64 + 0.5) / columns as f64 * w, (row as f64 + 0.5) / rows as f64 * h);
+                let from = back * at;
+                let [x, y] = self.offsets.sample(from.x / old_size.0, from.y / old_size.1);
+                let turned = (map * Point::new(x, y) - map * Point::ZERO) * grown;
+                offsets.push([turned.x, turned.y]);
+            }
+        }
+        // What an offset can't hold goes to the strength.
+        let most = offsets.iter().flatten().fold(0.0, |most: f64, v| most.max(v.abs()));
+        let over = (most / f64::from(MAX_OFFSET)).max(1.0);
+        let strength = self.strength * over;
+        if strength > 100.0 {
+            return Err("the relief is too strong for a photo this small; lower the relief strength first");
+        }
+        // Four decimals keep the file small.
+        let offsets = offsets.into_iter().map(|o| o.map(|v| ((v / over * 1e4).round() / 1e4) as f32)).collect();
+        let offsets = SurfaceOffsets::new(columns, rows, offsets).map_err(|_| "the photo has no pixels")?;
+        Ok(Self { offsets, strength })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -184,6 +218,27 @@ impl MockupSpec {
         };
         let aspect = aspect().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(self.aspect);
         Self { aspect, ..self }
+    }
+
+    /// This surface on the photo `new`, which was cropped or resampled from `old`: its corners and
+    /// its relief stay where they were in the document. Neither photo is distorted. The part of a
+    /// surface that is off the new photo has the relief of the photo's nearest edge, as for every
+    /// surface past the photo. An error when the relief can't be as deep on the smaller photo.
+    pub fn cropped(&self, old: &ImageObject, new: &ImageObject) -> Result<Self, &'static str> {
+        let (old_size, size) = ((f64::from(old.width), f64::from(old.height)), (f64::from(new.width), f64::from(new.height)));
+        let map = new.xf.inverse() * old.xf;
+        let share = |p: Point| {
+            let p = map * Point::new(p.x * old_size.0, p.y * old_size.1);
+            Point::new(p.x / size.0, p.y / size.1)
+        };
+        // The same picture with other pixels. Pixels of other proportions change the relief's reach.
+        let whole = [Point::ZERO, Point::new(1.0, 0.0), Point::new(0.0, 1.0)].into_iter().all(|p| share(p).distance(p) < 1e-9);
+        if whole && old_size.0 * size.1 == old_size.1 * size.0 {
+            return Ok(self.clone());
+        }
+        let corners = if whole { self.corners } else { self.corners.map(share) };
+        let relief = self.relief.as_ref().map(|r| r.cropped(old_size, size, map)).transpose()?;
+        Ok(Self { corners, relief, ..self.clone() })
     }
 
     /// The relief's offsets and how far an offset of 1 moves the artwork on a photo of `w` × `h`
@@ -370,24 +425,20 @@ pub fn parts(node: &Node) -> Option<(&Node, &Node, &MockupSpec)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ImageObject, NodeId};
-    use craft_geom::Affine;
+    use crate::NodeId;
 
     const CORNERS: [Point; 4] = [Point::new(0.2, 0.2), Point::new(0.8, 0.3), Point::new(0.75, 0.8), Point::new(0.25, 0.9)];
 
+    fn image(width: u32, height: u32, xf: Affine) -> ImageObject {
+        ImageObject { key: "photo".into(), width, height, xf, link: None, placement: Default::default(), pixels: None }
+    }
+
+    fn node(image: ImageObject) -> Node {
+        Node::new(NodeId(1), NodeKind::Image(Box::new(image)))
+    }
+
     fn photo() -> Node {
-        Node::new(
-            NodeId(1),
-            NodeKind::Image(Box::new(ImageObject {
-                key: "photo".into(),
-                width: 400,
-                height: 200,
-                xf: Affine::translate((10.0, 20.0)),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            })),
-        )
+        node(image(400, 200, Affine::translate((10.0, 20.0))))
     }
 
     fn spec() -> MockupSpec {
@@ -474,6 +525,47 @@ mod tests {
         for ((flat, half), full) in flat.iter().zip(&half).zip(&full) {
             assert!(full.x < half.x && half.x < flat.x && (full.y - flat.y).abs() < 1e-9);
         }
+    }
+
+    /// The surface and its relief stay in place on a photo that is cut, also out of a turned one.
+    /// Offsets are shares of the shorter side, so they grow on a smaller photo, and what they can't
+    /// hold makes the strength higher.
+    #[test]
+    fn a_crop_leaves_the_surface_and_its_relief_in_place() {
+        let offsets = SurfaceOffsets::new(1, 1, vec![[0.3, -0.1]]).unwrap();
+        let spec = MockupSpec { relief: Some(Relief { offsets, strength: 40.0 }), ..spec() };
+        let turned = Affine::translate((300.0, 0.0)) * craft_geom::rotate_deg(90.0);
+        for (old, new, strength, offset) in [
+            (image(400, 200, Affine::translate((10.0, 20.0))), image(200, 100, Affine::translate((110.0, 20.0))), 45.0, [0.5333, -0.1778]),
+            (image(400, 200, turned), image(200, 300, Affine::translate((100.0, 100.0))), 40.0, [0.1, 0.3]),
+            // A stretched photo made again with square pixels.
+            (image(100, 100, Affine::scale_non_uniform(2.0, 1.0)), image(200, 100, Affine::IDENTITY), 45.0, [0.5333, -0.0889]),
+        ] {
+            let cut = spec.cropped(&old, &new).unwrap();
+            let relief = cut.relief.as_ref().unwrap();
+            assert!((relief.strength - strength).abs() < 1e-5, "{}", relief.strength);
+            let [x, y] = relief.offsets.sample(0.5, 0.5);
+            assert!((x - offset[0]).abs() < 1e-6 && (y - offset[1]).abs() < 1e-6, "{x} {y}");
+            let points = |spec: &MockupSpec, image: ImageObject| match spec.envelope(&node(image)).unwrap() {
+                EnvelopeKind::Mesh { points, .. } => points,
+                other => panic!("{other:?}"),
+            };
+            let (before, after) = (points(&spec, old), points(&cut, new));
+            assert_eq!((before.len(), after.len()), (33 * 33, 33 * 33));
+            let moved = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            assert!(moved < 0.01, "{moved}");
+        }
+    }
+
+    #[test]
+    fn a_photo_with_other_pixels_keeps_its_surface_and_too_deep_a_relief_is_refused() {
+        let offsets = SurfaceOffsets::new(1, 1, vec![[0.3, -0.1]]).unwrap();
+        let spec = MockupSpec { relief: Some(Relief { offsets, strength: 100.0 }), ..spec() };
+        let old = image(400, 200, Affine::translate((10.0, 20.0)));
+        let finer = image(800, 400, Affine::translate((10.0, 20.0)) * Affine::scale(0.5));
+        assert_eq!(spec.cropped(&old, &finer).unwrap(), spec);
+        let error = spec.cropped(&old, &image(200, 100, Affine::translate((110.0, 20.0)))).unwrap_err();
+        assert!(error.contains("relief is too strong"), "{error}");
     }
 
     #[test]
