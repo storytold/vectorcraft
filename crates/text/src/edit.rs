@@ -27,6 +27,18 @@ pub fn floor_char(s: &str, b: usize) -> usize {
     b
 }
 
+/// [`floor_char`] in the text of `runs`, without copying it.
+pub fn floor_run_char(runs: &[TextRun], byte: usize) -> usize {
+    let mut at = 0;
+    for r in runs {
+        if byte < at + r.text.len() {
+            return at + floor_char(&r.text, byte - at);
+        }
+        at += r.text.len();
+    }
+    at
+}
+
 /// Style of the character at `byte` (the character before it when `byte` is at a run end or the
 /// text end), used for inserted text.
 pub fn style_at(runs: &[TextRun], byte: usize) -> CharStyle {
@@ -225,6 +237,15 @@ pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: i
     }
 }
 
+/// Take Insert Aki, Tsume, tracking and manual kerning off the hyphen at `at`, written where layout drew
+/// one: the drawn one has none of them. Automatic kerning stays automatic.
+pub fn clear_hyphen_spacing(runs: &mut Vec<TextRun>, at: usize) {
+    restyle_range(runs, at, at + 1, |s| {
+        (s.aki_left, s.aki_right, s.tsume, s.tracking) = (0.0, 0.0, 0.0, 0.0);
+        s.kerning = s.kerning.map(|_| 0.0);
+    });
+}
+
 /// Styled copy of `start..end` (for copy/cut with formatting).
 pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
     let mut out = vec![];
@@ -284,6 +305,30 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
     }
 }
 
+/// Whether text stands before and after bytes `a..b` of `t` (plain text `plain`) in the paragraphs
+/// they start and end in. `continues`: as [`paste_range`].
+fn joins(t: &TextObject, plain: &str, a: usize, b: usize, continues: bool) -> (bool, bool) {
+    let before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
+    let after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    (before, after)
+}
+
+/// For each paragraph of the text `pasted`, whether it takes the attributes of the paragraph it
+/// joins, with text that stands `before` and `after` it ([`joins`]), and not its own.
+fn joined(pasted: &str, (before, after): (bool, bool)) -> Vec<bool> {
+    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
+    let last = after || (paragraphs > 1 && pasted.ends_with('\n'));
+    (0..paragraphs).map(|i| (i == 0 && before) || (i + 1 == paragraphs && last)).collect()
+}
+
+/// For each paragraph of the copied text `pasted`, whether [`paste_range`] over bytes `start..end`
+/// of `t` leaves its own attributes out.
+pub fn joined_paragraphs(t: &TextObject, start: usize, end: usize, pasted: &str, continues: bool) -> Vec<bool> {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    joined(pasted, joins(t, &plain, a, b, continues))
+}
+
 /// Replace bytes `start..end` of `t`'s text with the copied `f`. A pasted paragraph keeps its own
 /// attributes unless it joins text of the paragraph it is pasted into, which keeps that
 /// paragraph's: the first pasted one when text stands before it, the last one when text stands
@@ -293,8 +338,7 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
 pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragment, continues: bool) -> usize {
     let plain = t.plain_text();
     let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
-    let joins_before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
-    let joins_after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    let (joins_before, joins_after) = joins(t, &plain, a, b, continues);
     // Text after a replaced range that reaches into a later paragraph keeps that paragraph's
     // attributes, unless the paste joins it to text before the range.
     let replaced = t.paragraphs_in(a, b);
@@ -302,13 +346,12 @@ pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragmen
     let pasted = f.text();
     let caret = replace_text(t, a, b, "", Some(&f.runs));
     // One entry per paragraph of the pasted text; any other number is not this text's.
-    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
-    if f.paras.len() == paragraphs {
+    let joined = joined(&pasted, (joins_before, joins_after));
+    if f.paras.len() == joined.len() {
         let first = t.paragraphs_in(a, a).start;
         let mut styles = t.paragraph_styles();
-        for (i, (own, copied)) in styles.iter_mut().skip(first).zip(&f.paras).enumerate() {
-            let last = i + 1 == paragraphs;
-            let joins = (i == 0 && joins_before) || (last && (joins_after || (i > 0 && pasted.ends_with('\n'))));
+        for (i, ((own, copied), &joins)) in styles.iter_mut().skip(first).zip(&f.paras).zip(&joined).enumerate() {
+            let last = i + 1 == joined.len();
             if !joins {
                 own.clone_from(copied);
             } else if let Some(after) = after.as_ref().filter(|_| last && (i > 0 || !joins_before)) {
@@ -482,35 +525,69 @@ pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str,
     caret
 }
 
-/// `text.editRange` on `t`: [`replace_text`], then the attributes `paras`, one for each paragraph
-/// the inserted text is in, when given. The characters around the inserted ones follow the
-/// paragraph style they are then in ([`ParagraphEdit`]), as the inserted ones do when no `runs`
-/// give them a look of their own.
-pub fn replace_runs(
-    t: &mut TextObject,
-    start: usize,
-    end: usize,
-    insert: &str,
-    runs: Option<&[TextRun]>,
-    paras: Option<Vec<ParaStyle>>,
-    styles: &TypeStyles,
-) -> usize {
+/// What [`replace_styled`] puts in the place of the bytes it replaces.
+#[derive(Default)]
+pub struct Replacement<'a> {
+    /// The text, in the look of the text around it, when there are no `runs`.
+    pub insert: &'a str,
+    pub runs: Option<&'a [TextRun]>,
+    /// The attributes of each paragraph the new text is in. Without them, a split paragraph's new
+    /// one continues its style and a merge keeps the first paragraph's.
+    pub paras: Option<Vec<ParaStyle>>,
+    /// All the ruby of the text after the edit. Without it, the ruby moves with the text.
+    pub ruby: Option<Vec<RubySpan>>,
+}
+
+/// The edit `text.editRange` makes: [`replace_text`] with `new`, after which the characters follow
+/// the paragraph style they are then in, those of `new.runs` excepted ([`ParagraphEdit`]). The Type
+/// tool keeps its session's text by the same edit.
+pub fn replace_styled(t: &mut TextObject, start: usize, end: usize, new: Replacement<'_>, styles: &TypeStyles) -> usize {
     let edit = ParagraphEdit::of(t, start, end);
-    // Paragraph styles follow the edit: a split paragraph's new one continues its style, a merge
-    // keeps the first paragraph's. Ruby over the edited text moves with it (its ranges are
-    // plain-text bytes).
-    let caret = replace_text(t, start, end, insert, runs);
-    if let Some(paras) = paras {
-        let first = t.paragraphs_in(start, start).start;
-        let mut all = t.paragraph_styles();
-        for (own, mut given) in all.iter_mut().skip(first).zip(paras) {
+    let caret = replace_text(t, start, end, new.insert, new.runs);
+    if let Some(paras) = new.paras {
+        let first = t.paragraphs_in(edit.start, edit.start).start;
+        let mut own = t.paragraph_styles();
+        for (own, mut given) in own.iter_mut().skip(first).zip(paras) {
             given.keep_spacing_in_range();
             *own = given;
         }
-        t.set_paragraph_styles(all);
+        t.set_paragraph_styles(own);
     }
-    edit.follow(t, caret, runs.is_none_or(<[TextRun]>::is_empty), styles);
+    // No runs bring no look of their own.
+    edit.follow(t, caret, new.runs.is_none_or(<[TextRun]>::is_empty), styles);
+    if let Some(ruby) = new.ruby {
+        t.ruby = ruby;
+        t.normalize_ruby();
+    }
     caret
+}
+
+/// [`replace_plain`] of each of the byte ranges `edits` of `t`'s text, in ascending order. They go
+/// in that order so that characters joined to an earlier paragraph follow its style from their own
+/// one. From the last edit back they would pass through the styles of the paragraphs between, and an
+/// override equal to one of those would be taken for the style's value. The inserted texts hold no
+/// paragraph break: after one, each edit would hand the first paragraph's style on to the next.
+pub fn replace_plain_each(t: &mut TextObject, edits: &[(usize, usize, &str)], styles: &TypeStyles) {
+    let plain = t.plain_text();
+    let mut done = 0;
+    let mut places = Vec::with_capacity(edits.len());
+    for &(start, end, insert) in edits {
+        // Bytes an earlier range already took are not there to replace.
+        let a = floor_char(&plain, start).max(done);
+        done = floor_char(&plain, end).max(a);
+        places.push((a, done, insert));
+    }
+    // Text left empty keeps the look of its first character, as after one deletion of all of it.
+    if places.iter().all(|p| p.2.is_empty()) && places.iter().map(|(a, b, _)| b - a).sum::<usize>() == plain.len() {
+        replace_plain(t, 0, plain.len(), "", styles);
+        return;
+    }
+    let (mut removed, mut added) = (0, 0);
+    for (a, b, insert) in places {
+        replace_plain(t, a - removed + added, b - removed + added, insert, styles);
+        removed += b - a;
+        added += insert.len();
+    }
 }
 
 // ---------- navigation on plain text ----------

@@ -105,6 +105,32 @@ fn a_search_looks_for_fonts_to_download_when_no_font_matches_every_shape() {
     assert_eq!((store.access(), installed(&store)), (Access::NotChosen, vec![]));
 }
 
+/// A marquee's search compares the shapes its scan numbered, so letters in an image's other ink are among them.
+#[test]
+fn a_marquee_looks_for_fonts_like_the_shapes_its_scan_numbered() {
+    let store = Fake::new(Access::NotChosen);
+    let mut app = app(&store);
+    select_outlines(&mut app);
+    let outlines = app.session.doc().unwrap().selection.objects.clone();
+    app.run("retype.find", json!({"installed": false})).unwrap();
+    let words = app.run("retype.scan", json!({})).unwrap()["groups"][0]["areas"][0].clone();
+    let side = |i: usize| words[i].as_f64().unwrap();
+    // A star of eleven points beside the words matches no font, so similar ones are looked for.
+    let p = json!({"cx": side(2) + 12.0, "cy": 90, "radius1": 10, "radius2": 4, "points": 11});
+    let star = app.run("shape.star", p).unwrap()["id"].as_u64().unwrap();
+    let ids: Vec<u64> = outlines.iter().map(|id| id.0).chain([star]).collect();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("retype.find", json!({"installed": false})).unwrap();
+    let area = [side(0) - 1.0, side(1) - 1.0, side(2) + 40.0, side(3) + 30.0];
+    app.run("retype.pick", json!({"area": area, "installed": false})).unwrap();
+    let scan = app.run("type.retypeScan", json!({"count": 96, "installed": false, "area": area})).unwrap();
+    let members: Vec<usize> = scan["groups"][0]["members"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect();
+    assert!(members.len() > 1, "{scan}");
+    let (asked, numbers) = app.similar_fonts.asked.clone().expect("a search of the marquee");
+    assert_eq!(asked, Some(craft_geom::Rect::new(area[0], area[1], area[2], area[3])));
+    assert_eq!(numbers, members);
+}
+
 #[test]
 fn nothing_is_looked_for_where_fonts_cannot_be_downloaded() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

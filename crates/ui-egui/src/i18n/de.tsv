@@ -1653,6 +1653,17 @@ file-filter	Templates	Vorlagen
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Eine außerhalb des Schriftenspeichers installierte Schrift hat diesen Namen. Entfernen Sie sie mit den Schriftwerkzeugen Ihres Systems, um die hier angebotene Schrift zu installieren.
 	Sample Text	Mustertext
 @id	fontsBrowse.script	Schriftsystem
+	Browse	Durchsuchen
+	Category	Kategorie
+	Install	Installieren
+	Installed	Installiert
+	Source	Quelle
+	Sample	Muster
+@id	fontsPanel.display	Display
+@id	fontPicker.scriptFilter	Schriftsystem
+@id	fontPicker.classScript	Schreibschrift
+@id	fontsBrowse.variable	Variabel
+@id	fontPicker.formatVariable	Variabel
 	Search fonts	Schriften suchen
 	Search installed fonts	Installierte Schriften suchen
 	Selected text	Ausgewählter Text

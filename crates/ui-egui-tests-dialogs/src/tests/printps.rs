@@ -1,0 +1,324 @@
+//! Print to a PostScript file through the app: the job is saved, never sent to the printer.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+
+use crate::print::{PrintJob, PrintService, Printer};
+use crate::{Services, VectorcraftApp};
+
+include!("../../../ui-egui/src/tests/support/tests/printps.rs");
+
+/// What the app wrote: (path, bytes).
+type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
+/// A printer that counts the jobs it is sent.
+struct Counting(Rc<RefCell<usize>>);
+
+impl PrintService for Counting {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true)]
+    }
+
+    fn print(&mut self, _: &PrintJob) -> Result<String, String> {
+        *self.0.borrow_mut() += 1;
+        Ok("Sent".into())
+    }
+}
+
+#[test]
+fn postscript_is_saved_not_printed() {
+    let sent = Rc::new(RefCell::new(0));
+    let written: Written = Rc::default();
+    let w = written.clone();
+    let services = Services { print: Some(Box::new(Counting(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    let picker = crate::tests_picks::scripted(&mut app);
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        w.borrow_mut().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 80, "artboards": 2})).unwrap();
+    // A .ps path: PostScript, at the level asked for.
+    let r = app.run("file.print", json!({"path": "/tmp/job.ps", "level": 2})).unwrap();
+    assert_eq!((r["format"].clone(), r["printed"].clone(), r["pages"].clone()), (json!("postscript"), json!(false), json!(2)), "{r}");
+    // No path: a picked .ps file.
+    app.run("file.print", json!({"format": "postscript", "settings": {"copies": 2}})).unwrap();
+    picker.answer_saved("/tmp/Untitled-1.ps", None);
+    let ctx = app.ui_ctx().clone().expect("the test app has a window");
+    crate::tests_picks::poll(&mut app, &ctx);
+    let w = written.borrow();
+    assert_eq!(w.len(), 2);
+    assert_eq!(w[0].0, "/tmp/job.ps");
+    assert!(w[1].0.ends_with(".ps"), "{}", w[1].0);
+    for (_, bytes) in w.iter() {
+        assert!(bytes.starts_with(b"%!PS-Adobe-3.0\n"));
+    }
+    assert!(String::from_utf8_lossy(&w[0].1).contains("%%LanguageLevel: 2"));
+    assert_eq!(*sent.borrow(), 0, "nothing went to the printer");
+    drop(w);
+    // A PDF still goes to the printer.
+    app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();
+    assert_eq!(*sent.borrow(), 1);
+    assert!(app.run("file.print", json!({"format": "ps2"})).is_err());
+}
+
+#[test]
+fn desktop_print_checks_explicit_formats_before_using_the_path_suffix() {
+    let written: Written = Rc::default();
+    let capture = written.clone();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.services.write = Some(Box::new(move |path, bytes| {
+        capture.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let path = "/tmp/explicit-format.ps";
+
+    for format in [json!("svg"), json!(42)] {
+        let error = app.run("file.print", json!({"path": path, "format": format})).expect_err("an invalid format must be refused");
+        assert!(error.contains("pdf or postscript"), "{error}");
+        assert!(written.borrow().is_empty());
+    }
+    for (format, expected, header) in [(json!("pdf"), "pdf", &b"%PDF-"[..]), (Value::Null, "postscript", &b"%!PS-"[..])] {
+        let reply = app.run("file.print", json!({"path": path, "format": format})).unwrap();
+        assert_eq!(reply["format"], expected);
+        assert!(written.borrow().last().unwrap().1.starts_with(header));
+    }
+}
+
+/// Submission stays off the frame and the eventual queue receipt/refusal reaches the status bar.
+#[test]
+fn desktop_print_pending_receipt_and_refusal_are_distinct() {
+    struct AsyncPrinter {
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+        refused: bool,
+        test_thread: std::thread::ThreadId,
+    }
+    impl PrintService for AsyncPrinter {
+        fn printers(&mut self) -> Vec<Printer> {
+            Vec::new()
+        }
+        fn print(&mut self, _: &PrintJob) -> Result<String, String> {
+            Err("UI thread must not submit".into())
+        }
+        fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+            let release = self.release.clone();
+            let refused = self.refused;
+            let test_thread = self.test_thread;
+            Some(Arc::new(move |job| {
+                assert_ne!(std::thread::current().id(), test_thread, "print submission ran on the test thread");
+                release.lock().unwrap().recv().unwrap();
+                assert_eq!(job.printer, Some("Office Laser"));
+                assert!(job.pdf.starts_with(b"%PDF-"));
+                if refused { Err("queue refused this job".into()) } else { Ok("Sent to Office Laser".into()) }
+            }))
+        }
+    }
+    for refused in [false, true] {
+        let (release, wait) = mpsc::channel();
+        let services = Services {
+            print: Some(Box::new(AsyncPrinter { release: Arc::new(Mutex::new(wait)), refused, test_thread: std::thread::current().id() })),
+            write_shared: Some(Arc::new(|_, _| Err("printing must not write a document".into()))),
+            ..Default::default()
+        };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        app.run("file.new", json!({ "width": 100, "height": 80 })).unwrap();
+        let pending = app.run("file.print", json!({ "printer": "Office Laser" })).unwrap();
+        assert_eq!(pending["background"], true);
+        assert_eq!(pending["printed"], false);
+        // The worker composes the job: the reply has no pages or bytes yet.
+        assert!(pending.get("pages").is_none() && pending.get("bytes").is_none(), "{pending}");
+        assert!(!app.ui.status.starts_with("Sent"));
+        release.send(()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(app.background.jobs.is_empty());
+        if refused {
+            assert!(app.ui.status.contains("queue refused this job"));
+        } else {
+            assert_eq!(app.ui.status, "Sent to Office Laser");
+        }
+    }
+}
+
+/// A job as the print queue got it.
+struct Queued {
+    title: String,
+    printer: Option<String>,
+    copies: u32,
+    collate: bool,
+    pdf: Vec<u8>,
+}
+
+/// An app whose worker jobs run when the test says, with a print queue that makes the copies.
+fn queue_app() -> (VectorcraftApp, Arc<craft::host::ManualJobs>, Arc<Mutex<Vec<Queued>>>) {
+    struct Spooler(Arc<Mutex<Vec<Queued>>>);
+    impl PrintService for Spooler {
+        fn printers(&mut self) -> Vec<Printer> {
+            Vec::new()
+        }
+        fn print(&mut self, _: &PrintJob) -> Result<String, String> {
+            Err("the window must not send the job".into())
+        }
+        fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+            let queue = self.0.clone();
+            Some(Arc::new(move |job| {
+                let (title, printer) = (job.title.to_owned(), job.printer.map(str::to_owned));
+                queue.lock().unwrap().push(Queued { title, printer, copies: job.copies, collate: job.collate, pdf: job.pdf.to_vec() });
+                Ok("Sent".into())
+            }))
+        }
+        fn makes_copies(&self) -> bool {
+            true
+        }
+    }
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let services = Services {
+        print: Some(Box::new(Spooler(queue.clone()))),
+        write_shared: Some(Arc::new(|_, _| Err("printing must not write a file".into()))),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    let jobs = Arc::new(craft::host::ManualJobs::new());
+    crate::tests::background::with_jobs(&mut app, jobs.clone());
+    app.run("file.new", json!({ "width": 100, "height": 80 })).unwrap();
+    (app, jobs, queue)
+}
+
+/// Runs the worker's jobs and applies their results.
+fn work(app: &mut VectorcraftApp, jobs: &craft::host::ManualJobs) {
+    while jobs.run_next() {}
+    crate::background::poll(app);
+}
+
+fn page_count(pdf: &[u8]) -> usize {
+    vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
+}
+
+/// `file.print` checks a printer job and returns. The worker composes and sends it, from the
+/// document as it was when the command ran, and a second job waits for the first.
+#[test]
+fn a_printer_job_is_composed_by_the_worker() {
+    let (mut app, jobs, queue) = queue_app();
+    let settings = json!({ "copies": 3, "collate": false, "graphics": { "autoFlatness": false } });
+    let pending = app.run("file.print", json!({ "printer": "Office", "settings": settings })).unwrap();
+    assert_eq!((&pending["background"], &pending["printed"], &pending["printer"]), (&json!(true), &json!(false), &json!("Office")), "{pending}");
+    assert!(pending.get("pages").is_none() && pending.get("bytes").is_none(), "nothing is composed yet: {pending}");
+    // Settings that can't print are the command's error, and start no job.
+    for settings in [json!({ "copies": 0 }), json!({ "artboards": "range", "range": "9" }), json!({ "color": { "profile": "No such profile" } })] {
+        assert!(app.run("file.print", json!({ "settings": settings })).is_err(), "{settings}");
+    }
+    assert_eq!(app.background.jobs.len(), 1);
+    app.run("artboard.new", json!({ "x": 200, "y": 0, "width": 100, "height": 80 })).unwrap();
+    app.run("file.print", json!({ "settings": { "copies": 1 } })).unwrap();
+    assert_eq!(app.background.jobs.len(), 2);
+    assert!(queue.lock().unwrap().is_empty());
+    work(&mut app, &jobs);
+    assert!(app.background.jobs.is_empty());
+    let sent = std::mem::take(&mut *queue.lock().unwrap());
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0].printer.as_deref(), sent[0].copies, sent[0].collate), (Some("Office"), 3, false));
+    assert_eq!(page_count(&sent[0].pdf), 1, "the artboard added later is not in the first job");
+    assert_eq!((sent[1].printer.as_deref(), sent[1].copies), (None, 1));
+    assert_eq!(page_count(&sent[1].pdf), 2);
+}
+
+/// What the worker finds while it composes a job reaches the status bar: the warnings of a job
+/// that is sent, and the error of one that has nothing to print.
+#[test]
+fn the_status_line_shows_what_composing_a_printer_job_found() {
+    let (mut app, jobs, queue) = queue_app();
+    app.run("file.print", json!({ "settings": { "graphics": { "fonts": "none" } } })).unwrap();
+    work(&mut app, &jobs);
+    assert_eq!(queue.lock().unwrap().len(), 1);
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the job's warnings are kept for the hover");
+    assert_eq!(status, &app.ui.status);
+    assert!(notes.iter().any(|n| n.starts_with("PDF print embeds subsets")), "{notes:?}");
+
+    app.run("file.print", json!({ "settings": { "artboards": "ignore" } })).unwrap();
+    work(&mut app, &jobs);
+    assert!(app.ui.status.contains("failed") && app.ui.status.contains("nothing to print"), "{}", app.ui.status);
+    assert_eq!(queue.lock().unwrap().len(), 1, "the job is not sent");
+}
+
+/// With `maxPages`, and while an action records, the job is composed before the command answers.
+#[test]
+fn a_print_whose_reply_needs_the_job_is_composed_first() {
+    let (mut app, jobs, queue) = queue_app();
+    let long = app.run("file.print", json!({ "maxPages": 1, "settings": { "copies": 2 } })).unwrap();
+    assert_eq!(long, json!({ "pages": 2, "format": "pdf" }));
+    let fits = app.run("file.print", json!({ "maxPages": 2, "settings": { "copies": 2 } })).unwrap();
+    assert_eq!((&fits["background"], &fits["pages"]), (&json!(true), &json!(2)), "{fits}");
+    app.ui.recording = Some((0, "Print".into(), app.session.journal.len()));
+    let e = app.run("file.print", json!({ "settings": { "artboards": "ignore" } })).unwrap_err();
+    assert!(e.contains("nothing to print"), "{e}");
+    work(&mut app, &jobs);
+    assert_eq!(queue.lock().unwrap().len(), 1);
+}
+
+/// Closing the document while its job waits still prints it, and the document closes after that.
+#[test]
+fn closing_a_document_prints_the_job_that_waits() {
+    let (mut app, jobs, queue) = queue_app();
+    let (uid, title) = app.session.active().map(|d| (d.uid, d.title())).unwrap();
+    let open = |app: &VectorcraftApp| app.session.documents().iter().any(|d| d.uid == uid);
+    app.run("file.print", json!({ "printer": "Office" })).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    assert!(open(&app), "the close waits for the job");
+    work(&mut app, &jobs);
+    let ctx = app.ui_ctx().clone().unwrap();
+    for _ in 0..2 {
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    }
+    assert!(!open(&app));
+    let sent = queue.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].title.as_str(), page_count(&sent[0].pdf)), (title.as_str(), 1));
+}
+
+/// An export queued behind a refused print fails while the refusal is shown: its error is listed
+/// in the refusal's hover notes.
+#[test]
+fn desktop_print_refusal_keeps_the_failure_of_a_queued_export() {
+    let (mut app, release) = late_refusal_app();
+    app.services.write_shared = Some(Arc::new(|_, _| Err("the export disk is full".into())));
+    let print = app.run("file.print", json!({ "printer": "Engraver" })).unwrap();
+    assert_eq!(print["background"], true);
+    let export = crate::io::export(&mut app, Some("svg"), Some("/out/job.svg".into()), &json!({})).unwrap();
+    assert_eq!(export["background"], true);
+    assert_eq!(app.ui.status, "Exporting job.svg…");
+    let older_notes: Vec<_> = (1..=30).map(|i| format!("Earlier note {i}")).collect();
+    app.ui.status_notes = Some((app.ui.status.clone(), older_notes.clone()));
+
+    release.send(()).unwrap();
+    crate::background::wait_all(&mut app);
+    assert_eq!(app.ui.status, DESKTOP_REFUSAL);
+    let (status, notes) = app.ui.status_notes.as_ref().expect("both failures are listed in the hover notes");
+    assert_eq!(status, DESKTOP_REFUSAL);
+    assert_eq!(notes.first().map(String::as_str), Some(DESKTOP_REFUSAL));
+    assert!(notes.iter().any(|note| note.starts_with("Exporting job.svg failed: ") && note.contains("the export disk is full")), "{notes:?}");
+    assert!(notes[1].starts_with("Exporting job.svg failed: ") && notes[1].contains("the export disk is full"), "{notes:?}");
+    assert_eq!(notes[2..], older_notes);
+}
+
+#[test]
+fn desktop_print_refusal_stays_in_successful_export_notes() {
+    let (mut app, release) = late_refusal_app();
+    app.services.write_shared = Some(Arc::new(|_, _| Ok(())));
+    let print = app.run("file.print", json!({ "printer": "Engraver" })).unwrap();
+    assert_eq!(print["background"], true);
+    let export = crate::io::export(&mut app, Some("svg"), Some("/out/job.svg".into()), &json!({})).unwrap();
+    assert_eq!(export["background"], true);
+    assert_eq!(app.ui.status, "Exporting job.svg…");
+
+    release.send(()).unwrap();
+    crate::background::wait_until(&mut app, |app| app.ui.status == DESKTOP_REFUSAL);
+    assert_eq!(app.ui.status, DESKTOP_REFUSAL);
+    crate::background::wait_all(&mut app);
+
+    assert_eq!(app.ui.status, "Exported /out/job.svg");
+    assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![app.ui.status.clone(), DESKTOP_REFUSAL.to_string()])));
+}

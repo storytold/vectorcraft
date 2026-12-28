@@ -164,23 +164,37 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     holding(s, [id], |s| f(s, &q))
 }
 
-/// `p` with 0 for a `dx` or `dy` left out, for a command that reads them so: a turn makes it part of
-/// the other one.
-pub(crate) fn with_whole_offset(p: &Value) -> Value {
-    let mut q = p.clone();
-    if let Some(o) = q.as_object_mut() {
-        for key in ["dx", "dy"] {
-            o.entry(key).or_insert(json!(0.0));
-        }
-    }
-    q
-}
-
 /// Run `f`, the command `cmd`, with the params `p`, with the turned blend keys that hold the object
 /// `id` keeping their placement ([`holding`]): for an edit that takes no coordinates.
 pub(crate) fn keeping_turn(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     let id = object_param(p, "id", cmd)?;
     holding(s, id, |s| f(s, p))
+}
+
+/// The way new art goes from where it is drawn on the canvas to where the container that takes it
+/// stores its contents ([`drawing_into`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasArt(Affine);
+
+impl CanvasArt {
+    /// Takes `n`, drawn on the canvas, to where the container stores it, so that the canvas shows it
+    /// where it was drawn.
+    pub(crate) fn store(self, n: &mut Node) {
+        if self.0 != Affine::IDENTITY {
+            n.transform(self.0.inverse(), false);
+        }
+    }
+}
+
+/// Run `f`, an edit that puts new art drawn on the canvas into `container` (`None`: the art stays at
+/// the coordinates it has). `f` puts each new object through [`CanvasArt::store`] before it goes in.
+/// The turned blend keys that hold the container keep their placement ([`holding`]).
+pub(crate) fn drawing_into<T>(s: &mut Session, container: Option<NodeId>, f: impl FnOnce(&mut Session, CanvasArt) -> Result<T>) -> Result<T> {
+    let m = match container {
+        Some(id) => drawn_transform(&s.doc()?.doc, id),
+        None => Affine::IDENTITY,
+    };
+    holding(s, container, |s| f(s, CanvasArt(m)))
 }
 
 /// Run the edit `f` makes of the objects `ids` with the turned blend keys that hold them keeping

@@ -5,7 +5,7 @@
 //! vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]...
 //! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent]
 //! vectorcraft-cli commands
-//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 16|15|14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
 //! vectorcraft-cli info FILE
 //! vectorcraft-cli thumbnail [--size 256] IN OUT
 //! vectorcraft-cli bench FILE [--size 2880x1800] [--iters 5]
@@ -143,7 +143,7 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 16|15|14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
       formats). Raster size: --width, else --height (pixels, the other side in proportion, within
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
@@ -173,8 +173,8 @@ USAGE:
       per artboard, OUT-<artboard>.ai when there are several; default pdf, PDF-compatible), with
       --hidden-objects (default layer: a hidden layer above each layer's hidden objects; omit;
       visible), --transparent-images (default flatten, with the art under them; omit) and
-      --outline-text (type as outlines instead of text). --ai-version 14 writes a PDF-compatible
-      .ai whose editing copy for other apps is in the older form of version 14.
+      --outline-text (type as outlines instead of text). --ai-version 14, 15 or 16 writes a
+      PDF-compatible .ai whose editing copy for other apps is in the older form of that version.
 
   vectorcraft-cli info FILE
       Print a JSON summary: the import warnings (what didn't come in as it was, such as an EPS
@@ -252,6 +252,7 @@ fn main() -> ExitCode {
     }
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     // Before the first render: the cores the process may run on.
     #[cfg(windows)]
     windows_cores::install();
@@ -261,6 +262,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     mac_fonts::install();
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("cli");
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
@@ -516,7 +518,7 @@ fn convert(args: &[String]) -> Result<(), String> {
             "--legacy-name-encoding" => {
                 legacy_names = Some(it.next().cloned().ok_or("--legacy-name-encoding needs an encoding such as windows-949")?);
             }
-            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 14, 7 or pdf")?)),
+            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 16, 15, 14, 7 or pdf")?)),
             "--hidden-objects" => legacy.push(("hiddenObjects", it.next().cloned().ok_or("--hidden-objects needs layer, omit or visible")?)),
             "--transparent-images" => legacy.push(("transparentImages", it.next().cloned().ok_or("--transparent-images needs flatten or omit")?)),
             f => files.push(f.to_string()),
@@ -722,12 +724,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
-    // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
-    std::thread::spawn(|| {
-        std::thread::sleep(THUMBNAIL_TIME);
-        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
-        std::process::exit(1);
-    });
+    limit_thumbnail_time(std::thread::Builder::new())?;
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
@@ -746,6 +743,18 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+}
+
+/// Ends the process once [`THUMBNAIL_TIME`] is up, wherever the work is: OUT is written whole or not
+/// at all. The error says that the system did not start the thread, made by `timer`, that waits for
+/// the time.
+fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
+    let started = timer.spawn(|| {
+        std::thread::sleep(THUMBNAIL_TIME);
+        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
+        std::process::exit(1);
+    });
+    started.map(drop).map_err(|e| format!("thumbnail: the time limit could not start: {e}"))
 }
 
 /// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
@@ -1108,6 +1117,19 @@ mod text_args_tests {
     fn unicode_arguments_pass_unchanged() {
         let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(args, ["info", "画像 é.svg"]);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod thumbnail_time_tests {
+    use super::limit_thumbnail_time;
+
+    #[test]
+    fn a_time_limit_that_cannot_start_is_an_error_not_a_panic() {
+        // (No system has room for a stack this large.)
+        let refused = std::thread::Builder::new().stack_size(1 << 62);
+        let e = limit_thumbnail_time(refused).unwrap_err();
+        assert!(e.contains("time limit could not start"), "{e}");
     }
 }
 

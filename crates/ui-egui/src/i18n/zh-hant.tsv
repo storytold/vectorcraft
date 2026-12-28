@@ -1633,6 +1633,16 @@ file-filter	Templates	範本
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	在字型存放區以外安裝的字型已使用此名稱。若要安裝此字型，請先使用系統的字型工具移除該字型。
 	Sample Text	範例文字
 @id	fontsBrowse.script	書寫系統
+	Browse	瀏覽
+	Category	類別
+	Source	來源
+	Sample	範例
+@id	fontsBrowse.filters	篩選條件
+@id	fontsPanel.display	展示
+@id	fontPicker.scriptFilter	書寫系統
+@id	fontPicker.classScript	手寫花體
+@id	fontsBrowse.variable	可變
+@id	fontPicker.formatVariable	可變
 	Search fonts	搜尋字型
 	Search installed fonts	搜尋已安裝的字型
 	Selected text	選取的文字

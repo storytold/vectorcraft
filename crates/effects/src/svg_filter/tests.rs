@@ -1025,6 +1025,34 @@ fn a_large_filter_region_keeps_the_object_drawn_over_it() {
 }
 
 #[test]
+fn input_only_primitives_keep_clear_input_clear() {
+    let w = 8;
+    for primitives in [
+        r#"<feOffset in="SourceGraphic" dx="1"/>"#,
+        r#"<feGaussianBlur in="SourceAlpha" stdDeviation="1"/>"#,
+        r#"<feOffset in="FillPaint"/>"#,
+        r#"<feMerge><feMergeNode in="BackgroundImage"/></feMerge>"#,
+        r#"<feOffset in="unknown"/><feOffset in="unknown"/>"#,
+        r#"<feOffset result="shifted"/><feMerge><feMergeNode in="shifted"/><feMergeNode/></feMerge>"#,
+        r#"<feMorphology operator="erode" radius="1"/>"#,
+        r#"<feTile/>"#,
+        r#"<feDropShadow flood-color="red"/>"#,
+        r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
+        r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
+    ] {
+        let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(f.needs_input(), "{primitives}");
+        let mut pixels = vec![0; w * w * 4];
+        f.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
+        assert_eq!(pixels, vec![0; w * w * 4], "{primitives}");
+    }
+    let flood = filter(json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
+    assert!(!flood.needs_input());
+    let blended = filter(json!({"xml": r#"<filter id="f"><feFlood/><feBlend in2="SourceGraphic"/></filter>"#}));
+    assert!(!blended.needs_input());
+}
+
+#[test]
 fn draws_nothing_new_without_content_or_a_readable_filter() {
     let w = 8;
     let mut empty = vec![0; w * w * 4];
@@ -1394,6 +1422,92 @@ fn scaling_the_effect_scales_its_units() {
     assert_eq!(e.params["scale"], json!(0.5));
 }
 
+/// Mapping a filter's user space takes every point of it where the map takes what it painted. A
+/// move changes `origin` alone, and turning back to the document's axes drops `axes`. A scale past
+/// the effect's range stops at its limit, the least one for a map that flattens the space, and the
+/// size that `axes` hold stays in them. A map that isn't finite, or a filter with `axes` the effect
+/// refuses, changes nothing.
+#[test]
+fn mapping_the_user_space_takes_the_filter_with_it() {
+    let effect = |params: serde_json::Value| Effect { id: SVG_FILTER.into(), params, visible: true };
+    let start = effect(json!({"xml": RED_FLOOD, "scale": 2.0, "origin": [10.0, 20.0], "axes": [1.0, 0.0, 0.5, 1.0]}));
+    let mapped = |from: &Effect, a: Affine| {
+        let mut e = from.clone();
+        map_user_space(&mut e, a);
+        e
+    };
+    let moved = mapped(&start, Affine::translate((5.0, -5.0)));
+    assert_eq!(moved.params, json!({"xml": RED_FLOOD, "scale": 2.0, "origin": [15.0, 15.0], "axes": [1.0, 0.0, 0.5, 1.0]}));
+    let turn = Affine::translate((30.0, 0.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(-3.0, 0.5);
+    let to_doc = |e: &Effect| filter(e.params.clone()).to_doc();
+    let (got, want) = (to_doc(&mapped(&start, turn)), turn * to_doc(&start));
+    let off: f64 = got.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).sum();
+    assert!(off < 1e-9, "{got:?} {want:?}");
+
+    let mirrored = effect(json!({"xml": RED_FLOOD, "axes": [-1.0, 0.0, 0.0, 1.0]}));
+    let back = mapped(&mirrored, Affine::scale_non_uniform(-1.0, 1.0));
+    assert!(back.params.get("axes").is_none(), "{:?}", back.params);
+    assert_eq!(back.params["scale"], json!(1.0));
+    // So do turns that add up to a whole one, whatever rounding they leave.
+    let half = Affine::rotate(std::f64::consts::PI);
+    let whole = mapped(&effect(json!({"xml": RED_FLOOD})), half * half);
+    assert!(whole.params.get("axes").is_none(), "{:?}", whole.params);
+
+    for (a, scale) in [(Affine::scale_non_uniform(0.0, 1.0), 0.001), (Affine::scale(1.0e-6), 0.001), (Affine::scale(1.0e6), 1000.0)] {
+        let e = mapped(&start, a);
+        assert_eq!(e.params["scale"], json!(scale), "{a:?}");
+        let p = a * Point::new(10.0, 20.0);
+        assert_eq!(filter(e.params.clone()).to_doc().translation(), p.to_vec2(), "{a:?}");
+    }
+    // Upright units mirrored past the range keep the mirrored axes.
+    let upright = effect(json!({"xml": RED_FLOOD}));
+    let e = mapped(&upright, Affine::scale_non_uniform(-4096.0, 4096.0));
+    assert_eq!((&e.params["scale"], &e.params["axes"]), (&json!(1000.0), &json!([-1.0, 0.0, 0.0, 1.0])));
+    // A size that `scale` and `axes` hold together past the range stays: a turn or a mirror changes
+    // no length, and a scale further out stops there.
+    let close = |a: Affine, b: Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() <= 1e-9 * y.abs().max(1.0));
+    for (scale, size) in [(1000.0, 2.0), (0.001, 0.5)] {
+        let sized = effect(json!({"xml": RED_FLOOD, "scale": scale, "axes": [size, 0.0, 0.0, size]}));
+        for a in [Affine::rotate(0.4), Affine::rotate(std::f64::consts::PI), Affine::scale_non_uniform(-1.0, 1.0)] {
+            let (got, want) = (to_doc(&mapped(&sized, a)), a * to_doc(&sized));
+            assert!(close(got * Affine::scale(1.0 / scale), want * Affine::scale(1.0 / scale)), "{scale} {a:?}: {got:?} {want:?}");
+        }
+        let past = mapped(&sized, Affine::scale(if size > 1.0 { 3.0 } else { 0.25 }));
+        assert!(close(to_doc(&past) * Affine::scale(1.0 / scale), Affine::scale(size)), "{scale}: {:?}", past.params);
+    }
+    // A size inside the range stops at its limit, whatever part of it the axes held.
+    for (scale, size, by) in [(1000.0, 0.5, 2.1), (0.001, 2.0, 0.25)] {
+        let e = mapped(&effect(json!({"xml": RED_FLOOD, "scale": scale, "axes": [size, 0.0, 0.0, size]})), Affine::scale(by));
+        assert!(close(to_doc(&e) * Affine::scale(1.0 / scale), Affine::IDENTITY), "{scale}: {:?}", e.params);
+    }
+    // Axes the effect refuses once `scale` holds the whole size keep their size.
+    let thin = effect(json!({"xml": RED_FLOOD, "axes": [1000.0, 0.0, 0.0, 0.00001]}));
+    let e = mapped(&thin, Affine::scale_non_uniform(-1.0, 1.0));
+    assert_eq!((&e.params["scale"], &e.params["axes"]), (&json!(1.0), &json!([-1000.0, 0.0, 0.0, 0.00001])));
+    // When it refuses those too, `scale` grows until every number fits: axes at the limit still turn.
+    let double = effect(json!({"xml": RED_FLOOD, "axes": [2.0, 0.0, 0.0, 2.0]}));
+    let edge = effect(json!({"xml": RED_FLOOD, "axes": [1000.0, 1000.0, 1000.0, 999.9995]}));
+    let turn = Affine::rotate(-std::f64::consts::FRAC_PI_4);
+    // The last one squeezes the space below the least size, and its long side keeps its length.
+    let cases = [
+        (&double, Affine::scale_non_uniform(100.0, 0.00001), 0.2),
+        (&edge, turn, std::f64::consts::SQRT_2),
+        (&upright, Affine::scale_non_uniform(1.0, 1.0e-7), 0.001),
+    ];
+    for (from, a, scale) in cases {
+        let e = mapped(from, a);
+        assert!((e.params["scale"].as_f64().unwrap() - scale).abs() < 1e-6, "{:?}", e.params);
+        assert!(close(to_doc(&e), a * to_doc(from)), "{a:?}: {:?}", e.params);
+    }
+    // Axes too narrow for any `scale` keep their values.
+    let e = mapped(&double, Affine::scale_non_uniform(1000.0, 0.0000001));
+    assert!((e.params["scale"].as_f64().unwrap() - 0.01).abs() < 1e-9, "{:?}", e.params);
+    assert_eq!(e.params["axes"], double.params["axes"]);
+    assert_eq!(mapped(&start, Affine::translate((f64::INFINITY, 0.0))), start);
+    let refused = effect(json!({"xml": RED_FLOOD, "axes": [1.0, 0.0, 0.0, 0.0]}));
+    assert_eq!(mapped(&refused, Affine::translate((5.0, 5.0))), refused);
+}
+
 /// The form SVG output writes, for a filter that fills a 10 × 10 point box.
 fn written(xml: &str) -> Option<String> {
     filter(json!({ "xml": xml })).written_xml(Rect::new(0.0, 0.0, 10.0, 10.0))
@@ -1410,6 +1524,31 @@ fn an_image_is_written_with_an_xlink_reference() {
     assert_eq!(out, format!(r#"<filter id="i"><feImage xlink:href="{data}"/></filter>"#));
     assert!(f.writes_as_svg11());
     assert_eq!(check(&out), Ok("i".into()), "the written form reads back");
+}
+
+/// Tabs and line breaks in an image's URL mean nothing, in its scheme and type too. The filter as
+/// it is drawn and written has none, since XML would read them back as spaces.
+#[test]
+fn an_images_url_is_read_without_its_tabs_and_line_breaks() {
+    let body = base64(&png_claiming(2, 2));
+    let (start, end) = body.split_at(8);
+    for (prefix, read) in [("da&#9;ta:image/png", "data:image/png"), ("DA&#13;&#10;TA:ima&#10;ge/p&#9;ng", "DATA:image/png")] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="i"><feImage href="{prefix};base64,{start}&#10;{end}"/></filter>"#) }));
+        let url = format!("{read};base64,{body}");
+        assert_eq!(f.xml(), format!(r#"<filter id="i"><feImage href="{url}"/></filter>"#), "{prefix}");
+        assert_eq!(f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)), Some(format!(r#"<filter id="i"><feImage xlink:href="{url}"/></filter>"#)));
+    }
+    for refused in [
+        "java&#9;script:x()",
+        "fi&#10;le:///photo.png",
+        "da&#9;ta:image/svg+xml;base64,PHN2Zy8+",
+        "da&#9;ta:;base64,AAAA",
+        "da ta:image/png;base64,AAAA",
+        "da&#9;ta:image/png",
+    ] {
+        let e = check(&format!(r#"<filter id="i"><feImage href="{refused}"/></filter>"#)).expect_err(refused);
+        assert!(e.contains("WebP data: URLs"), "{refused}: {e}");
+    }
 }
 
 /// SVG 1.1 has no `feDropShadow`: it is written as the primitives Filter Effects gives as its

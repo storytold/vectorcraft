@@ -18,7 +18,6 @@
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
@@ -222,15 +221,21 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
     super::read_file(path)
 }
 
+/// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
+/// command `cmd`, so placement can reuse the read. `None` without a `path`.
+pub(crate) fn place_bytes(p: &Value, cmd: &str) -> Result<Option<Arc<Vec<u8>>>> {
+    str_param(p, "path").map(|path| read_path_for(path, p, Mode::Place, cmd).map(super::share_file)).transpose()
+}
+
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
 /// most [`import::MAX_INPUT_BYTES`] long. `given`: the bytes of the file `path` names, read already,
-/// which are borrowed instead of reading the path again (by the same size rule).
-pub(crate) fn place_source<'a, 'b>(p: &'a Value, cmd: &str, given: Option<&'b [u8]>) -> Result<PlaceSource<'a, 'b>> {
+/// which are shared instead of reading the path again (by the same size rule).
+pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str, given: Option<&Arc<Vec<u8>>>) -> Result<PlaceSource<'a>> {
     match str_param(p, "path") {
         Some(path) => {
-            let bytes: Cow<'b, [u8]> = match given {
+            let bytes = match given {
                 Some(bytes) => {
                     // The roots in force now still apply to the path, though it is not read again.
                     #[cfg(not(target_arch = "wasm32"))]
@@ -246,24 +251,24 @@ pub(crate) fn place_source<'a, 'b>(p: &'a Value, cmd: &str, given: Option<&'b [u
                             return Err(too_large(path, Mode::Place));
                         }
                     }
-                    Cow::Borrowed(bytes)
+                    Arc::clone(bytes)
                 }
-                None => Cow::Owned(read_path_for(path, p, Mode::Place, cmd)?),
+                None => super::share_file(read_path_for(path, p, Mode::Place, cmd)?),
             };
             Ok(PlaceSource { name: path, bytes, path: Some(path) })
         }
         None => {
             check_data_for(p, Mode::Place, cmd)?;
             let Source { name, bytes, path } = super::source(p, cmd)?;
-            Ok(PlaceSource { name, bytes: Cow::Owned(bytes), path })
+            Ok(PlaceSource { name, bytes: super::share_file(bytes), path })
         }
     }
 }
 
-/// The file [`place_source`] gives: as [`Source`], its bytes borrowed when they were given.
-pub(crate) struct PlaceSource<'a, 'b> {
+/// The file [`place_source`] gives, with shared ownership of its bytes during placement.
+pub(crate) struct PlaceSource<'a> {
     pub name: &'a str,
-    pub bytes: Cow<'b, [u8]>,
+    pub bytes: Arc<Vec<u8>>,
     pub path: Option<&'a str>,
 }
 
@@ -288,7 +293,8 @@ fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value
     })?;
     let mut doc = Document::new(1.0, 1.0);
     let layer = doc.layers.first().map(|l| l.id);
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects_for(cmd, fx, n);
+    let art = crate::cmd::plugin::MappedArt::default();
+    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects(cmd, &art, d, fx, n);
     let mut warnings = Vec::new();
     let (ids, artboards) = if imported.paths_only() {
         let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
@@ -305,7 +311,7 @@ fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value
 /// `p` (errors of command `cmd`) → the importer's format, the document holding its objects in its
 /// layers, and its warnings; artboards the importer returned are left out. Importer `plugin`'s
 /// manifest must set `place`.
-pub(crate) fn read_for_place(src: &PlaceSource<'_, '_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
+pub(crate) fn read_for_place(src: &PlaceSource<'_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
     let (format, mut doc, _, _, mut warnings) = read(src.name, &src.bytes, src.path, plugin, p, cmd, Mode::Place)?;
     let base = crate::cmd::links::LinkBase::file(src.path);
     let links = crate::cmd::links::resolve(&mut doc, base, false, false);
@@ -313,6 +319,7 @@ pub(crate) fn read_for_place(src: &PlaceSource<'_, '_>, plugin: &Plugin, p: &Val
     // The relative paths belonged to the placed file. Saving rebases them to the destination.
     doc.update_links_where(|link| link.relative.is_some(), |link| link.relative = None);
     warnings.extend(links.missing.iter().filter_map(|row| row["name"].as_str()).map(|name| format!("Linked image '{name}' shows its preview.")));
+    warnings.extend(links.warnings);
     Ok((format, doc, warnings))
 }
 
@@ -337,6 +344,7 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: vectorcraft_pdf::TextAs::default(),
@@ -345,6 +353,9 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         svg_physical_size: false,
         native_editable_eps: false,
         icc_left_out: false,
+        image_profile: None,
+        inks: None,
+        layers_unread: false,
         svg_placeholders: vec![],
     })
 }

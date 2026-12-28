@@ -367,7 +367,7 @@ file-filter	Action sets	مجموعه‌های کنش
 	All Instances	همهٔ نمونه‌ها
 	All Layers	همهٔ لایه‌ها
 	All Rasterized Regions	همهٔ نواحی شطرنجی‌شده
-	All Scripts	همهٔ اسکریپت‌ها
+	All Scripts	همهٔ خط‌های نوشتاری
 	All Slices	همهٔ برش‌ها
 	All Text Objects	همهٔ اشیای متنی
 	All Tools	همهٔ ابزارها
@@ -2696,6 +2696,15 @@ file-filter	Flattener presets	پیش‌تنظیم‌های تخت‌ساز
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	قلمی که بیرون از مخزن قلم نصب شده همین نام را دارد. برای نصب این قلم، آن را با ابزارهای قلم سیستم خود حذف کنید.
 	Sample Text	متن نمونه
 @id	fontsBrowse.script	خط نوشتاری
+	Browse	مرور
+	Category	دسته
+	Install	نصب
+	Installed	نصب‌شده
+	Source	منبع
+	Sample	نمونه
+@id	fontsPanel.display	مخصوص تیتر
+@id	fontPicker.scriptFilter	خط نوشتاری
+@id	fontPicker.classScript	تحریری
 	Search fonts	جست‌وجوی قلم‌ها
 	Search installed fonts	جست‌وجوی قلم‌های نصب‌شده
 	Selected text	متن انتخاب‌شده

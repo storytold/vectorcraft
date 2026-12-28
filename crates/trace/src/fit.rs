@@ -407,7 +407,7 @@ pub(crate) fn fit_loop(
         let mut style = *style;
         if piece.hard {
             // No anti-aliasing: the edge is only known to about half a pixel (as in Flat Logo mode).
-            style.tol *= 2.5;
+            style.tol *= style.hard;
             style.line_tol *= 1.8;
             style.circle_tol *= 1.8;
             style.sigma = 0.9;

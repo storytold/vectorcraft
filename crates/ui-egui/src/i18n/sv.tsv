@@ -169,7 +169,7 @@
 	All on Active Artboard	Alla på aktiv rityta
 	All on Same Layers	Alla på samma lager
 	All printer's marks	Alla tryckmärken
-	All Scripts	Alla skript
+	All Scripts	Alla skriftsystem
 	All Text Objects	Alla textobjekt
 	All the art	All grafik
 	All Tools	Alla verktyg
@@ -1587,6 +1587,16 @@ font-technology	Variable	Variabla
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Ett typsnitt som är installerat utanför typsnittslagret har det här namnet. Ta bort det med systemets typsnittsverktyg för att installera det här.
 	Sample Text	Provtext
 @id	fontsBrowse.script	Skriftsystem
+	Browse	Bläddra
+	Category	Kategori
+@id	fontsBrowse.tabInstalled	Installerade
+@id	fontsBrowse.cardSample	Prov
+@id	fontPicker.sample	Prov
+@id	fontsPanel.display	Rubriktypsnitt
+@id	fontPicker.scriptFilter	Skriftsystem
+@id	fontPicker.classScript	Skrivstil
+@id	fontsBrowse.variable	Variabelt
+@id	fontPicker.formatVariable	Variabelt
 	Search fonts	Sök typsnitt
 	Search installed fonts	Sök bland installerade typsnitt
 	Selected text	Markerad text
@@ -12810,7 +12820,7 @@ file-filter	Perspective grid presets	Förinställningar för perspektivrutnät
 @msg	rulerPAR must be from 0.1 to 10	rulerPAR måste vara från 0,1 till 10
 	Run on its own when the selection, a document or a layer changes	Köras automatiskt när markeringen, ett dokument eller ett lager ändras
 	Run Startup Scripts	Kör startskript
-	Sample	Sampla
+	Sample	Prov
 	Sample Text:	Exempeltext:
 	Saturation Jitter	Mättnadsvariation
 	Save Color Group to Swatches	Spara färggrupp i färgrutor

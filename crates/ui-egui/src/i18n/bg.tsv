@@ -167,7 +167,7 @@
 	All on Active Artboard	Всички на активната работна област
 	All on Same Layers	Всички на същите слоеве
 	All printer's marks	Всички печатарски марки
-	All Scripts	Всички скриптове
+	All Scripts	Всички писмености
 	All Text Objects	Всички текстови обекти
 	All the art	Цялата графика
 	All Tools	Всички инструменти
@@ -1706,6 +1706,18 @@ font-technology	Variable	Променливи
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Шрифт, инсталиран извън хранилището за шрифтове, има това име. Премахнете го с инструментите за шрифтове на системата, за да инсталирате този.
 	Sample Text	Примерен текст
 @id	fontsBrowse.script	Писменост
+	Browse	Разглеждане
+	Category	Категория
+	Install	Инсталиране
+	Installed	Инсталирано
+@id	fontsBrowse.tabInstalled	Инсталирани
+	Source	Източник
+	Sample	Мостра
+@id	fontsPanel.display	За заглавия
+@id	fontPicker.scriptFilter	Писменост
+@id	fontPicker.classScript	Калиграфски
+@id	fontsBrowse.variable	Променлив
+@id	fontPicker.formatVariable	Променлив
 	Search fonts	Търсене на шрифтове
 	Search installed fonts	Търсене в инсталираните шрифтове
 	Selected text	Избран текст

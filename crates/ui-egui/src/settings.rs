@@ -74,6 +74,8 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     // TOML has no null: the engine preferences are always a table.
     let prefs = app.session.prefs.to_json();
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
+    // A setting that a held key inverts is saved with its own value.
+    crate::shortcuts::switches::own_values(app, &mut ui);
     AppSettings { ui }
 }
 

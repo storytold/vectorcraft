@@ -18,6 +18,8 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
+use vectorcraft_ui_dialogs::panels::opentype::extra_bit;
+pub(crate) use vectorcraft_ui_dialogs::panels::opentype::{FIGURES, POSITION_TAGS, POSITIONS, figure, position};
 
 use super::character::{char_style, command_text_doc, each_style, sets_new_type, shared, shared_styles, text_editing, text_editing_kept};
 use crate::VectorcraftApp;
@@ -38,18 +40,6 @@ enum Flag {
 
 /// A checkbox row: label and the feature it toggles.
 type Toggle = (&'static str, Flag);
-
-pub(crate) const FIGURES: [&str; 5] = ["Default Figure", "Tabular Lining", "Proportional Lining", "Proportional Oldstyle", "Tabular Oldstyle"];
-
-pub(crate) const POSITIONS: [&str; 5] = ["Default Position", "Superscript", "Subscript", "Numerator", "Denominator"];
-
-/// The features the Position menu's entries after Default Position turn on, in menu order.
-pub(crate) const POSITION_TAGS: [&str; 4] = ["sups", "subs", "numr", "dnom"];
-
-/// The bit of [`OtFeatures::extra`] that turns `tag` on (0 for a tag outside [`EXTRA_FEATURES`]).
-fn extra_bit(tag: &str) -> u32 {
-    EXTRA_FEATURES.iter().position(|t| *t == tag).map_or(0, |i| 1 << i)
-}
 
 impl Flag {
     fn get(self, f: &OtFeatures) -> bool {
@@ -75,19 +65,6 @@ impl Flag {
     }
 }
 
-/// The Figure menu entry `f` shows: Default Figure, Tabular Lining, Proportional Lining
-/// (`pnum` and `lnum`), Proportional Oldstyle or Tabular Oldstyle.
-pub(crate) fn figure(f: &OtFeatures) -> usize {
-    let proportional_lining = extra_bit("pnum") | extra_bit("lnum");
-    match (f.tabular_figures, f.oldstyle_figures) {
-        (false, false) if f.extra & proportional_lining == proportional_lining => 2,
-        (false, false) => 0,
-        (true, false) => 1,
-        (false, true) => 3,
-        (true, true) => 4,
-    }
-}
-
 /// `f` with Figure menu entry `i` chosen: the entry's features on, the other figure features off.
 /// Tabular Lining keeps an `lnum` the type already has and clears `pnum`; Proportional Oldstyle
 /// keeps a `pnum` and clears `lnum`; Default Figure and Tabular Oldstyle clear both.
@@ -104,18 +81,6 @@ fn set_figure(f: &mut OtFeatures, i: usize) {
     );
     if i == 2 {
         f.set_extra(extra_bit("pnum") | extra_bit("lnum"), true);
-    }
-}
-
-/// The Position menu entry `f` shows: Superscript (`sups`), Subscript (`subs`), Numerator
-/// (`numr`) or Denominator (`dnom`) when `f` turns that one on, Default Position when it turns
-/// none of them on, and `None` when it turns on more than one.
-pub(crate) fn position(f: &OtFeatures) -> Option<usize> {
-    let mut on = POSITION_TAGS.iter().enumerate().filter(|(_, t)| f.extra & extra_bit(t) != 0).map(|(i, _)| i + 1);
-    match (on.next(), on.next()) {
-        (None, _) => Some(0),
-        (Some(i), None) => Some(i),
-        (Some(_), Some(_)) => None,
     }
 }
 

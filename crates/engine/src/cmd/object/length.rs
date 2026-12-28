@@ -431,7 +431,7 @@ impl<'a> Trial<'a> {
 /// A Repeater scales whole, whatever `repeaterResizeChangesCount` is: a resize of its boundary alone
 /// would leave the paths it repeats as long as they were.
 pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
-    for key in ["objects", "typeAreas", "repeaterExtent"] {
+    for key in ["objects", "typeAreas", "repeaterExtent", "repeaterExtentDefault"] {
         if p.get(key).is_some() {
             return Err(bad(C, format!("unknown parameter `{key}`")));
         }

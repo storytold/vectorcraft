@@ -5158,6 +5158,17 @@ effect	Points	Punten
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Een lettertype dat buiten de lettertypeopslag is geïnstalleerd, heeft deze naam. Verwijder dat met de lettertypehulpmiddelen van je systeem om dit lettertype te installeren.
 	Sample Text	Voorbeeldtekst
 @id	fontsBrowse.script	Schrift
+	Browse	Bladeren
+	Category	Categorie
+	Install	Installeren
+	Installed	Geïnstalleerd
+	Source	Bron
+	Sample	Voorbeeldtekst
+@id	fontsPanel.display	Voor koppen
+@id	fontPicker.scriptFilter	Schrift
+@id	fontPicker.classScript	Schrijfletter
+@id	fontsBrowse.variable	Variabel
+@id	fontPicker.formatVariable	Variabel
 	Search fonts	Lettertypen zoeken
 	Search installed fonts	Geïnstalleerde lettertypen zoeken
 	Selected text	Geselecteerde tekst
@@ -5364,7 +5375,7 @@ effect	Regular	Regelmatig
 	System	Systeem
 	  — substituted by {style}	  — vervangen door {style}
 	  — {n} characters from another font	  — {n} tekens van een ander lettertype
-	All Scripts	Alle scripts
+	All Scripts	Alle schriften
 	Any Kind	Elke soort
 	Font Technology	Lettertypetechnologie
 font-technology	Variable	Variabel

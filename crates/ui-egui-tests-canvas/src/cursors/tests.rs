@@ -1,0 +1,368 @@
+use super::*;
+
+include!("../../../ui-egui/src/tests/support/cursors/tests.rs");
+
+/// A selected anchor fills the square badge while the arrow body remains the hollow pointer.
+#[test]
+fn hovering_a_path_anchor_keeps_the_arrow_white_and_marks_its_selection() {
+    let scale = 4.0;
+    let body = |image: &craft::ui::runtime::cursor::CursorBitmap, dx: usize, dy: usize| -> [u8; 4] {
+        let [hx, hy] = image.hotspot.map(usize::from);
+        let at = ((hy + dy) * usize::from(image.size[0]) + hx + dx) * 4;
+        image.rgba[at..at + 4].try_into().unwrap()
+    };
+    let hollow = app_image(Cursor::ArrowHollow, scale, true);
+    let unselected = app_image(Cursor::DirectAnchor, scale, true);
+    let selected = app_image(Cursor::DirectAnchorSelected, scale, true);
+    let (arrow_x, arrow_y) = (12, 28);
+    assert_eq!(body(&hollow, arrow_x, arrow_y), [255; 4]);
+    assert_eq!(body(&unselected, arrow_x, arrow_y), body(&hollow, arrow_x, arrow_y));
+    assert_eq!(body(&selected, arrow_x, arrow_y), body(&hollow, arrow_x, arrow_y));
+    assert_ne!(unselected.rgba, selected.rgba, "the square still shows whether the anchor is selected");
+}
+
+/// The crosshair has visible arms on both axes at every display scale, and each pixel is opaque or empty.
+#[test]
+fn the_crosshairs_lines_cover_whole_pixels_at_every_display_scale() {
+    // An alpha within 2 of either end is rounding.
+    let partly = |image: &craft::ui::runtime::cursor::CursorBitmap| image.rgba.as_chunks::<4>().0.iter().any(|px| (3..253).contains(&px[3]));
+    for scale in DISPLAY_SCALES {
+        let image = app_image(Cursor::Crosshair, scale, false);
+        let [w, h] = image.size.map(usize::from);
+        let [hx, hy] = image.hotspot.map(usize::from);
+        let ink = |x: usize, y: usize| {
+            let px = &image.rgba[(y * w + x) * 4..][..4];
+            px[3] >= 253 && px[..3].iter().all(|value| *value <= 8)
+        };
+        assert!((0..hx).any(|x| ink(x, hy)) && (hx + 1..w).any(|x| ink(x, hy)), "{scale}: visible horizontal arms");
+        assert!((0..hy).any(|y| ink(hx, y)) && (hy + 1..h).any(|y| ink(hx, y)), "{scale}: visible vertical arms");
+        assert!(!partly(&image), "{scale}: a line covers part of a pixel");
+    }
+}
+
+/// One tool switches between these looks as the pointer moves (the Curvature pen over an anchor, the
+/// Selection arrow over a corner handle, the Hand while it pans, a tool that has nothing to act on, the
+/// type tools). The app draws all of them at its own cursor size, so none comes from the desktop's
+/// cursor theme at another size; only the window-wide wait pointer of a long operation does.
+#[test]
+fn a_tools_move_resize_grab_and_not_allowed_cursors_are_drawn_like_its_own() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let pairs = [
+        (Cursor::Curvature, Cursor::Move),
+        (Cursor::Arrow, Cursor::ResizeNwSe),
+        (Cursor::Arrow, Cursor::ResizeH),
+        (Cursor::Hand, Cursor::HandGrab),
+        (Cursor::Smooth, Cursor::NotAllowed),
+        (Cursor::TypeArea, Cursor::Text),
+        (Cursor::TypeArea, Cursor::TypeVertical),
+    ];
+    crate::testing::ui_context()
+        .run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            for (own, other) in pairs {
+                for c in [own, other] {
+                    let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} beside {own:?} comes from the desktop's cursor theme") };
+                    let (one, two) = (painted_image(&env, &painted, 1.0), painted_image(&env, &painted, 2.0));
+                    let (Some(one), Some(two)) = (one, two) else { panic!("{c:?} has no image") };
+                    assert!(two.size[0] > one.size[0] && two.size[1] > one.size[1], "{c:?} grows with the cursor scale");
+                }
+            }
+        })
+        .textures_delta
+        .clear();
+    assert!(matches!(tool_cursor(Cursor::Busy), cb::Cursor::System(_)), "the wait pointer stays the system's");
+}
+
+/// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
+#[test]
+fn the_grabbing_hand_is_closed() {
+    let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
+    assert_ne!(open.rgba, closed.rgba);
+}
+
+/// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and
+/// white only, in the Modern and Classic color schemes and in light and dark interfaces: no pixel takes the accent or
+/// another hue over the artwork.
+#[test]
+fn drawing_pointers_draw_in_black_and_white() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let pointers = [Cursor::Arrow, Cursor::ArrowHollow, Cursor::Hand, Cursor::Crosshair, Cursor::Pen];
+    use crate::theme::{Brightness, Scheme};
+    let looks = [(Scheme::Modern, Brightness::Dark), (Scheme::Classic, Brightness::MediumDark), (Scheme::Classic, Brightness::Light)];
+    for (scheme, brightness) in looks {
+        let ctx = crate::testing::ui_context();
+        let prefs = vectorcraft_engine::Prefs { ui_color_scheme: scheme.id().into(), ui_brightness: brightness.id().into(), ..Default::default() };
+        set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+        ctx.run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            for c in pointers {
+                let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+                let image = painted_image(&env, &painted, 2.0).unwrap_or_else(|| panic!("{c:?} has no image"));
+                let tinted = image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|px| px[3] > 0 && px[..3].iter().max().zip(px[..3].iter().min()).is_some_and(|(hi, lo)| hi - lo > 8));
+                assert!(tinted.is_none(), "{scheme:?} {brightness:?} {c:?}: a pixel takes a hue: {tinted:?}");
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+}
+
+/// The Type tool's I-beam, the Area Type pointer and the Type on a Path pointer draw a black stem on a white halo, with
+/// no colored pixel, in dark, medium and light interfaces (#11315), and each beam has its baseline tick across the stem
+/// below the pointer and none above it.
+#[test]
+fn text_pointers_draw_a_black_beam() {
+    use crate::theme::{Brightness, Scheme};
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let dark = |px: [u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value < 30);
+    let white = |px: &[u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value > 225);
+    let looks = [(Scheme::Modern, Brightness::Dark), (Scheme::Classic, Brightness::MediumDark), (Scheme::Classic, Brightness::Light)];
+    for (scheme, brightness) in looks {
+        let ctx = crate::testing::ui_context();
+        let prefs = vectorcraft_engine::Prefs { ui_color_scheme: scheme.id().into(), ui_brightness: brightness.id().into(), ..Default::default() };
+        set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+        ctx.run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            for c in [Cursor::Text, Cursor::TypeArea, Cursor::TypeOnPath] {
+                let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+                let image = painted_image(&env, &painted, 2.0).unwrap_or_else(|| panic!("{c:?} has no image"));
+                let pixels = image.rgba.as_chunks::<4>().0;
+                let colored =
+                    pixels.iter().find(|px| px[3] > 0 && px[..3].iter().max().zip(px[..3].iter().min()).is_some_and(|(hi, lo)| hi - lo > 8));
+                assert!(colored.is_none(), "{scheme:?} {brightness:?} {c:?}: a colored pixel: {colored:?}");
+                let [w, h] = image.size.map(i64::from);
+                let [hx, hy] = image.hotspot.map(i64::from);
+                // A pixel `dx`, `dy` from the hotspot; transparent outside the image.
+                let pixel = |dx: i64, dy: i64| {
+                    let (x, y) = (hx + dx, hy + dy);
+                    let inside = (0..w).contains(&x) && (0..h).contains(&y);
+                    let i = usize::try_from((y * w + x) * 4).ok().filter(|_| inside);
+                    i.and_then(|i| image.rgba.get(i..i + 4)).map_or([0; 4], |px| [px[0], px[1], px[2], px[3]])
+                };
+                assert!(dark(pixel(0, 0)), "{scheme:?} {brightness:?} {c:?}: the stem is black: {:?}", pixel(0, 0));
+                // Measure the connected black span through the stem, ignoring the disconnected surrounding dots.
+                let span = |dy| {
+                    let left = (0..=hx).take_while(|dx| dark(pixel(-*dx, dy))).count() as i64;
+                    let right = (0..w - hx).take_while(|dx| dark(pixel(*dx, dy))).count() as i64;
+                    (1 - left, right - 1)
+                };
+                let (left, right) = span(0);
+                let stem_width = right - left + 1;
+                let wider = |dy| {
+                    let (l, r) = span(dy);
+                    r - l + 1 > stem_width
+                };
+                let top = (0..=hy).take_while(|dy| dark(pixel(0, -*dy))).last().map_or(0, |dy| -dy);
+                let bottom = (0..h - hy).take_while(|dy| dark(pixel(0, *dy))).last().unwrap_or(0);
+                // Skip the wide end serifs, then compare the interior spans with the stem at the hotspot.
+                let above: Vec<_> = (top..0).skip_while(|dy| wider(*dy)).collect();
+                let halo_row = *above.first().expect("the beam has a stem above the hotspot") / 2;
+                for side in [-1, 1] {
+                    let edge = if side < 0 { left } else { right };
+                    let halo = (1..=stem_width * 2).any(|d| white(&pixel(edge + side * d, halo_row)));
+                    assert!(halo, "{scheme:?} {brightness:?} {c:?}: the stem has a white halo on side {side}");
+                }
+                assert!(
+                    (1..=bottom).rev().skip_while(|dy| wider(*dy)).any(|dy| {
+                        let (l, r) = span(dy);
+                        l < left && r > right
+                    }),
+                    "{scheme:?} {brightness:?} {c:?}: the baseline tick is black across the stem"
+                );
+                assert!(!above.into_iter().any(wider), "{scheme:?} {brightness:?} {c:?}: no tick above the pointer");
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+}
+
+/// The line, arc, spiral and grid tools keep the plain crosshair where it is, in one image with their mark: every pixel
+/// of the crosshair is the same at 100% and 200% display scale, its middle stays clear, and the mark is drawn below and
+/// right of the arms, different for each tool.
+#[test]
+fn the_line_tools_add_their_mark_to_the_same_crosshair() {
+    let window = |c: Cursor, scale: f32| {
+        let b = app_image(c, scale, false);
+        drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+    };
+    for scale in [1.0, 2.0] {
+        let crosshair = window(Cursor::Crosshair, scale);
+        let reach = crosshair.iter().map(|(x, y, _)| (*x).max(*y)).max().unwrap_or_default();
+        let mut marks: Vec<Vec<(isize, isize, [u8; 4])>> = Vec::new();
+        for c in [Cursor::LineSegment, Cursor::Arc, Cursor::ThreePointArc, Cursor::Spiral, Cursor::RectangularGrid, Cursor::PolarGrid] {
+            let (mark, arms): (Vec<_>, Vec<_>) = window(c, scale).into_iter().partition(|pixel| !crosshair.contains(pixel));
+            assert_eq!(arms, crosshair, "{c:?} at {scale}: the crosshair's own pixels");
+            assert!(mark.iter().any(|(_, _, px)| px[3] >= 200 && px[..3].iter().all(|v| *v < 128)), "{c:?} at {scale}: the mark has ink");
+            assert!(mark.iter().all(|(x, y, _)| *x > 0 && *y > 0), "{c:?} at {scale}: the mark is below and right of the middle");
+            assert!(mark.iter().any(|(x, y, _)| *x > reach && *y > reach), "{c:?} at {scale}: the mark reaches past the arms");
+            if matches!(c, Cursor::RectangularGrid | Cursor::PolarGrid) {
+                // White between two dark pixels of one row: the grid's cells are not filled with ink.
+                let dark = |(_, _, px): &(isize, isize, [u8; 4])| px[..3].iter().all(|v| *v < 128);
+                let cell = mark.iter().any(|(x, y, px)| {
+                    let row = || mark.iter().filter(|p| p.1 == *y && dark(p));
+                    px.iter().all(|v| *v > 200) && row().any(|p| p.0 < *x) && row().any(|p| p.0 > *x)
+                });
+                assert!(cell, "{c:?} at {scale}: the grid's cells are white");
+            }
+            assert!(!marks.contains(&mark), "{c:?} at {scale} looks like one before it");
+            marks.push(mark);
+        }
+    }
+}
+
+/// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
+/// new path, a closing release, a straight line and a continued path, and the Scissors where a click cuts nothing.
+#[test]
+fn a_tools_states_keep_its_point_and_change_its_badge() {
+    for states in [
+        &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
+        &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
+        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
+    ] {
+        let window = |b: &craft::ui::runtime::cursor::CursorBitmap| {
+            drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+        };
+        let plain = window(&states[0]);
+        let near = |pixels: &[(isize, isize, [u8; 4])]| pixels.iter().filter(|(x, y, _)| x.abs() <= 4 && y.abs() <= 4).copied().collect::<Vec<_>>();
+        assert!(!near(&plain).is_empty(), "the glyph has a point on the pointer");
+        for (i, state) in states.iter().enumerate().skip(1) {
+            let state = window(state);
+            assert_eq!(near(&state), near(&plain), "state {i} draws the same point");
+            assert!(state != plain, "state {i} has its badge");
+        }
+    }
+}
+
+/// Painted cursors use the SVG's alpha as ink. Drawing the vent in white makes it solid ink.
+#[test]
+fn the_painted_pen_nibs_keep_their_breather_holes() {
+    use craft::ui::primitives::register_app_icons;
+    use craft::ui::runtime::env::Env;
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    // The app's own compact size draws the icon at five sixths of the standard size.
+    for (standard, share) in [(false, 5.0 / 6.0), (true, 1.0)] {
+        app_context(4.0, standard).run_ui(Default::default(), |ui| pen_vents(&Env::of(ui), share)).textures_delta.clear();
+    }
+}
+
+/// The checks of [`the_painted_pen_nibs_keep_their_breather_holes`] in `env`, whose cursors draw the icon's 24-unit box
+/// at `share` points per unit.
+fn pen_vents(env: &craft::ui::runtime::env::Env, share: f32) {
+    use craft::ui::primitives::painted_image;
+    // The tool marks are black.
+    let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value <= 8);
+    let scale = 4.0;
+    let from_art_units = scale * share;
+    for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature, Cursor::SmartPen] {
+        let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
+            panic!("{c:?} must have painted tool art");
+        };
+        let image = painted_image(env, &painted, scale).expect("the cursor fits in its bitmap");
+        let [hx, hy] = image.hotspot.map(f32::from);
+        let pixel = |x: f32, y: f32| {
+            let x = (hx + (x - hotspot.x) * from_art_units).round() as usize;
+            let y = (hy + (y - hotspot.y) * from_art_units).round() as usize;
+            let i = (y * usize::from(image.size[0]) + x) * 4;
+            &image.rgba[i..i + 4]
+        };
+        assert!(is_ink(pixel(9.5, 13.2)), "{c:?} at {share}: the nib body is ink");
+        assert!(!is_ink(pixel(6.62, 12.86)), "{c:?} at {share}: the vent must break up the ink");
+    }
+}
+
+/// The Width tool's three cursors map to their dedicated arrow-plus-mark SVGs (`cursor-width`,
+/// `cursor-width-add`, `cursor-width-point`), share the same wave-and-handle base, and render
+/// distinct images with the plus on `WidthAdd` and the filled diamond on `WidthPoint`.
+#[test]
+fn width_cursors_map_to_their_marks_and_draw_distinct_badges() {
+    use craft::ui::primitives::register_app_icons;
+    use craft::ui::runtime::env::Env;
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    // At the app's own compact size, five sixths of the standard one, and at the standard size, where the icon's box is a
+    // whole token beside the arrow.
+    for (standard, share) in [(false, 5.0 / 6.0), (true, 1.0)] {
+        app_context(4.0, standard).run_ui(Default::default(), |ui| width_marks(&Env::of(ui), share)).textures_delta.clear();
+    }
+}
+
+/// The checks of [`width_cursors_map_to_their_marks_and_draw_distinct_badges`] in `env`, whose cursors draw at `share`
+/// of the standard size.
+fn width_marks(env: &craft::ui::runtime::env::Env, share: f32) {
+    use craft::ui::primitives::painted_image;
+    let scale = 4.0;
+    let pixels_per_point = scale * share;
+    let side = env.tokens.size.icon.md;
+    // Monochrome arrow pointer-tool icons paint foreground ink in white over a black halo.
+    let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|&v| v >= 240);
+    let mut images = Vec::new();
+    for (c, expected_icon) in [(Cursor::Width, "cursor-width"), (Cursor::WidthAdd, "cursor-width-add"), (Cursor::WidthPoint, "cursor-width-point")] {
+        let cursor = tool_cursor(c);
+        let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { pointer: PointerGlyph::Arrow, icon, .. }) = &cursor else {
+            panic!("{c:?} must map to an Arrow PointerTool cursor");
+        };
+        assert_eq!(icon.name(), expected_icon, "{c:?} must use {expected_icon}");
+        let image = painted_image(env, painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
+        images.push((c, image));
+    }
+    assert_ne!(images[0].1.rgba, images[1].1.rgba, "Width and WidthAdd images must differ");
+    assert_ne!(images[0].1.rgba, images[2].1.rgba, "Width and WidthPoint images must differ");
+    assert_ne!(images[1].1.rgba, images[2].1.rgba, "WidthAdd and WidthPoint images must differ");
+
+    let ink_at = |image: &craft::ui::runtime::cursor::CursorBitmap, ix: f32, iy: f32| {
+        let [hx, hy] = image.hotspot.map(f32::from);
+        let x = (hx + (10.0 + ix / 24.0 * side) * pixels_per_point).round() as usize;
+        let y = (hy + (12.0 + iy / 24.0 * side) * pixels_per_point).round() as usize;
+        let i = (y * usize::from(image.size[0]) + x) * 4;
+        is_ink(&image.rgba[i..i + 4])
+    };
+    for (c, image) in &images {
+        assert!(ink_at(image, 8.76, 4.4), "{c:?} at {share}: shared top handle dot must be ink");
+        assert_eq!(ink_at(image, 18.75, 17.5), *c == Cursor::WidthAdd, "{c:?} at {share}: plus center ink mismatch");
+        assert_eq!(ink_at(image, 8.0, 11.29), *c == Cursor::WidthPoint, "{c:?} at {share}: diamond shoulder ink mismatch");
+    }
+}
+
+/// Hands the window [`padded_image`] at the end of each pass, after the framework's cursor service.
+struct HandsAnImage;
+
+impl egui::Plugin for HandsAnImage {
+    fn debug_name(&self) -> &'static str {
+        "HandsAnImage"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().set_cursor_image(Some(padded_image()));
+    }
+}
+
+/// The app's first frame on its window hands the window the cut-down image.
+#[test]
+fn the_app_trims_its_windows_cursor_images() {
+    let mut app = crate::testing::windowed(crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    let ctx = app.ui_ctx().clone().unwrap_or_else(|| panic!("the app has a window"));
+    ctx.add_plugin(HandsAnImage);
+    let output = crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let image = output.platform_output.cursor_image.unwrap_or_else(|| panic!("the window gets an image"));
+    assert!(is_cut_down(&image), "the window's cursor image is cut down: {image:?}");
+}

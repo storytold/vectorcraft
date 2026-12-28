@@ -345,6 +345,9 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
         }
         let new = result_id(&r, key).ok_or_else(|| HostError::Error(format!("{id} gave no object")))?;
         let remap = |i: NodeId| if i == item.id { new } else { i };
+        if item.id != new && before.contains(item.id) {
+            before.direction_handles = false;
+        }
         before.objects = before.objects.into_iter().map(remap).collect();
         let mut seen = HashSet::new();
         before.objects.retain(|i| seen.insert(*i));
@@ -897,7 +900,13 @@ fn options_load(h: &Host, a: &[Data]) -> Answer {
     let (item, params, _, preset) = options_of(h, a)?;
     let wanted = vectorcraft_trace::preset(name).or_else(|| h.session.borrow().trace_preset(name).map(|q| q.params.clone()));
     let wanted = wanted.ok_or_else(|| HostError::Error("TracingOptions.loadFromPreset: no built-in or saved preset has that name".into()))?;
-    let same = serde_json::to_value(&wanted).ok().as_ref().and_then(Value::as_object) == Some(&params);
+    // A preset that says nothing about AI Enlarge leaves the tracing's own.
+    let kept = params.get("enlarge").filter(|_| wanted.enlarge.is_none()).cloned();
+    let mut wanted = serde_json::to_value(&wanted).unwrap_or_default();
+    if let (Some(on), Some(wanted)) = (&kept, wanted.as_object_mut()) {
+        wanted.insert("enlarge".into(), on.clone());
+    }
+    let same = wanted.as_object() == Some(&params);
     // A built-in preset answers to its name with or without brackets (`[Default]`).
     let key = |n: &str| {
         if vectorcraft_trace::preset(n).is_some() { n.trim().trim_start_matches('[').trim_end_matches(']').to_string() } else { n.to_string() }
@@ -905,6 +914,9 @@ fn options_load(h: &Host, a: &[Data]) -> Answer {
     if !(same && key(&preset).eq_ignore_ascii_case(&key(name))) {
         let mut p = Map::new();
         p.insert("preset".into(), json!(name));
+        if let Some(on) = kept {
+            p.insert("params".into(), json!({ "enlarge": on }));
+        }
         retrace(h, item, p)?;
     }
     Ok(Data::Bool(true))

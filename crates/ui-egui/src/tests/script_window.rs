@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::script::{UiEvent, UiKind, UiValue};
 
 use super::script_dialogs::{app, frame, is_open, key, open_id, pump};
-use crate::dialogs::script_run::{CLOSE_KIND, CloseQuestion, GROWTH_KIND, GrowthQuestion, ScriptNotice, with_host};
+use crate::dialogs::color_picker;
+use crate::dialogs::script_run::{CLOSE_KIND, CloseQuestion, GROWTH_KIND, GrowthQuestion, NOTICE_KIND, ScriptNotice, with_host};
 use crate::dialogs::script_window::{self, KIND, Queued, ScriptWindow, with_window};
 use crate::{VectorcraftApp, menus, script_runs};
 
@@ -221,25 +222,65 @@ fn a_dialog_function_after_show_opens_its_own_dialog() {
     assert!(app.session.script_dialog().is_some());
 }
 
+/// Polls the run until `open` finds the question it waits at.
+fn until_open(app: &mut VectorcraftApp, open: impl Fn(&VectorcraftApp) -> bool) {
+    for _ in 0..10_000 {
+        script_runs::poll(app);
+        if open(app) {
+            return;
+        }
+        assert!(app.session.script_running(), "the run ended without its question");
+    }
+    panic!("the run's question did not open");
+}
+
 #[test]
-fn an_alert_from_a_handler_ends_the_run_and_closes_the_dialog() {
+fn an_alert_from_a_handler_opens_over_the_dialog_which_then_goes_on() {
     let mut app = app();
     start(
         &mut app,
         "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var b = w.add('button', undefined, 'Tell'); \
-        b.onClick = function () { alert('told'); }; w.add('button', undefined, 'OK'); vc.log([w.show(), e.text]);",
+        b.onClick = function () { alert('told'); e.text += '!'; }; w.add('button', undefined, 'OK'); vc.log([w.show(), e.text]);",
     );
     assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
     type_text(&app, 1, "typed");
     give(&mut app, json!({"event": "click", "control": "Tell"})).unwrap();
     assert!(until_window(&mut app), "the script takes the typed text first");
     step(&mut app, Vec::new());
-    assert!(!until_window(&mut app), "the handler's alert ends the run");
-    let report = app.session.script_report().unwrap();
-    assert!(report["message"].as_str().is_some_and(|m| m.contains("alert: a dialog cannot open inside a callback")), "{report}");
-    assert!(!is_open::<ScriptWindow>(&app) && !is_open::<ScriptNotice>(&app), "no dialog of the run stays open");
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert!(is_open::<ScriptWindow>(&app), "the dialog stays open under the alert");
+    assert!(app.session.script_window().is_none(), "the dialog takes no event while its handler waits");
+    assert!(super::script_dialogs::confirm(&mut app, NOTICE_KIND));
+    assert!(until_window(&mut app), "the dialog waits again once the handler has returned");
+    assert!(!is_open::<ScriptNotice>(&app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "typed!"]]));
+    assert!(!is_open::<ScriptWindow>(&app));
+}
+
+#[test]
+fn the_color_picker_of_a_handler_opens_over_the_dialog() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Pick'); var c = new RGBColor(); c.red = 255; \
+        b.onClick = function () { b.text = 'red ' + app.showColorPicker(c).red; }; w.add('button', undefined, 'OK'); vc.log([w.show(), b.text]);",
+    );
+    assert!(until_window(&mut app));
     step(&mut app, Vec::new());
-    assert!(!crate::dialogs::script_run::busy(&app), "the next frame takes down the dialog's window");
+    give(&mut app, json!({"event": "click", "control": "Pick"})).unwrap();
+    until_open(&mut app, |app| color_picker::script_picker(app).is_some());
+    assert!(is_open::<ScriptWindow>(&app), "the dialog stays open under the picker");
+    let id = color_picker::script_picker(&app).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    color_picker::pump(&mut app, &ctx);
+    assert!(until_window(&mut app), "the dialog waits again");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "red 255"]]));
 }
 
 #[test]
@@ -404,6 +445,568 @@ fn access_nodes(app: &mut VectorcraftApp) -> Vec<(egui::accesskit::NodeId, egui:
     access_frame(app).platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
 }
 
+/// The middle of the control `found`, called `what` when it is not there.
+fn center(found: Option<&egui::accesskit::Node>, what: &str) -> egui::Pos2 {
+    let b = found.and_then(egui::accesskit::Node::bounds).unwrap_or_else(|| panic!("no {what}"));
+    egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+}
+
+/// A click at `at`, one frame for each of its events.
+fn click(app: &mut VectorcraftApp, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(app, vec![egui::Event::PointerMoved(at)]);
+    step(app, vec![button(true)]);
+    step(app, vec![button(false)]);
+}
+
+/// `onChange` of the first field takes more host calls than one frame of the run may make.
+#[test]
+fn a_field_keeps_the_focus_and_its_typing_while_another_field_s_handler_takes_frames() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var a = w.add('edittext', undefined, ''); var b = w.add('edittext', undefined, ''); \
+         a.onChange = function () { for (var k = 0; k < 600; k++) vc.log(k); a.text += '!'; }; var r = w.show(); vc.log([r, a.text, b.text]);",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    // Each field is a text input named for screen readers with its editor, an unnamed one, inside it,
+    // and the update lists them in no fixed order.
+    let mut fields: Vec<egui::Pos2> = nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some("Text"))
+        .map(|(_, n)| center(Some(n), "edit field"))
+        .collect();
+    fields.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(fields.len(), 2);
+    click(&mut app, fields[0]);
+    step(&mut app, vec![egui::Event::Text("x".into())]);
+    click(&mut app, fields[1]);
+    script_runs::poll(&mut app);
+    assert!(app.session.script_running() && app.session.script_window().is_none(), "the handler of the first field paused");
+    step(&mut app, vec![egui::Event::Text("1".into())]);
+    step(&mut app, vec![egui::Event::Text("2".into())]);
+    let shown = |app: &VectorcraftApp, i: usize| with_window(app, |d| d.shown_text(i)).flatten();
+    assert_eq!(shown(&app, 1).as_deref(), Some("x"), "the field shows the text its handler has");
+    assert_eq!(typed(&app, 2).as_deref(), Some("12"));
+    assert!(until_window(&mut app));
+    assert_eq!(shown(&app, 1).as_deref(), Some("x!"), "the field shows what the handler left");
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, "x!", "12"])));
+}
+
+#[test]
+fn a_field_shows_its_queued_text_when_the_dialog_waits_again() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text, bold.value]);"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    assert_eq!(app.session.script_window().unwrap().nodes[1].text, "clicked", "the click's handler ran");
+    assert_eq!(queued(&app).len(), 1, "the change waits for its turn");
+    assert_eq!(with_window(&app, |d| d.shown_text(1)).flatten().as_deref(), Some("Ann"), "the field shows it meanwhile");
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "Ann", true]]));
+}
+
+/// A handler that takes more host calls than one frame of the run may make, so what the person does
+/// next waits.
+const SLOW: &str = "for (var k = 0; k < 600; k++) vc.log(k);";
+
+#[test]
+fn a_waiting_click_gives_the_script_only_the_text_typed_before_it() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, ''); var slow = w.add('button', undefined, 'Slow'); \
+             var add = w.add('button', undefined, 'Add'); w.add('button', undefined, 'OK'); var names = []; \
+             slow.onClick = function () {{ {SLOW} }}; add.onClick = function () {{ names.push(e.text); }}; var r = w.show(); vc.log([r, names, e.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+    type_text(&app, 1, "Ann");
+    with_window(&app, |d| d.take_events(vec![UiEvent::Click(3)])).unwrap();
+    type_text(&app, 1, "Bob");
+    assert!(until_window(&mut app), "the slow handler returned");
+    pump(&mut app);
+    assert!(until_window(&mut app), "the script took the first text");
+    pump(&mut app);
+    assert!(until_window(&mut app), "the script took the click");
+    assert!(queued(&app).is_empty());
+    assert_eq!(typed(&app, 1).as_deref(), Some("Bob"), "the text typed after the click stays in the field");
+    assert_eq!(app.session.script_window().unwrap().nodes[1].text, "Ann");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([1, ["Ann"], "Bob"])));
+}
+
+/// The handler before the first click left the field disabled, and that click enables it again.
+#[test]
+fn a_text_refused_before_waiting_clicks_reaches_the_script_before_the_click_that_finds_its_field_enabled() {
+    for since in [None, Some("Bob")] {
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+                 var free = w.add('button', undefined, 'Free'); var add = w.add('button', undefined, 'Add'); w.add('button', undefined, 'OK'); \
+                 var names = []; lock.onClick = function () {{ {SLOW} e.enabled = false; }}; free.onClick = function () {{ e.enabled = true; }}; \
+                 add.onClick = function () {{ names.push(e.text); }}; var r = w.show(); vc.log([r, names]);"
+            ),
+        );
+        assert!(until_window(&mut app));
+        give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+        type_text(&app, 1, "Ann");
+        with_window(&app, |d| {
+            d.take_events(vec![UiEvent::Click(3)]);
+            d.take_events(vec![UiEvent::Click(4)]);
+        })
+        .unwrap();
+        if let Some(text) = since {
+            type_text(&app, 1, text);
+        }
+        // The refused text, the click on Free, the text again, then the click on Add.
+        for left in [2, 1, 1, 0] {
+            assert!(until_window(&mut app));
+            pump(&mut app);
+            assert_eq!(queued(&app).len(), left);
+        }
+        assert!(until_window(&mut app));
+        assert_eq!(typed(&app, 1).as_deref(), since, "only a text typed since stays in the field");
+        give(&mut app, json!({"event": "close"})).unwrap();
+        run_to_end(&mut app);
+        assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, ["Ann"]])));
+    }
+}
+
+/// The click on Free enables both fields and disables Add, whose click waits behind it.
+#[test]
+fn texts_refused_before_a_waiting_click_that_is_refused_too_stay_in_their_fields() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var f = w.add('edittext', undefined, 'b'); \
+             var lock = w.add('button', undefined, 'Lock'); var free = w.add('button', undefined, 'Free'); \
+             var add = w.add('button', undefined, 'Add'); var added = 0; add.onClick = function () {{ added++; }}; \
+             lock.onClick = function () {{ {SLOW} e.enabled = f.enabled = false; }}; \
+             free.onClick = function () {{ e.enabled = f.enabled = true; add.enabled = false; }}; \
+             var r = w.show(); vc.log([r, added, e.text, f.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    type_text(&app, 2, "Bob");
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Click(4)]);
+        d.take_events(vec![UiEvent::Click(5)]);
+    })
+    .unwrap();
+    // The two refused texts, the click on Free, then the click on Add, which is refused.
+    for left in [3, 2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert!(until_window(&mut app));
+    assert_eq!((typed(&app, 1).as_deref(), typed(&app, 2).as_deref()), (Some("Ann"), Some("Bob")));
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, 0, "Ann", "Bob"])));
+}
+
+/// The script refuses the first text of the disabled field, the click on Free enables the field, and
+/// the script takes the second text. A click then does not give the first text again.
+#[test]
+fn a_refused_text_does_not_come_back_after_a_later_text_of_its_field() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+             var free = w.add('button', undefined, 'Free'); w.add('button', undefined, 'OK'); var names = []; \
+             e.onChange = function () {{ names.push(e.text); }}; lock.onClick = function () {{ {SLOW} e.enabled = false; }}; \
+             free.onClick = function () {{ e.enabled = true; }}; var r = w.show(); vc.log([r, names, e.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Change(1, UiValue::Text("Ann".into()))]);
+        d.take_events(vec![UiEvent::Click(3)]);
+        d.take_events(vec![UiEvent::Change(1, UiValue::Text("Bob".into()))]);
+    })
+    .unwrap();
+    // The refused text, the click on Free, then the later text.
+    for left in [2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+        assert_eq!(typed(&app, 1), None, "the refused text does not go back in the field");
+    }
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([1, ["Bob"], "Bob"])));
+}
+
+/// The person empties the field and types the text it showed again, then clicks Add. The Slow handler
+/// and, when its click waits, Normalize's set the field to another text before that.
+#[test]
+fn a_text_typed_back_while_a_handler_runs_is_the_one_a_later_click_reads() {
+    let ann = || UiEvent::Change(1, UiValue::Text("Ann".into()));
+    for (before, shown) in [(Vec::new(), "a"), (vec![UiEvent::Click(3)], "a"), (vec![ann(), UiEvent::Click(3)], "Ann")] {
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+                 var normalize = w.add('button', undefined, 'Normalize'); var add = w.add('button', undefined, 'Add'); var names = []; \
+                 slow.onClick = function () {{ {SLOW} e.text = 'Bob'; }}; normalize.onClick = function () {{ e.text = 'Bob'; }}; \
+                 add.onClick = function () {{ names.push(e.text); }}; var r = w.show(); vc.log([r, names]);"
+            ),
+        );
+        assert!(until_window(&mut app));
+        step(&mut app, Vec::new());
+        access_nodes(&mut app);
+        let nodes = access_nodes(&mut app);
+        let field = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
+        let add = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Add")), "Add button");
+        let ids: Vec<u64> = app.session.script_window().unwrap().nodes.iter().map(|n| n.id).collect();
+        give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+        for e in &before {
+            with_window(&app, |d| d.take_events(vec![e.clone()])).unwrap();
+        }
+        click(&mut app, field);
+        step(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_ne!(typed(&app, 1), None, "the field takes typing while the handler runs");
+        for _ in 0.."Annx".len() {
+            step(&mut app, vec![key(egui::Key::Backspace)]);
+        }
+        step(&mut app, vec![egui::Event::Text(shown.into())]);
+        assert_eq!(typed(&app, 1).as_deref(), Some(shown), "the field shows its text again");
+        click(&mut app, add);
+        let waiting = queued(&app);
+        let last = [Queued::Change(ids[1], UiValue::Text(shown.into()), None), Queued::Click(ids[4])];
+        assert_eq!(waiting[before.len()..], last, "the text waits before the click, after {before:?}");
+        for left in (0..waiting.len()).rev() {
+            assert!(until_window(&mut app));
+            pump(&mut app);
+            assert_eq!(queued(&app).len(), left);
+        }
+        assert!(until_window(&mut app));
+        give(&mut app, json!({"event": "close"})).unwrap();
+        run_to_end(&mut app);
+        assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, [shown]])), "Add reads the typed text after {before:?}");
+    }
+}
+
+/// Lock's handler left both fields disabled and Free's enabled them. The first field's handler sets the
+/// second one, whose text is typed back to the one it showed.
+#[test]
+fn a_refused_text_that_matches_its_field_follows_the_one_whose_handler_changes_the_field() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var a = w.add('edittext', undefined, 'a'); var b = w.add('edittext', undefined, 'b'); \
+             var lock = w.add('button', undefined, 'Lock'); var free = w.add('button', undefined, 'Free'); \
+             var add = w.add('button', undefined, 'Add'); var read = []; a.onChange = function () {{ b.text = 'x'; }}; \
+             lock.onClick = function () {{ {SLOW} a.enabled = b.enabled = false; }}; \
+             free.onClick = function () {{ a.enabled = b.enabled = true; }}; \
+             add.onClick = function () {{ read.push(a.text, b.text); }}; var r = w.show(); vc.log([r, read]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    type_text(&app, 2, "b");
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Click(4)]);
+        d.take_events(vec![UiEvent::Click(5)]);
+    })
+    .unwrap();
+    // The two refused texts, the click on Free, the two texts again, then the click on Add.
+    for left in [3, 2, 1, 2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, ["Ann", "b"]])));
+}
+
+#[test]
+fn escape_in_a_field_while_a_handler_runs_gives_the_typed_text_before_the_cancel() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+             slow.onClick = function () {{ {SLOW} }}; w.show();"
+        ),
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let at = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
+    let field = app.session.script_window().unwrap().nodes[1].id;
+    give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+    click(&mut app, at);
+    step(&mut app, vec![egui::Event::Text("Ann".into())]);
+    let text = typed(&app, 1).expect("the field takes typing while the handler runs");
+    assert_ne!(text, "a");
+    step(&mut app, vec![key(egui::Key::Escape)]);
+    let waiting = vec![Queued::Change(field, UiValue::Text(text), None), Queued::Cancel];
+    assert_eq!(queued(&app), waiting, "the typed text, not the one from before the typing, then the cancel");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+/// Lock's handler left the field disabled, so its text goes to the script once Free's handler has
+/// enabled it, before the cancel. The field's handler then disables the cancel button.
+#[test]
+fn a_waiting_cancel_after_a_refused_text_closes_the_dialog_whose_cancel_button_the_text_disabled() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+             var free = w.add('button', undefined, 'Free'); var c = w.add('button', undefined, 'Cancel'); w.cancelElement = c; \
+             lock.onClick = function () {{ {SLOW} e.enabled = false; }}; free.onClick = function () {{ e.enabled = true; }}; \
+             e.onChange = function () {{ c.enabled = false; }}; var r = w.show(); vc.log([r, e.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    with_window(&app, |d| d.take_events(vec![UiEvent::Click(3)])).unwrap();
+    script_window::cancel(&mut app).unwrap();
+    // The refused text, the click on Free, then the text again, which leaves the cancel waiting.
+    for left in [2, 1, 1] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert_eq!(queued(&app), [Queued::Cancel], "the cancel is not a click on the button the dialog had then");
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, "Ann"])), "the close box closed the dialog");
+}
+
+#[test]
+fn repeated_cancels_while_a_handler_runs_wait_as_one_after_the_typed_text() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+             var c = w.add('button', undefined, 'Cancel'); slow.onClick = function () {{ {SLOW} }}; \
+             c.onClick = function () {{ if (confirm('Discard ' + e.text + '?')) w.close(2); }}; w.show();"
+        ),
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let field = app.session.script_window().unwrap().nodes[1].id;
+    give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+    type_text(&app, 1, "typed");
+    script_window::cancel(&mut app).unwrap();
+    script_window::cancel(&mut app).unwrap();
+    step(&mut app, vec![key(egui::Key::Escape)]);
+    let waiting = vec![Queued::Change(field, UiValue::Text("typed".into()), None), Queued::Cancel];
+    assert_eq!(queued(&app), waiting, "the text typed before the cancels, then one cancel");
+    assert!(until_window(&mut app), "the slow handler returned");
+    pump(&mut app);
+    assert!(until_window(&mut app), "the script took the text");
+    pump(&mut app);
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert_eq!(super::script_dialogs::fields(&app, NOTICE_KIND)["message"], "Discard typed?");
+    super::script_dialogs::cancel(&mut app, NOTICE_KIND);
+    assert!(until_window(&mut app), "No keeps the dialog open");
+    pump(&mut app);
+    assert!(queued(&app).is_empty() && app.session.script_window().is_some(), "the question is asked once");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn a_cancel_after_a_text_the_script_refuses_queues_nothing_while_a_handler_runs() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var slow = w.add('button', undefined, 'Slow'); \
+             slow.onClick = function () {{ {SLOW} }}; w.show();"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Slow"})).unwrap();
+    let long = "x".repeat(16 * 1024 + 1);
+    type_text(&app, 1, &long);
+    assert!(script_window::cancel(&mut app).is_err());
+    assert!(queued(&app).is_empty());
+    assert_eq!(typed(&app, 1), Some(long), "the text stays in its field");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn alerts_from_on_show_and_on_close_open_and_the_dialog_goes_on() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('button', undefined, 'OK'); w.onShow = function () { alert('in'); vc.log('shown'); }; \
+         w.onClose = function () { alert('out'); vc.log('closing'); }; vc.log(w.show());",
+    );
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert_eq!(super::script_dialogs::fields(&app, NOTICE_KIND)["message"], "in");
+    assert!(super::script_dialogs::confirm(&mut app, NOTICE_KIND));
+    assert!(until_window(&mut app), "the dialog waits once onShow has returned");
+    give(&mut app, json!({"event": "close"})).unwrap();
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert_eq!(super::script_dialogs::fields(&app, NOTICE_KIND)["message"], "out");
+    assert!(super::script_dialogs::confirm(&mut app, NOTICE_KIND));
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!(["shown", "closing", 0]));
+    assert!(!is_open::<ScriptWindow>(&app));
+}
+
+/// A run whose dialog's Ask handler draws, then waits at `question` over the dialog.
+fn asking_over_the_dialog(question: &str) -> VectorcraftApp {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var b = w.add('button', undefined, 'Ask'); \
+             b.onClick = function () {{ {DRAW} {question}; }}; w.show(); vc.log('after');"
+        ),
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    give(&mut app, json!({"event": "click", "control": "Ask"})).unwrap();
+    app
+}
+
+#[test]
+fn the_quit_question_over_an_alert_of_a_handler_shows_it_again_or_ends_the_run() {
+    let mut app = asking_over_the_dialog("alert('told')");
+    until_open(&mut app, is_open::<ScriptNotice>);
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    assert!(is_open::<CloseQuestion>(&app));
+    super::script_dialogs::cancel(&mut app, CLOSE_KIND);
+    assert!(is_open::<ScriptNotice>(&app) && is_open::<ScriptWindow>(&app), "Cancel leaves the alert over the dialog");
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    assert!(super::script_dialogs::confirm(&mut app, CLOSE_KIND));
+    assert!(!app.session.script_running());
+    assert!(!is_open::<ScriptNotice>(&app) && !is_open::<ScriptWindow>(&app), "both close with the run");
+    assert_eq!(objects(&app), 0);
+}
+
+#[test]
+fn stopping_the_run_at_a_question_of_a_handler_closes_it_and_the_dialog() {
+    let mut app = asking_over_the_dialog("app.showColorPicker(new RGBColor())");
+    until_open(&mut app, |app| color_picker::script_picker(app).is_some());
+    assert_eq!(app.run("script.stop", json!({})).unwrap()["stopped"], true);
+    assert!(!until_window(&mut app));
+    assert!(color_picker::script_picker(&app).is_none() && !is_open::<ScriptWindow>(&app));
+    assert_eq!(objects(&app), 0);
+    let mut app = asking_over_the_dialog("alert('told')");
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert_eq!(app.run("script.stop", json!({})).unwrap()["stopped"], true);
+    assert!(!until_window(&mut app));
+    assert!(!is_open::<ScriptNotice>(&app) && !is_open::<ScriptWindow>(&app));
+    assert_eq!(objects(&app), 0);
+}
+
+#[test]
+fn events_given_while_others_wait_keep_one_click_of_a_button_and_the_last_value_of_a_control() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var go = w.add('button', undefined, 'Go'); var s = w.add('slider', undefined, 0, 0, 10); \
+         var c = w.add('checkbox', undefined, 'C'); var hits = []; go.onClick = function () { hits.push('go'); }; \
+         s.onChange = function () { hits.push(s.value); }; c.onClick = function () { hits.push(c.value); }; vc.log([w.show(), hits]);",
+    );
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        for e in [
+            UiEvent::Click(1),
+            UiEvent::Click(1),
+            UiEvent::Change(2, UiValue::Number(4.0)),
+            UiEvent::Change(2, UiValue::Number(7.0)),
+            UiEvent::Click(3),
+            UiEvent::Click(3),
+            UiEvent::Close,
+        ] {
+            d.queue(&e);
+        }
+        assert_eq!(d.queued().len(), 5, "{:?}", d.queued());
+    })
+    .unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app), json!([[0, ["go", 7, true, false]]]));
+}
+
+#[test]
+fn a_text_typed_after_a_queued_text_of_its_field_is_the_one_the_script_keeps() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+        d.type_text(1, "abc");
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    assert!(queued(&app).is_empty(), "the older text no longer waits");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app), json!([[1, "abc"]]));
+}
+
+#[test]
+fn a_queued_text_the_script_refuses_does_not_replace_the_text_typed_since() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+         lock.onClick = function () { e.enabled = false; }; w.show();",
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+        d.type_text(1, "Anna B");
+    })
+    .unwrap();
+    assert!(until_window(&mut app), "the handler disabled the field");
+    pump(&mut app);
+    assert!(queued(&app).is_empty(), "the change was refused");
+    assert_eq!(typed(&app, 1).as_deref(), Some("Anna B"));
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
 #[test]
 fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_takes_the_focus() {
     let mut app = app();
@@ -412,19 +1015,8 @@ fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_t
     step(&mut app, Vec::new());
     access_nodes(&mut app);
     let nodes = access_nodes(&mut app);
-    let center = |found: Option<&egui::accesskit::Node>, what: &str| {
-        let b = found.and_then(egui::accesskit::Node::bounds).unwrap_or_else(|| panic!("no {what}"));
-        egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
-    };
     let field = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput), "edit field");
     let ok = center(nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("OK")), "OK button");
-    let click = |app: &mut VectorcraftApp, at: egui::Pos2| {
-        let button =
-            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        step(app, vec![egui::Event::PointerMoved(at)]);
-        step(app, vec![button(true)]);
-        step(app, vec![button(false)]);
-    };
     click(&mut app, field);
     let long = "x".repeat(16 * 1024 + 1);
     step(&mut app, vec![egui::Event::Text(long.clone())]);
@@ -652,18 +1244,20 @@ fn continue_on_the_growth_question_shows_the_dialog_again_with_its_queued_click_
         for (var k = 0; k < 17; k++) { vc.run('select.all'); vc.run('edit.duplicate'); } }; vc.log([w.show(), e.text]);",
     );
     assert!(until_window(&mut app));
+    let ids: Vec<u64> = app.session.script_window().unwrap().nodes.iter().map(|n| n.id).collect();
     give(&mut app, json!({"event": "click", "control": "Grow"})).unwrap();
     type_text(&app, 1, "typed");
-    with_window(&app, |d| d.queue(&UiEvent::Click(3))).unwrap();
+    with_window(&app, |d| d.take_events(vec![UiEvent::Click(3)])).unwrap();
     until_growth(&mut app);
     assert!(is_open::<ScriptWindow>(&app), "the question opens over the dialog");
-    assert_eq!(typed(&app, 1).as_deref(), Some("typed"), "the text typed in its field waits under the question");
+    assert_eq!(with_window(&app, |d| d.shown_text(1)).flatten().as_deref(), Some("typed"), "the field shows the text under the question");
     // Enter goes to the question over the dialog, whose default is Continue, and clicks nothing
     // in the dialog under it.
     frame(&app, Vec::new());
     frame(&app, vec![key(egui::Key::Enter)]);
     assert!(!is_open::<GrowthQuestion>(&app), "Enter answers the question");
-    assert_eq!(queued(&app), vec![Queued::Click(4)], "the dialog under it takes no click from Enter");
+    let waiting = vec![Queued::Change(ids[1], UiValue::Text("typed".into()), None), Queued::Click(ids[3])];
+    assert_eq!(queued(&app), waiting, "the text waits before the click, and the dialog under it takes no click from Enter");
     pump(&mut app);
     assert!(is_open::<ScriptWindow>(&app), "Continue shows the dialog again");
     // The run waits at its dialog again, takes the typed text, then the queued click on OK.
@@ -696,13 +1290,17 @@ fn a_typed_text_stays_with_its_field_after_a_handler_adds_a_control_before_it_an
     step(&mut app, Vec::new());
     give(&mut app, json!({"event": "click", "control": "Grow"})).unwrap();
     type_text(&app, 2, "typed");
-    with_window(&app, |d| d.queue(&UiEvent::Click(4))).unwrap();
+    with_window(&app, |d| d.take_events(vec![UiEvent::Click(4)])).unwrap();
     step(&mut app, Vec::new());
     until_growth(&mut app);
     assert!(super::script_dialogs::confirm(&mut app, GROWTH_KIND));
     assert!(until_window(&mut app), "the script waits at its dialog again");
     let w = app.session.script_window().unwrap();
     assert_eq!(w.nodes[2].text, "Added", "the handler added a control before the edit field");
+    // The question opened inside Grow's handler, so the typed text waited for the handler's end.
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app), "the script takes the typed text and waits again");
+    let w = app.session.script_window().unwrap();
     assert_eq!((w.nodes[3].kind, w.nodes[3].text.as_str()), (UiKind::EditText, "typed"), "the typed text reached its field, now one place later");
     run_to_end(&mut app);
     assert_eq!(log(&app), json!([[1, "typed"]]));

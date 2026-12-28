@@ -7299,6 +7299,16 @@ effect	Points	Punkter
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	En skrifttype, der er installeret uden for skrifttypelageret, har dette navn. Fjern den med systemets skrifttypeværktøjer for at installere denne.
 	Sample Text	Prøvetekst
 @id	fontsBrowse.script	Skriftsystem
+	Browse	Gennemse
+	Category	Kategori
+	Install	Installér
+	Installed	Installeret
+@id	fontsBrowse.tabInstalled	Installerede
+	Source	Kilde
+	Sample	Prøve
+@id	fontsPanel.display	Displayskrift
+@id	fontPicker.scriptFilter	Skriftsystem
+@id	fontPicker.classScript	Skriveskrift
 	Search fonts	Søg i skrifttyper
 	Search installed fonts	Søg i installerede skrifttyper
 	Selected text	Markeret tekst
@@ -7505,7 +7515,7 @@ effect	Regular	Regular
 	System	System
 	  — substituted by {style}	  — erstattet af {style}
 	  — {n} characters from another font	  — {n} tegn fra en anden skrifttype
-	All Scripts	Alle scripts
+	All Scripts	Alle skriftsystemer
 	Any Kind	Enhver type
 	Font Technology	Skrifttypeteknologi
 font-technology	Variable	Variable

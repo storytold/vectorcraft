@@ -1641,6 +1641,16 @@ font-technology	Variable	Variables
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Una fuente instalada fuera del almacén de fuentes tiene este nombre. Quítala con las herramientas de fuentes del sistema para instalar esta.
 	Sample Text	Texto de muestra
 @id	fontsBrowse.script	Escritura
+	Browse	Examinar
+	Category	Categoría
+	Install	Instalar
+	Installed	Instalada
+@id	fontsBrowse.tabInstalled	Instaladas
+	Source	Origen
+	Sample	Muestra
+@id	fontsPanel.display	Para títulos
+@id	fontPicker.scriptFilter	Escritura
+@id	fontPicker.classScript	Caligráfica
 	Search fonts	Buscar fuentes
 	Search installed fonts	Buscar fuentes instaladas
 	Selected text	Texto seleccionado

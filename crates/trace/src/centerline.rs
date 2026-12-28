@@ -870,6 +870,44 @@ struct Reading {
     hard: bool,
 }
 
+/// Whether a line going along `d` is read across its column, or its row, and the cosine it crosses it with.
+fn crossing(d: kurbo::Vec2) -> (bool, f64) {
+    let upright = d.x.abs() >= d.y.abs();
+    (upright, if upright { d.x.abs() } else { d.y.abs() } / d.hypot())
+}
+
+/// How many points at an end of a run turn to a corner of the ink, as the skeleton does where a line is
+/// cut at a slant. `points` are (distance from that end, radius of the largest disc of ink), in px, from
+/// that end on: from a corner the discs grow by more than a pixel in six steps. Along a line of one
+/// width, straight or curved, the pixels' steps change them by up to one. A line that tapers to its end
+/// does not turn there: its discs stay small for longer than those of a corner.
+fn turned(points: impl Iterator<Item = (f64, f64)> + Clone) -> usize {
+    let mut ahead = points.clone().map(|(_, disc)| disc);
+    let mut steep = 0;
+    for (s, disc) in points {
+        ahead.next();
+        if ahead.clone().take(6).fold(0.0, f64::max) <= disc + 1.01 {
+            break;
+        }
+        if s > 2.5 * disc + 2.0 {
+            return 0;
+        }
+        steep += 1;
+    }
+    // (The last pixel that they grow by takes about two steps.)
+    if steep > 0 { steep + 2 } else { 0 }
+}
+
+/// The two points, four steps apart, that tell the direction of a run of `n` points at its point `i`
+/// when a point two steps from it is one of the `turns` at either end ([`turned`]). `None` where the
+/// points on either side tell.
+fn clear_of_turns(n: usize, turns: [usize; 2], i: usize) -> Option<(usize, usize)> {
+    let latest = n.checked_sub(turns[1] + 5).filter(|&latest| latest >= turns[0])?;
+    let near = (turns[0] > 0 && i < turns[0] + 2) || (turns[1] > 0 && i > latest + 2);
+    let from = i.saturating_sub(2).clamp(turns[0], latest);
+    near.then_some((from, from + 4))
+}
+
 /// Moves the points of `runs` to the middle of the ink and reads its width there. `meet` is how
 /// many runs meet at each node. With `shape`, also reads the width of that shape at each point.
 fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option<&Shape>) -> Option<Reading> {
@@ -879,6 +917,12 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
         let n = r.pts.len();
         let old = r.pts.clone();
         let mut here = vec![None; shape.map_or(0, |_| n)];
+        let free = r.ends.map(|end| shape.is_some() && !r.closed && !end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)));
+        let along = if free.contains(&true) { profile::distances(&old) } else { vec![] };
+        let length = along.last().copied().unwrap_or(0.0);
+        let points = along.iter().copied().zip(r.d.iter().copied());
+        let turns =
+            [if free[0] { turned(points.clone()) } else { 0 }, if free[1] { turned(points.rev().map(|(s, disc)| (length - s, disc))) } else { 0 }];
         for i in 0..n {
             // A junction stays where its pixels put it.
             let end = if i == 0 {
@@ -900,15 +944,16 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
             if d.hypot() < 1e-9 {
                 continue;
             }
-            let upright = d.x.abs() >= d.y.abs();
+            let (upright, slant) = crossing(d);
             let Some(across) = ink.across(*old.get(i)?, upright) else {
                 continue;
             };
             *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
-            let slant = if upright { d.x.abs() } else { d.y.abs() } / d.hypot();
             widths.push(across.width * slant);
             soft += usize::from(across.soft);
             if let (Some(shape), Some(m), Some(&disc)) = (shape, here.get_mut(i), r.d.get(i)) {
+                let own = clear_of_turns(n, turns, i).and_then(|(a, b)| Some(*old.get(b)? - *old.get(a)?)).filter(|d| d.hypot() >= 1e-9);
+                let (upright, slant) = own.map_or((upright, slant), crossing);
                 let read = shape.width(ink, *old.get(i)?, upright, slant, disc);
                 *m = read.map(|(width, _)| width);
                 told += usize::from(read.is_some());

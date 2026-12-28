@@ -39,6 +39,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if waiting_for_print(app) {
         return;
     }
+    // A script reads and measures type in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
@@ -189,10 +191,11 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
         }
     }
     // The screen mode is the app's: a script that sets it on any view sets it on every view.
-    if let (Some((_, before)), Some((_, now))) = (shared.first(), app.session.window_views.first())
-        && now.screen_mode != before.screen_mode
+    if let (Some((_, before)), Some(mode)) = (shared.first(), app.session.window_views.first().map(|(_, now)| now.screen_mode))
+        && mode != before.screen_mode
     {
-        app.ui.screen_mode = now.screen_mode.min(3);
+        crate::panel_docking::note_who_shows_panels(app, true);
+        app.ui.screen_mode = mode.min(3);
     }
 }
 
@@ -304,7 +307,7 @@ fn ask(app: &mut VectorcraftApp) -> bool {
         if dialog.kind == DialogKind::ColorPicker {
             // A picker that closed this frame answers the run in its own pump.
             if color_picker::script_picker(app).is_none()
-                && !script_run::busy(app)
+                && script_run::can_ask(app)
                 && let Some(color) = dialog.color
             {
                 color_picker::open_for_script(app, color, dialog.cmyk_document, dialog.profiles, dialog.picker_document.as_deref());

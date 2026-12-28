@@ -5,16 +5,10 @@ use crate::tests::panel_harness::Panel;
 use craft::behavior::Mixed;
 use vectorcraft_engine::cmd::swatchlib::DOCUMENT_SWATCHES;
 
-/// The name of the eye button next to View.
-const EYE: &str = "Press and hold to view the source image";
+include!("../../tests/support/panels/image_trace/tests.rs");
 
 /// The name of the button that opens the preset row's menu.
 const MANAGE: &str = "Manage presets";
-
-/// The Image Trace panel over `app`.
-fn panel_over(app: VectorcraftApp) -> Panel {
-    Panel::new(app, show)
-}
 
 /// The panel's settings as it shows them.
 fn shown(panel: &Panel) -> TraceUi {
@@ -39,11 +33,6 @@ fn select(panel: &mut Panel, id: NodeId) -> String {
     shown_preset(panel)
 }
 
-/// The undo steps of the active document.
-fn undo(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
-}
-
 /// The trace setting `key` the target object stores.
 fn param(app: &VectorcraftApp, key: &str) -> Option<Value> {
     find_target(app).stored.map(|t| t["params"][key].clone())
@@ -52,11 +41,6 @@ fn param(app: &VectorcraftApp, key: &str) -> Option<Value> {
 /// The children of the first selected object: the source image and the traced paths.
 fn children(app: &VectorcraftApp) -> usize {
     first_selected(app).unwrap().children().unwrap().len()
-}
-
-/// The number a field's value text shows, its unit left out.
-fn number(text: &str) -> Option<f64> {
-    text.trim_end_matches('%').trim_end_matches("px").trim().parse().ok()
 }
 
 /// Chooses `preset` from the panel's Preset picker.
@@ -68,10 +52,6 @@ fn choose(panel: &mut Panel, preset: &str) {
 /// The presets of the buttons above the Preset row that show as on.
 fn selected_preset_buttons(panel: &Panel) -> Vec<&'static str> {
     preset_buttons().into_iter().filter(|(label, _)| panel.toggled(label) == Some(Mixed::Same(true))).map(|(_, name)| name).collect()
-}
-
-fn traced_app() -> VectorcraftApp {
-    traced_app_with_ink(0)
 }
 
 #[test]
@@ -138,29 +118,6 @@ fn trace_counts_follow_selected_results_across_documents_and_history() {
 fn trace_and_open(app: &mut VectorcraftApp, preset: &str) {
     trace_with(app, preset);
     open_settings(app);
-}
-
-/// Places `img` as an unlinked PNG named `name` in the active document.
-fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
-    let (w, h) = img.dimensions();
-    let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
-        .unwrap();
-    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    app.run("file.place", json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
-}
-
-/// An image whose left half has the luminance `ink`, traced with Default.
-fn traced_app_with_ink(ink: u8) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    trace_half(&mut app, ink);
-    app
-}
-
-fn trace_half(app: &mut VectorcraftApp, ink: u8) {
-    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    let img = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(if x < 10 { [ink, ink, ink, 255] } else { [255, 255, 255, 255] }));
-    place_png(app, "half.png", img);
-    app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
 }
 
 /// Revert reloads the saved file even when its trace has the same node id and stored settings.
@@ -274,6 +231,20 @@ fn scroll_settings(panel: &mut Panel, dy: f32) {
     panel.frame();
 }
 
+/// Turns the wheel down until the settings stop moving. The settings are taller than one turn scrolls.
+fn scroll_to_last_setting(panel: &mut Panel) {
+    let mut top = panel.rect("Ignore Color").top();
+    for _ in 0..10 {
+        scroll_settings(panel, -1000.0);
+        let next = panel.rect("Ignore Color").top();
+        if next == top {
+            return;
+        }
+        top = next;
+    }
+    panic!("the settings still scroll after ten turns of the wheel");
+}
+
 #[test]
 fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     let mut app = traced_app();
@@ -302,7 +273,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
 
     let action = panel.rect("Trace");
     let first_preset = panel.rect("Auto Color").top();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     assert!(!panel.shows("Auto Color") || panel.rect("Auto Color").top() < first_preset, "the settings scroll");
     assert_eq!(panel.rect("Trace"), action, "scrolling settings leaves the action in place");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
@@ -338,7 +309,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     panel.click("Preview");
     assert_ne!(panel.app().ui.image_trace_preview, preview, "Preview starts in view in a very short panel");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     panel.click("Ignore Color");
     assert_ne!(shown(&panel).params["ignoreWhite"], ignore, "a very short panel still scrolls to the last setting");
 
@@ -645,24 +616,6 @@ fn holding_the_eye_button_shows_the_source_image_until_released() {
     panel.release();
 }
 
-/// A divider between whole percents (as a canvas drag or an agent sets it) stays as it is while
-/// the panel shows, with no undo step; an edit of the Divider slider sets it as one undo step.
-#[test]
-fn the_divider_slider_keeps_an_exact_divider_and_a_drag_is_one_undo_step() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = traced_app();
-    app.run("imageTrace.setView", json!({"view": "split", "split": 0.3025})).unwrap();
-    let steps = undo(&app);
-    let mut panel = panel_over(app);
-    panel.frame();
-    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.3025, "the panel leaves the divider as it is");
-    assert_eq!(undo(&panel.app()), steps, "no undo step");
-    panel.type_into("Divider", "80");
-    let split = first_selected(&panel.app()).unwrap().trace_split();
-    assert!(split > 0.6, "the edit moved the divider: {split}");
-    assert_eq!(undo(&panel.app()), steps + 1, "one undo step for the edit");
-}
-
 /// Two traced objects with the same settings, the first one selected: the app, the first and the second object.
 fn two_traced_objects(app: VectorcraftApp) -> (VectorcraftApp, NodeId, NodeId) {
     let mut app = app;
@@ -672,13 +625,6 @@ fn two_traced_objects(app: VectorcraftApp) -> (VectorcraftApp, NodeId, NodeId) {
     assert_ne!(a, b);
     app.run("select.set", json!({"ids": [a.0]})).unwrap();
     (app, a, b)
-}
-
-/// Types `text` into the number box of the slider row `name` without finishing the edit.
-fn type_unfinished(panel: &mut Panel, name: &str, text: &str) {
-    panel.click_role(name, craft::ui::contract::Role::SPIN_BUTTON);
-    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-    panel.type_text(text);
 }
 
 /// A value typed into a settings slider for one Image Trace object, and not finished, is dropped when another
@@ -721,39 +667,6 @@ fn an_unfinished_divider_value_is_dropped_when_another_object_is_selected() {
     assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "A keeps its divider");
 }
 
-/// Saves the traced object of `app` to a file in `dir`, makes an unsaved change for File › Revert to undo, and selects
-/// the traced object again.
-fn saved_trace(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> NodeId {
-    let id = first_selected(app).unwrap().id;
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-    app.run("file.saveAs", json!({"path": dir.join("Trace.vectorcraft")})).unwrap();
-    app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 10, "height": 10})).unwrap();
-    app.run("select.set", json!({"ids": [id.0]})).unwrap();
-    id
-}
-
-/// File › Revert drops a value typed into the Divider and not finished, though the reverted document has the same
-/// Image Trace object, with the same divider, selected again before the next frame: Enter afterwards leaves the
-/// divider as saved.
-#[test]
-fn an_unfinished_divider_value_is_dropped_by_file_revert() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = traced_app();
-    app.run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
-    let dir = vectorcraft_testkit::TempDir::new("trace-divider-revert");
-    let id = saved_trace(&mut app, &dir);
-    let mut panel = panel_over(app);
-    panel.frame();
-    type_unfinished(&mut panel, "Divider", "8");
-    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
-    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
-    let steps = undo(&panel.app());
-    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(first_selected(&panel.app()).unwrap().trace_split(), 0.4, "the divider stays as saved");
-    assert_eq!(undo(&panel.app()), steps, "no undo step");
-}
-
 /// File › Revert drops a value typed into a settings slider and not finished, though the reverted document has the
 /// same Image Trace object, with the same settings, selected again before the next frame: Enter afterwards leaves
 /// the setting as saved.
@@ -773,37 +686,6 @@ fn an_unfinished_slider_value_is_dropped_by_file_revert() {
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(param(&panel.app(), "threshold"), threshold, "the threshold stays as saved");
     assert_eq!(undo(&panel.app()), steps, "nothing was traced");
-}
-
-/// Properties shows the Divider slider of the selected Image Trace object in the Split view only,
-/// with its name and value for screen readers.
-#[test]
-fn properties_shows_the_divider_slider_in_the_split_view() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut panel = Panel::new(traced_app(), crate::panels::properties::show);
-    assert!(!panel.shows("Divider"), "no divider in the Tracing Result view");
-    panel.app().run("imageTrace.setView", json!({"view": "split", "split": 0.4})).unwrap();
-    panel.frame();
-    assert_eq!(panel.value("Divider").as_deref().and_then(number), Some(40.0));
-}
-
-/// With another object first in the selection, the eye button and the panel menu's Release
-/// act on the selected Image Trace object.
-#[test]
-fn the_trace_controls_work_when_another_object_is_selected_first() {
-    let mut app = traced_app();
-    let trace_id = first_selected(&app).unwrap().id;
-    let made = app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 10, "height": 10})).unwrap();
-    let rect = made["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [rect, trace_id.0]})).unwrap();
-    assert_eq!(first_selected(&app).unwrap().id.0, rect, "the rectangle comes first");
-    let mut panel = panel_over(app);
-    panel.press(EYE);
-    assert_eq!(panel.app().ui.trace_hold_source.as_deref(), Some(&vec![trace_id]), "the eye button shows the source image");
-    panel.release();
-    assert_eq!(panel.app().ui.trace_hold_source, None);
-    panel.app().run("imageTrace.release", json!({})).unwrap();
-    assert!(panel.app().session.active().unwrap().doc.node(trace_id).is_none(), "Release puts the source image back");
 }
 
 /// With another object first in the selection, the panel's View menu and Expand act on the
@@ -859,46 +741,6 @@ fn trace_view_and_preview_work_when_another_object_is_selected_first() {
     assert_eq!(strokes(&panel.app()), Some(json!(false)));
     panel.click("Strokes");
     assert_eq!(strokes(&panel.app()), Some(json!(true)), "Preview traces the object again");
-}
-
-#[test]
-fn advanced_is_a_section_that_stays_as_it_was_left() {
-    let mut panel = panel_over(traced_app());
-    assert!(panel.app().ui.image_trace_advanced && panel.shows("Advanced") && panel.shows("Corners"), "open at first");
-    // The section's region and heading share its name: the header's disclosure is the button.
-    panel.click_role("Advanced", craft::ui::contract::Role::BUTTON);
-    assert!(!panel.app().ui.image_trace_advanced, "the header closes it");
-    // Once the section has drawn itself closed (it animates), as production read it on a later frame.
-    panel.advance(1.0);
-    panel.frame();
-    assert!(!panel.shows("Corners"));
-    // Remembered with the UI preferences, across launches.
-    let saved: crate::state::UiState = serde_json::from_value(serde_json::to_value(&panel.app().ui).unwrap()).unwrap();
-    assert!(!saved.image_trace_advanced);
-    let old: crate::state::UiState = serde_json::from_value(json!({})).unwrap();
-    assert!(old.image_trace_advanced, "open for preferences saved before the section existed");
-    panel.click_role("Advanced", craft::ui::contract::Role::BUTTON);
-    panel.frame();
-    assert!(panel.app().ui.image_trace_advanced && panel.shows("Corners"));
-}
-
-#[test]
-fn the_sliders_and_selects_start_in_one_column() {
-    use craft::ui::contract::Role;
-    let mut panel = panel_over(traced_app());
-    panel.room(egui::vec2(320.0, 1400.0));
-    panel.frame();
-    panel.frame();
-    assert!(panel.app().ui.image_trace_advanced);
-    // Threshold sits with the main rows and the others in Advanced; the Stroke slider shows dimmed.
-    let sliders: Vec<(&str, egui::Rect)> =
-        ["Threshold", "Paths", "Corners", "Noise", "Stroke"].into_iter().map(|n| (n, panel.rect_role(n, Role::SLIDER))).collect();
-    let (_, first) = sliders[0];
-    for (name, rect) in &sliders {
-        assert_eq!(rect.left(), first.left(), "the {name} slider starts where Threshold's does");
-        assert_eq!(rect.width(), first.width(), "the {name} slider is as long as Threshold's");
-    }
-    assert_eq!(panel.rect_role("Mode:", Role::COMBO_BOX).left(), first.left(), "the Mode select starts in the sliders' column");
 }
 
 #[test]
@@ -1633,6 +1475,7 @@ fn target_sorting_everything(app: &VectorcraftApp) -> Target {
         object: app.session.active().map(|st| (st.uid, n.id)),
         is_trace: is_trace(&n),
         is_image: matches!(n.kind, NodeKind::Image(_)),
+        size: source_image(&n).map(|image| (image.width, image.height)),
         stored: n.extras().trace.as_deref().cloned(),
         any_trace,
     }

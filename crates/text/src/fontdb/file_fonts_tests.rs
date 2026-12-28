@@ -215,6 +215,21 @@ fn removing_an_installed_exact_face_uses_the_owned_snapshot_fallback() {
     assert!(db.keep_file_font_up_to(&replacement, 1).is_some(), "closing the last resource owner releases allowance");
 }
 
+/// Each live file font takes one place, which it gives back when its owner drops it.
+#[test]
+fn room_for_file_fonts_counts_the_live_ones() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let all = super::super::MAX_FILE_FACES;
+    assert!(db.has_room_for_file_fonts(all));
+    assert!(!db.has_room_for_file_fonts(all + 1));
+    let owner = blob(200.0);
+    let face = db.keep_file_font_up_to(&owner, 1).unwrap();
+    assert!(db.has_room_for_file_fonts(all - 1));
+    assert!(!db.has_room_for_file_fonts(all));
+    drop((face, owner));
+    assert!(db.has_room_for_file_fonts(all));
+}
+
 #[test]
 fn document_snapshots_and_inflight_faces_keep_only_live_allowance() {
     let db = FontDb::with_font_dirs(vec![]);

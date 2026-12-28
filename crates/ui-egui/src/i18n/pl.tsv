@@ -4569,6 +4569,16 @@ effect	Points	Punkty
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Tę nazwę ma czcionka zainstalowana poza magazynem czcionek. Aby zainstalować tę czcionkę, usuń tamtą za pomocą systemowych narzędzi do czcionek.
 	Sample Text	Przykładowy tekst
 @id	fontsBrowse.script	Pismo
+	Browse	Przeglądaj
+	Category	Kategoria
+	Install	Instaluj
+	Installed	Zainstalowana
+@id	fontsBrowse.tabInstalled	Zainstalowane
+	Source	Źródło
+	Sample	Próbka
+@id	fontsPanel.display	Tytułowe
+@id	fontPicker.scriptFilter	Pismo
+@id	fontPicker.classScript	Pisane
 	Search fonts	Szukaj czcionek
 	Search installed fonts	Szukaj zainstalowanych czcionek
 	Selected text	Zaznaczony tekst
@@ -4781,7 +4791,7 @@ effect	Regular	Normalny
 	System	System
 	  — substituted by {style}	  — zastąpiona przez {style}
 	  — {n} characters from another font	  — znaki z innej czcionki: {n}
-	All Scripts	Wszystkie skrypty
+	All Scripts	Wszystkie pisma
 	Any Kind	Dowolny rodzaj
 	Font Technology	Technologia czcionek
 font-technology	Variable	Zmienne

@@ -79,6 +79,10 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     let undrawn = sizing.undrawn(placed);
     sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
+    // What only opacity masks show stays so at another size.
+    let of_masks = sizing.made.iter().filter(|((symbol, ..), _)| report.mask_definitions.contains(symbol));
+    let of_masks: Vec<String> = of_masks.filter_map(|(_, name)| name.clone()).collect();
+    report.mask_definitions.extend(of_masks);
     changed.then_some(sizing.out)
 }
 

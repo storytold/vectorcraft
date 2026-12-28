@@ -1889,6 +1889,17 @@ file-filter	Templates	Mẫu
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Một phông chữ được cài đặt bên ngoài kho phông chữ đã có tên này. Hãy gỡ phông đó bằng công cụ phông chữ của hệ thống để cài đặt phông này.
 	Sample Text	Văn bản mẫu
 @id	fontsBrowse.script	Hệ chữ viết
+	Browse	Duyệt
+	Category	Thể loại
+	Install	Cài đặt
+	Installed	Đã cài đặt
+	Source	Nguồn
+	Sample	Mẫu
+@id	fontsPanel.display	Phông tiêu đề
+@id	fontPicker.scriptFilter	Hệ chữ viết
+@id	fontPicker.classScript	Viết tay nghệ thuật
+@id	fontsBrowse.variable	Biến thiên
+@id	fontPicker.formatVariable	Biến thiên
 	Search fonts	Tìm phông chữ
 	Search installed fonts	Tìm phông chữ đã cài đặt
 	Selected text	Văn bản đã chọn

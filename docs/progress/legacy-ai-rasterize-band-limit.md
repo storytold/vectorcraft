@@ -1,0 +1,1 @@
+Legacy `.ai` export counts all the pixels of a Rasterize image that is drawn in bands toward the images that symbol expansions may render in one file. An instance whose bands don't fit there is written without its art's effects, with a warning. Tests: `the_bands_of_a_long_rasterize_image_count_their_pixels`, `charges_more_pixels_without_an_image`.
