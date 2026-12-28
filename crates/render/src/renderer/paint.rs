@@ -161,6 +161,7 @@ impl Renderer {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
+                    self.count_painted(ctx, f, bp, false);
                     self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || paint_bounds(&fl.paint), &mut |r, ctx, f| {
                         ctx.set_transform(f.view);
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
@@ -180,6 +181,7 @@ impl Renderer {
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
+                    self.count_painted(ctx, f, bp, false);
                     let bounds = paint_bounds(&st.paint);
                     match p.bands {
                         None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
@@ -753,6 +755,7 @@ impl Renderer {
     /// `moved` ([`MovedKey`]).
     fn keep_stroke(&mut self, key: StrokeKey, e: StrokeEntry, moved: Option<MovedKey>) {
         self.strokes.insert(key, e);
+        self.made_strokes += usize::from(self.made_again);
         if let Some(mk) = moved {
             self.moved_strokes.insert(mk, key);
         }

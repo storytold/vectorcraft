@@ -100,7 +100,7 @@ type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
-fn geom_key(a: &Node) -> usize {
+pub(crate) fn geom_key(a: &Node) -> usize {
     let at = std::ptr::from_ref(a) as usize;
     match a.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
@@ -656,7 +656,7 @@ impl Renderer {
         self.moved_strokes.clear();
         self.char_strokes.clear();
         self.effect_strokes.clear();
-        self.type_edges.clear();
+        self.clear_drawn_pixels();
         self.stroke_slices.clear();
         self.moved_slices.clear();
         self.geom.clear();
@@ -669,12 +669,16 @@ impl Renderer {
         self.snapped_clips.clear();
         self.letters_grids.clear();
         self.clip_paints.clear();
-        self.shadows.clear();
-        self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
         self.shown_bounds.clear();
         self.let_go_of_measured();
+    }
+
+    pub(crate) fn clear_drawn_pixels(&mut self) {
+        self.shadows.clear();
+        self.pixel_fx.clear();
+        self.type_edges.clear();
     }
 
     /// When a plug-in has been installed or removed since the last check
@@ -709,7 +713,7 @@ impl Renderer {
             self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
-            self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
+            self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // Symbol art can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0) && !holds_instance(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
@@ -983,9 +987,10 @@ impl Renderer {
         if self.adds_nothing_strictly(f, a) {
             return;
         }
-        if f.patch_rejected() || self.skipped(f, a) {
+        if f.patch_rejected() || self.skipped(f, a) || self.past_made_art(f, a) {
             return;
         }
+        self.render_queued(ctx);
         // An image masked by one white shape painted straight into the shape, as an image in a
         // clip group is (envelopes with Preserve Shape Using Transparency cut distorted images into
         // many such pieces).
@@ -1108,6 +1113,7 @@ impl Renderer {
             self.backdrop.take(),
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
+            std::mem::take(&mut self.queued),
         );
         let image_left_out = self.image_left_out.replace(false);
         let failures = crate::paint::decode_failures();
@@ -1154,7 +1160,7 @@ impl Renderer {
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
-        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued) = outer;
         self.shared_masks = shared_masks;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
@@ -2224,8 +2230,9 @@ impl Renderer {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
             self.knockout_passes += u32::from(nests);
+            let made = self.made_drawn;
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.knockout_add(ctx, f, c, backdrop.as_ref());
+            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
         });
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
@@ -2266,8 +2273,9 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
+            let made = self.made_drawn;
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.knockout_pass(ctx, f, piece, Compose::Plus);
+            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }
         self.in_warp_run = outer;
         self.nested -= 1;

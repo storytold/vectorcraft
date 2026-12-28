@@ -475,6 +475,7 @@ fn rasterize(
         band_pixels,
         coverage_opacity: f.opts.coverage_opacity,
         coverage_bands: f.opts.coverage_bands,
+        made_art: f.opts.made_art,
         leaves_out: leaves_out(f.opts),
     };
     #[cfg(test)]
@@ -509,6 +510,8 @@ struct TileDraw<'a> {
     coverage_opacity: bool,
     /// Plan Rasterize bands as a coverage draw does ([`RenderOptions::coverage_bands`]).
     coverage_bands: bool,
+    /// The most art of live objects and effects that the tile draws ([`RenderOptions::made_art`]).
+    made_art: Option<u64>,
     /// The template layers and guides left out ([`leaves_out`]).
     leaves_out: (bool, bool, bool),
 }
@@ -606,6 +609,7 @@ fn rasterize_as<T>(
         rasterize_bands: tile.band_pixels.is_some(),
         coverage_opacity: tile.coverage_opacity,
         coverage_bands: tile.coverage_bands,
+        made_art: tile.made_art,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
         skip_templates: tile.leaves_out.0 || proof.is_some(),
@@ -726,8 +730,11 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
         }
     }
     let guard = Restore;
+    let left_out = crate::made_art_left_out();
     let out = f(&mut r);
     drop(guard);
+    // Art made without what a tile left out is not kept for the tiles that draw all of it.
+    let keep = keep && crate::made_art_left_out() == left_out;
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if keep && c.depth == 0 {
@@ -978,6 +985,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
+            let made_left_out = crate::made_art_left_out();
             let view_sensitive = view_can_change(doc, &def.art);
             let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
@@ -1030,10 +1038,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let deps = crate::fx::Reads::of_all(def.art.iter().map(|a| &**a)).any().then(|| Deps::of(doc));
             // A cancelled export drew part of the tile, which is not kept for later frames. A tile
             // whose Rasterize images depended on the band work left in the frame is kept only until
-            // this render ends. A tile that shows a preview while its file is read is not kept.
+            // this render ends. A tile that shows a preview while its file is read is not kept, and
+            // neither is one that left out art past its limit.
             let previewed = crate::placed_document::stand_ins() != previews;
+            let incomplete = crate::made_art_left_out() != made_left_out;
+            r.made_art_omitted |= incomplete;
             CACHE.with(|c| {
-                if !keep || previewed || vectorcraft_doc::cancel::is_cancelled() {
+                if !keep || previewed || incomplete || vectorcraft_doc::cancel::is_cancelled() {
                     return;
                 }
                 let mut c = c.borrow_mut();
