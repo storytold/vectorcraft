@@ -122,6 +122,15 @@ impl<'a> Measure<'a> {
         self.measured.borrow_mut().insert(n, art);
         art
     }
+
+    /// The glyphs of unprojected text can draw past the box of its frame or path.
+    fn glyphs(&self, n: &Node) -> Option<Rect> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        if n.projection().is_some() {
+            return None;
+        }
+        vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset())
+    }
 }
 
 /// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
@@ -176,7 +185,9 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
     let hit = |b: Rect| overlaps(b, r);
     let mut any = false;
-    printed(n, measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
+    printed(n, measure, &mut |n, b, room| {
+        any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))) || measure.glyphs(n).is_some_and(hit);
+    });
     any
 }
 
@@ -309,9 +320,11 @@ fn art_bounds(doc: &Document) -> Option<Rect> {
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
         printed(l, &measure, &mut |n, b, room| {
-            let b = match (room != b).then(|| measure.brush_art(n)) {
+            let brush = (room != b).then(|| measure.brush_art(n));
+            let b = measure.glyphs(n).map_or(b, |ink| b.union(ink));
+            let b = match brush {
                 Some(Some(Some(art))) => b.union(art),
-                Some(None) => room,
+                Some(None) => b.union(room),
                 _ => b,
             };
             all = Some(all.map_or(b, |a| a.union(b)));

@@ -598,6 +598,28 @@ fn artboard_range_skip_blank_and_ignore() {
 }
 
 #[test]
+fn print_includes_glyph_ink_that_reaches_past_an_area_text_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let blank = settings(json!({"skipBlank": true}));
+    let ignore = settings(json!({"artboards": "ignore"}));
+    for (ink_left, prints) in [(96.0, true), (102.0, false)] {
+        let mut d = doc(100.0, 100.0, &[]);
+        let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        // Use measured ink that is independent of which fonts the test machine has installed.
+        text.cached_bounds = Some(Rect::new(ink_left, 30.0, 110.0, 50.0));
+        let id = d.alloc_id();
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+
+        assert_eq!(crate::print::print_regions(&d, &blank).is_ok(), prints);
+        let all = crate::print::print_regions(&d, &ignore).unwrap();
+        assert_eq!(all, [(None, Rect::new(ink_left, frame.y0, frame.x1, frame.y1))]);
+    }
+}
+
+#[test]
 fn skip_blank_leaves_out_art_that_draws_nothing() {
     let red = || rgb(1.0, 0.0, 0.0);
     // The opacity of the square and of the layer it is on, its paint, and whether it prints.
