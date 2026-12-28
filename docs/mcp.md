@@ -51,8 +51,11 @@ Every file an agent's request opens or saves in the window stays inside the agen
 first used). A request outside them is refused, as with `--automation-read-root`. The person at the keyboard
 is not confined, except in some dialogs. When the person answers a dialog that holds a path the agent supplied,
 the work stays inside the agent folders. To lift the limit, replace the paths the agent supplied or dismiss the
-dialog and start again. The [Control protocol](control-protocol.md) lists the other cases in which an answer is
-confined, and those that only dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
+dialog and start again. Text the agent typed counts as the agent's while its field still has the focus, whoever
+leaves the field: move the focus away first, then enter another path. In Preferences, a folder row is the
+person's once they type another folder in it or choose one with Browse…, also the one the agent gave.
+The [Control protocol](control-protocol.md) lists the other cases in which an answer is confined, and those that only
+dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
 
 While agents may use VectorCraft but it is closed, Preferences › AI Integrations chooses what plain `mcp`
 does: open VectorCraft and wait for it (the default), run the call in a session without a window confined to
@@ -1240,7 +1243,8 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    terminal, or press **Copy JSON Configuration** for a client that reads its servers from a file. Both hold the
    path of this install's `vectorcraft-cli`, and the command quotes it where it has spaces; a Flatpak runs the tool
    through `flatpak run`, and an AppImage through the `.AppImage` file with `--cli`. The command registers the server
-   for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on.
+   for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on;
+   a Nightly build refuses that variable, so its command names none.
    A Flatpak can't reach the agent folders until you grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
@@ -1273,7 +1277,8 @@ for one server. In the release Flatpak the tool asks the host to run the same in
 which needs the package's `--talk-name=org.freedesktop.Flatpak` and `--share=network` permissions. If the host
 can't start that copy, the call answers with an error; open VectorCraft yourself then. When the command has
 `--env=VECTORCRAFT_CONFIG_DIR=…`, give the absolute path of a folder that is the same one in every sandbox, not
-one in `/tmp`: the tool passes the value on to the copy it opens, which runs in a sandbox of its own. On Windows,
+one in `/tmp`: the tool passes the value on to the copy it opens, which runs in a sandbox of its own. A Nightly build
+does not take that variable, and its tool does not pass it on. On Windows,
 a client that ends the tool's process tree when it closes also ends a window the tool opened while
 `VECTORCRAFT_CONFIG_DIR` was set. Open VectorCraft yourself to keep it open. With a client from the Microsoft
 Store, use a folder outside `%APPDATA%`: Windows puts files that such a client's window creates there in the
@@ -14339,8 +14344,9 @@ If `ids` names a group, its larger child path, and a smaller separate path, the 
 Text cannot be the boundary. Without `boundary`, the command checks a clipped Grid of 1 to 64 copies when the only
 shapes are type on a path and some type is larger than the chosen path. It returns an error if none of the letters'
 boxes overlap the path's bounding box. The check leaves out type with strokes, effects, inline graphics, perspective
-or paint on its path, a boundary with shape effects, backdrop options, and a `sourceSelection` other than `together`. Name
-the path as `boundary` to make the Repeater anyway. Saved action and journal steps skip this check.
+or paint on its path, a boundary with shape effects, the settings that read the backdrop (`scaling: "backdropContent"`,
+`rotateByTone: true` and `colorizer: "backdropContent"`), and a `sourceSelection` other than `together`. Name the
+path as `boundary` to make the Repeater anyway. Saved action and journal steps skip this check.
 The Repeater keeps the shapes, then the boundary, as its source.
 The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
 own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
@@ -18366,7 +18372,8 @@ the menu's choices nor a pattern the document had when the dialog opened, an unk
 direction. A menu field also takes the value it already holds, and an empty tile is the brush's own tile. A number field
 refuses a value that is not a number. In Hue Shift mode `keyColor` takes a color such as `"#446688"`,
 `{"c": 100, "m": 50, "y": 0, "k": 25}` or a color object with a `model`, as `brush.get` returns it, whose components are
-kept as they are. It refuses any other value.
+kept as they are. It also takes the other forms of a color that commands take, such as `[0.2, 0.4, 0.5]`. It refuses an
+object with a `model` whose components are missing, belong to another model or are not finite, and a value that is no color.
 
 `ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.flattenerPresetsDialog` and `ui.perspectivePresetsDialog` take a
 `selected` preset name. For print, PDF, and flattener presets, only the letters A to Z match in either case.
@@ -23212,7 +23219,8 @@ Batch exports (#1935):
   when the same batch saves another under its name. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
-  mobile and density rows included.
+  mobile and density rows included. Saved `folders` other than `rows` still sort the files when `subfolders` is saved as
+  false; `subfolders: false` in the call itself turns them off, unless the call also gives `folders`, which wins.
 - **What the dialog keeps:** the Export for Screens dialog opens on the document's own export settings
   (`document.exportSettings`). For a setting the document doesn't have, it opens on the one the dialog was last accepted
   with, also after a restart (`lastScreenExport` in `prefs.get`; the artboards and assets that were chosen are not kept).
@@ -23229,7 +23237,7 @@ Batch exports (#1935):
   the dialog exports to the folder the active document is saved in, in place of `folder`. A document that was never saved
   or whose folder is in a temporary, cache or cloud storage folder exports to `folder`.
   The cloud storage folders are OneDrive's on Windows, and on macOS iCloud Drive (`~/Library/Mobile Documents`) and
-  `~/Library/CloudStorage`.
+  `~/Library/CloudStorage`. Folders under `/run/user` on Linux and `~/Library/Containers` on macOS count as temporary.
 - **Extended dialog options:** with the dialog's More Options on (the preference `exportForScreensExtended`; off by
   default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
   Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of Create
@@ -31030,7 +31038,8 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
   rounds to six decimals. That includes a `strength` of `null` without a relief, where a number is an error. A call that
   changes nothing records no undo step. In a blend key that the blend turns, `drawn: true`
   takes the corners where the canvas shows them and keeps the rest of the Mockup where it is drawn, as in
-  `path.moveAnchor`. The handles on the canvas send it there.
+  `path.moveAnchor`. The handles on the canvas send it there. `object.mockup.info` reports the corners as they are stored,
+  so leave `drawn` out to give those back.
 - `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the

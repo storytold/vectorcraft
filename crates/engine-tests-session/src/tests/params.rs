@@ -776,6 +776,35 @@ fn a_batch_checks_its_steps() {
     );
 }
 
+/// A texture file named by anything but text is refused before a batch's first step runs. The file itself is not read
+/// then: an earlier step may write it.
+#[test]
+fn a_batch_checks_the_texture_files_of_its_effects() {
+    let check = |command: &str, texture: Value| {
+        let mut params = json!({"params": {"textureImage": texture}});
+        params[if command == "effect.setParams" { "index" } else { "effect" }] =
+            if command == "effect.setParams" { json!(0) } else { json!("distort.glass") };
+        check_params("command.batch", &json!({"commands": [{"command": "select.all"}, {"command": command, "params": params}]}))
+    };
+    for command in ["effect.apply", "appearance.addEffect", "effect.setParams"] {
+        for (texture, says) in [
+            (json!({"path": 5}), "`path` must be a string"),
+            (json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+            (json!({"name": "a.png", "dataBase64": []}), "`dataBase64` must be a string"),
+        ] {
+            match check(command, texture.clone()) {
+                Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, says), "{texture}"),
+                other => panic!("{command} {texture}: {other:?}"),
+            }
+        }
+        for texture in [json!({"path": "not-written-yet.png"}), json!({"path": null, "dataBase64": "AAAA"})] {
+            assert!(check(command, texture.clone()).is_ok(), "{command} {texture}");
+        }
+    }
+    let number = check("effect.apply", json!(5)).unwrap_err().to_string();
+    assert!(number.contains("textureImage: give {path}"), "{number}");
+}
+
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
 /// is named (`effect.apply`) and where the document says which it is (`effect.setParams`).
 #[test]

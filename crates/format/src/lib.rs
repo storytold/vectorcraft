@@ -437,6 +437,11 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 /// Existing mounted art keeps its owners and follows the requested display or wire order.
 pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
     let art = StoredArt::read_all(d);
+    put_clipping_paths_with(d, art, at);
+}
+
+/// [`put_clipping_paths`] with `art`, all the stored brush art of `d` ([`StoredArt::read_all`]).
+fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc::ClippingPathAt) {
     if art.is_empty() {
         d.put_clipping_paths(at);
         return;
@@ -1003,13 +1008,15 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
         )));
     }
     depth_notes.extend(beyond.note());
-    depth_notes.extend(vectorcraft_doc::mockup::unusable_note(lost_mockups.get()));
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
     // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
     // guides become nodes: it goes under them).
-    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    // The art of the stored brushes is read here, so the Mockups that open as plain art in it count too.
+    let (brush_art, lost_in_brushes) = vectorcraft_doc::mockup::counting_unusable(|| StoredArt::read_all(&doc));
+    put_clipping_paths_with(&mut doc, brush_art, vectorcraft_doc::ClippingPathAt::Top);
+    depth_notes.extend(vectorcraft_doc::mockup::unusable_note(lost_mockups.get() + lost_in_brushes));
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.
@@ -2004,6 +2011,34 @@ mod tests {
         let loaded = load_file(&bytes).unwrap();
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
         assert_eq!(loaded.depth_notes, [vectorcraft_doc::mockup::unusable_note(2).unwrap()]);
+    }
+
+    /// The Mockups in the art of stored brushes count with those of the drawing, each once: also in a brush whose art is
+    /// read twice to find its key color, and in one that the load writes back with its clipping path moved.
+    #[test]
+    fn an_unusable_mockup_in_a_stored_brush_is_in_the_warning() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let brush = |name: &str| {
+            let art = Node::new(NodeId(1), NodeKind::Group { children: vec![leaf(2), leaf(3)], clip: true });
+            let mut value = serde_json::to_value(Brush { name: name.into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }).unwrap();
+            value["art"]["mockup"] = serde_json::json!({});
+            value
+        };
+        let mut keyless = brush("Keyless");
+        keyless["colorization"] = serde_json::json!({"method": "hueShift"});
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush("Plain"), keyless]));
+        let mut wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let notes = |wire: &serde_json::Value| load_file(&serde_json::to_vec(wire).unwrap()).unwrap().depth_notes;
+        assert_eq!(notes(&wire), [vectorcraft_doc::mockup::unusable_note(2).unwrap()], "the brushes alone");
+        wire["document"]["layers"][0]["kind"]["children"] = serde_json::json!([{"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}}]);
+        assert_eq!(notes(&wire), [vectorcraft_doc::mockup::unusable_note(3).unwrap()], "one warning for the drawing and its brushes");
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference

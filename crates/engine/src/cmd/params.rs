@@ -455,7 +455,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// for a filter that keeps one must have four finite coefficients and a finite inverse, a
 /// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, a stored
 /// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
-/// `_rasterEffects` for Transform must be a list of raster and Transform effects.
+/// `_rasterEffects` for Transform must be a list of raster and Transform effects. A `textureImage` must be
+/// a texture's text or name a file with text ([`super::effectcmd::check_texture_type`]).
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -496,6 +497,9 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
         && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
     {
         return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
+    }
+    if let Some(texture) = given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE) {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -1196,6 +1200,13 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
             check_effect_params(id, effect, given)?;
         }
+    }
+    // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
+    if id == "effect.setParams"
+        && let Some(texture) = params.get("params").and_then(|given| given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE))
+        && texture.is_object()
+    {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.

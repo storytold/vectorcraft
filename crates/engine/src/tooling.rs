@@ -2593,12 +2593,13 @@ impl Session {
     /// The outlines of the art a drag of the active tool transforms, where the canvas drew it before
     /// the drag, while the tool asks for them ([`Tool::shows_original`]): the objects selected whole
     /// and the paths with selected anchors. None while no preview has moved the art, as with Real-time
-    /// Drawing off, where it stays in place until the release. They are kept for as long as the
-    /// previews start from the same document.
+    /// Drawing off, where it stays in place until the release, or with an object selected in a symbol
+    /// instance's art, which stays where it is. They are kept for as long as the previews start from
+    /// the same document.
     fn original_outlines(&mut self) -> Option<Overlay> {
         let kept = self.original_outlines.take();
         let st = self.active().filter(|_| self.tool.shows_original())?;
-        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued)?;
+        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued && !std::sync::Arc::ptr_eq(&it.doc, &st.doc))?;
         let snapshot = (st.uid, it.revision);
         let outlines = kept.filter(|o| o.snapshot == snapshot).unwrap_or_else(|| {
             let mut ids = it.selection.whole();

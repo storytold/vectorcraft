@@ -198,7 +198,8 @@ the limit. To lift it, type or choose a different path in each field that holds 
 the dialog and start again. A parameter dialog that a request opened with fixed parameters (a `__params` of
 `ui.paramDialog` that is not empty) runs its command inside the roots whoever answers it and whatever its fields hold;
 only dismissing it lifts the limit. A path the app fills in from its own defaults keeps the person's usual access.
-In Preferences, OK and Apply check each folder value supplied by automation against the window's roots.
+In Preferences, OK and Apply check each folder value supplied by automation against the window's roots, until the
+person types another folder in that row or chooses one with Browse…, also the same one.
 The preferences that move folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app

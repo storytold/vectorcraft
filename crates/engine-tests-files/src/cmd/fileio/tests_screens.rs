@@ -1345,6 +1345,22 @@ fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
     assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
 }
 
+/// Open Location set on its own keeps the last export's folder per format, and an asset export then writes into it. One
+/// that turns Create Sub-folders off itself writes no folder.
+#[test]
+fn an_asset_export_keeps_a_saved_folder_per_format() {
+    let mut s = session(1);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("assets.add", &json!({"multiple": false})).unwrap();
+    s.keep_screen_export(json!({"folders": "format", "subfolders": false, "formats": []}).as_object().cloned().unwrap());
+    s.execute("assets.settings.set", &json!({"openLocation": false})).unwrap();
+    let mut name = |params: Value| files(&s.execute("assets.export", &params).unwrap())[0].0.clone();
+    let sorted = name(json!({"formats": [{"format": "svg"}]}));
+    let flat = name(json!({"formats": [{"format": "svg"}], "subfolders": false}));
+    assert_eq!(sorted, format!("svg/{flat}"));
+    assert!(!flat.contains('/'), "{flat}");
+}
+
 /// The Asset Export panel's export notes the options of its request, not those of the settings
 /// the document remembers.
 #[test]

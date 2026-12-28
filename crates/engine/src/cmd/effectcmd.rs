@@ -1401,9 +1401,23 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
         }
-        _ => return Err(bad(cmd, "textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it")),
+        _ => return Err(bad(cmd, TEXTURE_FORMS)),
     }
     Ok(())
+}
+
+/// The refusal of a `textureImage` that is neither a file nor a stored texture.
+const TEXTURE_FORMS: &str = "textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it";
+
+/// Refuses the `textureImage` `texture` of command `cmd` when it is of no type [`load_texture`] takes, or when it names a
+/// file with a `path`, `name` or `dataBase64` that is not text. It reads no file, so the steps of a batch are checked
+/// with it before the first one runs.
+pub(super) fn check_texture_type(cmd: &str, texture: &Value) -> Result<()> {
+    match texture {
+        Value::String(_) => Ok(()),
+        Value::Object(_) => ["path", "name", "dataBase64"].into_iter().try_for_each(|key| super::text_or_null(texture, key, cmd).map(drop)),
+        _ => Err(bad(cmd, TEXTURE_FORMS)),
+    }
 }
 
 // ---------- Expand Appearance ----------

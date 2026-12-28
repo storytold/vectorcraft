@@ -55,7 +55,7 @@ pub struct ActionStudioUi {
     pub seen: u64,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
-    /// The number of entries played, pending announcement. The panel announces it in its own
+    /// The number of entries played since the last announcement. The panel announces it in its own
     /// window after drawing. If the panel is hidden, `advance_playback` announces it.
     pub played: Option<usize>,
 }
@@ -65,10 +65,11 @@ fn played_text(count: usize) -> String {
     if count == 1 { tl!("1 item played").to_string() } else { crate::i18n::fmt(tl!("{n} items played"), &[("n", &count.to_string())]) }
 }
 
-/// Queues a nonzero playback count for announcement and requests a repaint when a UI context is available.
+/// Adds a nonzero playback count to the one waiting to be announced and requests a repaint when a UI context is
+/// available.
 fn queue_played(app: &mut VectorcraftApp, count: usize) {
     if count > 0 {
-        app.ui.action_studio_ui.played = Some(count);
+        *app.ui.action_studio_ui.played.get_or_insert(0) += count;
         if let Some(ctx) = app.ui_ctx.as_ref() {
             ctx.request_repaint();
         }
@@ -2258,6 +2259,23 @@ mod tests {
             !panel.take_said().iter().any(|said| said == &single_played || said.ends_with(" items played")),
             "failed playback has no completion announcement"
         );
+    }
+
+    /// Playbacks that end before the panel is drawn again are announced as one count.
+    #[test]
+    fn playbacks_that_end_in_one_frame_are_counted_together() {
+        let (app, _) = grouped_app();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.take_said();
+        queue_played(&mut panel.app(), 1);
+        queue_played(&mut panel.app(), 2);
+        panel.frame();
+        let counts = [1, 2, 3].map(played_text);
+        let said: Vec<String> = panel.take_said().into_iter().filter(|said| counts.contains(said)).collect();
+        assert_eq!(said, [played_text(3)]);
+        panel.frame();
+        assert_eq!(panel.app().ui.action_studio_ui.played, None, "announced once");
     }
 
     fn record_broken_step(app: &mut VectorcraftApp) -> u64 {
