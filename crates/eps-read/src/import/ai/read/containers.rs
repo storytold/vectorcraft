@@ -2449,8 +2449,7 @@ impl<'a> Reader<'a> {
 
     /// Take apart the groups of linked type used as a mask that are too deep for the document after all, for a mask over
     /// several layers or an outer clipping path added a level around them since [`Self::group_linked_type`]: their type
-    /// doesn't clip, with a warning. Another one when painted frames keep an opacity mask whose art is too deep, which the
-    /// document leaves out. An error past the limit of objects.
+    /// doesn't clip, with a warning. An error past the limit of objects.
     pub(super) fn unclip_deep_linked_type(&mut self) -> Result<(), String> {
         if self.linked_clips.is_empty() {
             return Ok(());
@@ -2463,12 +2462,21 @@ impl<'a> Reader<'a> {
         if any {
             self.type_unclipped();
         }
+        self.count_copies(copies)
+    }
+
+    /// Warn when painted frames of linked type used as a mask keep an opacity mask whose art is too deep, which the document
+    /// leaves out. The levels are final once [`Self::settle_waiting_groups`] has taken out the groups that stand for a
+    /// layer's art.
+    pub(super) fn note_lost_type_masks(&mut self) {
+        if self.linked_clips.is_empty() {
+            return;
+        }
         let mut depths = HashMap::new();
         if self.doc.layers.iter().any(|layer| loses_type_mask(layer, 1, &self.linked_clips, &mut depths)) {
             self.skipped += 1;
             self.warn(TYPE_MASK_LEFT_OUT);
         }
-        self.count_copies(copies)
     }
 
     /// Make the asset members that name a group its type replaced (`legacy_slot_ids`) name that type.
@@ -6086,6 +6094,35 @@ mod tests {
             reader.nodes = read;
             assert_eq!(reader.unclip_deep_linked_type(), unclipped, "{read} objects read");
             assert_eq!((reader.nodes, reader.warnings.as_slice()), (read + 1, [MASK_NOT_CLIPPED.to_string()].as_slice()));
+        }
+    }
+
+    /// A group that stands for its layer's art goes at the end, and what it held is a level less deep: an opacity mask of
+    /// painted linked type that fits then is kept without a warning. A group that stays leaves the mask too deep.
+    #[test]
+    fn a_type_mask_that_fits_once_the_layer_takes_its_art_has_no_warning() {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        for waits in [true, false] {
+            let mut reader = Reader::new(&[]);
+            let mut frame = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Type", Default::default()))));
+            assert!(is_painted(&frame));
+            frame.extras_mut().mask = Some(Box::new(OpacityMask::new(leaf(2), true)));
+            reader.linked_clips.insert(NodeId(1), NodeId(1));
+            // The layer and the group of its art are over these groups, and the frame is at the last level.
+            let mut top = frame;
+            for id in 0..vectorcraft_doc::MAX_DEPTH as u64 - 3 {
+                top = group_of(100 + id, vec![top], false);
+            }
+            let mut art = group_of(200, vec![top], false);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(leaf(3), true)));
+            if waits {
+                reader.waiting_groups.insert(NodeId(200), LayerMark::Art);
+            }
+            let mut layer = Node::layer(NodeId(201), "Layer 1", LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(art));
+            reader.doc.layers = vec![Arc::new(layer)];
+            let Ok(read) = reader.finish() else { panic!("the file is read") };
+            assert_eq!(read.warnings.iter().any(|w| w == TYPE_MASK_LEFT_OUT), !waits, "waits {waits}: {:?}", read.warnings);
         }
     }
 
