@@ -658,18 +658,23 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             roots = vec![group_nodes(d, &roots)?];
         }
         // Every copy is made first, and all of them go in with one insertion.
+        let on_area_before = super::object::on_drawing_area(d, &roots);
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
+        let mut copied_on_area: Vec<NodeId> = vec![];
         for c in &cells {
             if c.row == 0 && c.col == 0 {
                 continue;
             }
             let m = place(c);
-            for ((_, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
+            for ((orig_id, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
                 n.transform(m, sc);
                 super::object::keep_pixel_aligned(&mut n, sc);
+                if on_area_before.contains(orig_id) {
+                    copied_on_area.push(n.id);
+                }
                 copied.push(n.id);
                 list.push(n);
             }
@@ -681,6 +686,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             }
             d.insert_beside(lists, false)?;
             super::typecmd::refresh_bounds_of(d, &copied);
+            super::object::ensure_stayed_on_drawing_area(d, &copied_on_area)?;
         }
         if first != Affine::IDENTITY {
             for id in &roots {
@@ -689,6 +695,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
                     super::object::keep_pixel_aligned(n, sc);
                 }
             }
+            super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         }
         let mut out: Vec<NodeId> = roots.clone();
         out.extend(copied);

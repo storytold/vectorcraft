@@ -1118,6 +1118,9 @@ pub(super) fn build_weighing(
     doc.prune_assets();
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
+    doc.large_canvas |= canvas_scale != 1.0;
+    // The page may have given the artboard after the reader centered the drawing area.
+    doc.recenter_canvas();
     Ok((doc, notes))
 }
 

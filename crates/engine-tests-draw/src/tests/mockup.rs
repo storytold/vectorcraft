@@ -226,10 +226,16 @@ fn the_artwork_follows_its_photo() {
     }
 }
 
+/// Makes the canvas infinite, so that no drawing area ends before the coordinates do → how far they reach.
+fn infinite_edge(s: &mut Session) -> f64 {
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    s.doc().unwrap().doc.coord_limit()
+}
+
 #[test]
 fn making_a_mockup_refuses_artwork_beyond_the_canvas() {
     let (mut s, photo) = photo();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     s.execute("object.move", &json!({"ids": [photo.0], "dx": edge - 500.0, "dy": 0})).unwrap();
     let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     refused(&mut s, "object.mockup.make", json!({"photo": photo.0, "ids": [square.0], "placement": {"x": 250}}), "artwork reaches beyond the canvas");
@@ -238,7 +244,7 @@ fn making_a_mockup_refuses_artwork_beyond_the_canvas() {
 #[test]
 fn rebuilding_a_mockup_refuses_artwork_beyond_the_canvas() {
     let (mut s, photo, _, id) = mockup();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     select(&mut s, &[photo]);
     s.execute("object.move", &json!({"dx": edge - 500.0, "dy": 0})).unwrap();
     select(&mut s, &[]);
@@ -255,7 +261,7 @@ fn rebuilding_a_mockup_refuses_artwork_beyond_the_canvas() {
 #[test]
 fn a_mockup_drag_keeps_its_last_place_inside_the_canvas() {
     let (mut s, photo, _, id) = mockup();
-    let edge = s.doc().unwrap().doc.coord_limit();
+    let edge = infinite_edge(&mut s);
     select(&mut s, &[photo]);
     s.execute("object.move", &json!({"dx": edge - 500.0, "dy": 0})).unwrap();
     select(&mut s, &[id]);

@@ -2706,7 +2706,7 @@ fn polarity_keeps_the_selected_points_selected() {
 #[test]
 fn polarity_of_a_path_without_an_area_reads_positive() {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
     let out = log(
         &mut s,
         "var p = app.activeDocument.pathItems.add(); vc.log(p.polarity); p.setEntirePath([[10, 10], [90, 10]]);\
