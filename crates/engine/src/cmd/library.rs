@@ -267,10 +267,11 @@ pub struct Libraries {
     /// See [`Self::changes`].
     changes: u64,
     /// The items `library.editGraphic` and `library.editText` opened, by their documents'
-    /// [`DocState::uid`]; `None` once the item is deleted. Kept here because a `command.batch` that
+    /// [`DocState::uid`]; `None` once the item is deleted, or once the document came back from the list
+    /// of closed ones without the item ([`Self::lost`]). Kept here because a `command.batch` that
     /// fails puts its documents back, but not the libraries: an item deleted in it, whose key a new
-    /// one may take, stays deleted here. A closed document keeps its entry, since that batch may open
-    /// it again.
+    /// one may take, stays deleted here. A closed document keeps its entry, since that batch or File ›
+    /// Reopen Closed Document may open it again.
     edits: HashMap<u64, Option<EditedItem>>,
     /// How many times `document.save` has changed an item.
     saves: u64,
@@ -361,8 +362,8 @@ impl Libraries {
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
-    /// changes. `None` for any other document, once `st` has a file of its own, and once the item is
-    /// deleted.
+    /// changes. `None` for any other document, once `st` has a file of its own, once the item is
+    /// deleted, and once `st` reopened without the item ([`Self::lost`]).
     pub(crate) fn edited_in(&self, st: &DocState) -> Option<&EditedItem> {
         self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.stored(at).is_some())
     }
@@ -382,6 +383,20 @@ impl Libraries {
     /// saves ([`Self::saves`]): no document of that item, `st` or another one, has saved to it since.
     pub(crate) fn holds_art_of(&self, st: &DocState, saves: u64) -> bool {
         self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
+    }
+
+    /// Whether `st`, which saved to its item when it closed after `saves` saves ([`Self::saves`]), has
+    /// lost that item since: it was deleted, it was saved from another document, or one of the
+    /// documents `open` has it open for editing.
+    pub(crate) fn lost(&self, st: &DocState, saves: u64, open: &[DocState]) -> bool {
+        !self.holds_art_of(st, saves) || open.iter().any(|d| self.edited_in(d) == self.edited_in(st))
+    }
+
+    /// Document `uid` saves to no item from now on.
+    pub(crate) fn end_edit(&mut self, uid: u64) {
+        if let Some(link) = self.edits.get_mut(&uid) {
+            *link = None;
+        }
     }
 
     /// Item `from` of library `library`, keyed by its name, is called `name` now: the document open
@@ -1988,9 +2003,11 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
-/// still has the item.
+/// still has the item. In a running batch, one that a step closed or saved to a file counts too: an
+/// error puts it back ([`crate::interaction::BatchStash::item_docs`]).
 fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
-    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
+    let edits_it = |uid: &u64| s.libraries.edits.get(uid).and_then(Option::as_ref) == Some(item);
+    s.docs.iter().any(|st| st.path.is_none() && edits_it(&st.uid)) || s.batch_stash.iter().flat_map(|stash| &stash.item_docs).any(edits_it)
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was

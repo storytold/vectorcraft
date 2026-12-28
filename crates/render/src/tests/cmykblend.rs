@@ -367,7 +367,7 @@ fn sketch_filters_are_independent_of_visible_separations() {
 /// Separations Preview gives a filter listed after a copying Transform effect the copies in their
 /// own colors, also when the copies carry crop marks: Stamp prints a dark violet square (12..22
 /// across, 24..34 down) and its copy 20 pt to the right black on the Black plate, though violet
-/// holds no black ink.
+/// holds no black ink. The highest balance has Stamp print violet whole, not as an outline.
 #[test]
 fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separations() {
     use vectorcraft_color::cms::ProofSetup;
@@ -381,7 +381,7 @@ fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separatio
     let violet = Color::cmyk(1.0, 1.0, 0.0, 0.0);
     let marks = ("cropMarks", serde_json::json!({}));
     let copies = ("distort.transform", serde_json::json!({"moveH": 20, "copies": 1}));
-    let stamp = ("sketch.stamp", serde_json::json!({}));
+    let stamp = ("sketch.stamp", serde_json::json!({"lightDarkBalance": 50}));
     for on_path in [false, true] {
         let draw = |effects: &[_]| {
             let mut d = filtered(ColorMode::Cmyk, &[(Rect::new(12.0, 24.0, 22.0, 34.0), violet)], effects);

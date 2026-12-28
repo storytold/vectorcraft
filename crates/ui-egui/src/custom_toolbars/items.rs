@@ -22,6 +22,7 @@ use crate::i18n::{Lang, LangExt as _};
 use crate::icons::ToolIcons;
 use crate::menus::{self, TODO};
 use crate::palette::{self, ButtonText};
+use crate::scripts_menu::ScriptRow;
 use crate::shortcut_editor;
 
 /// The start of the id of an item that is not built yet.
@@ -66,19 +67,31 @@ impl MenuBarItem {
         if let ("edit.preferences", Some(page)) = (self.command.id.as_str(), field("category")) {
             return format!("{}…", crate::i18n::tr(lang, page));
         }
+        // A script has its file's name.
+        if self.is_script() {
+            return self.label.clone();
+        }
         crate::i18n::tr_id(lang, &self.command.id, &self.label).to_string()
     }
 
-    /// The titles of the menus that hold it in `lang`.
+    /// Whether the item runs a script of the Scripts folder.
+    fn is_script(&self) -> bool {
+        self.command.id == crate::scripts_menu::COMMAND
+    }
+
+    /// The titles of the menus that hold it in `lang`: the subfolders after File › Scripts keep their names.
     pub(crate) fn shown_path(&self, lang: Lang) -> Vec<String> {
-        self.path.iter().map(|title| crate::i18n::tr(lang, title).to_string()).collect()
+        let translated = if self.is_script() { 2 } else { self.path.len() };
+        let shown = |(at, title): (usize, &String)| if at < translated { crate::i18n::tr(lang, title).to_string() } else { title.clone() };
+        self.path.iter().enumerate().map(shown).collect()
     }
 
     /// What its button shows in `lang`.
     fn text(&self, lang: Lang) -> ButtonText {
         let full = self.shown_label(lang);
         let name = format!("{} › {full}", self.shown_path(lang).join(" › "));
-        ButtonText { label: palette::without_ellipsis(&full).to_string(), name, command: self.run() }
+        let label = if self.is_script() { full } else { palette::without_ellipsis(&full).to_string() };
+        ButtonText { label, name, command: self.run() }
     }
 }
 
@@ -95,8 +108,10 @@ pub(crate) enum Row {
 /// The menu bar's items that a toolbar can hold.
 #[derive(Debug)]
 pub(crate) struct MenuBarItems {
-    /// Each item once per place it has in the menu bar, in the bar's order.
+    /// Items in menu bar order, followed by scripts named only by a shortcut or button.
     pub items: Vec<MenuBarItem>,
+    /// How many items are listed in the menu bar, before any unlisted scripts.
+    listed: usize,
     /// The menus as Add Menu Item shows them: those of the platform's menu bar.
     pub rows: Vec<Row>,
     /// The place in `items` of the first item with each id.
@@ -110,11 +125,18 @@ pub(crate) struct MenuBarItems {
 impl MenuBarItems {
     /// The items of `menus`, a menu bar's menus by their titles, with the rows `target` shows.
     fn of(menus: Vec<(&'static str, Vec<Node>)>, target: Target) -> MenuBarItems {
-        let mut out =
-            MenuBarItems { items: Vec::new(), rows: Vec::new(), by_id: HashMap::new(), by_path: HashMap::new(), by_command: HashMap::new() };
+        let mut out = MenuBarItems {
+            items: Vec::new(),
+            listed: 0,
+            rows: Vec::new(),
+            by_id: HashMap::new(),
+            by_path: HashMap::new(),
+            by_command: HashMap::new(),
+        };
         for (title, nodes) in &menus {
             out.add_all(nodes, &mut vec![title.to_string()]);
         }
+        out.listed = out.items.len();
         let bar = MenuBar::new(menus.into_iter().map(|(title, nodes)| Menu::new(title, nodes).role(menus::model::role(title))).collect());
         for menu in layout(&bar, target, &LayoutOptions::new(menus::model::APP_NAME)).bar.menus {
             let rows = rows_of(&menu.children, &out.by_command);
@@ -158,6 +180,30 @@ impl MenuBarItems {
         let by_command = || self.by_command.get(&CommandRef::parse_key(id).filter(|_| id.contains(' '))?.key());
         let at = self.by_id.get(id).or_else(by_path).or_else(by_command)?;
         self.items.get(*at)
+    }
+
+    /// Adds the scripts of `rows` that the menus do not list: a toolbar's button or a shortcut names them.
+    fn add_unlisted(&mut self, rows: &[ScriptRow]) {
+        for row in rows.iter().filter(|row| !row.listed) {
+            if !self.by_command.contains_key(&row.command.key()) {
+                self.add(&Item::new(row.command.clone(), row.label.clone()), &row.path);
+            }
+        }
+    }
+
+    /// The title of the submenu `title` with the rows `inner` in `lang`: a subfolder of the Scripts
+    /// folder keeps its name.
+    pub(crate) fn shown_title(&self, title: &str, inner: &[Row], lang: Lang) -> String {
+        if self.only_scripts(inner) { title.to_string() } else { crate::i18n::tr(lang, title).to_string() }
+    }
+
+    /// Whether `rows` hold scripts and nothing else: File › Scripts itself also has Other Script….
+    fn only_scripts(&self, rows: &[Row]) -> bool {
+        !rows.is_empty()
+            && rows.iter().all(|row| match row {
+                Row::Item(at, _) => self.items.get(*at).is_some_and(MenuBarItem::is_script),
+                Row::Menu(_, inner) => self.only_scripts(inner),
+            })
     }
 }
 
@@ -229,16 +275,21 @@ pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
 }
 
 /// The menu bar's items that a toolbar can hold, built again when the interface language changes (the
-/// Window menu is in the language's order).
+/// Window menu is in the language's order) and when the scripts do ([`crate::scripts_menu::rows`]).
 pub(crate) fn menu_bar_items() -> Arc<MenuBarItems> {
-    type Kept = (&'static str, Arc<MenuBarItems>);
+    type Kept = (&'static str, Arc<[ScriptRow]>, Arc<MenuBarItems>);
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
     let lang = crate::i18n::current().code();
-    let kept = KEPT.lock().ok().and_then(|kept| kept.as_ref().filter(|(code, _)| *code == lang).map(|(_, items)| items.clone()));
+    // Read before the menus are walked: a listing that comes during the walk builds the items again.
+    let scripts = crate::scripts_menu::rows();
+    let current = |(code, rows, _): &&Kept| *code == lang && (Arc::ptr_eq(rows, &scripts) || **rows == *scripts);
+    let kept = KEPT.lock().ok().and_then(|kept| kept.as_ref().filter(current).map(|(.., items)| items.clone()));
     kept.unwrap_or_else(|| {
-        let items = Arc::new(MenuBarItems::of(menus::menu_tree(), Target::current()));
+        let mut items = MenuBarItems::of(menus::menu_tree(), Target::current());
+        items.add_unlisted(&scripts);
+        let items = Arc::new(items);
         if let Ok(mut kept) = KEPT.lock() {
-            *kept = Some((lang, items.clone()));
+            *kept = Some((lang, scripts.clone(), items.clone()));
         }
         items
     })
@@ -250,13 +301,12 @@ pub(crate) fn can_hold(id: &str) -> bool {
     palette::is_command(id) || menu_bar_items().find(id).is_some()
 }
 
-/// The menu bar's items that are no results of the Command Palette, one entry per id in `lang`, for
-/// Add Command's search.
+/// The listed menu bar items that the Command Palette omits, one entry per id in `lang`, for Add
+/// Command's search.
 pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
     let items = menu_bar_items();
     let mut seen = HashSet::new();
-    items
-        .items
+    items.items[..items.listed]
         .iter()
         .filter(|item| !palette::is_command(&item.id) && seen.insert(item.id.as_str()))
         .map(|item| {
@@ -270,7 +320,8 @@ pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
 
 /// Why a toolbar can't hold the menu bar's `item`; none when it can. Rows that list the user's own
 /// things come and go with them, the language rows change the whole interface, and the snapping
-/// presets' Custom row never runs.
+/// presets' Custom row never runs. A script of the Scripts folder can be held: its button names the
+/// file by its path below the folder.
 pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
     let (id, params) = (item.command.id.as_str(), &item.command.params);
     match id {
@@ -282,9 +333,11 @@ pub(crate) fn left_out(item: &Item) -> Option<&'static str> {
         "text.setStyle" => Some("a font"),
         // The tree lists no document's filters, so these are the default ones.
         "svgFilter.apply" => None,
+        crate::scripts_menu::COMMAND if crate::scripts_menu::script_of(id, params).is_some() => None,
+        crate::scripts_menu::COMMAND => Some("a script whose path is too long to save"),
         _ if is_custom_preset(&item.command) => Some("a read-only row for switches that match no preset"),
         _ if menus::lists_plugin(id, params) => Some("an installed plug-in's own item"),
-        _ if menus::shows_a_name(id, &item.label) => Some("a row for the user's own file, font, view, selection, library, script or workspace"),
+        _ if menus::shows_a_name(id, &item.label) => Some("a row for the user's own file, font, view, selection, library or workspace"),
         _ => None,
     }
 }

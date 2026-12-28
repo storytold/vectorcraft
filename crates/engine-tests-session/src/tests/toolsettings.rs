@@ -602,6 +602,21 @@ fn a_parametric_shape_kind_and_its_values_set_together() {
     }
 }
 
+/// Open Slice is kept while another tool is chosen, and a call with a bad value of it sets nothing.
+#[test]
+fn a_parametric_shapes_open_slice_stays_set_across_a_tool_switch() {
+    let mut s = session();
+    select(&mut s, "parametricShape");
+    s.set_tool_option_cmd(&json!({"values": {"kind": "ellipse", "sliceOpen": true}})).unwrap();
+    select(&mut s, "selection");
+    select(&mut s, "parametricShape");
+    assert_eq!(s.tool_options()["sliceOpen"], json!(true));
+    let before = s.tool_options();
+    let e = s.set_tool_option_cmd(&json!({"values": {"width": 40, "sliceOpen": 1}})).unwrap_err();
+    assert!(e.contains("`sliceOpen`"), "{e}");
+    assert_eq!(s.tool_options(), before);
+}
+
 /// The Shape Builder picks colors from the color swatches by default: a fresh session, and saved
 /// preferences that hold other Shape Builder options but no `pickColorFrom`, give `swatches`.
 /// Preferences saved without `toolSettingsVersion` read a saved `artwork` as `swatches` once and

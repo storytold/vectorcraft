@@ -20,7 +20,7 @@ use vectorcraft_doc::{
     Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer,
 };
 
-use crate::import_color::{Colors, Native};
+use crate::import_color::Colors;
 use crate::import_mask::{
     BottomCover, CellBlends, MaskSpec, cell_blend, contains, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle,
     luminance, mask_spec, white_cover,
@@ -28,7 +28,7 @@ use crate::import_mask::{
 use crate::import_scan::{FontNames, MAX_NESTING, Ocgs, Scan, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key};
 use crate::import_shading::{
     FunctionBudget, FunctionPaint, background_paint, box_clip, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading,
-    shading_gradient,
+    note_added_stops, shading_gradient,
 };
 use crate::import_text::{Families, LineFacts, Look, Placement, TextLine, TypeStroke, Upright};
 use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};

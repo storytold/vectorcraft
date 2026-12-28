@@ -14,7 +14,8 @@ use craft::ui::contract::{
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
@@ -43,6 +44,7 @@ mod install;
 mod kerning_classes;
 mod letter_grid;
 mod live_preview;
+mod localized_names;
 mod master_view;
 mod optical_masters;
 mod preview_well;
@@ -239,6 +241,8 @@ pub(crate) struct Studio {
     kern_delta: i16,
     #[serde(skip)]
     kerning_classes: kerning_classes::State,
+    #[serde(skip)]
+    localized_names: localized_names::State,
     #[serde(skip)]
     optical_masters: optical_masters::State,
     #[serde(skip)]
@@ -1492,6 +1496,27 @@ fn captioned_text(ui: &mut egui::Ui, caption: &str, value: &mut String) -> bool 
     Text::new(caption.to_owned()).show(ui);
     TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().id_salt(("text", caption)).show(ui);
     *value != before
+}
+
+/// Two fields beside each other, each at least this wide in points.
+const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill_at_least(1., 170.), ColumnWidth::fill_at_least(1., 170.)];
+
+/// The two fields that `fields` shows, beside each other, or one under the other where the dialog is too narrow for both.
+fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut fields: impl FnMut(&mut egui::Ui)) {
+    Grid::new(&FIELD_PAIR).fill_width().cells(CellAlign::Top).id_salt(key).show(ui, |ui, _| fields(ui));
+}
+
+/// A text field of `lines` lines under its caption, as wide as its place. → its id, and whether the text changed.
+fn wide_text(ui: &mut egui::Ui, caption: &str, lines: usize, value: &mut String) -> (egui::Id, bool) {
+    let before = value.clone();
+    let mut id = egui::Id::NULL;
+    Stack::new().fill_width().id_salt(("wide-text", caption)).show(ui, |ui, _| {
+        Text::new(caption.to_owned()).show(ui);
+        let field = TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().sizing(Sizing::FillWidth);
+        let field = if lines > 1 { field.lines(lines).tab_inserts(false) } else { field };
+        id = field.show(ui).response.id;
+    });
+    (id, *value != before)
 }
 
 /// A check box with its caption. → whether the value changed.
@@ -5379,7 +5404,13 @@ mod tests {
                 ],
                 &["Preview alternate (0 for original)"],
             ),
-            ("Info", &[], &["Font metadata"], &["Version (for example 1.025)", "License text"], &[]),
+            (
+                "Info",
+                &["Localized names"],
+                &["Font metadata"],
+                &["Version (for example 1.025)", "License text", "Language tag (for example fr-FR)", "Localized text", "Set localized name"],
+                &[],
+            ),
         ];
         for (tab, closed, opened, controls, shared) in tabs {
             open_tab(&mut panel, tab);

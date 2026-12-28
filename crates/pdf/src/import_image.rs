@@ -32,7 +32,7 @@ use craft::pdf::interpret::{InkImage, RasterImage};
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
 use craft::pdf::syntax::object::{Array, Dict, Name, Number, Object, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
-use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::cms::{self, PROCESS_PLATES};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc, max_cmyk_pixels, reserved};
 use vectorcraft_doc::separated::Separated;
@@ -278,15 +278,25 @@ pub(crate) fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
     profile_of(s, 4, *b"CMYK")
 }
 
+/// The three-component RGB profile stream `s` holds, when an image can be tagged with it at the size
+/// its header gives ([`cms::icc::sized`]): one with bytes past that size is the profile it pads.
+pub(crate) fn rgb_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
+    let icc = profile_stream(s, 3)?;
+    let icc = cms::icc::sized(&icc);
+    valid_icc(&icc, *b"RGB ").then(|| icc.into_owned())
+}
+
 /// The profile of `n` components and color space `space` that stream `s` holds, when an image
 /// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
 fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
-    if s.dict().get::<u8>(b"N") != Some(n) {
-        return None;
-    }
-    // One byte over the limit, so a longer profile reads as too long rather than cut short.
-    let icc = s.decoded_within(MAX_ICC + 1).ok()?;
+    let icc = profile_stream(s, n)?;
     valid_icc(&icc, space).then(|| icc.into_owned())
+}
+
+/// The data of stream `s`, when it is a profile of `n` components: one byte over [`MAX_ICC`] at most,
+/// so a longer profile reads as too long rather than cut short.
+fn profile_stream<'a>(s: &'a Stream<'_>, n: u8) -> Option<Cow<'a, [u8]>> {
+    (s.dict().get::<u8>(b"N") == Some(n)).then(|| s.decoded_within(MAX_ICC + 1).ok())?
 }
 
 #[cfg(test)]
