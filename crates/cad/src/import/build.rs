@@ -85,6 +85,9 @@ const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
 const TOO_LARGE_TO_SAVE: &str =
     "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
+/// The object and anchor limits for a saved document in the web app. Desktop saves stay within
+/// the file's per-chunk limits, and opening them requires enough free memory for the read.
+const SAVE_BUDGET: Option<(usize, usize)> = if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, MAX_READ_ANCHORS)) } else { None };
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
 const UNCHECKED_COLUMNS: &str =
     "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all for each 64 MB of the drawing is";
@@ -604,17 +607,18 @@ impl<'d, 'a> Build<'d, 'a> {
     /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
     /// is returned with it.
     pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
-        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, (MAX_READ_NODES, MAX_READ_ANCHORS))
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_BUDGET)
     }
 
-    /// Builds the layout and warns when the finished document exceeds the given save budget.
+    /// Builds the layout and warns when the finished document has more objects or anchors than
+    /// `save_budget`.
     fn run_with_save_budget(
         mut self,
         layout: &LayoutDef,
         parts: &Parts<'_>,
         (natural, ratio): (f64, f64),
         fit_on_refusal: bool,
-        (max_nodes, max_anchors): (usize, usize),
+        save_budget: Option<(usize, usize)>,
     ) -> Result<Built, String> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
@@ -641,7 +645,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if self.no_memory {
             return Err(NO_MEMORY.into());
         }
-        let check_save = self.conv.chunks != Chunks::default() || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2;
+        let save_budget = save_budget.filter(|(max_nodes, max_anchors)| {
+            self.conv.chunks != Chunks::default() || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2
+        });
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -653,7 +659,7 @@ impl<'d, 'a> Build<'d, 'a> {
         doc.fix_next_id();
         let mut warnings = conv.warnings;
         warnings.extend(notes);
-        if check_save {
+        if let Some((max_nodes, max_anchors)) = save_budget {
             let (nodes, anchors) = doc.native_read_size();
             if nodes > max_nodes || anchors > max_anchors {
                 warnings.push(TOO_LARGE_TO_SAVE.into());
@@ -2319,7 +2325,8 @@ mod tests {
         let parts = Parts::read(Source::Borrowed(EMPTY), Room::default(), Want::Art).unwrap();
         let mut build = Build::new(&d, &o);
         build.elements = MAX_READ_ANCHORS + 1;
-        let built = build.run(d.layout("model").unwrap(), &parts, (1.0, 1.0), false).unwrap();
+        let budget = Some((MAX_READ_NODES, MAX_READ_ANCHORS));
+        let built = build.run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
         assert!(built.document.native_read_size().1 <= MAX_READ_ANCHORS);
         assert!(!built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()), "{:?}", built.warnings);
     }
@@ -2334,9 +2341,13 @@ mod tests {
         let parts = Parts::read(Source::Borrowed(bytes), Room::default(), Want::Art).unwrap();
         let d = Drawing::read(parts.document());
         let o = ImportOptions::default();
-        let built = Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, (MAX_READ_NODES, 1)).unwrap();
+        let run = |budget| Build::new(&d, &o).run_with_save_budget(d.layout("model").unwrap(), &parts, (1.0, 1.0), false, budget).unwrap();
+        let built = run(Some((MAX_READ_NODES, 1)));
         assert!(built.document.native_read_size().1 > 1);
         assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+        // Desktop saves use the file's per-chunk limits.
+        assert_eq!(SAVE_BUDGET.is_none(), !cfg!(target_family = "wasm"));
+        assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.

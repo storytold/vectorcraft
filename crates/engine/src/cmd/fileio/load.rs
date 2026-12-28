@@ -1657,7 +1657,7 @@ fn read_source(
         }
         Err(error) if format.id != "freehand" || matches!(error, EngineError::Cancelled) => Err(error),
         // Any settings noted were for the drawing that couldn't be read.
-        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
+        Err(error) => picture_in(file)?.map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
 }
 
@@ -1669,14 +1669,16 @@ fn read_boxed(read: reader::ReadSource, file: FileSource<'_>, reading: &Reading<
 
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
 /// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
-fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
+/// Returns `Ok(None)` when no picture can be read or the PICT format is missing. Propagates
+/// whole-file read errors and errors from decoding such as cancellation or insufficient memory.
+pub(super) fn picture_in(file: FileSource<'_>) -> Result<Option<(&'static Format, reader::Read)>> {
     if file.len() > super::freehand_input_limit() as u64 || !vectorcraft_metafile::is_pict(file.head()) {
-        return None;
+        return Ok(None);
     }
-    let pict = super::format("pict")?;
-    let whole = file.whole().ok()?;
-    let (doc, warnings) = FontWait::current().waiting().run(|| super::metafile::import_pict(whole.head())).ok()?;
-    Some((pict, reader::Read::of(doc, warnings)))
+    let Some(pict) = super::format("pict") else { return Ok(None) };
+    let whole = file.whole()?;
+    let read = FontWait::current().waiting().run(|| super::metafile::pict_in(whole.head()))?;
+    Ok(read.map(|read| (pict, read)))
 }
 
 /// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]

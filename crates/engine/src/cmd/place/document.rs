@@ -25,7 +25,7 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for, unread_links};
-use vectorcraft_doc::source::{Source as FileSource, SourceError};
+use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::placed::group;
@@ -37,7 +37,8 @@ use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 use crate::file_access::ScopeHandle;
 
-/// The largest file placed (bytes).
+/// The largest file placed without a look at the free memory, and the largest in the web app (bytes)
+/// ([`file_room`]).
 pub(crate) const MAX_FILE: usize = 256 << 20;
 /// The format ids of VectorCraft documents.
 const NATIVE: [&str; 2] = ["vectorcraft", "template"];
@@ -178,7 +179,10 @@ fn opened_document_art(
     if !pdf && !is_native(name, bytes) && !is_postscript(bytes) {
         return Err(bad(cmd, format!("`{file}` isn't a VectorCraft document, a PDF or a PDF-compatible .ai file")));
     }
-    check_size(&file, bytes.len() as u64, cmd)?;
+    // Outside the web app, a file is checked before it is read: its bytes need no more room now.
+    if cfg!(target_family = "wasm") {
+        check_size(&file, bytes.len() as u64, cmd)?;
+    }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
         return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
@@ -207,10 +211,36 @@ pub(crate) fn native_art(path: &str, file: FileSource<'_>, page: u32, bounding: 
     loaded_art(l, &name, Some((LinkBase::file(Some(path)), hash)), page, bounding, cmd)
 }
 
-/// Fails for the file `name` of `len` bytes when it is larger than [`MAX_FILE`].
+/// The most bytes to read of a file of `len` bytes: [`MAX_FILE`], or all of a longer file that the free
+/// memory has room for. The web app reads no more than [`MAX_FILE`].
+pub(crate) fn file_room(len: u64) -> usize {
+    if len <= MAX_FILE as u64 || cfg!(target_family = "wasm") || need_memory(len).is_err() {
+        return MAX_FILE;
+    }
+    usize::try_from(len).unwrap_or(MAX_FILE)
+}
+
+/// Why a file longer than its [`file_room`] is not read.
+pub(crate) fn no_room() -> String {
+    if cfg!(target_family = "wasm") { format!("the file is larger than {} MB", MAX_FILE >> 20) } else { SourceError::Memory.to_string() }
+}
+
+/// Fails for the file at `path` when it is placed as a document and is longer than its [`file_room`].
+/// Only the start of it is read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_placed_file(path: &str, cmd: &str) -> Result<()> {
+    let Some((len, _)) = fileio::file_stamp(path).filter(|(len, _)| *len > MAX_FILE as u64) else { return Ok(()) };
+    let head = fileio::read_file_head(path, fileio::importer::SNIFF_BYTES)?;
+    if is_pdf(path, &head) || is_native(path, &head) || is_postscript(&head) {
+        check_size(&fileio::file_name(path), len, cmd)?;
+    }
+    Ok(())
+}
+
+/// Fails for the file `name` of `len` bytes when it is longer than its [`file_room`].
 fn check_size(name: &str, len: u64, cmd: &str) -> Result<()> {
-    if len > MAX_FILE as u64 {
-        return Err(bad(cmd, format!("`{name}` is over {} MB", MAX_FILE >> 20)));
+    if len > file_room(len) as u64 {
+        return Err(bad(cmd, format!("`{name}`: {}", no_room())));
     }
     Ok(())
 }
@@ -387,11 +417,18 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     p.link.hash.as_ref().is_none_or(|h| h == fingerprint()).then_some(bytes)
 }
 
+/// The bytes of the linked file at `path`, when it can be read and is no longer than its [`file_room`].
 fn read_linked_file(path: &str) -> Option<Vec<u8>> {
+    let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
+    let max = file_room(len);
+    if len > max as u64 {
+        super::super::links::watch_output_read_failure(path, max as u64);
+        return None;
+    }
     // One byte over the limit tells a file that is too big, without reading it all.
     let bytes =
-        fileio::read_file_head(path, MAX_FILE + 1).inspect_err(|_| super::super::links::watch_output_read_failure(path, MAX_FILE as u64)).ok()?;
-    (bytes.len() <= MAX_FILE).then_some(bytes)
+        fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| super::super::links::watch_output_read_failure(path, max as u64)).ok()?;
+    (bytes.len() <= max).then_some(bytes)
 }
 
 /// A VectorCraft document, or a PDF or `.ai` file, read for placing linked.

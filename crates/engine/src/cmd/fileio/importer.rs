@@ -173,7 +173,7 @@ fn failed(mode: Mode, name: &str, e: impl std::fmt::Display) -> EngineError {
 }
 
 /// How much of a file [`detect`] is given: more than its content checks read.
-const SNIFF_BYTES: usize = 64 << 10;
+pub(crate) const SNIFF_BYTES: usize = 64 << 10;
 
 /// Refuses `document.open`'s `dataBase64` in `p` before it is decoded when it holds a file past
 /// [`import::MAX_INPUT_BYTES`] that only an importer reads, by the rule of `read_path`.
@@ -223,6 +223,9 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     if explicit {
         return read_for_importer(path, mode);
     }
+    if mode == Mode::Place {
+        crate::cmd::place::document::check_placed_file(path, cmd)?;
+    }
     if !importer_reads(&extension(path), mode) {
         return super::access::read_file_with(path, true, Some(mode));
     }
@@ -259,8 +262,8 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 }
 
 /// The file that `path` of `file.place`'s params `p` names, left on disk because its reader takes parts of it
-/// ([`super::opens_in_parts`]): a DXF or DWG drawing of more than [`MAX_HELD_DRAWING`] bytes, or a VectorCraft
-/// document placed as an editable copy (`link` false). `None` for any other file, which [`place_bytes`]
+/// ([`super::opens_in_parts`]): a DXF or DWG drawing, an HP-GL plot or a metafile of more than
+/// [`MAX_HELD_DRAWING`] bytes ([`stays_on_disk`]), or a VectorCraft document placed as an editable copy (`link` false). `None` for any other file, which [`place_bytes`]
 /// reads: a placed document that stays linked holds its whole file, an importer that `importer` names is
 /// handed it, and a file with the name of a text file is placed as text.
 pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
@@ -278,18 +281,25 @@ pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     let takes = |file: &OpenFile| {
         let head = file.head();
         let format = super::load::read_in_parts(path, head).filter(|_| !opens_as_text(path, head));
-        format.is_some_and(|format| if is_drawing(format.id) { file.len() > MAX_HELD_DRAWING } else { copy && is_native(path, head) })
+        format.is_some_and(|format| if stays_on_disk(format.id) { file.len() > MAX_HELD_DRAWING } else { copy && is_native(path, head) })
     };
     Ok(super::reader::in_parts(path, &Value::Null)?.filter(takes))
 }
 
 /// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold
-/// in memory (64 MiB): a larger one stays on disk, where its reader takes it in chunks.
+/// in memory (64 MiB), and of an HP-GL plot or a metafile that Place holds: a larger one stays on disk,
+/// where its reader takes it in parts.
 pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
 /// Whether `format` is the id of a DXF or DWG drawing's format.
 pub(crate) fn is_drawing(format: &str) -> bool {
     format == "dxf" || super::reads_as_dwg(format)
+}
+
+/// Whether Place leaves a file of more than [`MAX_HELD_DRAWING`] bytes of the format with the id `format`
+/// on disk: a drawing, an HP-GL plot, or an EMF, WMF, PICT or CGM picture.
+fn stays_on_disk(format: &str) -> bool {
+    is_drawing(format) || matches!(format, "hpgl" | "emf" | "wmf" | "pict" | "cgm")
 }
 
 /// The bytes of the file `path` of `file.place`'s params `p` names, as [`place_source`] reads them for
