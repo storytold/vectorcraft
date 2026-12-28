@@ -4658,7 +4658,10 @@ pub(crate) mod tests {
                 let grid = &drawn.children().unwrap()[1];
                 assert_eq!(grid.knockout, crate::Knockout::Off);
                 let mut origins = Vec::new();
-                grid.walk(&mut |n| origins.extend(n.path_data().and_then(|p| p.bounds()).map(|b| (b.x0, b.y0))));
+                grid.walk(&mut |n| {
+                    let draws = n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke();
+                    origins.extend(n.path_data().filter(|_| draws).and_then(|p| p.bounds()).map(|b| (b.x0, b.y0)));
+                });
                 assert_eq!(origins, [(columns[0], 25.0), (columns[1], 25.0), (columns[0], 42.0), (columns[1], 42.0)]);
             }
         }
