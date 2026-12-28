@@ -1258,6 +1258,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     for (i, step) in steps.into_iter().flatten().enumerate() {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            // The batch reads an action's references to art itself.
+            let without_references = crate::action_art::without_references(step_params);
+            let step_params = without_references.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>
