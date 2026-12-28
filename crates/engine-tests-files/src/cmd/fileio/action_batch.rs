@@ -3307,6 +3307,32 @@ mod tests {
         }
     }
 
+    /// A page preset saved during a folder batch also skips an existing folder and nests later pages.
+    #[test]
+    fn batch_from_folder_uses_a_free_sibling_for_a_web_folder_only_known_during_the_pass() {
+        let src = vectorcraft_testkit::TempDir::new("batch-folder-web-source");
+        write_svg(&src, "Alpha.svg", "#f00");
+        let dest = vectorcraft_testkit::TempDir::new("batch-folder-web-new-page-preset");
+        std::fs::create_dir(dest.join("Alpha")).unwrap();
+        let kept = dest.join("Alpha").join("keep.txt");
+        std::fs::write(&kept, b"keep").unwrap();
+        let page = json!({"command": "document.exportForWeb", "params": {"preset": "Photo page"}});
+        let batch = json!({
+            "source": "folder", "folder": (src.to_string_lossy()), "destinationFolder": (dest.to_string_lossy()),
+            "commands": [
+                {"command": "webExport.presets.save", "params": {"name": "Photo page", "output": "html"}},
+                page, page,
+            ],
+        });
+        let result = Session::new().execute("action.batch", &batch).unwrap();
+        assert_eq!((&result["count"], &result["failed"]), (&json!(1), &json!(0)), "{result}");
+        assert_eq!(file_names(&dest.join("Alpha")), ["keep.txt"], "{result}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+        let folder = dest.join("Alpha-2");
+        assert!(folder.join("Alpha.html").is_file(), "{result}");
+        assert!(folder.join("Alpha-2").join("Alpha.html").is_file(), "{result}");
+    }
+
     /// A cut file with no machine or language takes the extension of the language that the
     /// document's registration marks need.
     #[test]
@@ -3837,6 +3863,7 @@ mod tests {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
         }
+        assert!(!with(json!({"commands": [{"command": "css.export", "params": {}}]})), "CSS without a path: the data comes back");
     }
 
     /// An asset export that names a folder writes every data set there unless Override Export gives

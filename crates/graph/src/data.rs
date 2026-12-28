@@ -98,11 +98,14 @@ pub fn graph_block_from_text(text: &str, at: (usize, usize)) -> Vec<Vec<String>>
 }
 
 /// `cell` with a decimal point when it is a number with a decimal comma (`-1,5` gives `-1.5`): digits
-/// on both sides of one comma, with or without a sign.
+/// on both sides of one comma, with or without a sign and an exponent.
 fn decimal_point(cell: &str) -> Option<String> {
     let (whole, part) = cell.split_once(',')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(whole.strip_prefix(['-', '+']).unwrap_or(whole)) && digits(part)).then(|| format!("{whole}.{part}"))
+    let signed_digits = |s: &str| digits(s.strip_prefix(['-', '+']).unwrap_or(s));
+    let mut parts = part.splitn(2, ['e', 'E']);
+    let fraction = parts.next()?;
+    (signed_digits(whole) && digits(fraction) && parts.next().is_none_or(signed_digits)).then(|| format!("{whole}.{part}"))
 }
 
 /// Checks whether `text` contains a tab outside quoted cells ([`sheet_records`]) in both the

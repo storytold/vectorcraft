@@ -11223,8 +11223,10 @@ already walks Image Trace. Short agent entry points:
   ([below](#batch-into-one-document)). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
-  format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
-  source file's extension (`.vectorcraft` over data sets). With a `destinationFolder`, Override Export gives a
+  format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). The commands `document.exportPdf`,
+  `document.exportEps`, `document.exportDxf`, `document.exportForWeb`, `document.exportForOffice` and `cut.export`
+  use their own extensions. Other steps without `format` keep the source file's extension (`.vectorcraft` over data
+  sets). With a `destinationFolder`, Override Export gives a
   `document.exportForScreens`, `assets.export` or `assets.export3D` step the `folder` `destinationFolder/<stem>`, in
   place of the step's own folder or an export
   preset's: one folder for each source file, named after the file without its extension, or for each data set,

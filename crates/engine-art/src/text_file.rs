@@ -47,8 +47,9 @@ pub fn tab_separated(text: &str) -> bool {
 
 /// Whether the cells of `text` are separated by semicolons: its header (the first line that isn't
 /// blank), read with semicolons between cells, has a semicolon outside quotes and no comma or tab
-/// outside quotes, and so does one of the [`ROWS_READ`] lines after it have a semicolon outside
-/// quotes, when there are any. So a file of one column whose name holds a semicolon stays one column.
+/// outside quotes. When there are data rows to read, at least one of the first [`ROWS_READ`] must
+/// also have a semicolon outside quotes. A file of one column whose name holds a semicolon stays
+/// one column when it has data rows and none of the data rows read has a semicolon outside quotes.
 pub fn semicolon_separated(text: &str) -> bool {
     separated_like_its_header(&unquoted_separators(text, ';', &[',', '\t'], Quotes::AtStart, 1 + ROWS_READ))
 }
@@ -85,8 +86,8 @@ enum Quotes {
 /// For each of the first `count` lines of `text` that aren't blank, read with `separator` between
 /// cells: whether it has a `separator`, and whether it has one of `others`, outside quotes. A cell
 /// that starts with a straight quote (`quotes`) runs to its closing quote, line breaks included.
-/// For semicolons, return no lines if a quoted cell never closes.
-/// For a graph sheet, count separator-only lines and return no lines if any unquoted tab is found.
+/// Leave out an unfinished line when a quoted cell never closes. For a graph sheet, count
+/// separator-only lines and return no lines if a quote never closes or any unquoted tab is found.
 fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quotes, count: usize) -> Vec<(bool, bool)> {
     let sheet = quotes != Quotes::AtStart;
     let mut lines = Vec::new();
@@ -113,7 +114,7 @@ fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quo
             '\n' => {
                 if !blank && lines.len() < count {
                     lines.push(line);
-                    if separator != ';' && lines.len() == count {
+                    if !sheet && lines.len() == count {
                         return lines;
                     }
                 }
@@ -134,8 +135,8 @@ fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quo
         }
         start = false;
     }
-    if separator == ';' && in_quotes {
-        return Vec::new();
+    if in_quotes {
+        return if sheet { Vec::new() } else { lines };
     }
     if !blank && lines.len() < count {
         lines.push(line);
@@ -178,6 +179,7 @@ mod tests {
             ";2024\nQ1;1,5",
             "Name;\"a\tb\"\nAnn;1",
             "Name;City",
+            "Name;City\nAnn;\"Paris",
         ] {
             assert!(semicolon_separated(text), "{text:?}");
         }
@@ -187,7 +189,6 @@ mod tests {
             "Name; full\nAnn\nBob",
             "\"Name;City\"\nAnn;Paris",
             "Name;City\tZip\na;b\tc",
-            "Name;City\nAnn;\"Paris",
             "Name; full\n\"\"\n",
             "Name; full\n\" \"",
             "",

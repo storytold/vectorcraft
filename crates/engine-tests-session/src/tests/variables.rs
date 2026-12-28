@@ -1813,7 +1813,7 @@ fn datasets_csv_reads_tab_separated_files() {
     let imp = one.execute("dataset.import", &json!({"csv": csv})).unwrap();
     assert_eq!(imp["defined"], json!([]), "{imp}");
     assert_eq!(value(&one, "Data Set 1", "Tab\tName"), text_value("v"));
-    for csv in ["Title\t\"Show\nx\ttrue", "Title;Show\nx;y\n\"open", "sep=;\nTitle;Show\nx;\"open"] {
+    for csv in ["Title\t\"Show\nx\ttrue", "Title;Show\nx;y\n\"open", "sep=;\nTitle;Show\nx;\"open", "Name;City\nAnn;Paris\nBob;\"Oslo"] {
         let unclosed = s.execute("dataset.import", &json!({"csv": csv})).unwrap_err().to_string();
         assert!(unclosed.contains("unclosed quote"), "{unclosed}");
     }
@@ -2380,6 +2380,8 @@ fn a_semicolon_separated_graph_data_file_reads_decimal_commas() {
     let plain = json!({"series": ["A", "B"], "categories": ["Q1"], "rows": [[1.5, 2.0]]});
     assert_eq!(data(";A;B\nQ1;1,5;2\n"), plain);
     assert_eq!(data(",A,B\nQ1,1.5,2\n"), plain);
+    let exponent = json!({"series": ["A", "B"], "categories": ["Q1"], "rows": [[1500.0, 0.0015]]});
+    assert_eq!(data(";A;B\nQ1;1,5e3;1,5E-3\n"), exponent);
 }
 
 /// A line of semicolons is a header of unnamed series in a graph sheet.
