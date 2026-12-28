@@ -389,6 +389,7 @@ pub(super) fn load(name: &str, file: FileSource<'_>, path: Option<&str>, plugin:
         if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
             board.rect = artboard_rect(bounds);
         }
+        doc.recenter_canvas();
     } else {
         set_artboards(&mut doc, artboards);
     }
