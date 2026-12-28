@@ -379,6 +379,28 @@ fn releasing_a_mockup_keeps_hidden_artwork_hidden() {
     assert!(!d.node(square).unwrap().visible);
 }
 
+/// Artwork whose envelope is locked stays locked, also in the group that keeps the envelope's
+/// opacity, and artwork whose envelope is not locked stays editable.
+#[test]
+fn releasing_a_mockup_keeps_locked_artwork_locked() {
+    for (locked, opacity) in [(false, 1.0), (true, 1.0), (true, 0.5)] {
+        let (mut s, photo, _, id) = mockup();
+        let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+        s.edit("Lock Mockup Envelope", |d, _| {
+            let n = d.node_mut(envelope).unwrap();
+            (n.locked, n.opacity) = (locked, opacity);
+            Ok(())
+        })
+        .unwrap();
+
+        let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+        let ids: Vec<NodeId> = released["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        let d = &s.doc().unwrap().doc;
+        let states: Vec<_> = ids.iter().map(|id| (*id == photo, d.node(*id).unwrap().locked)).collect();
+        assert_eq!(states, [(true, false), (false, locked)], "{locked} {opacity}");
+    }
+}
+
 #[test]
 fn replaced_artwork_keeps_the_center_and_its_own_proportions() {
     let (mut s, photo, square, id) = mockup();

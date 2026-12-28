@@ -105,10 +105,25 @@ impl MockupDrag {
     /// Start a drag when the press `ev` is on a handle of the selected Mockup.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let (id, handle, at) = MockupWidget::at_point(cx, ev.pos)?;
+        Self::hold(cx, ev, id, handle, at)
+    }
+
+    /// A press `ev` that holds `handle` of the Mockup `id`, which lies at `at`.
+    fn hold(cx: &ToolContext, ev: &PointerEvent, id: NodeId, handle: MockupHandle, at: Point) -> Option<Self> {
         let (image, _, spec) = parts(cx.doc.node(id)?)?;
         let (image, spec) = (image.clone(), spec.clone());
         let revision = cx.revision;
         Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, image, spec, revision, began: false })
+    }
+
+    /// This press `ev` on the document as it is `now`, after the press put a typed value into it: it
+    /// holds the same handle where that lies now. A press whose handle is gone stays out of date
+    /// ([`Self::stale`]).
+    #[must_use]
+    pub fn on_resized(self, now: &ToolContext, ev: &PointerEvent) -> Self {
+        let widget = MockupWidget::of(now.doc, now.selection).filter(|widget| widget.id == self.id);
+        let at = widget.and_then(|widget| widget.handles.into_iter().find(|(handle, _)| *handle == self.handle));
+        at.and_then(|(handle, at)| Self::hold(now, ev, self.id, handle, at)).unwrap_or(self)
     }
 
     /// The Mockup's settings with the handle at the document's point `p`, and the parameters that
@@ -300,6 +315,32 @@ mod tests {
         let on = to + Vec2::new(5.0, 0.0);
         previewed(&t.pointer(&changed, &ev(PointerKind::Drag, on)));
         assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, on)), vec![Action::Commit]);
+    }
+
+    /// A press that first puts a typed value into the document drags the handle from where it lies
+    /// after that, over the other corners as they are then.
+    #[test]
+    fn a_press_that_changes_the_document_drags_the_handle_as_it_is_now() {
+        let (d, id, s) = mockup_doc();
+        let p = paint();
+        let mut after = d.clone();
+        after.node_mut(id).unwrap().extras_mut().mockup.as_mut().unwrap().corners[1] = Point::new(0.7, 0.3);
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&after, &s, &p) };
+        let corner = Point::new(300.0, 100.0);
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let a = t.pointer(&now, &ev(PointerKind::Drag, corner + Vec2::new(30.0, 10.0)));
+        let corners = &previewed(&a)["corners"];
+        assert!(close(&corners[1][0], 310.0) && close(&corners[1][1], 130.0), "{corners}");
+        assert!(close(&corners[2][0], 300.0) && close(&corners[2][1], 300.0), "{corners}");
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, corner + Vec2::new(30.0, 10.0))), vec![Action::Commit]);
+
+        // A Mockup that the change locked has no handle left to drag.
+        after.node_mut(id).unwrap().locked = true;
+        let now = ToolContext { revision: (0, 2), ..cx(&after, &s, &p) };
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Drag, corner + Vec2::new(30.0, 10.0))), vec![]);
     }
 
     #[test]

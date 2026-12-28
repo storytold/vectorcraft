@@ -1969,8 +1969,8 @@ mod tests {
 
     /// The commands that write nothing when they run with no params (the library saves, Export for
     /// Screens, Save Metadata Template, Save Color Table and Export Cut File), the ones that change
-    /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
-    /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
+    /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance and Edit
+    /// Mockup without a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
     /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
     /// the dialogs of the four library saves, of Export for Screens and of Cut stay results, and
     /// toolbars hold them.
@@ -1987,6 +1987,7 @@ mod tests {
             "file.info.saveTemplate",
             "document.exportForWeb.saveColorTable",
             "perspective.plane.infer",
+            "object.mockup.set",
             "object.repeater.geometry.apply",
             "cut.export",
         ] {
