@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Mockup",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), corners?: [[x, y], [x, y], [x, y], [x, y]] (the surface's corners in the document: top left, top right, bottom right, bottom left; null in place of a corner leaves it), bend?: [down, across] (-100 to 100), placement?: {x?: number, y?: number, width?: number, height?: number, rotation?: degrees clockwise} (percent of the surface; a value left out stays), strength?: 0 to 100 (how far the artwork follows the relief; needs relief)} change the surface and the artwork's place on it; values left out stay → {id}",
             has_doc,
             set
         ),
@@ -143,14 +143,19 @@ fn check_editable(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
 
 // ---------- parameters ----------
 
-/// `corners` of `p`, points of the document, as shares of the photo.
-fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Point; 4]>> {
+/// `corners` of `p`, points of the document, as shares of the photo. `None` for a corner given as null.
+fn corners_param(p: &Value, photo: &Node, cmd: &str) -> Result<Option<[Option<Point>; 4]>> {
     let Some(v) = p.get("corners") else { return Ok(None) };
-    let list = v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(finite_numbers::<2>).collect::<Option<Vec<_>>>());
-    let list = list.ok_or_else(|| bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]"))?;
-    let mut out = [Point::ZERO; 4];
-    for (o, [x, y]) in out.iter_mut().zip(list) {
-        *o = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y)).ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?;
+    let wrong = || bad(cmd, "`corners` must be four points, [[x, y], [x, y], [x, y], [x, y]]");
+    let list = v.as_array().filter(|a| a.len() == 4).ok_or_else(wrong)?;
+    let mut out = [None; 4];
+    for (o, v) in out.iter_mut().zip(list) {
+        if v.is_null() {
+            continue;
+        }
+        let [x, y] = finite_numbers::<2>(v).ok_or_else(wrong)?;
+        let share = vectorcraft_doc::mockup::photo_share(photo, Point::new(x, y));
+        *o = Some(share.ok_or_else(|| bad(cmd, "a corner has no place on the photo"))?);
     }
     Ok(Some(out))
 }
@@ -218,7 +223,11 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let art: Vec<Arc<Node>> = roots.iter().filter(|id| **id != photo).filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
     let art = art_box(&art, C)?;
     let own_box = corners_under(image, art);
-    let given_corners = corners_param(p, image, C)?;
+    let given_corners = match corners_param(p, image, C)? {
+        None => None,
+        Some([Some(a), Some(b), Some(c), Some(d)]) => Some([a, b, c, d]),
+        Some(_) => return Err(bad(C, "a new Mockup needs all four `corners`")),
+    };
     let covers = given_corners.is_none() && own_box.is_some();
     let middle = [Point::new(0.2, 0.2), Point::new(0.8, 0.2), Point::new(0.8, 0.8), Point::new(0.2, 0.8)];
     let mut spec = MockupSpec {
@@ -291,7 +300,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(corners) = corners_param(p, image, C)? {
         // A corner given as `object.mockup.info` reports it, which rounds it, stays as it is.
         for (corner, new) in spec.corners.iter_mut().zip(corners) {
-            if reported(image, new) != reported(image, *corner) {
+            if let Some(new) = new
+                && reported(image, new) != reported(image, *corner)
+            {
                 *corner = new;
             }
         }
@@ -438,6 +449,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                     let mut art = super::live::carry_look(d, &member, content.iter().map(|c| (**c).clone()).collect());
                     for node in &mut art {
                         node.visible &= member.visible;
+                        node.locked |= member.locked;
                     }
                     out.extend(art);
                 }
@@ -448,7 +460,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         let mut released = Beside::replacing(d, &[id]);
         released.put(d, id, out)?;
         released.finish(d)?;
-        sel.set(ids.iter().copied());
+        // Artwork that stays hidden or locked is not selected, so the next command leaves it alone.
+        let editable = d.editable();
+        sel.set(ids.iter().copied().filter(|id| editable(*id)));
         Ok(ids)
     })?;
     Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))

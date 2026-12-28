@@ -5,7 +5,8 @@
 //! four corners of the surface on the photo, how the surface bends between them, the relief that
 //! the artwork follows, and where on the surface the artwork lies. Corners and relief are shares of
 //! the photo's width and height, so the artwork stays on its surface when the photo is moved,
-//! turned, scaled or distorted.
+//! turned, scaled or distorted. A crop changes what the shares refer to, so
+//! [`MockupSpec::cropped`] works them out again.
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use craft_texture::relief::SurfaceOffsets;
@@ -473,23 +474,19 @@ mod tests {
 
     use super::*;
     use crate::{ImageObject, NodeId};
-    use craft_geom::Affine;
 
     const CORNERS: [Point; 4] = [Point::new(0.2, 0.2), Point::new(0.8, 0.3), Point::new(0.75, 0.8), Point::new(0.25, 0.9)];
 
+    fn image(width: u32, height: u32, xf: Affine) -> ImageObject {
+        ImageObject { key: "photo".into(), width, height, xf, link: None, placement: Default::default(), pixels: None }
+    }
+
+    fn node(image: ImageObject) -> Node {
+        Node::new(NodeId(1), NodeKind::Image(Box::new(image)))
+    }
+
     fn photo() -> Node {
-        Node::new(
-            NodeId(1),
-            NodeKind::Image(Box::new(ImageObject {
-                key: "photo".into(),
-                width: 400,
-                height: 200,
-                xf: Affine::translate((10.0, 20.0)),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            })),
-        )
+        node(image(400, 200, Affine::translate((10.0, 20.0))))
     }
 
     fn spec() -> MockupSpec {
@@ -575,6 +572,37 @@ mod tests {
         let (flat, half, full) = (mesh(&with(0.0)).1, mesh(&with(50.0)).1, mesh(&with(100.0)).1);
         for ((flat, half), full) in flat.iter().zip(&half).zip(&full) {
             assert!(full.x < half.x && half.x < flat.x && (full.y - flat.y).abs() < 1e-9);
+        }
+    }
+
+    /// The surface and its relief stay in place on a photo that is cut, also out of a turned one, and
+    /// on the same picture with other pixels. The relief keeps its offsets and its strength, so the
+    /// strongest one can be cut to a small photo too.
+    #[test]
+    fn a_crop_leaves_the_surface_and_its_relief_in_place() {
+        let offsets = SurfaceOffsets::new(1, 1, vec![[0.3, -0.1]]).unwrap();
+        let spec = MockupSpec { relief: Some(Relief { offsets: offsets.clone(), strength: 100.0, uncropped: None }), ..spec() };
+        let turned = Affine::translate((300.0, 0.0)) * craft_geom::rotate_deg(90.0);
+        let at = Affine::translate((10.0, 20.0));
+        for (old, new) in [
+            (image(400, 200, at), image(200, 100, Affine::translate((110.0, 20.0)))),
+            (image(400, 200, turned), image(200, 300, Affine::translate((100.0, 100.0)))),
+            // A stretched photo made again with square pixels.
+            (image(100, 100, Affine::scale_non_uniform(2.0, 1.0)), image(200, 100, Affine::IDENTITY)),
+            (image(400, 200, at), image(800, 400, at * Affine::scale(0.5))),
+        ] {
+            let (old, new) = (node(old), node(new));
+            let cut = spec.cropped(&old, &new).unwrap();
+            let relief = cut.relief.as_ref().unwrap();
+            assert_eq!((&relief.offsets, relief.strength), (&offsets, 100.0));
+            let points = |spec: &MockupSpec, image: &Node| match spec.envelope(image).unwrap() {
+                EnvelopeKind::Mesh { points, .. } => points,
+                other => panic!("{other:?}"),
+            };
+            let (before, after) = (points(&spec, &old), points(&cut, &new));
+            assert_eq!((before.len(), after.len()), (33 * 33, 33 * 33));
+            let moved = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            assert!(moved < 1e-6, "{moved}");
         }
     }
 

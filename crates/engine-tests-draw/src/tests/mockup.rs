@@ -318,8 +318,99 @@ fn the_artwork_stays_when_its_photo_is_cropped() {
         let moved = after.iter().zip(&before).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
         assert!(moved < 1e-4, "{crop} moved the artwork by {moved}");
     }
-    let far = json!({"rect": [160, 220, 10, 10]});
-    refused(&mut s, "object.cropImage", far, "too far from what is left of its photo");
+}
+
+/// Settings given back as they are reported, also with the relief read again, leave the document
+/// untouched. A new value beside one of them is still set.
+#[test]
+fn the_other_values_that_info_reports_change_nothing_when_they_are_set() {
+    let (mut s, .., id) = mockup();
+    let third = 100.0 / 3.0;
+    s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": third})).unwrap();
+    let placement = json!({"x": 50.0 + third / 10.0, "y": 50.0 - third / 10.0, "width": third, "height": third / 2.0, "rotation": third});
+    s.execute("object.mockup.set", &json!({"id": id.0, "bend": [third / 10.0, third / 20.0], "placement": placement})).unwrap();
+    let (steps, at, doc) = (undo_steps(&s), info(&mut s, id), s.doc().unwrap().doc.clone());
+    for (command, params) in [
+        ("object.mockup.set", json!({"id": id.0, "bend": at["bend"]})),
+        ("object.mockup.set", json!({"id": id.0, "placement": at["placement"]})),
+        ("object.mockup.set", json!({"id": id.0, "strength": at["strength"]})),
+        ("object.mockup.relief", json!({"id": id.0, "source": "photo", "strength": at["strength"]})),
+    ] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(undo_steps(&s), steps, "{command} {params}");
+        assert!(Arc::ptr_eq(&doc, &s.doc().unwrap().doc), "{command} {params}");
+    }
+    // A value that differs in what is reported is set, and the others stay.
+    s.execute("object.mockup.set", &json!({"id": id.0, "bend": [5, at["bend"][1]]})).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(info(&mut s, id)["bend"], json!([5.0, at["bend"][1]]));
+}
+
+/// A corner given as null stays, and a new Mockup needs all four.
+#[test]
+fn a_corner_given_as_null_stays_where_it_is() {
+    let (mut s, .., id) = mockup();
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [[100, 100], [200, 100], [200, 200], [100, 200]]})).unwrap();
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [null, [230, 90], null, null]})).unwrap();
+    assert_eq!(info(&mut s, id)["corners"], json!([[100.0, 100.0], [230.0, 90.0], [200.0, 200.0], [100.0, 200.0]]));
+    let square = rect(&mut s, 250.0, 250.0, 50.0, 50.0);
+    let corners = json!([[250, 250], null, [300, 300], [250, 300]]);
+    let other = place(&mut s, "other.png", (0.0, 0.0, 400.0), folds(20.0, 0.1));
+    refused(&mut s, "object.mockup.make", json!({"photo": other.0, "ids": [square.0], "corners": corners}), "all four");
+}
+
+/// A command that moves another corner while a corner is dragged is kept by the rest of the drag.
+#[test]
+fn a_dragged_corner_leaves_the_corner_that_a_command_moved() {
+    let (mut s, .., id) = mockup();
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [[100, 100], [200, 100], [200, 200], [100, 200]]})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", view).unwrap();
+    s.prefs.allow_snapping = false;
+    s.prefs.real_time_drawing = true;
+    let steps = undo_steps(&s);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 80.0, 80.0), view).unwrap();
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [[100, 100], [230, 100], [200, 200], [100, 200]]})).unwrap();
+    let after = |x: f64| json!([[x, x], [230.0, 100.0], [200.0, 200.0], [100.0, 200.0]]);
+    assert_eq!(info(&mut s, id)["corners"], after(80.0));
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 70.0, 70.0), view).unwrap();
+        assert_eq!(info(&mut s, id)["corners"], after(70.0), "{kind:?}");
+    }
+    // The command and the drag are a step each.
+    assert_eq!(undo_steps(&s), steps + 2);
+}
+
+/// Crop Image cuts the photo around the surface: the artwork, flat or on relief, stays in place.
+#[test]
+fn a_cropped_photo_leaves_the_artwork_where_it_is() {
+    for relief in [false, true] {
+        let (mut s, photo, _, id) = mockup();
+        if relief {
+            s.execute("object.mockup.relief", &json!({"id": id.0, "source": "photo", "strength": 40})).unwrap();
+        }
+        let (corners, before, steps) = (info(&mut s, id)["corners"].clone(), artwork(&mut s, id), undo_steps(&s));
+        select(&mut s, &[photo]);
+        s.execute("object.cropImage", &json!({"rect": [40, 40, 300, 300]})).unwrap();
+        let bounds = s.doc().unwrap().doc.node(photo).unwrap().geometric_bounds().unwrap();
+        assert!(apart(bounds, Rect::new(40.0, 40.0, 340.0, 340.0)) < 1e-6, "{bounds:?}");
+        assert_eq!(info(&mut s, id)["corners"], corners, "relief: {relief}");
+        let after = artwork(&mut s, id);
+        assert!(apart(before, after) < 0.5, "relief: {relief}, {after:?} for {before:?}");
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+}
+
+/// The surface may lie off what is left of the photo by the photo's own size, and no farther.
+#[test]
+fn a_crop_that_leaves_the_surface_far_away_is_refused() {
+    let (mut s, photo, _, id) = mockup();
+    let corners = info(&mut s, id)["corners"].clone();
+    select(&mut s, &[photo]);
+    refused(&mut s, "object.cropImage", json!({"rect": [200, 200, 80, 80]}), "too far from what is left of its photo");
+    s.execute("object.cropImage", &json!({"rect": [200, 200, 120, 120]})).unwrap();
+    assert_eq!(info(&mut s, id)["corners"], corners);
 }
 
 /// The surface shapes the envelope, so its mesh points do not move on their own.
@@ -429,6 +520,24 @@ fn releasing_a_mockup_keeps_hidden_artwork_hidden() {
     let d = &s.doc().unwrap().doc;
     assert!(d.node(photo).unwrap().visible);
     assert!(!d.node(square).unwrap().visible);
+    assert_eq!(s.doc().unwrap().selection.objects, [photo]);
+}
+
+#[test]
+fn releasing_a_mockup_keeps_locked_artwork_locked() {
+    let (mut s, photo, square, id) = mockup();
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    s.edit("Lock Mockup Envelope", |d, _| {
+        d.node_mut(envelope).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+
+    let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    assert_eq!(released["ids"], json!([photo.0, square.0]));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!([photo, square].map(|n| d.node(n).unwrap().locked), [false, true]);
+    assert_eq!(s.doc().unwrap().selection.objects, [photo]);
 }
 
 #[test]

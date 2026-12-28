@@ -2021,7 +2021,7 @@ fn put_pixels(s: &mut Session, id: NodeId, cut: Cut, shown: Option<MaskPixels>) 
 /// Crop Image's edit: an image of the pixels `own`, `width` × `height` and placed by `xf`, takes the
 /// place of image `id`. `shown` is what the image's color mask shows of it: the mask keeps its
 /// settings and hides those pixels. With `None`, an image that has a color mask takes one made
-/// again for the new pixels ([`super::refresh_color_masks`]).
+/// again for the new pixels ([`super::refresh_color_masks`]). A Mockup's surface stays in place on it.
 fn put_cropped(
     s: &mut Session,
     id: NodeId,
@@ -2041,17 +2041,15 @@ fn put_cropped(
                 masked
             }
         });
-        if let Some(n) = d.node_mut(id) {
-            let before = n.clone();
-            if let Some(masked) = masked
-                && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
-            {
-                (m.key, m.from) = (masked, key.clone());
-            }
-            n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
-            super::mockup::photo_cropped(d, &before)?;
+        let Some(n) = d.node_mut(id) else { return Ok(()) };
+        let before = n.clone();
+        if let Some(masked) = masked
+            && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+        {
+            (m.key, m.from) = (masked, key.clone());
         }
-        Ok(())
+        n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
+        super::mockup::photo_cropped(d, &before)
     })
 }
 

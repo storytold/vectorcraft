@@ -8,8 +8,8 @@
 
 use craft_geom::{Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::mockup::{MockupSpec, parts, photo_share};
-use vectorcraft_doc::{CanvasKind, Document, Node, NodeId, Selection};
+use vectorcraft_doc::mockup::{parts, photo_share};
+use vectorcraft_doc::{Document, NodeId, Selection};
 
 use crate::{Action, PointerEvent, ToolContext};
 
@@ -82,17 +82,14 @@ pub struct MockupDrag {
     at: Point,
     /// What the arrow keys added.
     keys: Vec2,
-    /// The photo and the surface at the press. The drag's own previews do not change its start.
-    image: Node,
-    spec: MockupSpec,
     /// The document's revision at the press.
     revision: (u64, u64),
     began: bool,
 }
 
 impl MockupDrag {
-    /// The document changed after the press and before the drag began, so the photo and the
-    /// surface kept here are out of date.
+    /// The document changed after the press and before the drag began, so the handle may no longer
+    /// be where it was pressed.
     pub fn stale(&self, cx: &ToolContext) -> bool {
         !self.began && self.revision != cx.revision
     }
@@ -105,54 +102,47 @@ impl MockupDrag {
     /// Start a drag when the press `ev` is on a handle of the selected Mockup.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let (id, handle, at) = MockupWidget::at_point(cx, ev.pos)?;
-        let (image, _, spec) = parts(cx.doc.node(id)?)?;
-        let (image, spec) = (image.clone(), spec.clone());
-        let revision = cx.revision;
-        Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, image, spec, revision, began: false })
+        Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, revision: cx.revision, began: false })
     }
 
-    /// Takes the Mockup as it is `now`, after an edit that the press `ev` committed too
-    /// ([`crate::Tool::press_shown`]): the handle then moves from where it is now by the pointer's
-    /// travel. When the Mockup has no such handle any more, the drag stays [`stale`](Self::stale).
-    pub fn on_resized(&mut self, now: &ToolContext, ev: &PointerEvent) {
-        let Some(widget) = MockupWidget::of(now.doc, now.selection).filter(|w| w.id == self.id) else { return };
-        let Some((_, at)) = widget.handles.into_iter().find(|(handle, _)| *handle == self.handle) else { return };
-        let Some((image, _, spec)) = now.doc.node(self.id).and_then(parts) else { return };
-        (self.grip, self.image, self.spec, self.revision) = (at - ev.pos, image.clone(), spec.clone(), now.revision);
+    /// An edit that the press entered ([`crate::Tool::press_shown`]) changed the document to that of
+    /// `cx`: the drag moves the handle from where it is there. False when the handle is gone.
+    pub fn settle(&mut self, cx: &ToolContext) -> bool {
+        let widget = MockupWidget::of(cx.doc, cx.selection).filter(|w| w.id == self.id);
+        let Some((_, at)) = widget.and_then(|w| w.handles.into_iter().find(|(handle, _)| *handle == self.handle)) else { return false };
+        self.grip = at - self.start;
+        self.revision = cx.revision;
+        true
     }
 
-    /// The Mockup's settings with the handle at the document's point `p`, and the parameters that
-    /// set them. `None` where the artwork can't lie on the surface.
-    fn moved(&self, p: Point, canvas: CanvasKind) -> Option<serde_json::Value> {
-        let mut spec = self.spec.clone();
+    /// The parameters that put the handle at the point `p` of `doc`. They name only what the handle
+    /// moves, so a command that changes the rest of the surface during the drag is kept. `None`
+    /// where the artwork can't lie on the surface.
+    fn moved(&self, p: Point, doc: &Document) -> Option<serde_json::Value> {
+        let (image, _, now) = parts(doc.node(self.id)?)?;
+        let mut spec = now.clone();
         let params = match self.handle {
             MockupHandle::Corner(i) => {
-                let ends = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-                let mut corners = ends.map(|uv| self.spec.photo_point(&self.image, uv.into()));
-                corners[i] = Some(p);
-                let mut params = [[0.0; 2]; 4];
-                for (i, corner) in corners.into_iter().enumerate() {
-                    let corner = corner?;
-                    spec.corners[i] = photo_share(&self.image, corner)?;
-                    params[i] = [corner.x, corner.y];
+                spec.corners[i] = photo_share(image, p)?;
+                if spec.corners != now.corners {
+                    spec = spec.measured(image);
                 }
-                if spec.corners != self.spec.corners {
-                    spec = spec.measured(&self.image);
-                }
-                json!({ "id": self.id.0, "corners": params })
+                let mut corners = json!([null, null, null, null]);
+                corners[i] = json!([p.x, p.y]);
+                json!({ "id": self.id.0, "corners": corners })
             }
             MockupHandle::Artwork => {
-                let uv = self.spec.center_at(&self.image, p)?;
+                let uv = now.center_at(image, p)?;
                 let (x, y) = (uv.x * 100.0, uv.y * 100.0);
                 (spec.placement.x, spec.placement.y) = (x / 100.0, y / 100.0);
                 json!({ "id": self.id.0, "placement": {"x": x, "y": y} })
             }
         };
-        spec.envelope_on_canvas(&self.image, canvas).is_ok().then_some(params)
+        spec.envelope_on_canvas(image, doc.canvas).is_ok().then_some(params)
     }
 
-    fn preview(&mut self, canvas: CanvasKind) -> Vec<Action> {
-        let Some(params) = self.moved(self.at + self.grip + self.keys, canvas) else { return vec![] };
+    fn preview(&mut self, doc: &Document) -> Vec<Action> {
+        let Some(params) = self.moved(self.at + self.grip + self.keys, doc) else { return vec![] };
         let mut out = vec![];
         if !self.began {
             self.began = true;
@@ -167,7 +157,7 @@ impl MockupDrag {
         if !self.began && p.distance(self.start) < cx.tol(SLOP_PX) {
             return vec![];
         }
-        self.preview(cx.doc.canvas)
+        self.preview(cx.doc)
     }
 
     /// An arrow key during the drag: `dx` pixels right and `dy` down on the screen (each times ten
@@ -182,7 +172,7 @@ impl MockupDrag {
         };
         let before = self.keys;
         self.keys += (right * dx + down * dy) * if big { 10.0 } else { 1.0 };
-        let out = self.preview(cx.doc.canvas);
+        let out = self.preview(cx.doc);
         if out.is_empty() {
             // Refused: the way back starts at once.
             self.keys = before;
@@ -201,8 +191,8 @@ mod tests {
 
     use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::live::{EnvelopeOptions, default_fidelity};
-    use vectorcraft_doc::mockup::Placement;
-    use vectorcraft_doc::{Appearance, ImageObject, NodeKind};
+    use vectorcraft_doc::mockup::{MockupSpec, Placement};
+    use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
 
     use super::*;
     use crate::select::SelectionTool;
@@ -281,7 +271,9 @@ mod tests {
         let a = t.pointer(&c, &ev(PointerKind::Drag, corner + Vec2::new(30.0, 10.0)));
         let corners = &previewed(&a)["corners"];
         assert!(close(&corners[1][0], 330.0) && close(&corners[1][1], 110.0), "{corners}");
-        assert!(close(&corners[0][0], 100.0) && close(&corners[2][1], 300.0), "{corners}");
+        // The other corners are not named, so they stay as they are.
+        assert_eq!([&corners[0], &corners[2], &corners[3]], [&serde_json::Value::Null; 3]);
+        assert_eq!(corners.as_array().map(Vec::len), Some(4));
         // Past the opposite corner the surface would turn over, so the last place stays.
         assert!(t.pointer(&c, &ev(PointerKind::Drag, Point::new(90.0, 320.0))).is_empty());
         assert_eq!(t.deactivate(&c), vec![Action::Cancel]);
@@ -330,12 +322,38 @@ mod tests {
         let a = t.pointer(&now, &ev(PointerKind::Drag, to));
         let corners = &previewed(&a)["corners"];
         assert!(close(&corners[1][0], 340.0) && close(&corners[1][1], 110.0), "{corners}");
-        assert!(close(&corners[0][0], 110.0) && close(&corners[0][1], 100.0), "{corners}");
+        assert_eq!([&corners[0], &corners[2], &corners[3]], [&serde_json::Value::Null; 3]);
         assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit]);
 
         assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
         let later = ToolContext { revision: (0, 2), ..cx(&edited, &s, &p) };
         assert_eq!(t.pointer(&later, &ev(PointerKind::Drag, to)), vec![]);
+    }
+
+    /// A press that enters a typed value picks the handle on the document it was aimed at, and drags
+    /// it from where the value put it.
+    #[test]
+    fn a_press_that_enters_an_edit_drags_the_handle_as_the_edit_left_it() {
+        let (d, id, s) = mockup_doc();
+        let mut edited = d.clone();
+        edited.node_mut(id).unwrap().extras_mut().mockup.as_mut().unwrap().corners[1] = Point::new(0.8, 0.25);
+        let p = paint();
+        let (corner, by) = (Point::new(300.0, 100.0), Vec2::new(10.0, 20.0));
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&edited, &s, &p) };
+        let mut t = SelectionTool::default();
+        assert!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)).is_empty());
+        let a = t.pointer(&now, &ev(PointerKind::Drag, corner + by));
+        let corners = &previewed(&a)["corners"];
+        assert!(close(&corners[1][0], 330.0) && close(&corners[1][1], 120.0), "{corners}");
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, corner + by)), vec![Action::Commit]);
+
+        // The edit took the Mockup's surface away, so there is no handle to drag.
+        edited.node_mut(id).unwrap().extras_mut().mockup = None;
+        let now = ToolContext { revision: (0, 2), ..cx(&edited, &s, &p) };
+        assert!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)).is_empty());
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Drag, corner + by)), vec![]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, corner + by)), vec![]);
     }
 
     #[test]
