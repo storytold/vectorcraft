@@ -65,23 +65,22 @@ type Copies<K> = HashMap<K, Vec<usize>>;
 type PointKey = ([u64; 2], Kind);
 type LineKey = (u64, [u64; 2], Kind);
 
-/// Targets gathered for a gesture, with filtered copies made when guides are locked or hidden.
+/// Targets gathered for a gesture, with a copy without the guides made once they are hidden.
 pub(crate) struct ShownTargets {
     pub(super) all: Targets,
-    without_hidden: [OnceLock<Targets>; 2],
+    without_hidden: OnceLock<Targets>,
 }
 
 impl ShownTargets {
     pub(crate) fn new(all: Targets) -> Self {
-        Self { all, without_hidden: Default::default() }
+        Self { all, without_hidden: OnceLock::new() }
     }
 
     pub(crate) fn of(&self, cx: &ToolContext) -> &Targets {
         if !self.all.holds_hidden_guides(cx) {
             return &self.all;
         }
-        let [locked, hidden] = &self.without_hidden;
-        if cx.guides_visible { locked } else { hidden }.get_or_init(|| {
+        self.without_hidden.get_or_init(|| {
             let mut t = self.all.clone();
             t.forget_hidden_guides(cx);
             t
@@ -1518,18 +1517,18 @@ impl Targets {
         self
     }
 
-    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides (shown and
-    /// unlocked, as the selection tools pick them) pull the pointer into line where they run. It
-    /// snaps without Smart Guides, so it draws none of their labels and lines.
+    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides shown, locked
+    /// or not, pull the pointer into line where they run. It snaps without Smart Guides, so it
+    /// draws none of their labels and lines.
     pub(super) fn for_snap_to_point(mut self, cx: &ToolContext) -> Self {
         self.style = GuideStyle { lines: false, labels: false, ..GuideStyle::of(cx) };
         self.anchors_only().with_rulers(cx)
     }
 
-    /// These targets and the ruler guides, when they are shown (and so unlocked to the selection
-    /// tools): they pull a point into line where they run, and onto an angled one.
+    /// These targets and the ruler guides, when they are shown: they pull a point into line where
+    /// they run, and onto an angled one. Lock Guides keeps them from being picked, not from pulling.
     pub(super) fn with_rulers(mut self, cx: &ToolContext) -> Self {
-        if cx.guides {
+        if cx.guides_visible {
             let (angled, square): (Vec<_>, Vec<_>) =
                 cx.doc.ruler_guides().into_iter().filter(|g| cx.doc.guide_shown(g)).partition(|g| g.slant().is_some());
             self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_effective_span(g) }).collect();
@@ -1577,19 +1576,17 @@ impl Targets {
     /// Whether [`Self::forget_hidden_guides`] has anything to take out.
     fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
         let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
-        (rulers && !cx.guides) || (!cx.guides_visible && (self.guide_objects.is_some() || self.boxes_without_guides.is_some()))
+        !cx.guides_visible && (rulers || self.guide_objects.is_some() || self.boxes_without_guides.is_some())
     }
 
-    /// These targets without the guides `cx` does not show: the ruler guides once the guides are
-    /// hidden or locked, and the guide objects (paths made into guides) once they are hidden. The
-    /// anchors and segments of a guide object being reshaped or drawn stay.
+    /// These targets without the ruler guides and the guide objects (paths made into guides) once
+    /// the guides are hidden. Locked guides stay, and so do the anchors and segments of a guide
+    /// object being reshaped or drawn.
     pub(crate) fn forget_hidden_guides(&mut self, cx: &ToolContext) {
-        if !cx.guides {
-            self.forget_rulers();
-        }
         if cx.guides_visible {
             return;
         }
+        self.forget_rulers();
         if let Some(boxes) = self.boxes_without_guides.take() {
             self.boxes = boxes;
         }

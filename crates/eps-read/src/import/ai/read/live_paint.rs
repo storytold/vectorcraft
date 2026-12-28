@@ -82,10 +82,21 @@ fn gap_options(o: &Obj, scale: f64) -> Option<GapOptions> {
             _ => return None,
         };
     }
-    if let Some(vals) = o.get(LENGTH) {
-        options.size = gap_size(vals, scale, options.detect)?;
-    }
+    options.size = match o.get(LENGTH) {
+        Some(vals) => gap_size(vals, scale, options.detect)?,
+        // A default too wide at this scale matters only with detection on.
+        None => sized(options.size.points() * scale).or((!options.detect).then_some(options.size))?,
+    };
     Some(options)
+}
+
+/// The preset or custom size that closes gaps of `points`; `None` past the widest.
+fn sized(points: f64) -> Option<GapSize> {
+    if !(0.0..=GapSize::MAX).contains(&points) {
+        return None;
+    }
+    let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+    Some(preset.unwrap_or(GapSize::Custom(points)))
 }
 
 /// Decode the gap length, using the default for zero with detection off.
@@ -96,14 +107,10 @@ fn gap_size(vals: &[V], scale: f64, detect: bool) -> Option<GapSize> {
         _ => None,
     })?;
     let points = f64::from(f32::from_bits(bits)) / UNITS * scale;
-    if !(0.0..=GapSize::MAX).contains(&points) {
-        return None;
-    }
     if points == 0.0 {
         return (!detect).then_some(GapSize::default());
     }
-    let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
-    Some(preset.unwrap_or(GapSize::Custom(points)))
+    sized(points)
 }
 
 /// A drawn path with a fill or a stroke that shows.
@@ -140,11 +147,15 @@ fn row_draws(i: &AppearanceItem) -> bool {
     }
 }
 
-/// Can what is behind show through a row that `n` draws? A gradient or a pattern can have clear
+/// Does `i` draw, and can what is behind show through it? A gradient or a pattern can have clear
 /// parts.
+fn faint_row(i: &AppearanceItem) -> bool {
+    row_draws(i) && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || i.paint().color().is_none())
+}
+
+/// Can what is behind show through a row that `n` draws?
 fn faint(n: &Node) -> bool {
-    let row = |i: &AppearanceItem| i.opacity() < 1.0 || i.blend() != BlendMode::Normal || i.paint().color().is_none();
-    n.opacity < 1.0 || n.blend != BlendMode::Normal || n.appearance.items.iter().any(|i| row_draws(i) && row(i))
+    n.opacity < 1.0 || n.blend != BlendMode::Normal || n.appearance.items.iter().any(faint_row)
 }
 
 /// The drawn faces and edges in `n`, back to front, and none where the drawn art has something
@@ -179,8 +190,10 @@ fn drawn_parts<'a>(n: &'a Node, fills: &mut Vec<Drawn<'a>>, strokes: &mut Vec<Dr
             stroke = true;
         }
     }
-    // Apart, a fill and a stroke of one path would show through each other.
-    if fill && stroke && (n.opacity < 1.0 || n.blend != BlendMode::Normal) {
+    // Apart, a fill and a stroke of one path would show through each other, and in a knockout group
+    // the stroke would knock out the fill it shows. A fill under an opaque stroke draws the same.
+    let see_through = || n.opacity < 1.0 || n.blend != BlendMode::Normal || n.appearance.items.iter().any(|i| !i.is_fill() && faint_row(i));
+    if fill && stroke && see_through() {
         return None;
     }
     let Some(bounds) = path.bounds() else { return Some(()) };
@@ -380,7 +393,8 @@ impl Matching<'_> {
             match along.as_slice() {
                 // One edge takes the drawn path itself, which its dashes, arrowheads and brush follow.
                 [one] => {
-                    found.get_mut(*one)?.1 = d.path.clone();
+                    let edge = &mut found.get_mut(*one)?.1;
+                    *edge = joined_at_ends(&d.path, edge, self.near);
                 }
                 _ => {
                     let ends = paths.into_iter().flat_map(ends).collect::<Vec<_>>();
@@ -478,6 +492,33 @@ fn ends(edge: &PathData) -> impl Iterator<Item = (Point, bool)> {
         [sp.anchors.first(), last].map(|a| a.map(|a| (a.p, !sp.closed)))
     });
     ends.into_iter().flatten().flatten()
+}
+
+/// The drawn path `drawn` with its ends on those of `edge`, the edge it paints, where they are within
+/// `near`: the other edges at a junction end there, and are followed from this one only when it does
+/// too. An end stays as drawn when moving it would turn its segment by more than about half a degree.
+fn joined_at_ends(drawn: &PathData, edge: &PathData, near: f64) -> PathData {
+    let mut path = drawn.clone();
+    for sp in &mut path.subpaths {
+        let Some(last) = sp.segment_count().checked_sub(1) else { continue };
+        // Each end, with the segments that start or stop at it.
+        let at = if sp.closed { vec![(0, [0, last])] } else { vec![(0, [0, 0]), (last + 1, [last, last])] };
+        for (end, beside) in at {
+            let p = sp.anchors[end].p;
+            let Some(by) = ends(edge).map(|(q, _)| q - p).min_by(|a, b| a.hypot2().total_cmp(&b.hypot2())) else { continue };
+            let long = |i: usize| {
+                let segment = sp.segment(i);
+                (segment.p3 - segment.p0).hypot() >= 100.0 * by.hypot()
+            };
+            if by.hypot() <= near && beside.into_iter().all(long) {
+                let anchor = &mut sp.anchors[end];
+                anchor.p += by;
+                anchor.h_in += by;
+                anchor.h_out += by;
+            }
+        }
+    }
+    path
 }
 
 /// The face or edge along `path`, painted as `drawn` is, or with the unpainted row `bare`.
@@ -1026,6 +1067,62 @@ mod tests {
         ] {
             stays_drawn(&(source(&squares(), &entries) + &drawn(&face, "")));
         }
+    }
+
+    #[test]
+    fn a_gap_size_the_file_leaves_out_scales_with_the_art() {
+        let options = |detect: bool, scale: f64| {
+            let entries = vec![(Some(DETECT.to_string()), vec![V::Num(f64::from(u8::from(detect)))])];
+            gap_options(&Obj { entries, ..Obj::default() }, scale)
+        };
+        let sized = |detect, size| Some(GapOptions { detect, size, ..GapOptions::default() });
+        assert_eq!(options(true, 1.0), sized(true, GapSize::Small));
+        assert_eq!(options(true, 2.0), sized(true, GapSize::Medium));
+        assert_eq!(options(true, 10.0), sized(true, GapSize::Custom(30.0)));
+        // Past the widest size, only a group that detects gaps can't open live.
+        assert_eq!(options(true, 30.0), None);
+        assert_eq!(options(false, 30.0), sized(false, GapSize::Small));
+    }
+
+    #[test]
+    fn a_faint_stroke_row_over_a_fill_of_the_same_path_keeps_the_drawn_art() {
+        let path = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], true);
+        let drawn = |fill_opacity: f32, stroke_opacity: f32, blend: BlendMode| {
+            let paint = Paint::solid(vectorcraft_color::Color::BLACK);
+            let fill = FillLayer { opacity: fill_opacity, ..FillLayer::new(paint.clone()) };
+            let stroke = StrokeLayer { opacity: stroke_opacity, blend, ..StrokeLayer::new(paint, 1.0) };
+            let items = vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)];
+            let node = Node::path(NodeId(1), PathData::new(vec![path.clone()]), Appearance { items, ..Appearance::default() });
+            let (mut fills, mut strokes) = (vec![], vec![]);
+            drawn_parts(&node, &mut fills, &mut strokes).map(|()| (fills.len(), strokes.len()))
+        };
+        assert_eq!(drawn(1.0, 1.0, BlendMode::Normal), Some((1, 1)));
+        assert_eq!(drawn(0.5, 1.0, BlendMode::Normal), Some((1, 1)), "the stroke hides the fill under it");
+        assert_eq!(drawn(1.0, 0.5, BlendMode::Normal), None);
+        assert_eq!(drawn(1.0, 1.0, BlendMode::Multiply), None);
+    }
+
+    #[test]
+    fn an_edge_drawn_a_little_short_of_a_junction_ends_at_it() {
+        let paths = [line(&[(20.0, 20.0), (50.0, 20.0)]), line(&[(50.0, 20.0), (50.0, 60.0)])];
+        let strokes = format!("{RED} XA\n1 w\n{}S\n{}S\n", line(&[(20.0, 20.0), (49.99, 20.0)]), paths[1]);
+        let (art, warnings) = read(&(source(&paths, "") + &drawn("", &strokes)));
+        let [group] = art.as_slice() else { panic!("one object: {art:#?} {warnings:?}") };
+        let edges = parts(group, EDGE_NAME);
+        let [first, second] = edges.as_slice() else { panic!("two edges: {edges:#?}") };
+        let [first, second] = [first, second].map(|n| ends(n.path_data().unwrap()).map(|(p, _)| p).collect::<Vec<_>>());
+        let apart = first.iter().flat_map(|p| second.iter().map(move |q| (*q - *p).hypot())).fold(f64::INFINITY, f64::min);
+        assert!(apart < 1e-6, "{apart} pt between {first:?} and {second:?}");
+    }
+
+    #[test]
+    fn only_a_long_segment_moves_its_end_onto_the_junction() {
+        let run = |to: f64| PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], false)]);
+        assert_eq!(joined_at_ends(&run(30.0), &run(30.01), NEAR), run(30.01));
+        assert_eq!(joined_at_ends(&run(0.5), &run(0.51), NEAR), run(0.5), "it would turn too far");
+        assert_eq!(joined_at_ends(&run(30.0), &run(30.1), NEAR), run(30.0), "too far away");
+        let closed = |x: f64| PathData::new(vec![SubPath::polyline(&[Point::new(x, 0.0), Point::new(30.0, 0.0), Point::new(0.0, 30.0)], true)]);
+        assert_eq!(joined_at_ends(&closed(0.0), &closed(0.01), NEAR), closed(0.01));
     }
 
     #[test]

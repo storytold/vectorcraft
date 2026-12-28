@@ -1997,9 +1997,19 @@ impl Exporter<'_> {
             })
         });
         let placed = placed.flatten().map(Box::new);
-        // A knockout mask that leaves the art out no longer matches what it masks.
-        self.mask_art_left_out |= placed.is_none() && self.in_knockout_mask;
+        if placed.is_none() {
+            self.note_symbol_art_left_out("symbol instances that exceeded the object limit were left out");
+        }
         placed
+    }
+
+    fn note_symbol_art_left_out(&mut self, warning: &str) {
+        if self.in_knockout_mask {
+            // A knockout mask that leaves the art out no longer matches what it masks.
+            self.mask_art_left_out = true;
+        } else if !self.unseen_art {
+            self.warn(warning);
+        }
     }
 
     /// Draw live object or distorted image `n` as its evaluated (expanded) form, an image as
@@ -3396,10 +3406,10 @@ impl Exporter<'_> {
         let drawn = given.as_ref().unwrap_or(st);
         let (mut art, blend_mode) =
             vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        let left_out = budget.left_out;
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
-        self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
         overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
@@ -3438,6 +3448,9 @@ impl Exporter<'_> {
             let tagging = std::mem::take(&mut ex.tagging);
             // The brush art of a clear stroke shows nothing.
             ex.with_unseen(st.opacity <= 0.0, |ex| {
+                if left_out {
+                    ex.note_symbol_art_left_out("some brush artwork was left out because it exceeded an export limit");
+                }
                 for piece in &art {
                     ex.node(s, piece, page, false);
                 }
@@ -4290,11 +4303,18 @@ mod tests {
         let bounds = plate.artboards[0].rect;
         let settings = crate::PdfSettings::default();
         let mut exporter = Exporter::new(&plate, &settings);
-        exporter.symbol_limit = 2;
 
         let mut pdf = krilla::Document::new();
         let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
         let mut surface = Surface::page(page.surface(), 100.0);
+        let line = plate.node(lines[1]).unwrap();
+        let path = line.path_data().unwrap().to_bezpath();
+        let stroke = StrokeLayer { opacity: 0.0, ..line.appearance.stroke().unwrap().clone() };
+        exporter.symbol_limit = 0;
+        assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(stroke.overprint), None));
+        assert!(!exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
+
+        exporter.symbol_limit = 2;
         for id in [stamp_id, lines[0], lines[1]] {
             exporter.node(&mut surface, plate.node(id).unwrap(), bounds, false);
         }
@@ -4306,6 +4326,7 @@ mod tests {
         assert!(pixels.over_white(50, 15)[0] < 32, "the ordinary instance uses one symbol node");
         assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
         assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
+        assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
     }
 
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file

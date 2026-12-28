@@ -52,7 +52,7 @@ use crate::drawn::transform_on_canvas;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
-use crate::join_ends::{self, JoinEnds};
+use crate::join_ends::{self, JoinEnds, Landing};
 use crate::pie::{self, PieDrag};
 use crate::select::{
     MoveSnap, box_size_params, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, past_mark, rotate_zone, screen_offset, shown_box,
@@ -672,15 +672,13 @@ impl ShapeTool {
         if !self.can_join(cx) || ev.mods.space || ev.backquote {
             return snapped;
         }
-        match self.join.land(cx, (!ev.mods.alt).then_some(s), raw, snapped) {
-            Some(landing) if !ev.mods.shift || join_ends::in_line(s, snapped, landing.at()) => {
+        let takes = |landing: &Landing| !ev.mods.shift || join_ends::in_line(s, snapped, landing.at());
+        match self.join.land(cx, (!ev.mods.alt).then_some(s), (raw, snapped), takes) {
+            Some(landing) => {
                 self.snap.clear();
                 landing.at()
             }
-            _ => {
-                self.join.leave();
-                snapped
-            }
+            None => snapped,
         }
     }
 

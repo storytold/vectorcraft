@@ -1582,6 +1582,10 @@ impl SaveJob {
             })
         })
         .map_err(|e| named_for_save(cmd, e))?;
+        // The document would count as saved, but couldn't be opened again as it is.
+        if let Some(why) = enc.notes().iter().find_map(|note| note.strip_prefix(super::encode::EDITING_LEFT_OUT)) {
+            return Err(bad(cmd, why));
+        }
         // Export gives the other formats this warning itself.
         if matches!(f.id, "ai" | "ait" | "eps") {
             crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);

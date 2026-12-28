@@ -242,8 +242,8 @@ pub(crate) use types::default_black;
 pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
-    PlacedTail, Raster, SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
+    Place, PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -1179,6 +1179,10 @@ struct Reader<'a> {
     /// hidden beside the envelope's drawn art, and the art of text that was never updated, which is
     /// read with a state of its own ([`ops::show_look_members`]).
     own_states: HashMap<NodeId, bool>,
+    /// Which lock directive each locked object inherited. A drawn look can carry one lock on many
+    /// objects even though only the outer replacement group should keep it.
+    lock_origins: LockOrigins,
+    lock_serial: u64,
     /// The objects the reader makes where the file has none ([`Reader::joined`]) that hold nothing
     /// shown: that they show says nothing of the `Xw` state around them.
     joined_hidden: HashSet<NodeId>,
@@ -1802,6 +1806,8 @@ impl<'a> Reader<'a> {
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
+            lock_origins: LockOrigins::default(),
+            lock_serial: 0,
             joined_hidden: HashSet::new(),
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),

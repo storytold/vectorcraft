@@ -253,7 +253,13 @@ impl Document {
     /// by its clipping path where that paints). Guides (paths made into guides too) aren't artwork
     /// (Delete Empty Artboards).
     pub fn artboard_has_art(&self, rect: Rect) -> bool {
-        self.art_meets(&self.symbol_boxes(), rect, true)
+        self.artboard_has_art_with(&self.symbol_boxes(), rect, &|_, _, _, _| false)
+    }
+
+    /// As [`Self::artboard_has_art`], with a brush occupancy check taking the node, its clipping
+    /// role, the area to check, and whether the answer must be exact.
+    pub fn artboard_has_art_with(&self, symbols: &SymbolBoxes, rect: Rect, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
+        self.art_meets(symbols, rect, true, brush)
     }
 
     /// Is there a rect in `rects` (artboards) with no artwork on it, by [`Document::artboard_has_art`]?
@@ -262,15 +268,24 @@ impl Document {
     /// so a rect away from every path is found without measuring along any; only when every rect
     /// may hold art is each one measured.
     pub fn any_artboard_without_art(&self, rects: impl IntoIterator<Item = Rect>) -> bool {
+        self.any_artboard_without_art_with(&self.symbol_boxes(), rects, &|_, _, _, _| false)
+    }
+
+    /// As [`Self::any_artboard_without_art`], including the brush bounds supplied by the caller.
+    pub fn any_artboard_without_art_with(
+        &self,
+        symbols: &SymbolBoxes,
+        rects: impl IntoIterator<Item = Rect>,
+        brush: &dyn Fn(&Node, bool, Rect, bool) -> bool,
+    ) -> bool {
         let rects: Vec<Rect> = rects.into_iter().collect();
-        let symbols = self.symbol_boxes();
-        rects.iter().any(|r| !self.art_meets(&symbols, *r, false)) || rects.iter().any(|r| !self.art_meets(&symbols, *r, true))
+        rects.iter().any(|r| !self.art_meets(symbols, *r, false, brush)) || rects.iter().any(|r| !self.art_meets(symbols, *r, true, brush))
     }
 
     /// [`Document::artboard_has_art`] of `rect` when `exact`. Otherwise whether art may lie on it:
     /// paths and compound paths count when their quick box meets it, so a false answer is exact and
     /// a true one may not be.
-    fn art_meets(&self, symbols: &SymbolBoxes, rect: Rect, exact: bool) -> bool {
+    fn art_meets(&self, symbols: &SymbolBoxes, rect: Rect, exact: bool, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
         // As in `art_on_artboard`: a millionth of a point covers rounding at the edges.
         let rect = rect.inflate(1e-6, 1e-6);
         fn meets(b: Option<Rect>, r: Rect) -> bool {
@@ -301,7 +316,7 @@ impl Document {
                 _ => meets(c.visual_bounds_with(s), rect),
             }
         }
-        fn has(c: &Node, s: &SymbolBoxes, rect: Rect, exact: bool) -> bool {
+        fn has(c: &Node, s: &SymbolBoxes, rect: Rect, exact: bool, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
             match &c.kind {
                 NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                     let Some((clip, mut rest)) = crate::split_clipping_path(children) else { return false };
@@ -309,21 +324,25 @@ impl Document {
                     if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
                         return true;
                     }
+                    if brush(clip, true, rect, exact) {
+                        return true;
+                    }
                     if !exact {
                         // The part of `rect` inside the clip's box lies inside `rect`.
-                        return rest.any(|m| has(m, s, rect, false));
+                        return rest.any(|m| has(m, s, rect, false, brush));
                     }
                     // The members show only inside the clip's box.
                     let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };
                     let inside = Rect::new(b.x0.max(rect.x0), b.y0.max(rect.y0), b.x1.min(rect.x1), b.y1.min(rect.y1));
-                    rest.any(|m| has(m, s, inside, true))
+                    rest.any(|m| has(m, s, inside, true, brush))
                 }
-                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect, exact)),
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect, exact, brush)),
                 NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact),
                 _ => art_box_meets(c, s, rect, exact),
             }
         }
-        self.layers.iter().any(|l| has(l, symbols, rect, exact))
+        self.layers.iter().any(|l| has(l, symbols, rect, exact, brush))
     }
 
     /// The art that moves, scales or is cut with artboard `index`: [`Document::art_with_artboard`],

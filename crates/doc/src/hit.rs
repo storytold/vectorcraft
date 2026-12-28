@@ -19,7 +19,7 @@ use crate::{
 };
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
+pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1463,6 +1463,11 @@ thread_local! {
 /// Topmost editable object under `p`.
 pub fn hit_test(doc: &Document, p: Point, opt: HitOptions) -> Option<Hit> {
     hit_test_skipping(doc, p, opt, &|_| false, true)
+}
+
+/// [`hit_test`] passing over the nodes `skip` names, and their contents.
+pub fn hit_test_passing(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+    hit_test_skipping(doc, p, opt, skip, true)
 }
 
 /// Topmost editable object under `p`, and whether the hit came only from the optional

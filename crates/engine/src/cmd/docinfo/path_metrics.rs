@@ -71,27 +71,45 @@ impl ClosedOutline {
         craft_pathops::try_area(&self.path.transformed(Affine::translate(-first)), self.rule).ok().filter(|area| area.is_finite())
     }
 
-    /// Whether this is a translation of `other`, allowing rounding on each axis at the scale
-    /// of the largest absolute coordinate among the compared points and the offset-defining points.
+    /// Whether this is a translation of `other`, allowing the rounding of each axis's move ([`AxisMove`]).
     fn is_moved(&self, other: &Self) -> bool {
         let (a, b) = (&self.path.subpaths, &other.path.subpaths);
-        let Some((from, to)) = b.iter().zip(a).find_map(|(b, a)| Some((b.anchors.iter().next()?, a.anchors.iter().next()?))) else {
-            return false;
-        };
-        let by = to.p - from.p;
-        let offset_x = from.p.x.abs().max(to.p.x.abs());
-        let offset_y = from.p.y.abs().max(to.p.y.abs());
-        let within_rounding = |from: f64, to: f64, by: f64, offset_scale: f64| {
-            let scale = offset_scale.max(from.abs()).max(to.abs());
-            (to - from - by).abs() <= (8.0 * f64::EPSILON) * scale
-        };
-        let moved = |from: Point, to: Point| within_rounding(from.x, to.x, by.x, offset_x) && within_rounding(from.y, to.y, by.y, offset_y);
+        let anchors = || b.iter().zip(a).flat_map(|(b, a)| b.anchors.iter().zip(a.anchors.iter()));
+        let x = AxisMove::of(anchors().map(|(from, to)| (from.p.x, to.p.x)));
+        let y = AxisMove::of(anchors().map(|(from, to)| (from.p.y, to.p.y)));
+        let Some((x, y)) = x.zip(y) else { return false };
+        let moved = |from: Point, to: Point| x.takes(from.x, to.x) && y.takes(from.y, to.y);
         self.rule == other.rule
             && a.len() == b.len()
             && a.iter().zip(b).all(|(a, b)| {
                 a.anchors.len() == b.anchors.len()
                     && a.anchors.iter().zip(b.anchors.iter()).all(|(a, b)| moved(b.p, a.p) && moved(b.h_in, a.h_in) && moved(b.h_out, a.h_out))
             })
+    }
+}
+
+/// How far an outline moved along one axis, as the anchor nearest to 0 there tells it: its coordinates round
+/// the least, so an anchor far away does not hide a change of the others.
+struct AxisMove {
+    by: f64,
+    /// The larger distance from 0 of the two coordinates `by` is the difference of.
+    scale: f64,
+}
+
+impl AxisMove {
+    /// The move of the pairs `anchors`, each a coordinate before and after it. `None` without one.
+    fn of(anchors: impl Iterator<Item = (f64, f64)>) -> Option<Self> {
+        let moves = anchors.map(|(from, to)| AxisMove { by: to - from, scale: from.abs().max(to.abs()) });
+        moves.min_by(|a, b| a.scale.total_cmp(&b.scale))
+    }
+
+    /// Whether the move takes the coordinate `from` to `to`: exactly when it moves nothing, else within the
+    /// rounding of the coordinates.
+    fn takes(&self, from: f64, to: f64) -> bool {
+        if self.by == 0.0 {
+            return from == to;
+        }
+        (to - from - self.by).abs() <= (8.0 * f64::EPSILON) * self.scale.max(from.abs()).max(to.abs())
     }
 }
 

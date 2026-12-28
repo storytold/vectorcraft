@@ -244,6 +244,33 @@ fn an_unreadable_value_resets_only_itself() {
     assert_eq!(unread, expected, "by the settings' names, without the user's");
 }
 
+/// A reset docking value changes the layout, so the file is kept as it was, and the values beside it are read.
+#[test]
+fn an_unreadable_docking_value_keeps_the_file() {
+    let read = read(&json!({"dock_width": 400.0, "dock_collapsed": "invalid", "toolbar_compact": "invalid"}));
+    assert!(!read.intact);
+    let mut unread = read.unread;
+    unread.sort_unstable();
+    assert_eq!(unread, ["dock_collapsed", "toolbar_compact"]);
+    assert_eq!(dock(&read.ui.dock_workspace, DockEdge::End)[0].width, Some(400.0));
+}
+
+/// Workspace lists of another type are reported and keep the file; a current workspace of another type is reported.
+#[test]
+fn workspace_data_of_another_type_is_reported() {
+    for (saved, intact, reported) in [
+        (json!({"custom_workspaces": {}}), false, vec!["custom_workspaces"]),
+        (json!({"workspace_changes": "x", "custom_workspaces": 1}), false, vec!["custom_workspaces", "workspace_changes"]),
+        (json!({"workspace": 5, "custom_workspaces": []}), true, vec!["workspace"]),
+        (json!({"workspace": null, "custom_workspaces": null, "workspace_changes": null}), true, vec![]),
+    ] {
+        let read = read(&saved);
+        assert_eq!(read.intact, intact, "{saved}");
+        assert_eq!(read.unread, reported, "{saved}");
+        assert_eq!(crate::workspaces::current_name(&read.ui), "Essentials", "{saved}");
+    }
+}
+
 /// An object without a value it needs, and with no default for it, is reset whole.
 #[test]
 fn an_object_that_cannot_be_completed_is_reset_whole() {
