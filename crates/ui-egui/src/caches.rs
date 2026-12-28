@@ -710,6 +710,9 @@ pub struct CacheKey {
     /// General › Show Clipped Art in Isolation Mode, while something is isolated
     /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
     pub clipped_art: bool,
+    /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
+    /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
+    pub isolation_dim: u16,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

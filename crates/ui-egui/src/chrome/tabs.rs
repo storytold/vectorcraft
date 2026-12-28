@@ -3,13 +3,19 @@ use crate::closed_docs;
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
 use craft::host::target::{Caps, Os};
+use craft::theme::ControlSize;
 use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::Text;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
+use craft::ui::style::TypeRole;
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
+use craft::ui::text::NumberField;
+use craft::ui::value_drag::Slider;
 
 /// [`view_tab_title`] for a document with one view.
 #[cfg(test)]
@@ -402,42 +408,96 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
+    let dim_now = app.session.prefs.isolation_dim_opacity.clamp(0.0, 100.0);
+    let mut dim_update: Option<(f64, bool)> = None;
+    let mut dim_interacted = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     // The bar must own empty-space presses ahead of the canvas beneath it.
     let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().show(ui, |ui, _| {
-            if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
-                if pattern_edit.is_some() {
-                    pattern_cmd = Some("object.pattern.done");
-                } else {
-                    nav = Some(up.clone());
-                }
-            }
-            if let Some(i) = BreadcrumbBar::new(tl!("Isolation path"), &entries).show(ui).picked
-                && let Some(&(Some(target), is_layer, _)) = crumbs.get(i)
-            {
-                // The top-level layer's crumb leaves isolation mode; a sublayer's or a group's crumb
-                // isolates that level.
-                nav = Some(if is_layer && i == 0 {
-                    ("object.exitIsolation", json!({ "all": true }))
-                } else {
-                    ("object.isolate", json!({ "id": target.0 }))
-                });
-            }
-            if pattern_edit.is_some() {
-                for (label, cmd) in [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
-                {
-                    if Button::new(tl!(label)).show(ui).clicked() {
-                        pattern_cmd = Some(cmd);
+        Row::new().fill().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+            Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
+                    if pattern_edit.is_some() {
+                        pattern_cmd = Some("object.pattern.done");
+                    } else {
+                        nav = Some(up.clone());
                     }
                 }
-            }
+                if let Some(i) = BreadcrumbBar::new(tl!("Isolation path"), &entries).show(ui).picked
+                    && let Some(&(Some(target), is_layer, _)) = crumbs.get(i)
+                {
+                    // The top-level layer's crumb leaves isolation mode; a sublayer's or a group's crumb
+                    // isolates that level.
+                    nav = Some(if is_layer && i == 0 {
+                        ("object.exitIsolation", json!({ "all": true }))
+                    } else {
+                        ("object.isolate", json!({ "id": target.0 }))
+                    });
+                }
+            });
+            Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                let dim_row = Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                    Text::new(tl!("Dim others")).role(TypeRole::Caption).show(ui);
+                    let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                        .short(true)
+                        .step(1.0)
+                        .label(tl!("Dim others"))
+                        .id_salt("isolation-dim-slider")
+                        .show(ui);
+                    if let Some(x) = slid.events.committed() {
+                        dim_update = Some((x.clamp(0.0, 100.0), true));
+                        dim_interacted = true;
+                    } else if let Some(x) = slid.events.value() {
+                        dim_update = Some((x.clamp(0.0, 100.0), false));
+                        dim_interacted = true;
+                    } else if let Some(x) = slid.events.landed() {
+                        dim_update = Some((x.clamp(0.0, 100.0), true));
+                        dim_interacted = true;
+                    }
+                    if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                        dim_interacted = true;
+                    }
+                    let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                        .size(ControlSize::Sm)
+                        .range(0.0..=100.0)
+                        .unit("%")
+                        .id_salt("isolation-dim-pct")
+                        .show(ui);
+                    if let Some(x) = pct.edit.events.landed().and_then(|v| *v) {
+                        dim_update = Some((x.clamp(0.0, 100.0), true));
+                        dim_interacted = true;
+                    }
+                    if pct.response.clicked() || pct.response.hovered() || pct.response.has_focus() {
+                        dim_interacted = true;
+                    }
+                });
+                if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
+                    dim_interacted = true;
+                }
+                if pattern_edit.is_some() {
+                    for (label, cmd) in
+                        [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
+                    {
+                        if Button::new(tl!(label)).show(ui).clicked() {
+                            pattern_cmd = Some(cmd);
+                        }
+                    }
+                }
+            });
         });
     });
+    if let Some((val, save)) = dim_update {
+        if (app.session.prefs.isolation_dim_opacity - val).abs() > 1e-6 {
+            app.session.prefs.isolation_dim_opacity = val;
+        }
+        if save {
+            app.prefs_changed = true;
+        }
+    }
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
-    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none() && !dim_interacted;
     if let Some((cmd, params)) = nav {
         app.run(cmd, params).ok();
     }
