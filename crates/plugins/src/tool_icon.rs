@@ -10,7 +10,7 @@
 
 use std::str::FromStr;
 
-use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::kurbo::{ParamCurveDeriv, PathSeg};
 use craft_geom::{Affine, BezPath, ParamCurve, PathEl, Rect, Shape, Vec2};
 use craft_xml::{Doctype, El, Limits, Node, Options, UnknownEntity};
 use svgtypes::{NumberListParser, SimplePathSegment, SimplifyingPathParser};
@@ -248,14 +248,14 @@ impl Part {
                 closed.close_path();
             }
         }
-        // Check both sides of each segment at its midpoint for a filled region.
-        closed.segments().any(|segment| {
+        // Whether the fill is on either side of `segment` at `t`.
+        let filled_beside = |segment: PathSeg, t: f64| {
             let curve = segment.to_cubic();
             let derivative = curve.deriv();
-            let mut tangent = derivative.eval(0.5).to_vec2();
-            // Use the first nonzero derivative to find the direction at a stationary midpoint.
+            let mut tangent = derivative.eval(t).to_vec2();
+            // Use the first nonzero derivative to find the direction at a stationary point.
             if tangent == Vec2::ZERO {
-                tangent = derivative.deriv().eval(0.5).to_vec2();
+                tangent = derivative.deriv().eval(t).to_vec2();
                 if tangent == Vec2::ZERO {
                     tangent = curve.p3 - curve.p0;
                 }
@@ -263,13 +263,16 @@ impl Part {
             if tangent == Vec2::ZERO {
                 return false;
             }
-            let middle = segment.eval(0.5);
+            let on = segment.eval(t);
             let offset = Vec2::new(-tangent.y, tangent.x) * (1e-6 / tangent.hypot().max(1.0));
-            [middle + offset, middle - offset].into_iter().any(|point| {
+            [on + offset, on - offset].into_iter().any(|point| {
                 let winding = closed.winding(point);
                 if self.style.fill_rule == "evenodd" { winding % 2 != 0 } else { winding != 0 }
             })
-        })
+        };
+        // The midpoints find the fill of most drawings. Where segments cross at their midpoints, both sides
+        // can be outside the fill, so uneven places on each segment follow.
+        [0.5, 0.21, 0.83].into_iter().any(|t| closed.segments().any(|segment| filled_beside(segment, t)))
     }
 
     /// Whether it paints an area inside `view`, as far as its bounds tell.
@@ -569,6 +572,8 @@ mod tests {
         }
         assert!(ToolIcon::parse(&svg(r#"<line x1="1" y1="5" x2="20" y2="5" stroke="red"/>"#)).is_ok());
         assert!(ToolIcon::parse(&svg(r#"<path d="M30 10L25.5 12L30 14" fill="none" stroke="red" stroke-width="2"/>"#)).is_ok());
+        // The curve and the line that closes it cross at the midpoint of both, between two filled lobes.
+        assert!(ToolIcon::parse(&svg(r#"<path d="M2 12C8 2 16 22 22 12Z"/>"#)).is_ok());
     }
 
     /// Each limit refuses one more than it allows and takes exactly as much.
