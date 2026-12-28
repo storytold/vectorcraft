@@ -1213,6 +1213,22 @@ fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolH
     response
 }
 
+/// Runs the eyedropper of the open Color Picker or of the active color field; `None` when neither samples this canvas.
+fn sample_color(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> Option<ToolHostResponse> {
+    if let Some(id) = color_picker::canvas_picker(app, pass.id) {
+        return Some(sample_for_picker(app, ui, pass, id));
+    }
+    color_fields::sampling(app).then(|| sample_for_field(app, ui, pass))
+}
+
+/// Gives the active color field the input of this canvas's window, and the canvas as a place to sample.
+fn follow_color_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
+    color_fields::follow_window(app, ui.ctx());
+    if let Some(space) = pass.space.filter(|_| color_fields::sampling(app)) {
+        color_fields::note_area(app, ui, color_fields::AreaOf::Canvas(pass.id), space.view.rect.intersect(ui.clip_rect()));
+    }
+}
+
 /// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
 fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
     if button_down && plugin_tool(app) {
@@ -1230,10 +1246,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         app.canvas.tool_hover = ToolHover::None;
         return (ToolHostResponse::default(), None);
     }
-    color_fields::follow_window(app, ui.ctx());
-    if let Some(space) = pass.space.filter(|_| color_fields::sampling(app)) {
-        color_fields::note_area(app, ui, color_fields::AreaOf::Canvas(pass.id), space.view.rect.intersect(ui.clip_rect()));
-    }
+    follow_color_field(app, ui, pass);
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
     // the release, and a pointer over another window for the pointer to come in.
     if ui.ctx().current_pass_index() == 0
@@ -1284,10 +1297,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let view_info = app.view_info();
     let mut picked = ToolHostResponse::default();
     let mut rehover = None;
-    let mut response = if let Some(id) = color_picker::canvas_picker(app, pass.id) {
-        sample_for_picker(app, ui, pass, id)
-    } else if color_fields::sampling(app) {
-        sample_for_field(app, ui, pass)
+    let mut response = if let Some(sampled) = sample_color(app, ui, pass) {
+        sampled
     } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool))
         || crate::panels::retype::scan::run_on_canvas(app, |app, tool| picked = host_run(app, ui, pass, tool))
     {

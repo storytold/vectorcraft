@@ -38,11 +38,14 @@ fn app() -> VectorcraftApp {
     app
 }
 
+/// Shows one part of the window.
+type Part = fn(&mut VectorcraftApp, &mut Ui);
+
 /// The Find & Replace Art panel, the Swatch Strip, the Swatches panel and the canvas, one under the other.
 fn window(app: VectorcraftApp) -> Panel {
     let mut panel = Panel::showing(app, |app, ui| {
         begin_frame(app, ui.ctx());
-        let parts: [(Rect, fn(&mut VectorcraftApp, &mut Ui)); 4] = [
+        let parts: [(Rect, Part); _] = [
             (PANEL, find_replace_art::show),
             (STRIP, swatch_strip::show),
             (SWATCHES, |app, ui| crate::dock::panel_body(app, ui, "swatches")),
