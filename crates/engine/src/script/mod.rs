@@ -1050,6 +1050,19 @@ impl StyleTrail {
         let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
         StyleTrail { lists, docs, watch_resources, ..Default::default() }
     }
+
+    /// Restore the style and resource identities of the document whose preview was canceled.
+    /// Keep the work charged to the script and changes that other documents retained.
+    pub(crate) fn discard_document(&mut self, uid: u64, before: Self) {
+        self.lists.retain(|(id, ..)| *id != uid);
+        self.lists.extend(before.lists.into_iter().filter(|(id, ..)| *id == uid));
+        self.gone.retain(|(id, ..)| *id != uid);
+        self.gone.extend(before.gone.into_iter().filter(|(id, ..)| *id == uid));
+        self.docs.retain(|(id, _)| *id != uid);
+        self.docs.extend(before.docs.into_iter().filter(|(id, _)| *id == uid));
+        self.resources_gone.retain(|(id, ..)| *id != uid);
+        self.resources_gone.extend(before.resources_gone.into_iter().filter(|(id, ..)| *id == uid));
+    }
 }
 
 /// After a step of a batch a script runs: notes the styles the step removed or renamed and the
