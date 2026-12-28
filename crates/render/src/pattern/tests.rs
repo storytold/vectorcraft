@@ -1472,6 +1472,28 @@ fn doc_with_placed_checks(rect: Rect, xf: Affine) -> Document {
     d
 }
 
+/// A stretched tile is as sharp along each axis as its size there asks for: the red square ends
+/// between two pixels. Each placement gets a tile of its own.
+#[test]
+fn a_stretched_pattern_is_sharp_along_both_axes() {
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images: true, ..Default::default() };
+    let plain = doc_with_placed_checks(page, Affine::IDENTITY);
+    let id = plain.children(Some(plain.layers[0].id)).unwrap()[0].id;
+    for (across, down) in [(1, 1), (8, 1), (1, 8)] {
+        // The same pattern art in each document, so that a tile kept from the one before can serve.
+        let mut d = plain.clone();
+        let xf = Affine::scale_non_uniform(f64::from(across), f64::from(down));
+        let paint = Paint::Pattern { pattern: "Checks".into(), xf };
+        *d.node_mut(id).unwrap() = Node::path(id, shapes::rectangle(page), Appearance::basic(paint, Paint::None, 0.0));
+        let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+        let (x, y) = (10 * across, 10 * down);
+        let case = format!("{across} by {down}");
+        assert!(is_red(img.pixel(x - 1, 5 * down)) && is_white(img.pixel(x, 5 * down)), "{case}, across");
+        assert!(is_red(img.pixel(5 * across, y - 1)) && is_white(img.pixel(5 * across, y)), "{case}, down");
+    }
+}
+
 /// A pattern squeezed to thousands of tiles a pixel in one direction, and stretched in the other,
 /// is the mean of its tile in the squeezed direction. Half of a row through the red square is red.
 #[test]
@@ -1489,6 +1511,39 @@ fn a_pattern_squeezed_far_below_a_pixel_is_drawn_as_its_mean_color() {
                 assert!(p[0] > 250 && (120..136).contains(&p[1]) && (120..136).contains(&p[2]), "{p:?}, {xf:?}, smooth {smooth_images}");
             }
         }
+    }
+}
+
+/// Two opaque halves that meet in a tile squeezed to a fraction of a pixel cover it: the page is an
+/// even mix of them, with nothing of the background.
+#[test]
+fn an_opaque_pattern_squeezed_far_below_a_pixel_stays_opaque() {
+    let mut d = doc_with_placed_checks(Rect::new(0.0, 0.0, 200.0, 200.0), Affine::scale_non_uniform(1e-5, 1e5));
+    let half = |id: u64, x: f64, color: Color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)), look))
+    };
+    d.patterns[0].art = vec![half(900, 0.0, Color::rgb(1.0, 0.0, 0.0)), half(901, 10.0, Color::rgb(0.0, 0.0, 1.0))];
+    let [r, g, b, _] = render(&d, 1.0).pixel(100, 100);
+    assert!((120..136).contains(&r) && g < 8 && (120..136).contains(&b), "red {r}, green {g}, blue {b}");
+}
+
+/// A quarter-pixel repeat of two opaque halves fills the page with their even mix.
+#[test]
+fn a_subpixel_pattern_with_a_long_period_blends_its_opaque_halves() {
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let mut d = doc_with_placed_checks(page, Affine::scale_non_uniform(0.25, 64.0));
+    let tile = Rect::new(0.0, 0.0, 1.0, 2048.0);
+    let stripe = |id, rect, color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), look))
+    };
+    d.patterns[0].tile = tile;
+    // Draw blue over red to keep their shared edge opaque.
+    d.patterns[0].art = vec![stripe(900, tile, Color::rgb(1.0, 0.0, 0.0)), stripe(901, Rect::new(0.5, 0.0, 1.0, 2048.0), Color::rgb(0.0, 0.0, 1.0))];
+    let img = render(&d, 1.0);
+    for &[r, g, b, a] in img.pixels.as_chunks::<4>().0 {
+        assert!((120..136).contains(&r) && g < 8 && (120..136).contains(&b) && a == 255, "red {r}, green {g}, blue {b}, alpha {a}");
     }
 }
 

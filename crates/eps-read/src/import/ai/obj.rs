@@ -618,6 +618,8 @@ pub(super) struct Obj {
     pub partly_read: bool,
     /// The warnings about that art, given once the mask is known to be enabled.
     pub notes: Vec<&'static str>,
+    /// Where the ASCII85 data of a `/Binary` dictionary is in the editing data (the first).
+    pub data: Option<std::ops::Range<usize>>,
 }
 
 impl Obj {

@@ -106,8 +106,8 @@ use crate::meshedit::{EditPoints, LetGo, MeshEdit, is_gradient_mesh, moved_grid_
 use crate::pathtype::{self, BracketDrag};
 use crate::rulerguide::GuideEdit;
 use crate::select::{
-    MoveSnap, center_still_held, edge_still_held, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at,
-    selection_bounds, unselected_center_at,
+    MoveSnap, center_still_held, edge_still_held, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json,
+    opens_for_deselection, release_guide_at, selection_bounds, unselected_center_at,
 };
 use crate::shared::{self, SharedAnchors, SharedSegment, TakenAlong};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn, marks};
@@ -411,7 +411,6 @@ pub struct DirectSelectionTool {
     /// ([`DirectSelectionTool::pressed_spine_renumbered`]).
     spine_checked: Option<(u64, u64)>,
     spine_pin: Option<SpinePin>,
-    spine_pin_committed: bool,
     mesh: MeshEdit,
     /// Smart guides of the handle, anchors or objects being dragged.
     guides: Vec<Overlay>,
@@ -596,7 +595,6 @@ impl DirectSelectionTool {
             spine_numbers: None,
             spine_checked: None,
             spine_pin: None,
-            spine_pin_committed: false,
             mesh: MeshEdit::default(),
             guides: vec![],
             anchor_snap: None,
@@ -981,6 +979,11 @@ fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<craft_geo
     spine_path(cx, id)?.subpaths.first()?.anchors.get(ai).copied()
 }
 
+/// [`spine_anchor`] in the document that each preview of a drag runs on, else in the document `cx` shows.
+fn began_spine_anchor(cx: &ToolContext, sel: (NodeId, usize)) -> Option<craft_geom::Anchor> {
+    spine_anchor(&ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx }, sel)
+}
+
 /// Preview a drag of the clicked blend-spine direction handle.
 /// `pairing`: how the opposite handle goes with it ([`DirectSelectionTool::pairing`]).
 fn drag_spine_handle(
@@ -991,6 +994,8 @@ fn drag_spine_handle(
     pairing: Option<Pairing>,
 ) -> Vec<Action> {
     let q = if pairing == Some(Pairing::Mirror) && ev.mods.shift {
+        // A command from outside the drag can have moved the point since the press.
+        let origin = began_spine_anchor(cx, (id, anchor)).map_or(origin, |a| a.p);
         origin + craft_geom::constrain_angle_from(p - origin, 45.0, cx.constrain_angle)
     } else {
         p
@@ -2030,14 +2035,73 @@ fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
 /// Whether anchor `(si, ai)` of path `id` is selected, by itself or with the whole path. An end of a picked
 /// segment is not: it only moves with the segment.
 pub(crate) fn anchor_picked(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef) -> bool {
-    let ends_segment = || {
-        cx.selection.segments.get(&id).is_some_and(|picked| {
-            let count = cx.doc.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
-            let before = if ai == 0 { count.checked_sub(1) } else { Some(ai - 1) };
-            picked.contains(&(si, ai)) || before.is_some_and(|seg| picked.contains(&(si, seg)))
-        })
+    in_selection(cx, id) && cx.selection.partial(id).is_none_or(|set| set.contains(&(si, ai))) && !ends_picked_segment(cx, id, (si, ai))
+}
+
+/// Whether anchor `(si, ai)` of path `id` is an end of a picked segment.
+fn ends_picked_segment(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef) -> bool {
+    cx.selection.segments.get(&id).is_some_and(|picked| {
+        let count = cx.doc.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
+        let before = if ai == 0 { count.checked_sub(1) } else { Some(ai - 1) };
+        picked.contains(&(si, ai)) || before.is_some_and(|seg| picked.contains(&(si, seg)))
+    })
+}
+
+/// Do `actions`, what a Shift-press or a Shift marquee does, select an object, anchor, segment or ruler guide that is
+/// not selected in `cx`? False when they only take away.
+fn selects_more(cx: &ToolContext, actions: &[Action]) -> bool {
+    let own: LazyCell<HashSet<NodeId>, _> = LazyCell::new(|| cx.selection.objects.iter().copied().collect());
+    // A toggle takes an object out of the selected groups and compound paths round it. It adds a key of a selected
+    // blend, which stays whole.
+    let selected = |id: NodeId| {
+        own.contains(&id)
+            || cx.doc.ancestry(id).is_some_and(|mut around| {
+                around.pop();
+                let top = around.iter().position(|a| own.contains(a));
+                top.is_some_and(|top| around[top..].iter().all(|a| cx.doc.node(*a).is_some_and(opens_for_deselection)))
+            })
     };
-    in_selection(cx, id) && cx.selection.partial(id).is_none_or(|set| set.contains(&(si, ai))) && !ends_segment()
+    // `select.anchors` picks just the anchor of a path selected whole beside other art, unless the path is in a group.
+    let picks_one = |id: NodeId| {
+        let beside = cx.selection.objects.len() > 1 || !cx.selection.anchors.is_empty();
+        let in_group = || cx.doc.parent_of(id).and_then(|p| cx.doc.node(p)).is_some_and(|n| !n.is_layer());
+        beside && own.contains(&id) && cx.selection.partial(id).is_none() && !in_group()
+    };
+    let id_of = |v: &Value| v["id"].as_u64().map(NodeId);
+    let refs = |v: &Value| serde_json::from_value::<Vec<AnchorRef>>(v.clone()).unwrap_or_default();
+    // Does toggling the anchors that `v` lists, or its whole object when it lists none, only take away?
+    let takes_away = |v: &Value| {
+        let picked = |id: NodeId, r: AnchorRef| cx.selection.partial(id).is_none_or(|set| set.contains(&r)) && !ends_picked_segment(cx, id, r);
+        id_of(v).is_some_and(|id| selected(id) && refs(&v["anchors"]).into_iter().all(|r| picked(id, r)))
+    };
+    // A segment picked on a path selected whole takes the path's place in the selection.
+    let segments = |v: &Value| {
+        let held = |id: NodeId, r: &AnchorRef| cx.selection.segments.get(&id).is_some_and(|set| set.contains(r));
+        id_of(v).is_some_and(|id| refs(&v["segments"]).iter().any(|r| !held(id, r)))
+    };
+    let guides = |v: &Value| {
+        let listed = cx.doc.ruler_guides();
+        let picks: Vec<usize> = serde_json::from_value(v["indexes"].clone()).unwrap_or_default();
+        picks.iter().filter_map(|i| listed.get(*i)?.id).any(|id| !cx.selection.guides.contains(&id))
+    };
+    actions.iter().any(|action| {
+        let Action::Exec(cmd, params) = action else { return false };
+        match cmd.as_str() {
+            "select.toggle" => !id_of(params).is_some_and(|id| own.contains(&id)),
+            "select.anchors" => !takes_away(params) || id_of(params).is_some_and(picks_one),
+            "select.anchorsMany" => {
+                let mut items = params["items"].as_array().into_iter().flatten();
+                match params["mode"].as_str() {
+                    Some("subtract") => false,
+                    Some("toggle") => items.any(|v| !takes_away(v)),
+                    _ => items.next().is_some(),
+                }
+            }
+            "select.segments" => segments(params),
+            "guide.select" => guides(params),
+            _ => false,
+        }
+    })
 }
 
 /// Whether both ends of a segment of path `id`, which isn't selected whole, are selected anchors.
@@ -2462,7 +2526,6 @@ impl Tool for DirectSelectionTool {
             && pin.count() == numbers.count
             && let Some((_, anchor)) = self.spine.as_mut().filter(|(held, _)| *held == pin.id)
         {
-            self.spine_pin_committed = true;
             self.spine_numbers = Some(numbers);
             (*anchor, self.spine_more) = pin.picks(*anchor, &self.spine_more);
         }
@@ -2478,12 +2541,10 @@ impl Tool for DirectSelectionTool {
         }
     }
     /// An edit, Undo or Redo the tool did not make (an arrow-key nudge of path anchors among them)
-    /// may have moved the highlighted point: the highlight goes until the next hover.
+    /// may have moved the highlighted point: the highlight goes until the next hover. The picked points of a
+    /// spine stay while their numbers hold ([`Self::after_command`]).
     fn history_moved(&mut self) {
         self.hover = None;
-        if std::mem::take(&mut self.spine_pin_committed) {
-            (self.spine, self.spine_more) = (None, vec![]);
-        }
     }
     fn holds_numbered_points(&self) -> bool {
         self.numbered_spine().is_some()
@@ -2681,18 +2742,7 @@ impl Tool for DirectSelectionTool {
                 vec![Action::Preview(cmd.into(), drawn::on_canvas(cx, [id], params))]
             }
             (PointerKind::Drag, State::SpinePoint { id, anchor, from, start, began }) => {
-                let mut out = vec![];
-                if !began {
-                    if p.distance(start) < cx.tol(3.0) {
-                        return out;
-                    }
-                    out.push(Action::Begin("Reshape Spine".into()));
-                    self.state = State::SpinePoint { id, anchor, from, start, began: true };
-                    self.remember_spine_pin(cx, id, true);
-                }
-                let q = from + move_delta(start, p, ev.mods.shift, cx.constrain_angle);
-                out.push(Action::Preview("object.blend.spine.moveAnchor".into(), self.move_spine_params(cx, id, anchor, q)));
-                out
+                self.drag_spine_point(cx, ev, (id, anchor), from, (start, began))
             }
             (PointerKind::Drag, State::SpineSegment { id, seg, t, start, began }) => {
                 let mut out = vec![];
@@ -2771,7 +2821,8 @@ impl Tool for DirectSelectionTool {
                 out
             }
             (PointerKind::Up, State::SpinePoint { began, .. } | State::SpineSegment { began, .. }) => {
-                let mut actions = self.release_move(cx, began);
+                let mut actions = self.outdated_spine_drag(cx, ev);
+                actions.extend(self.release_move(cx, began));
                 actions.extend(self.spine_pin_notification());
                 actions
             }
@@ -3461,6 +3512,40 @@ impl DirectSelectionTool {
         };
     }
 
+    /// A drag of spine point `sel`, pressed at `start` and last at `from`, with the other picked points. It goes on from
+    /// where a command from outside the drag left the point.
+    fn drag_spine_point(
+        &mut self,
+        cx: &ToolContext,
+        ev: &PointerEvent,
+        sel: (NodeId, usize),
+        from: Point,
+        (start, began): (Point, bool),
+    ) -> Vec<Action> {
+        let mut out = vec![];
+        let (id, anchor) = sel;
+        let from = began_spine_anchor(cx, sel).map_or(from, |a| a.p);
+        if !began {
+            if ev.pos.distance(start) < cx.tol(3.0) {
+                return out;
+            }
+            out.push(Action::Begin("Reshape Spine".into()));
+            self.remember_spine_pin(cx, id, true);
+        }
+        self.state = State::SpinePoint { id, anchor, from, start, began: true };
+        let q = from + move_delta(start, ev.pos, ev.mods.shift, cx.constrain_angle);
+        out.push(Action::Preview("object.blend.spine.moveAnchor".into(), self.move_spine_params(cx, id, anchor, q)));
+        out
+    }
+
+    /// At the release `ev` of a spine point, its drag once more when a command moved the point after the last preview,
+    /// which put it where it was before.
+    fn outdated_spine_drag(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let State::SpinePoint { id, anchor, from, start, began: true } = self.state else { return vec![] };
+        let moved = cx.interaction_doc.is_some() && began_spine_anchor(cx, (id, anchor)).is_some_and(|a| a.p != from);
+        if moved { self.drag_spine_point(cx, ev, (id, anchor), from, (start, true)) } else { vec![] }
+    }
+
     /// The blend whose spine the press or drag under way holds by a point, a handle or a segment.
     fn pressed_spine(&self) -> Option<NodeId> {
         match self.state {
@@ -3727,13 +3812,20 @@ impl DirectSelectionTool {
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
         Some((vec![], id))
     }
+    /// The mesh points picked before belong to the selection once `out`, what a Shift-press or a Shift marquee
+    /// does, adds to it. They stay as they were picked when it only takes away.
+    fn join_if_adding(&mut self, cx: &ToolContext, out: &[Action]) {
+        if !self.mesh.selection().is_empty() && selects_more(cx, out) {
+            self.mesh.join_selection();
+        }
+    }
     /// Restore mesh picks when a press keeps the selection, even if Alt is down.
     /// Shift keeps the picks throughout. A press on a mesh with picks leaves them cleared.
     fn settle_mesh_points(&mut self, cx: &ToolContext, ev: &PointerEvent, points: Option<LetGo>, pressed: Option<&[NodeId]>, out: &[Action]) {
         if !matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. } | State::Segment { .. }) {
             return;
         }
-        let Some(points) = points else { return self.mesh.join_selection() };
+        let Some(points) = points else { return self.join_if_adding(cx, out) };
         if out.is_empty() && !pressed.is_some_and(|ids| points.picks_any(ids)) {
             self.mesh.take_back(cx, points);
             self.alt_move_press = ev.mods.alt && !self.mesh.selection().is_empty();
@@ -4657,10 +4749,6 @@ impl DirectSelectionTool {
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
         let guides = crate::rulerguide::marquee_select(cx, r, false);
-        // With Shift, what the marquee adds joins the mesh points picked before.
-        if toggle && !(sel.is_empty() && joined.is_empty() && crossed.is_empty() && guides.is_none()) {
-            self.mesh.join_selection();
-        }
         // Direct Selection: a marquee that reaches only linked PDF pages, which it selects whole,
         // says why it picks no anchor points.
         let only_pages = !self.group
@@ -4673,6 +4761,9 @@ impl DirectSelectionTool {
             && !hit_spine
             && guides.is_none();
         let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(guides).collect();
+        if toggle {
+            self.join_if_adding(cx, &out);
+        }
         if only_pages {
             out.push(Action::Status(crate::xform::LINKED_PAGE.into()));
         }
