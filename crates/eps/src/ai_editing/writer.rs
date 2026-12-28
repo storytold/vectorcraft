@@ -640,11 +640,12 @@ pub(super) struct Writer<'a> {
     outlined: usize,
     /// The image just written was written as a placed file.
     placed: bool,
-    /// RGB samples were written as numbers of another space than the working RGB space
-    /// ([`Self::raster`]).
-    pub(super) other_rgb: bool,
-    /// The art being written is what an envelope draws: the previews of its linked images keep the
-    /// numbers its contents have, which the reader compares them with ([`Self::envelope`]).
+    /// The editing copy holds the RGB profile assigned to the document, so the RGB samples of its
+    /// images are written as numbers in it ([`Self::image`]).
+    pub(super) images_in_profile: bool,
+    /// The art being written is what an envelope draws, which the reader compares with the envelope's
+    /// contents ([`Self::envelope`]): with [`Self::images_in_profile`] its linked images are embedded,
+    /// as they are there, and else their previews keep the numbers they have there.
     envelope_look: bool,
     /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the copy of a styled
     /// object on the layers is being written after its drawn look: an image that is that object or in
@@ -1059,7 +1060,7 @@ impl<'a> Writer<'a> {
             blend_level: None,
             outlined: 0,
             placed: false,
-            other_rgb: false,
+            images_in_profile: false,
             envelope_look: false,
             styled_copy: None,
             images_fit: false,

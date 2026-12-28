@@ -473,7 +473,8 @@ impl Writer<'_> {
         // opacity mask. The reader opens the envelope live, wrapping type by its bounds, so its text
         // wrap options stay in the art's dictionary.
         self.state(n.locked, !n.visible);
-        // The reader compares the images it draws with those in the contents.
+        // Linked images are embedded in the contents, their pixels in the document's RGB profile when
+        // the data has it. The reader compares the two, so the drawn ones have the same numbers.
         let was = std::mem::replace(&mut self.envelope_look, true);
         self.drawn_art(n, xy, None, false);
         self.envelope_look = was;
