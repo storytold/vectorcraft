@@ -1934,6 +1934,9 @@ while a long call runs (#2165, #2171, #2172):
   same. A headless PDF import checks for cancellation between pages and before opening the
   document. If a checkpoint observes cancellation, the document stays closed. Cancellation
   after the document opens can suppress a pending reply while leaving the document open.
+  `document.open` of a PNG, JPEG, GIF or WebP file by its path checks while it reads the file, when the
+  file has its format's extension and the call gives no import options such as `colorMode` or
+  `profileChoice`.
   With `--connect`, the server stops waiting and drops the connection if it observes cancellation
   while waiting for the app's reply. The command can continue in the app.
   Print jobs also check for cancellation while reading separated image plates and between output

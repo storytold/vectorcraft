@@ -1670,7 +1670,25 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
     detect("", head).filter(|format| format.reader.takes_parts())?;
-    detect(name, head).filter(|format| format.reader.takes_parts())
+    detect(name, head).filter(|format| format.reader.takes_parts() && !may_be_jpeg_ls(name, head))
+}
+
+/// Whether the file `name`, which starts with `head`, could still turn out to be JPEG-LS, which only an
+/// importer plug-in reads: `head` ends before the frame header that tells it from JPEG, and the name
+/// is not a JPEG file's.
+fn may_be_jpeg_ls(name: &str, head: &[u8]) -> bool {
+    matches!(craft_image_codecs::detect_prefix(head), craft_image_codecs::Detection::NeedBytes(_))
+        && super::formats::recognized_format(&super::extension(name)).is_none_or(|format| format.id != "jpg")
+}
+
+/// Reads a PNG, JPEG, GIF or WebP file as a document of its image. The document's image keeps the
+/// file's own bytes unless its orientation turns it, so the file is read whole, into one buffer that
+/// the image shares.
+pub(super) fn read_image_file(file: FileSource<'_>, reading: &Reading<'_>) -> Result<reader::Read> {
+    let mut img = FileBytes::whole(file)?.raster_image()?;
+    let warnings = img.note.take().into_iter().collect();
+    reading.icc_left_out.set(img.icc_left_out);
+    Ok(reader::Read { doc: image_doc(&file_name(reading.name), img)?, warnings, native: None })
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
@@ -1713,8 +1731,12 @@ fn load_through(
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
-            let result = read(source, &Reading { name, options: opts });
+            let left_out = std::cell::Cell::new(false);
+            let reading = Reading { name, options: opts, icc_left_out: &left_out };
+            // The inks of a raster image file go through the same settings whichever way it is read.
+            let result = importing_drawing(&mut inks, format.raster.then_some(&raster_inks), || read(source, &reading));
             source.finish()?;
+            icc_left_out = left_out.get();
             let reader::Read { doc, warnings, native } = result?;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);

@@ -147,6 +147,102 @@ fn a_canceled_read_of_a_file_on_disk_is_a_cancel() {
     assert_eq!(s.doc().unwrap().doc.node_count(), 3);
 }
 
+/// An image file of 8 × 6 pixels in `format`, with bytes after its image that make it at least `len` long.
+fn image_file(format: image::ImageFormat, len: usize) -> Vec<u8> {
+    let mut file = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(8, 6, image::Rgb([90, 20, 200])).write_to(&mut file, format).unwrap();
+    let mut file = file.into_inner();
+    file.resize(file.len().max(len), 0);
+    file
+}
+
+/// The document's image is the buffer that the file on disk was read into.
+#[test]
+fn an_image_file_opens_from_disk_and_keeps_the_buffer_it_was_read_into() {
+    use image::ImageFormat as F;
+    let dir = TempDir::new("reader-images");
+    for (id, format, len) in [("png", F::Png, HEAD + 1000), ("jpg", F::Jpeg, 0), ("gif", F::Gif, 0), ("webp", F::WebP, 0)] {
+        let bytes = image_file(format, len);
+        let path = dir.join(format!("art.{id}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let name = path.to_string_lossy().into_owned();
+
+        let file = OpenFile::open(&path).unwrap();
+        let source = reader::Source::File(&file);
+        let read = load_source_with(&name, source, &LoadOptions::default()).unwrap();
+        let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+        assert_eq!((read.format.id, read.doc.images.len()), (id, 1));
+        assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "{id}");
+        let image = read.doc.images.values().next().unwrap();
+        assert_eq!(image.bytes.as_slice(), bytes, "{id}");
+        assert!(std::ptr::eq(image.bytes.as_slice(), source.whole().unwrap().head()), "{id}: one buffer");
+
+        let mut s = Session::new();
+        for command in ["document.open", "file.newFromTemplate"] {
+            assert_eq!(read_whole(&mut s, command, json!({"path": name})), [""; 0], "{id}, {command}");
+            assert_eq!(s.doc().unwrap().doc.images.values().next().unwrap().bytes.as_slice(), bytes, "{id}, {command}");
+        }
+    }
+}
+
+/// A file with the signature of an image and nothing to decode gives the error it gives from memory.
+#[test]
+fn a_damaged_image_file_on_disk_opens_no_document() {
+    let dir = TempDir::new("reader-damaged");
+    let path = dir.join("art.png");
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(200, 0);
+    std::fs::write(&path, &bytes).unwrap();
+    let name = path.to_string_lossy();
+    let expected = load_with(&name, &bytes, &LoadOptions::default()).err().map(|e| e.to_string()).unwrap();
+    let mut s = Session::new();
+    let error = s.execute("document.open", &json!({"path": name})).unwrap_err().to_string();
+    assert!(error.contains(&expected), "{error}");
+    assert_eq!(s.documents().len(), 0);
+}
+
+/// JPEG and JPEG-LS files start alike, up to a frame header that can come after the first bytes. An
+/// importer plug-in may read JPEG-LS, so without that header only the name of a JPEG file is enough.
+#[test]
+fn a_jpeg_whose_frame_header_is_not_in_the_first_bytes_is_told_by_its_name() {
+    let mut head = vec![0; HEAD];
+    // An application segment that ends past the first bytes.
+    head[..6].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF]);
+    for (name, in_parts) in [("photo.jpg", true), ("photo.JFIF", true), ("scan.jls", false), ("scan", false)] {
+        assert_eq!(opens_in_parts(name, &head, &Value::Null), in_parts, "{name}");
+        assert!(opens_in_parts(name, &image_file(image::ImageFormat::Jpeg, 0), &Value::Null), "{name}: with its frame header");
+    }
+}
+
+/// An image file that changes while it is read, or whose read is canceled, opens nothing.
+#[test]
+fn an_image_file_that_changes_or_is_canceled_while_it_is_read_opens_no_document() {
+    for cancels in [false, true] {
+        let dir = TempDir::new("reader-image-stops");
+        let path = dir.join("art.png");
+        std::fs::write(&path, image_file(image::ImageFormat::Png, 1 << 20)).unwrap();
+        let token = CancelToken::new();
+        let (at, raised) = (path.clone(), token.clone());
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                if cancels {
+                    raised.cancel();
+                } else {
+                    std::fs::File::options().write(true).open(&at).unwrap().set_len(2 << 20).unwrap();
+                }
+            }
+        });
+        let mut s = Session::new();
+        let error = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()}))).unwrap_err();
+        if cancels {
+            assert!(matches!(error, EngineError::Cancelled), "{error}");
+        } else {
+            assert_eq!(error.to_string(), SourceError::Changed.to_string());
+        }
+        assert_eq!(s.documents().len(), 0);
+    }
+}
+
 /// The crates that only describe a format get each row's description.
 #[test]
 fn a_format_is_described_without_its_reader() {
