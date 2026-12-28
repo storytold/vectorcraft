@@ -68,6 +68,8 @@ craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-texture = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
+# An image as flat sheets of cut paper: Effect › Artistic › Cutout.
+craft-cutout = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-materialx = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-material-source = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }
 craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "85c78ab19d9532b538a6dbd4c6774d89cea8bd9d" }

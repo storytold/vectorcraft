@@ -1842,6 +1842,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-cutout"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=85c78ab19d9532b538a6dbd4c6774d89cea8bd9d#85c78ab19d9532b538a6dbd4c6774d89cea8bd9d"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "craft-dds"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=85c78ab19d9532b538a6dbd4c6774d89cea8bd9d#85c78ab19d9532b538a6dbd4c6774d89cea8bd9d"
@@ -9716,6 +9724,7 @@ dependencies = [
 name = "vectorcraft-effects"
 version = "0.25.3"
 dependencies = [
+ "craft-cutout",
  "craft-geom",
  "craft-image-codecs",
  "craft-mesh-ops",

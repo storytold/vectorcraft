@@ -105,8 +105,8 @@ impl MockupDrag {
         Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, revision: cx.revision, began: false })
     }
 
-    /// An edit that the press entered changed the document to that of `cx`: the drag moves the
-    /// handle from where it is there. False when the handle is gone.
+    /// An edit that the press entered ([`crate::Tool::press_shown`]) changed the document to that of
+    /// `cx`: the drag moves the handle from where it is there. False when the handle is gone.
     pub fn settle(&mut self, cx: &ToolContext) -> bool {
         let widget = MockupWidget::of(cx.doc, cx.selection).filter(|w| w.id == self.id);
         let Some((_, at)) = widget.and_then(|w| w.handles.into_iter().find(|(handle, _)| *handle == self.handle)) else { return false };
@@ -302,6 +302,32 @@ mod tests {
         let on = to + Vec2::new(5.0, 0.0);
         previewed(&t.pointer(&changed, &ev(PointerKind::Drag, on)));
         assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, on)), vec![Action::Commit]);
+    }
+
+    /// A press on a handle that also commits a panel's edit, which moved the photo here: the drag goes
+    /// on from where the handle is after the edit. An edit after the press still drops it.
+    #[test]
+    fn a_press_that_commits_an_edit_drags_the_handle_where_it_is_now() {
+        let (d, id, s) = mockup_doc();
+        let p = paint();
+        let mut edited = d.clone();
+        let photo = parts(edited.node(id).unwrap()).unwrap().0.id;
+        let NodeKind::Image(im) = &mut edited.node_mut(photo).unwrap().kind else { panic!("an image") };
+        im.xf = Affine::translate((10.0, 0.0));
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&edited, &s, &p) };
+        let (corner, to) = (Point::new(300.0, 100.0), Point::new(330.0, 110.0));
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let a = t.pointer(&now, &ev(PointerKind::Drag, to));
+        let corners = &previewed(&a)["corners"];
+        assert!(close(&corners[1][0], 340.0) && close(&corners[1][1], 110.0), "{corners}");
+        assert_eq!([&corners[0], &corners[2], &corners[3]], [&serde_json::Value::Null; 3]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit]);
+
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let later = ToolContext { revision: (0, 2), ..cx(&edited, &s, &p) };
+        assert_eq!(t.pointer(&later, &ev(PointerKind::Drag, to)), vec![]);
     }
 
     /// A press that enters a typed value picks the handle on the document it was aimed at, and drags

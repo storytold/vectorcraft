@@ -3300,11 +3300,6 @@ fn torn_edges_image_balance_shifts_ink_on_a_grey_ramp() {
     assert!(dark > light + 0.15, "a high balance leaves more ink: dark={dark} light={light}");
 }
 
-/// The distinct colours of the covered pixels.
-fn colours(d: &[u8]) -> std::collections::BTreeSet<[u8; 4]> {
-    d.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).copied().collect()
-}
-
 /// A left-to-right rainbow ramp, half covered at its bottom rows.
 fn ramp(w: usize, h: usize) -> Vec<u8> {
     image(w, h, |x, y| {
@@ -3585,16 +3580,23 @@ fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
 
 #[test]
 fn cutout_paints_a_few_flat_colours_and_keeps_coverage() {
-    let (w, h) = (64, 24);
-    let src = ramp(w, h);
+    // A gray ramp, half covered at its bottom rows.
+    let (w, h) = (128, 24);
+    let src = image(w, h, |x, y| {
+        let (v, a) = (x * 255 / (w - 1), if y + 4 >= h { 128 } else { 255 });
+        let v = (v * a / 255) as u8;
+        [v, v, v, a as u8]
+    });
     for levels in [2, 3, 5, 8] {
         let mut out = src.clone();
         fx("artistic.cutout", json!({"levels": levels})).apply(&mut out, w, h, &space(w, h));
-        let opaque: std::collections::BTreeSet<_> = colours(&out).into_iter().filter(|p| p[3] == 255).collect();
-        assert!(opaque.len() <= levels * levels * levels && opaque.len() >= 2, "{levels} levels: {} colours", opaque.len());
-        assert!(opaque.len() < 64, "flat pieces, not a ramp: {levels} levels, {} colours", opaque.len());
-        assert_eq!(out.as_chunks::<4>().0.len(), w * h);
-        assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+        // Each piece is much wider than two columns, the most that an edge between two can blend.
+        let mut area = std::collections::BTreeMap::new();
+        for p in out.as_chunks::<4>().0.iter().filter(|p| p[3] == 255) {
+            *area.entry(*p).or_insert(0) += 1;
+        }
+        assert_eq!(area.values().filter(|n| **n > 2 * h).count(), levels, "{area:?}");
+        assert_eq!(alphas(&out), alphas(&src));
     }
 }
 
@@ -3614,16 +3616,18 @@ fn rough_pastels_keeps_coverage_and_longer_strokes_smear_more() {
 }
 
 #[test]
-fn cutout_simplicity_smooths_the_pieces_edges() {
-    // A noisy grey: simpler edges join the speckles into fewer changes between neighbours.
+fn cutout_simplicity_joins_small_pieces() {
+    // Squares 8 points wide are pieces of their own at simplicity 0 and too small for one at 10.
     let (w, h) = (48, 48);
-    let src = image(w, h, |x, y| grey(if (x * 7 + y * 13) % 5 < 2 { 60 } else { 190 }));
+    let src = image(w, h, |x, y| grey(if (x / 8 + y / 8) % 2 == 0 { 60 } else { 190 }));
     let changes = |simplicity: f64| {
         let mut out = src.clone();
         fx("artistic.cutout", json!({"levels": 2, "edgeSimplicity": simplicity, "edgeFidelity": 1})).apply(&mut out, w, h, &space(w, h));
         out.as_chunks::<4>().0.windows(2).filter(|p| p[0] != p[1]).count()
     };
-    assert!(changes(10.0) * 4 < changes(0.0), "{} vs {}", changes(10.0), changes(0.0));
+    // Six squares a row, so at least five changes in each.
+    assert!(changes(0.0) >= 5 * h, "{}", changes(0.0));
+    assert_eq!(changes(10.0), 0);
 }
 
 #[test]
@@ -3704,7 +3708,8 @@ fn artistic_filters_look_the_same_at_any_resolution() {
     half.px = 0.5;
     half.center = Point::new(w as f64 / 2.0, h as f64 / 2.0);
     for (id, p) in [
-        ("artistic.cutout", json!({"edgeSimplicity": 6})),
+        // The disc is a piece of its own.
+        ("artistic.cutout", json!({})),
         ("artistic.neonGlow", json!({"glowSize": 12, "glowBrightness": 30})),
         ("artistic.plasticWrap", json!({})),
         ("artistic.posterEdges", json!({"edgeThickness": 6, "edgeIntensity": 6})),
