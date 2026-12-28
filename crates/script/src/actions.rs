@@ -7,6 +7,55 @@ pub const RESTORED_SELECTION: &str = "restoredSelection";
 /// A drawing's selection restoration keeps the new-art paints set during the preview.
 pub const KEEP_NEW_ART_PAINTS: &str = "keepNewArtPaints";
 
+/// The param with the marks of a step whose art later steps name: a list of strings. A mark that begins
+/// with `+` adds the step to the steps before it with that mark: a recorded `command.batch` plays as
+/// steps of its own, which make its art together.
+pub const MADE_ART: &str = "madeArt";
+
+/// The most art marks one step may have.
+pub const MAX_ART_MARKS: usize = 64;
+
+/// The longest art mark in bytes.
+pub const MAX_ART_MARK_BYTES: usize = 64;
+
+/// Returns the marks when the value is a list of strings within both limits.
+pub fn valid_marks(value: &Value) -> Option<&[Value]> {
+    let marks = value.as_array()?;
+    (marks.len() <= MAX_ART_MARKS && marks.iter().all(|mark| mark.as_str().is_some_and(|mark| mark.len() <= MAX_ART_MARK_BYTES)))
+        .then_some(marks.as_slice())
+}
+
+/// Adds `mark` to the [`MADE_ART`] of the step with `params`.
+pub fn add_mark(params: &mut Value, mark: String) {
+    if params.is_null() {
+        *params = json!({});
+    }
+    let Some(params) = params.as_object_mut() else { return };
+    // A saved value of another type stays, and playback refuses it.
+    if let Value::Array(marks) = params.entry(MADE_ART).or_insert_with(|| json!([])) {
+        marks.push(Value::String(mark));
+    }
+}
+
+/// Shares the batch's marks with its step at index `at`. The first step alone receives invalid
+/// marks so playback can report the error.
+pub fn share_marks(params: &Value, step: &mut Value, at: usize) {
+    let Some(value) = params.get(MADE_ART) else { return };
+    let Some(marks) = valid_marks(value) else {
+        if at == 0 {
+            if !step.is_object() {
+                *step = json!({});
+            }
+            step[MADE_ART] = value.clone();
+        }
+        return;
+    };
+    for mark in marks.iter().filter_map(Value::as_str) {
+        let first = at == 0 || mark.starts_with('+');
+        add_mark(step, if first { mark.to_owned() } else { format!("+{mark}") });
+    }
+}
+
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
 
@@ -96,10 +145,12 @@ pub fn parse(v: Option<&Value>) -> Result<Vec<Playable>, String> {
                     for (k, c) in inner.iter().enumerate() {
                         let at = format!("{at}.params.commands[{k}]");
                         let Value::Object(c) = c else { return Err(format!("{at} must be an object")) };
-                        let (id, mut params) = command_of(c, &at)?;
+                        let (id, mut own) = command_of(c, &at)?;
                         if id == "command.batch" {
                             return Err(format!("{at} is a command.batch inside a command.batch"));
                         }
+                        share_marks(&params, &mut own, k);
+                        let mut params = own;
                         // The script runs each recorded batch step as its own command.
                         for key in [RESTORED_SELECTION, KEEP_NEW_ART_PAINTS] {
                             if c.get(key) == Some(&Value::Bool(true)) {

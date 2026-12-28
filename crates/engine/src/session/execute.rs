@@ -628,6 +628,7 @@ impl Session {
         // the group of the document it starts in when it ends there too.
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let (art_before, art_from) = (self.next_art_ids(), journal);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -715,6 +716,7 @@ impl Session {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
+                self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
                 let live = self.record_action_studio(id, &p);
@@ -1089,17 +1091,24 @@ impl Session {
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
     /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// A step that names only art that earlier steps made while the journal was held
+    /// ([`crate::Journal::hold`]) says which steps made it, next to the ids ([`crate::action_art`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
-        self.journal
+        let first = start.max(self.journal.first_kept());
+        let mut steps: Vec<_> = self
+            .journal
             .since(start)
             .iter()
-            .filter(|(id, p)| Self::action_records(id, p))
-            .cloned()
-            .map(|(id, mut p)| {
-                strip_replay_only(&id, &mut p);
-                (id, p)
+            .enumerate()
+            .filter(|(_, (id, p))| Self::action_records(id, p))
+            .map(|(i, (id, p))| {
+                let mut p = p.clone();
+                strip_replay_only(id, &mut p);
+                (first + i, (id.clone(), p))
             })
-            .collect()
+            .collect();
+        crate::action_art::link(&self.journal, &mut steps);
+        steps.into_iter().map(|(_, step)| step).collect()
     }
 
     /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced

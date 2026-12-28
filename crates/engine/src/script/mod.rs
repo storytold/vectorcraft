@@ -473,7 +473,7 @@ impl World {
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
-            journal: Journal::default(),
+            journal: s.journal.of_run(),
             concept_jobs: s.concept_jobs_snapshot(),
             concept_from: s.next_concept_job(),
             start_prefs: s.prefs.clone(),
@@ -2211,11 +2211,8 @@ impl Session {
         }
         // A document the script saved has nothing left to recover.
         cmd::recovery::forget_clean(self);
-        let entries: Vec<_> = self.journal.iter().cloned().collect();
-        self.journal = std::mem::take(&mut job.world.journal);
-        for (id, p) in entries {
-            self.journal.push((id, p));
-        }
+        let run = std::mem::replace(&mut self.journal, std::mem::take(&mut job.world.journal));
+        self.journal.append_run(run);
         self.script_stop.clear();
         self.restart_tool();
         cmd::compositefonts::sync(self);

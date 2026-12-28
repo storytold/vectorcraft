@@ -366,7 +366,7 @@ fn duplicate_row(app: &mut VectorcraftApp, selection: ActionSelection) -> Result
             json!({ "set": set })
         }
         ActionSelection::Step(action, step) => {
-            return app.ui.actions.duplicate_step(action, step).map_err(|e| e.to_string());
+            return edits::duplicate_step(app, action, step);
         }
         _ => return Ok(()),
     };

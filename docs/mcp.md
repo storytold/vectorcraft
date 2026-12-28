@@ -11307,6 +11307,21 @@ already walks Image Trace. Short agent entry points:
   `ui.action.stop` keeps the steps that fit. A stop that playback reaches
   then is not recorded, and the status bar shows the reason. `ui.action.stop` leaves out any recorded steps still past
   either limit and shows which one in the status bar.
+  A recorded step can link its main ids (`id`, `member`, `ids`, `range`, `slices`, `restoredNewArt` and each `items[].id`)
+  if earlier steps made all the art they name. With all main ids linked or with none given, each object or layer
+  operand (`target`, `group`, `layer`, `path`, `parent`, `source` or `boundary`) links when an earlier step made its art.
+  Other operands keep their recorded ids. The step that made the art gets `madeArt`, a list of up to 64 marks of at
+  most 64 bytes each. The step that names it keeps its recorded ids and gets
+  `pickedArt`, which maps the JSON pointer of each id to `<mark>:<n>/<count>`: object `n`, from 0, of the `count`
+  objects the marked step made (`<mark>:in:<n>/<count>` for the objects inside those). Playback fails at that step,
+  and the step changes nothing, when the marked step did not run before it, made another number of objects or made
+  them in another document, or when a Revert has replaced the document since. A history restore between playback batches
+  clears the marks for that document. A history step run by the action keeps the marks. The steps of a recorded
+  `command.batch` count as steps of their own. Recording adds no references to steps inside a batch that can open,
+  activate, or close a document. Duplicating a step gives the copy fresh marks and updates its references to art made
+  within the copy. The ids that a step takes from a `sourceDocument` never get references. A step with a main id from
+  before the recording plays with all its recorded ids. Steps recorded by a version without references also play with
+  their recorded ids. The limits above count up to 300 more bytes for each eligible id.
   A save or an export that the app writes through its save panel or an options dialog is recorded once the file is
   written, as the engine command it stands for with the params it ran with, the picked `path` and the chosen options
   among them: File › Save as `document.save`, Save As, Save a Copy and Save as Template as `file.saveAs`,

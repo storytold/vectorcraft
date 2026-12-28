@@ -4,6 +4,7 @@ pub(crate) use vectorcraft_engine_test_support::{
     tagged_ink::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display},
 };
 
+mod action_art;
 mod anchor_edit_work;
 mod bboxrotate;
 mod bend_near_pointer;
