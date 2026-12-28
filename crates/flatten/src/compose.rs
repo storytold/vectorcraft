@@ -2894,6 +2894,16 @@ mod tests {
         assert!((warned.x0 + 10.0 + 7.5 * std::f64::consts::SQRT_2).abs() < 1e-3, "{warned:?}");
         // Glass without distortion takes no colors from elsewhere.
         assert_eq!(grown(vec![], vec![effect("distort.glass", serde_json::json!({"distortion": 0}))], coarse), 0.0);
+        // Unsharp Mask changes the colors beside the gradient: as far as three radii, a pixel at least.
+        let unsharp = |radius: f64| effect("sharpen.unsharpMask", serde_json::json!({"radius": radius}));
+        assert_eq!(grown(vec![], vec![unsharp(0.5)], coarse), 30.0);
+        assert_eq!(grown(vec![], vec![unsharp(4.0)], coarse), 120.0);
+        // The tones of the gradient bend Craquelure's cracks and light its surface 11.9 pt away, and the
+        // two steps narrower than a pixel read 1 and 0.6 pt more.
+        assert_eq!(grown(vec![], vec![effect("texture.craquelure", serde_json::json!({"crackSpacing": 5}))], coarse), 135.0);
+        assert_eq!(grown(vec![], vec![effect("texture.craquelure", serde_json::json!({"crackDepth": 0}))], coarse), 0.0, "without depth");
+        // Feather fades the gradient without taking its colors elsewhere.
+        assert_eq!(grown(vec![], vec![effect("stylize.feather", serde_json::json!({"radius": 0.5}))], coarse), 0.0);
     }
 
     #[test]

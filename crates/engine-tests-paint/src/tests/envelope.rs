@@ -433,7 +433,9 @@ fn enveloped_type_exports_distorted_in_every_format() {
     let d = &s.doc().unwrap().doc;
     let pdf = |at: i64| {
         let o = cmd::fileio::pdf::options("document.export", d, &json!({})).unwrap();
-        undated(&export_pdf(d, &vectorcraft_pdf::PdfOptions { created: Some(at), native: Some(vectorcraft_format::save(d, false)), ..o }).unwrap())
+        undated(
+            &export_pdf(d, &vectorcraft_pdf::PdfOptions { created: Some(at), native: Some(vectorcraft_format::save(d, false).into()), ..o }).unwrap(),
+        )
     };
     assert_eq!(pdf(0), pdf(1), "a PDF dated a second later differs only in its dates and file ID");
     for format in ["svg", "pdf", "eps", "emf", "dxf"] {

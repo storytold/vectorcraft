@@ -503,6 +503,7 @@ fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
 /// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
 /// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
+/// Mixed nudges with picked mesh points use the keyboard increment unless path anchors are selected.
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
         if direction.x != 0.0 {
@@ -527,29 +528,36 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
     }
     if app.session.active().is_some_and(|d| d.selection.has_objects_or_guides()) {
         let mut params = json!({"dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
+        let anchors = app.session.active().is_some_and(|d| !d.selection.anchors.is_empty());
+        let view = app.view_info();
+        // Alt copies whole objects when there are no selected anchors.
+        let points = if !patterns_only && (!mods.alt || anchors) { app.session.tool_nudged_mesh_points(view) } else { vec![] };
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
         } else if mods.is_none()
+            && (anchors || points.is_empty())
             && let Some(delta) = keyboard_grid_delta(app, direction)
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
         }
         // With the Shared Points tool, what a drag of the points would take along moves with them.
-        let view = app.view_info();
-        if !patterns_only && app.session.active().is_some_and(|d| !d.selection.anchors.is_empty()) {
+        if !patterns_only && anchors {
             let with = app.session.tool_nudged_along(view);
             if !with.is_empty() {
                 params["with"] = json!(with);
             }
+        }
+        if !points.is_empty() {
+            params["meshPoints"] = json!(points);
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
 }
 
-/// The directional displacement from the selected anchors or the Transform panel's reference
-/// point. Special nudge modes keep their existing keyboard increment and coordinate behavior.
+/// The displacement to the next gridline from the center of the selected anchors or the Transform
+/// panel's reference point on the whole selection box.
 fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Option<craft_geom::Vec2> {
     let prefs = &app.session.prefs;
     if !prefs.snap_keyboard_nudges_to_grid || !prefs.allow_snapping || !app.ui.view.snap_to_grid || prefs.constrain_angle != 0.0 {

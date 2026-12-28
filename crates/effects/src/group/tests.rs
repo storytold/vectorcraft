@@ -10979,6 +10979,32 @@ fn a_shape_refused_for_the_steps_of_3d_geometry_is_combined_without_that_limit()
     assert_eq!(walked(&|| assert!(!has_area(&shape))), 0);
 }
 
+/// The members of a group stay when the steps for 3D geometry end while the region that a clip group in it
+/// clips to is worked out: the art is not taken for hidden.
+#[test]
+fn a_clip_region_refused_for_the_steps_of_3d_geometry_hides_no_art() {
+    use vectorcraft_three_d::within_geometry_work;
+    let _scope = RefusedScope::enter(None);
+    let part = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 40.0, 150.0)), Appearance::default()));
+    let mut overlap = Node::group(NodeId(130), vec![part(131, 700.0), part(132, 710.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    assert!(overlap.clips_by_overlap());
+    let mut group = group_with("pathfinder.divide");
+    let mut other = clip_group_of(overlap.clone());
+    other.id = NodeId(133);
+    *group.children_mut().unwrap() = vec![Arc::new(clip_group_of(overlap)), Arc::new(other)];
+    let whole = pathfinder_children(None, &group, None).unwrap();
+    let bounds = whole.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
+    assert!(near(bounds, Rect::new(710.0, 100.0, 740.0, 150.0)), "{bounds:?}");
+    let mut refused = 0;
+    for limit in (0..24).map(|i| 1 << i) {
+        let members = within_geometry_work(limit, || pathfinder_children(None, &group, None).unwrap());
+        assert!(!members.is_empty(), "the art stays with {limit} steps");
+        refused += usize::from(members.iter().any(|n| n.clips()));
+    }
+    assert!((1..24).contains(&refused), "refused for {refused} of the limits");
+}
+
 /// The members of nested compound shapes past the limits are visited a few times for each level, so a
 /// nest that visits fewer members than the drawing may gives each of them its own effects.
 #[test]
