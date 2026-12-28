@@ -6914,3 +6914,243 @@ fn fresh_ids_keep_grouped_clipping_paint_excluded() {
     assert!(!bounds.excludes_node(copied_clip));
     assert!(!bounds.excludes(paint.id));
 }
+
+/// A 10 pt square with a black fill whose Transform effect makes `copies` copies: once it is baked, a
+/// group of a compound path with that many members and one.
+fn copied_square(id: u64, copies: usize) -> Node {
+    let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let effects = vec![fx("distort.transform", json!({"moveH": 1, "copies": copies}))];
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    n
+}
+
+/// How many objects a bake that gave `out` made of those of `d`, art it dropped included: each has an id.
+fn objects_made(d: &Document, out: &Document) -> usize {
+    (out.peek_next_id() - d.peek_next_id()) as usize
+}
+
+/// The copies that effects make in the copies of a distorted Repeater or in the steps of a blend count
+/// while they are made: one that does not fit stops at what is left, and stays live.
+#[test]
+fn copies_made_by_effects_in_live_objects_stop_at_the_allowance() {
+    const ROOM: usize = 1_000;
+    const COPIES: usize = 200;
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(copied_square(901, COPIES));
+    let steps = |id: u64, a: Node, b: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Box::new(spec) })
+    };
+    let inner = |id: u64| steps(id, copied_square(id + 1, COPIES), copied_square(id + 2, COPIES));
+    // A writer that finds the Repeater live warns of it. The blend and the two in it are counted here.
+    for (what, n, counted) in [("a Repeater", repeater, 0), ("a blend of blends", steps(900, inner(910), inner(920)), 3)] {
+        let d = doc_with(n);
+        let live = |out: &Document| matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_) | NodeKind::Blend { .. });
+        let before = art_left_out();
+        let whole = bake(&d, None).unwrap();
+        assert!(!live(&whole), "{what}: there is room for all of it");
+        assert!(objects_made(&d, &whole) > 5 * ROOM, "{what}: {}", objects_made(&d, &whole));
+        assert_eq!(art_left_out(), before, "{what}: nothing is left out");
+        crate::distort::COPIES_MADE.set(0);
+        let short = with_repeater_allowance(ROOM, || bake(&d, None)).unwrap();
+        let copies = crate::distort::COPIES_MADE.get();
+        assert!(live(&short), "{what} stays live");
+        assert_eq!(art_left_out() - before, counted, "{what}");
+        assert!(copies < 4 * ROOM, "{what}: the effects stop too, after {copies} copies");
+        // What it holds is then baked once, outside the allowance: at most four squares.
+        let most = ROOM + 5 * (COPIES + 2);
+        assert!(objects_made(&d, &short) <= most, "{what}: {} of at most {most}", objects_made(&d, &short));
+    }
+}
+
+/// The copies that effects make in the art of nested symbols count while they are made, for all the
+/// instances of an export together. An instance whose art does not fit stays as it is and is counted for
+/// the warning. An object outside symbols has no such limit.
+#[test]
+fn copies_made_by_effects_in_nested_symbols_stop_at_the_limit() {
+    const COPIES: usize = 50;
+    // What baking adds to a square: the compound path, and its members.
+    const EACH: usize = 1 + COPIES + 1;
+    let four = |first: u64, symbol: &str| {
+        let uses = (0..4).map(|i| Arc::new(instance(first + i, symbol, Affine::translate((0.0, 20.0 * i as f64))))).collect();
+        Node::group(NodeId(first + 9), uses)
+    };
+    let mut d = doc_with(four(900, "Outer"));
+    add_symbol(&mut d, "Inner", copied_square(800, COPIES));
+    add_symbol(&mut d, "Outer", four(810, "Inner"));
+    let baked = |limit: usize| {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        made::LIMIT.set(before);
+        let mut left = 0;
+        out.layers[0].walk(&mut |n| left += u64::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(art_left_out() - lost, left, "each instance left as it is counts, with a limit of {limit}");
+        (left, objects_made(&d, &out))
+    };
+    let (left, all) = baked(16 * EACH);
+    assert_eq!(left, 0, "all sixteen squares fit");
+    assert_eq!(baked(16 * EACH - 1).0, 1, "one square does not");
+    crate::distort::COPIES_MADE.set(0);
+    let (left, short) = baked(3 * EACH);
+    let copies = crate::distort::COPIES_MADE.get();
+    assert_eq!(left, 13, "three squares fit");
+    assert!(copies < 8 * COPIES, "no copies are made after the first square that does not fit: {copies}");
+    assert!(short + 13 * EACH <= all, "the copies left out are not made: {short} of {all}");
+
+    let alone = doc_with(copied_square(900, COPIES));
+    let before = made::LIMIT.replace(1);
+    let out = bake(&alone, Some((true, u64::MAX, ALL))).unwrap();
+    made::LIMIT.set(before);
+    assert_eq!(out.node(NodeId(900)).unwrap().count(), 1 + EACH);
+}
+
+/// The copies in the art of a symbol instance that its own geometry effect reshapes count toward the
+/// same limit, for an instance in the art of another one too.
+#[test]
+fn copies_in_an_instance_with_its_own_effect_stop_at_the_limit() {
+    for nested in [false, true] {
+        let mut d = doc_with(if nested { instance(900, "Outer", Affine::IDENTITY) } else { offset_instance(900, "Inner") });
+        add_symbol(&mut d, "Inner", copied_square(800, 50));
+        add_symbol(&mut d, "Outer", Node::group(NodeId(819), vec![Arc::new(offset_instance(810, "Inner"))]));
+        for (limit, left) in [(1_000, 0), (10, 1)] {
+            let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+            let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+            made::LIMIT.set(before);
+            let mut instances = 0;
+            out.layers[0].walk(&mut |n| instances += u64::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!((instances, art_left_out() - lost), (left, left), "nested {nested}, with a limit of {limit}");
+        }
+    }
+
+    let copying = |id| {
+        let mut n = offset_instance(id, "Inner");
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 12})));
+        n
+    };
+    let mut d = doc_with(copying(900));
+    add_symbol(&mut d, "Inner", Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    check_instances_stop_making_copies(&mut d, copying);
+}
+
+/// The copies that a Transform effect makes of a clipping path are subpaths of one path. In the art of a
+/// symbol instance they count toward the limit too.
+#[test]
+fn copies_of_a_clipping_path_in_a_symbol_stop_at_the_limit() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut clip = Node { appearance: Appearance::default(), ..square(801) };
+    clip.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let art = Node::new(NodeId(800), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(802))], clip: true });
+    let mut d = doc_with(instance(900, "Clipped", Affine::IDENTITY));
+    add_symbol(&mut d, "Clipped", art);
+    for (limit, left) in [(1_000, 0), (10, 1)] {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        assert_eq!((is_instance(&out, 900), art_left_out() - lost), (left == 1, left), "with a limit of {limit}");
+    }
+}
+
+/// An instance with a color adjustment is a group of its recolored art, whose effects count toward the
+/// limit too: when they do not fit, the group is written without them.
+#[test]
+fn copies_in_a_recolored_instance_stop_at_the_limit() {
+    let recolored = |id| {
+        let mut n = instance(id, "Inner", Affine::IDENTITY);
+        n.appearance.effects = vec![fx("adjust.brightnessContrast", json!({"brightness": 40}))];
+        n
+    };
+    let mut d = doc_with(recolored(900));
+    add_symbol(&mut d, "Inner", copied_square(800, 50));
+    for (limit, left) in [(1_000, 0), (10, 1)] {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        made::LIMIT.set(before);
+        assert_eq!(art_left_out() - lost, left, "with a limit of {limit}");
+        let n = out.node(NodeId(900)).unwrap();
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "it is recolored with a limit of {limit}");
+        assert_eq!(n.count() > 50, left == 0, "{} objects with a limit of {limit}", n.count());
+    }
+
+    let copying = |id| {
+        let mut n = recolored(id);
+        n.appearance.effects.insert(0, fx("distort.transform", json!({"moveH": 1, "copies": 12})));
+        n
+    };
+    let mut d = doc_with(copying(900));
+    let square = Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let original_objects = crate::group::objects_with_copies(&square);
+    add_symbol(&mut d, "Inner", square);
+
+    let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+    let n = out.node(NodeId(900)).unwrap();
+    assert!(matches!(n.kind, NodeKind::Group { .. }));
+    assert!(crate::group::objects_with_copies(n) > original_objects + 10, "the instance's own Transform makes copies");
+    check_instances_stop_making_copies(&mut d, copying);
+}
+
+/// Only the first instance that exceeds the allowance makes copies.
+fn check_instances_stop_making_copies(d: &mut Document, new_instance: impl Fn(u64) -> Node) {
+    let copies = |d: &Document, instances: u64| {
+        let (before, lost) = (made::LIMIT.replace(10), art_left_out());
+        crate::distort::COPIES_MADE.set(0);
+        let out = bake(d, Some((true, u64::MAX, ALL))).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        assert_eq!(art_left_out() - lost, instances);
+        for id in 900..900 + instances {
+            assert!(matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::SymbolInstance { .. }), "instance {id} stays as it is");
+        }
+        crate::distort::COPIES_MADE.get()
+    };
+    let first = copies(d, 1);
+    assert!(first > 0, "the first instance makes copies before it is refused");
+
+    let layer = d.layers[0].id;
+    for (index, id) in (901..904).enumerate() {
+        d.insert(Some(layer), index + 1, new_instance(id)).unwrap();
+    }
+    assert_eq!(copies(d, 4), first, "the later instances make no copies");
+}
+
+/// A bake with its own allowance resets both instance counts and restores them when it finishes.
+#[test]
+fn a_bake_with_its_own_allowance_counts_instances_apart() {
+    made::set_in_instances((5, 6));
+    let inside = with_repeater_allowance(1, || {
+        let count = made::in_instances();
+        made::set_in_instances((7, 8));
+        count
+    });
+    let restored = made::in_instances();
+    made::set_in_instances((0, 0));
+    assert_eq!((inside, restored), ((0, 0), (5, 6)));
+}
+
+/// Hidden instances that the export omits have their own allowance for copies.
+#[test]
+fn copies_in_omitted_instances_leave_room_for_visible_instances() {
+    let copying = |id, visible, copies| {
+        let mut n = offset_instance(id, "Square");
+        n.visible = visible;
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": copies})));
+        n
+    };
+    let mut d = doc_with(copying(900, false, 50));
+    add_symbol(&mut d, "Square", Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, copying(901, false, 50)).unwrap();
+    d.insert(Some(layer), 2, copying(902, true, 2)).unwrap();
+
+    let before = made::LIMIT.replace(20);
+    let layers = WrittenLayers { hidden_objects: false, ..ALL };
+    let out = bake(&d, Some((true, u64::MAX, layers)));
+    made::LIMIT.set(before);
+    let out = out.unwrap();
+
+    for id in [900, 901] {
+        let n = out.node(NodeId(id)).unwrap();
+        assert!(matches!(n.kind, NodeKind::SymbolInstance { .. }), "hidden instance {id} exceeds the allowance");
+    }
+    let visible = out.node(NodeId(902)).unwrap();
+    assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
+}

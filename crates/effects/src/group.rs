@@ -4211,12 +4211,22 @@ pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node
     draw_members(doc, n, false);
 }
 
-/// The art `make` gives in place of `was`, if the placement budget allows it.
+/// The objects in `n`, masks included, with each path of several subpaths, as effects make of its copies,
+/// counted as the compound path it becomes.
+pub(crate) fn objects_with_copies(n: &Node) -> usize {
+    let mut members = 0;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| members += c.path_data().map_or(0, crate::reshape::compound_members));
+    n.count_with_masks() + members
+}
+
+/// The art `make` gives in place of `was`, if the placement budget allows it with the copies that effects
+/// make in its paths ([`objects_with_copies`]). Only a limit on the work, and the one for the Repeaters and
+/// live objects of an export ([`crate::bake::in_repeater`]), take it.
 fn replaced(was: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
-    if !vectorcraft_doc::live::counts_work() {
+    if !vectorcraft_doc::live::counts_work() && !crate::bake::in_repeater() {
         return make();
     }
-    let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
+    let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| objects_with_copies(a).saturating_sub(objects_with_copies(was)));
     vectorcraft_doc::live::charging_unreserved(make, added).flatten()
 }
 

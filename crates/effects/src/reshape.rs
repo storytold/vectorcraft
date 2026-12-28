@@ -12412,7 +12412,9 @@ pub(crate) fn leaf_geometry(n: &Node) -> Option<(PathData, FillRule)> {
     }
 }
 
-fn compound_members(path: &PathData) -> usize {
+/// The paths that `path` has as the members of a compound path: none for a single subpath, which is a
+/// path of its own.
+pub(crate) fn compound_members(path: &PathData) -> usize {
     let count = path.subpaths.len();
     if count > 1 { count } else { 0 }
 }
