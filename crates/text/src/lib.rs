@@ -814,7 +814,8 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
 /// physical positions.
 /// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
 /// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
-/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
+/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret,
+/// nor has a boundary next to a letter hidden before the start of its path.
 /// On a path the segment is turned along the path at the preceding cluster.
 pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
     if layout.vertical {
@@ -826,6 +827,11 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     let before_index = glyphs.iter().position(|g| g.len > 0 && g.byte + g.len == byte)?;
     let before = &glyphs[before_index];
     if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
+        return None;
+    }
+    // A letter hidden before the start of an open path has no edge to stand at.
+    let shown = |of: &PositionedGlyph| glyphs.iter().any(|g| g.byte == of.byte && g.len == of.len && !g.off_path);
+    if !shown(after) || !shown(before) {
         return None;
     }
     let (pos, angle) = if layout.on_path {

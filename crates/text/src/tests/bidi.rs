@@ -1039,6 +1039,42 @@ fn split_caret_marks_that_share_only_their_tops_both_show() {
     assert!(stands_at((other_top, other_bottom), edge, std::f64::consts::FRAC_PI_2));
 }
 
+/// Type that starts before its open path hides the letters there: a hidden letter on either side of
+/// the boundary leaves the caret one place, and a letter with one glyph of several hidden still counts.
+#[test]
+fn a_split_caret_has_no_mark_at_a_letter_hidden_before_the_path() {
+    use vectorcraft_doc::Justify;
+    let s = "abc שלום";
+    // Set left to right the Latin and its space come first along the path, right to left the Hebrew and the space.
+    for (direction, boundary) in [(ParaDirection::LeftToRight, s.find('ש').unwrap()), (ParaDirection::RightToLeft, 3)] {
+        let set = |start: f64| {
+            let mut t = on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1));
+            t.para.direction = Some(direction);
+            t.para.justify = Justify::Left;
+            let TextKind::OnPath { start: from, .. } = &mut t.kind else { panic!("type on a path") };
+            *from = start;
+            layout(FontDb::global(), &t)
+        };
+        let shown = |l: &TextLayout, byte: usize| l.glyphs.iter().any(|g| g.byte <= byte && byte < g.byte + g.len && !g.off_path);
+        let mut l = set(0.0);
+        assert!(alternate_caret_position(&l, boundary).is_some(), "{direction:?}: setup, both letters show");
+
+        let i = l.glyphs.iter().position(|g| g.byte + g.len == boundary).unwrap();
+        let mut hidden = l.glyphs[i].clone();
+        (hidden.advance, hidden.width, hidden.off_path) = (0.0, 0.0, true);
+        let whole = alternate_caret_position(&l, boundary);
+        l.glyphs.insert(i, hidden);
+        l.lines[0].glyph_end += 1;
+        assert_eq!(alternate_caret_position(&l, boundary), whole, "{direction:?}: a letter partly hidden");
+
+        let l = set(0.0);
+        let edge = l.glyphs.iter().filter(|g| if boundary == 3 { g.byte >= 3 } else { g.byte < boundary }).map(|g| g.origin.x + g.advance);
+        let l = set(-edge.fold(0.0, f64::max) / 400.0);
+        assert_ne!(shown(&l, boundary - 1), shown(&l, boundary), "{direction:?}: setup, one side is hidden");
+        assert_eq!(alternate_caret_position(&l, boundary), None, "{direction:?}");
+    }
+}
+
 /// A mark in a cluster of its own letter (a Hebrew point, which comes before the letter in visual
 /// order and takes no room) moves neither mark of the caret off the letter's edges.
 #[test]
