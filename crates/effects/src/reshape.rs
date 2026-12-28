@@ -10375,7 +10375,7 @@ fn art_shape(art: &mut Node, (id, params): (&str, &serde_json::Value), marks: &H
             let (path, item) = row_drawn(item, &path, &ctx);
             let area = match &item {
                 AppearanceItem::Stroke(s) if crate::paints(&item) => crate::geometry::live_outline_region(&path, rule, s).bounds(),
-                AppearanceItem::Fill(_) if !item.paints_without_input_with(crate::raster::can_be_read) => {
+                AppearanceItem::Fill(_) if !crate::raster::item_paints_without_input(&item) => {
                     if path.subpaths.len() > 1 {
                         craft_pathops::try_normalize(&path, rule).map_or_else(|_| path.bounds(), |region| region.bounds())
                     } else {

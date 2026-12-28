@@ -1662,13 +1662,13 @@ mod tests {
     #[test]
     fn crop_after_the_paint_hides_the_open_members_fill() {
         let kind = NodeKind::Group { children: closed_and_open(), clip: false };
-        let mut crop = effect("pathfinder.crop", true);
+        let mut crop = effect("pathfinder.crop");
         assert!(keeps_fill(&drawn_members(&kind, std::slice::from_ref(&crop))[1]));
         crop.params = serde_json::json!({"afterPaint": true});
         let drawn = drawn_members(&kind, std::slice::from_ref(&crop));
         assert!(keeps_fill(&drawn[0]));
         assert!(!keeps_fill(&drawn[1]));
-        let add = effect("pathfinder.add", true);
+        let add = effect("pathfinder.add");
         assert!(!keeps_fill(&drawn_members(&kind, &[crop.clone(), add.clone()])[1]));
         assert!(keeps_fill(&drawn_members(&kind, &[add.clone(), crop.clone()])[1]));
         // Its group hides the fill as well when an operation joins the group with other members.
