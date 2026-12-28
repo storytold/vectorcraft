@@ -11,8 +11,8 @@
 //! events its manifest names ([`crate::events`]), nor `files.read`, which lets a run read the files a
 //! person picks for it ([`crate::picked`]). A panel's manifest always lists its permissions,
 //! `ui.panel` among them, so installing a panel always asks the user ([`crate::panel`]). So does a
-//! tool's, with `ui.tool`; a tool lists nothing besides it but `doc.read` and `doc.write`
-//! ([`crate::tool`]).
+//! tool's, with `ui.tool`; a tool lists nothing besides it but `doc.read`, `doc.write` and
+//! `ui.hover`, which is never implied either ([`crate::tool`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +26,17 @@ use crate::{Error, Kind, Result};
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
 /// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 adds tools ([`TOOL_API`]) and the
 /// files a person picks for a run ([`FILES_API`]); level 9 adds explicit deletion of typed filter
-/// inputs ([`DELETE_INPUTS_API`]).
-pub const API_LEVEL: u32 = 9;
+/// inputs ([`DELETE_INPUTS_API`]); level 10 adds a tool's hover events ([`HOVER_API`]) and its
+/// transforms of the whole selection ([`TRANSFORM_API`]).
+pub const API_LEVEL: u32 = 10;
+
+/// The API level that adds the `transform` a tool may return and the `selection` its events carry
+/// ([`crate::tool::Transform`], [`crate::tool::SelectedArt`]).
+pub const TRANSFORM_API: u32 = 10;
+
+/// The API level that adds the permission `ui.hover`: a tool's events for the pointer moving with no
+/// button held ([`crate::tool::EventKind::Hover`]).
+pub const HOVER_API: u32 = 10;
 
 /// The API level that adds `file` parameters ([`crate::manifest::ParamSpec::File`]), the
 /// `files.read` permission they need and the host import that reads the files a person picked
@@ -132,6 +141,10 @@ pub enum Permission {
     /// is chosen ([`crate::tool`]): a tool only, which always lists it.
     #[serde(rename = "ui.tool")]
     UiTool,
+    /// Get the pointer over the canvas also while no button is held, as long as its tool is chosen
+    /// ([`crate::tool::EventKind::Hover`]): a tool only. It needs plug-in API level [`HOVER_API`].
+    #[serde(rename = "ui.hover")]
+    UiHover,
     /// Read the files a person picks for a run in its dialog ([`crate::picked`]), and no others: a
     /// filter, or a live effect's commands, with a `file` parameter
     /// ([`crate::manifest::ParamSpec::File`]).
@@ -140,7 +153,7 @@ pub enum Permission {
 }
 
 /// Every permission this host grants, in the order prompts list them.
-pub const ALL: [Permission; 14] = [
+pub const ALL: [Permission; 15] = [
     Permission::DocRead,
     Permission::DocWrite,
     Permission::State,
@@ -154,6 +167,7 @@ pub const ALL: [Permission; 14] = [
     Permission::Events,
     Permission::UiPanel,
     Permission::UiTool,
+    Permission::UiHover,
     Permission::FilesRead,
 ];
 
@@ -180,6 +194,7 @@ impl Permission {
             Permission::Events => "events",
             Permission::UiPanel => "ui.panel",
             Permission::UiTool => "ui.tool",
+            Permission::UiHover => "ui.hover",
             Permission::FilesRead => "files.read",
         }
     }
@@ -205,24 +220,26 @@ impl Permission {
             Permission::Events => "Run on its own when the selection, a document or a layer changes",
             Permission::UiPanel => "Show a panel of its own in Window › Plug-ins",
             Permission::UiTool => "Add a tool to the toolbar and follow your clicks and drags on the canvas while it is chosen",
+            Permission::UiHover => "Follow the pointer over the canvas while its tool is chosen, also with no button held",
             Permission::FilesRead => "Read the files you choose for it in its dialog, for that run only",
         }
     }
 
     /// May a plug-in of `kind` that declares `commands` or not list it: one [`Permission::allowed`]
     /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind but a tool may list,
-    /// or `files.read`, for a filter and a live effect with commands, whose runs a person starts from
-    /// a dialog.
+    /// `ui.hover`, for a tool, or `files.read`, for a filter and a live effect with commands, whose
+    /// runs a person starts from a dialog.
     pub fn applies(self, kind: Kind, commands: bool) -> bool {
         match self {
             Permission::Events => kind != Kind::Tool,
+            Permission::UiHover => kind == Kind::Tool,
             Permission::FilesRead => kind == Kind::Filter || (kind == Kind::Effect && commands),
             _ => (kind != Kind::Tool && HOST.contains(&self)) || Permission::allowed(kind, commands).contains(&self),
         }
     }
 
     /// The permissions a manifest of `kind` without `permissions` gets. A manifest may also list
-    /// the host imports', `events` and `files.read` ([`Permission::applies`]).
+    /// the host imports', `events`, `ui.hover` and `files.read` ([`Permission::applies`]).
     pub fn implied(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[Permission::DocRead, Permission::DocWrite, Permission::State],
@@ -437,7 +454,10 @@ mod tests {
             validate(Kind::Panel, false, &list(&["commands", "ui.panel", "doc.read"])).unwrap(),
             [Permission::DocRead, Permission::Commands, Permission::UiPanel]
         );
-        // A tool lists `ui.tool`, and nothing besides it but reading and changing the document.
+        // A tool lists `ui.tool`, and nothing besides it but reading and changing the document and
+        // `ui.hover`, which no kind implies.
+        assert_eq!(validate(Kind::Tool, false, &list(&["ui.hover", "ui.tool"])).unwrap(), [Permission::UiTool, Permission::UiHover]);
+        assert!(!Permission::implied(Kind::Tool).contains(&Permission::UiHover));
         assert_eq!(
             validate(Kind::Tool, false, &list(&["ui.tool", "doc.write", "doc.read"])).unwrap(),
             [Permission::DocRead, Permission::DocWrite, Permission::UiTool]
@@ -480,6 +500,7 @@ mod tests {
             (Kind::Filter, false, &["doc.read", "clipboard"][..], "unknown permission `clipboard`"),
             (Kind::Filter, false, &["ui.tool"], "`ui.tool` doesn't apply to a plug-in of kind `filter`"),
             (Kind::Panel, false, &["ui.panel", "ui.tool"], "`ui.tool` doesn't apply to a plug-in of kind `panel`"),
+            (Kind::Panel, false, &["ui.panel", "ui.hover"], "`ui.hover` doesn't apply to a plug-in of kind `panel`"),
             (Kind::Tool, false, &["doc.read", "doc.write"], "needs the permission `ui.tool`"),
             (Kind::Tool, false, &["ui.tool", "state"], "`state` doesn't apply to a plug-in of kind `tool`"),
             (Kind::Tool, false, &["ui.tool", "commands"], "`commands` doesn't apply to a plug-in of kind `tool`"),

@@ -260,7 +260,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let opens = s.plugin_events_mark();
     let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
     // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
-    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, ..BatchStash::of(&start) });
+    let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
+    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
     let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.

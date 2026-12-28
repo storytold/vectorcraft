@@ -33,6 +33,7 @@ mod context_menu;
 pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
+pub(crate) mod drag_out;
 mod drops;
 mod fill;
 pub(crate) mod font_comparison;
@@ -221,6 +222,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    if kind == BodyKind::Live && !measuring {
+        // Before the tool takes this pass's drag: a drag the system takes over ends the tool's press in this pass.
+        drag_out::follow(app, ui.ctx());
+    }
     // Presentation Mode shows the active artboard on the whole screen: it fits again when the screen changes.
     let refits = |v: &crate::state::View| !v.fitted || (presenting && v.rect != area);
     // The view command this pass runs, made for the display the window is on (Display Print Size at 100% Zoom).

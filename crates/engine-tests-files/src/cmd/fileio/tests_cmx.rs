@@ -80,7 +80,8 @@ fn what_is_left_out_is_named_in_the_warnings() {
     ]));
     children.extend(tables().into_iter().filter(|t| !t.starts_with(b"rota")));
     children.push(arrowheads(&[(1, 0)]));
-    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
+    // An arrowhead 100 outline widths long is too large for a stroke's.
+    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-100.0, 3.0, 0x44), (-100.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
     let mut s = Session::new();
     let w = warnings(&open_bytes(&mut s, "drawing.cmx", &riff(&children), None).unwrap());
     assert_eq!(
@@ -92,6 +93,31 @@ fn what_is_left_out_is_named_in_the_warnings() {
             "CMX outline arrowheads were left out",
         ]
     );
+}
+
+/// A line whose outline names an arrowhead at its end only.
+fn arrowed_line() -> Vec<u8> {
+    let mut children = vec![cont(b'4', 1e-7)];
+    children.push(page(&[begin_page(None), begin_layer("L", None), curve(&attrs(None, Some(1), false), &[(0, 0), (1_000_000, 0)], &[0x04, 0x44])]));
+    children.extend(tables().into_iter().filter(|t| !t.starts_with(b"rota")));
+    children.push(arrowheads(&[(0, 1)]));
+    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
+    riff(&children)
+}
+
+/// The arrowhead an outline names opens on the end of its line.
+#[test]
+fn an_arrowhead_opens_on_the_end_of_its_line() {
+    let mut s = Session::new();
+    let r = open_bytes(&mut s, "drawing.cmx", &arrowed_line(), None).unwrap();
+    assert_eq!(warnings(&r), ["saving this file as CMX again turns its arrowheads into plain shapes"]);
+    let mut all = Vec::new();
+    paths(&s.doc().unwrap().doc.layers, &mut all);
+    let [line] = all.as_slice() else { panic!("{all:?}") };
+    let stroke = line.appearance.stroke().unwrap();
+    let Some(vectorcraft_doc::Arrowhead::Custom(head)) = &stroke.end_arrow else { panic!("{stroke:?}") };
+    assert_eq!((stroke.start_arrow.is_some(), head.stop), (false, Some(5.0)));
+    assert!((head.reach() - 45f64.sqrt()).abs() < 1e-3, "{head:?}");
 }
 
 #[test]
@@ -108,6 +134,24 @@ fn a_file_the_open_left_things_out_of_is_not_written_over_unasked() {
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// CMX export writes arrowheads as plain shapes, so writing over a file that opened with them asks.
+#[test]
+fn a_file_with_arrowheads_is_not_written_over_unasked() {
+    let d = std::env::temp_dir().join(format!("vc-cmx-arrows-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let src = d.join("drawing.cmx");
+    let original = arrowed_line();
+    std::fs::write(&src, &original).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "cmx" })).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "cmx", "acknowledgeLoss": true })).unwrap();
+    assert_ne!(std::fs::read(&src).unwrap(), original);
     std::fs::remove_dir_all(d).ok();
 }
 
