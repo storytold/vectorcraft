@@ -424,17 +424,17 @@ mod tests {
 
     #[test]
     fn a_change_or_a_cancel_during_the_first_read_ends_the_open() {
-        let opened = |during: Rc<dyn Fn(&Path, &cancel::CancelToken)>| {
+        let opened = |during: fn(&Path, &cancel::CancelToken)| {
             let (_dir, path, _) = file_of(100);
             let token = cancel::CancelToken::new();
             let (at, raised) = (path.clone(), token.clone());
             let sink: cancel::ProgressSink = Rc::new(move |_, _, _| during(&at, &raised));
             cancel::scope(&token, Some(sink), || OpenFile::open(&path))
         };
-        assert!(opened(Rc::new(|_, _| ())).is_ok());
-        let longer = opened(Rc::new(|path, _| File::options().write(true).open(path).unwrap().set_len(200).unwrap()));
+        assert!(opened(|_, _| ()).is_ok());
+        let longer = opened(|path, _| File::options().write(true).open(path).unwrap().set_len(200).unwrap());
         assert!(matches!(longer, Err(SourceError::Changed)));
-        assert!(matches!(opened(Rc::new(|_, token| token.cancel())), Err(SourceError::Cancelled)));
+        assert!(matches!(opened(|_, token| token.cancel()), Err(SourceError::Cancelled)));
     }
 
     #[test]
