@@ -1191,14 +1191,15 @@ mod tests {
     fn recorded_steps_pair_the_fields_their_dialogs_pair() {
         let app = VectorcraftApp::new(Session::new(), Default::default());
         for (command, params, paired) in [
-            ("addon.type.textTweaker", json!({"attribute": "size", "from": 12.0, "to": 36.0}), &["from"][..]),
-            ("addon.type.textTweaker", json!({"attribute": "size", "from": 12.0, "seed": 4}), &[]),
+            ("addon.type.textTweaker", json!({"from": 12.0, "to": 36.0}), &["from"][..]),
+            ("addon.type.textTweaker", json!({"from": 12.0, "seed": 4}), &[]),
             ("addon.type.numbers", json!({"end": 10, "start": 1, "step": 2}), &["start"]),
             ("addon.cutting.nest", json!({"width": 100.0, "height": 50.0, "margin": 9.0, "spacing": 4.0}), &["width", "margin"]),
             ("object.mesh.create", json!({"rows": 4, "highlight": 100}), &[]),
         ] {
             let Value::Object(params) = params else { panic!("an object") };
             let rows = step_rows(command, &params, Setting::of(&app));
+            assert_eq!(rows.len(), params.len(), "{command}: a row for each of {params:?}");
             let joined: Vec<&str> = rows.iter().filter(|row| **row == (*row).clone().beside_next()).map(|row| row.key.as_str()).collect();
             assert_eq!(joined, paired, "{command}: {params:?}");
         }
