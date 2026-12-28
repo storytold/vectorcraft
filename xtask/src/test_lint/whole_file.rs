@@ -1,7 +1,8 @@
 //! Files that are read whole although the shared source can hand their reader the parts it needs.
 //!
 //! Every file format names its reader in the `reader` field of its row in [`FORMATS`]. A new format
-//! takes the shared source, `Reader::Source`. `Reader::WholeFile` is for the formats of [`WHOLE`], which
+//! takes the shared source, `Reader::Source`, or `Reader::Excerpt` when its decoder only reads a buffer
+//! and a read can need less than the whole file. `Reader::WholeFile` is for the formats of [`WHOLE`], which
 //! were there before the source was. The list only gets shorter: [`check`] fails for a format that is not
 //! on it, and for one on it that no longer reads its file whole. It also fails for a row that takes its
 //! reader from another one (`Format { id: "…", ..TEXT_FILE }`).
@@ -36,9 +37,8 @@ const VARIANT: &str = "WholeFile";
 /// The formats that may be handed their whole file. Take a format off when its reader takes the shared
 /// source; add none.
 const WHOLE: &[&str] = &[
-    "affinity", "ai", "ait", "avif", "bmp", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "freehand", "gif", "heif",
-    "hpgl", "jpeg2000", "jpg", "jxl", "pcraft", "pcx", "pdf", "pict", "png", "ps", "psb", "psd", "pxr", "rtf", "svg", "svgz", "tga", "tiff", "txt",
-    "webp", "wmf",
+    "affinity", "avif", "bmp", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "freehand", "gif", "heif", "hpgl",
+    "jpeg2000", "jpg", "jxl", "pcraft", "pcx", "pict", "png", "ps", "psb", "psd", "pxr", "rtf", "svg", "svgz", "tga", "tiff", "txt", "webp", "wmf",
 ];
 
 /// The code that opens and places files: its files, and those whose paths start so.

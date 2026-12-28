@@ -414,7 +414,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: pdf::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
     },
     Format {
         id: "ai",
@@ -426,7 +426,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: native::AI_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
     },
     Format {
         id: "ait",
@@ -438,7 +438,7 @@ pub const FORMATS: &[Format] = &[
         write: false,
         raster: false,
         options: native::AI_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Excerpt(super::pdfimport::excerpt),
     },
     Format {
         id: "png",

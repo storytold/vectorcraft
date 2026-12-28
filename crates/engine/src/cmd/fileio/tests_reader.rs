@@ -85,6 +85,71 @@ fn a_file_with_options_or_the_name_of_a_text_file_is_read_whole() {
     assert!(!opens_in_parts("art.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", &Value::Null));
 }
 
+/// A PDF of two pages, each with an image of its own of more than 1 MB.
+fn pdf_with_images() -> Vec<u8> {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let image = |fill: &str| {
+        let data = fill.repeat(700 * 700 * 3);
+        let size = "/Width 700 /Height 700 /ColorSpace /DeviceRGB /BitsPerComponent 8";
+        format!("<< /Type /XObject /Subtype /Image {size} /Length {} >>\nstream\n{data}\nendstream", data.len())
+    };
+    let page = |image: usize| {
+        let mut page = PdfPage::new(100.0, 100.0, "q 50 0 0 50 10 10 cm /Im Do Q");
+        page.resources = format!("/XObject << /Im {image} 0 R >>");
+        page
+    };
+    let first = first_extra(2);
+    pdf_with(&[page(first), page(first + 1)], &[&image("a"), &image("b")], None)
+}
+
+/// The picked page of a PDF, `.ai` or `.ait` opens without the file being read whole, as the same page
+/// of the file in memory does.
+#[test]
+fn a_picked_page_of_a_pdf_opens_without_the_file_being_read_whole() {
+    let bytes = pdf_with_images();
+    let options = LoadOptions { pages: Some("2".into()), ..Default::default() };
+    for name in ["art.pdf", "art.ai", "art.ait", "art"] {
+        let dir = TempDir::new("reader-pdf");
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let path = path.to_string_lossy();
+        let part = load_source_with(&path, reader::Source::File(&file), &options).unwrap();
+        assert!(!file.is_held_whole(), "{name}");
+        let whole = load_with(&path, &bytes, &options).unwrap();
+        assert_eq!(part.doc.images.len(), 1, "{name}: the image of page 2");
+        assert_eq!((part.format.id, part.warnings), (whole.format.id, whole.warnings));
+        assert_eq!(serde_json::to_value(&part.doc).unwrap(), serde_json::to_value(&whole.doc).unwrap(), "{name}");
+
+        let mut s = Session::new();
+        assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "pages": "2"})), [""; 0], "{name}");
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+    }
+}
+
+/// Without pages to pick, with a reader that takes the whole file, and with an error to report, the
+/// whole file is read.
+#[test]
+fn a_pdf_whose_parts_do_not_do_is_read_whole() {
+    let dir = TempDir::new("reader-pdf-whole");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, pdf_with_images()).unwrap();
+    let head = b"%PDF-1.4\n";
+    assert!(opens_in_parts("art.pdf", head, &json!({"page": 1, "cropTo": "media", "linkPages": false})));
+    for p in [json!({}), json!({"cropTo": "media"}), json!({"pages": "1", "linkPages": true}), json!({"pages": "1", "importer": "plugin.any"})] {
+        assert!(!opens_in_parts("art.pdf", head, &p), "{p}");
+    }
+    let open = |pages: &str| {
+        let file = OpenFile::open(&path).unwrap();
+        let read = load_source_with("art.pdf", reader::Source::File(&file), &LoadOptions { pages: Some(pages.into()), ..Default::default() });
+        (read.map(|read| read.doc.artboards.len()).map_err(|e| e.to_string()), file.is_held_whole())
+    };
+    assert_eq!(open("1-2"), (Ok(2), true));
+    let (read, whole) = open("3");
+    assert_eq!(read.unwrap_err(), "pages: range `3`: `3` is not a number from 1 to 2");
+    assert!(whole);
+}
+
 /// A file whose reader takes all of it opens from disk as it does from memory.
 #[test]
 fn a_format_that_is_read_whole_opens_from_disk_as_from_memory() {

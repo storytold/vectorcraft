@@ -1667,6 +1667,26 @@ pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> 
     detect(name, head).filter(|format| format.reader.takes_parts())
 }
 
+/// `source` for the reader of `format`: for a [`Reader::Excerpt`] reader, the parts of a file on disk that
+/// it takes, kept in `excerpt`, or the whole file. When the parts can't be taken, the whole file is read,
+/// so an error is always about that. Any other source is given back as it is.
+fn excerpted<'a: 'b, 'b>(
+    format: &Format,
+    source: FileSource<'a>,
+    reading: &Reading<'_>,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+) -> Result<FileSource<'b>> {
+    let (Reader::Excerpt(take), FileSource::File(_)) = (format.reader, source) else { return Ok(source) };
+    match take(source, reading) {
+        Ok(Some(bytes)) => {
+            source.finish()?;
+            Ok(FileSource::Shared(excerpt.insert(Arc::new(bytes))))
+        }
+        Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
+        Ok(None) | Err(_) => Ok(source.whole()?),
+    }
+}
+
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
@@ -1677,6 +1697,8 @@ fn load_through(
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
 ) -> Result<Loaded> {
     let (mut format, source) = readable(name, source, opts)?;
+    let mut excerpt = None;
+    let source = excerpted(format, source, &Reading { name, options: opts }, &mut excerpt)?;
     let file = FileBytes::at_hand(source);
     let bytes = file.bytes();
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
@@ -1705,7 +1727,8 @@ fn load_through(
     let mut inks = None;
     let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
-        // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
+        // The formats after this one are read from `bytes`: the whole file, or the parts of it that
+        // [`excerpted`] took.
         _ if let Reader::Source(read) = format.reader => {
             let result = read(source, &Reading { name, options: opts });
             source.finish()?;
@@ -2858,7 +2881,19 @@ const IMPORT_OPTIONS: [&str; 19] = [
 /// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
 /// none.
 pub fn gives_import_options(p: &Value) -> bool {
-    IMPORT_OPTIONS.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
+    gives_any(p, &IMPORT_OPTIONS)
+}
+
+/// Whether `p` has a value for one of `keys`: `null` and `{}` are none.
+fn gives_any(p: &Value, keys: &[&str]) -> bool {
+    keys.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
+}
+
+/// Whether the `document.open` params `p` pick pages for a built-in reader to import. An importer
+/// plug-in, and pages that open as links, take the whole file.
+pub(super) fn picks_pages(p: &Value) -> bool {
+    let as_links = p.get("linkPages").and_then(Value::as_bool) == Some(true);
+    gives_any(p, &["pages", "page"]) && !gives_any(p, &["importer", "params"]) && !as_links
 }
 
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile

@@ -46,6 +46,7 @@
 
 mod editing;
 mod encrypt;
+mod excerpt;
 mod export;
 mod file_info;
 mod forms;
@@ -84,6 +85,7 @@ mod tags;
 mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
+pub use excerpt::excerpt;
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{

@@ -16,11 +16,18 @@ use super::{LoadOptions, load, trimmed};
 /// The dispatcher calls [`Source::finish`] after the reader returns, even if the read failed.
 pub type ReadSource = fn(Source<'_>, &Reading<'_>) -> Result<Read>;
 
+/// Takes the parts of a file on disk that a read with these options needs, as a smaller file of the same
+/// format. `None` when the read needs the whole file.
+pub type TakeExcerpt = fn(Source<'_>, &Reading<'_>) -> Result<Option<Vec<u8>>>;
+
 /// How the files of a format are read.
 #[derive(Clone, Copy, Debug)]
 pub enum Reader {
     /// By a function that takes the parts it needs from the shared source. New formats use this one.
     Source(ReadSource),
+    /// From one buffer: the parts of the file that the function takes from the shared source, or the
+    /// whole file when it takes none. For a format whose decoder only reads a buffer.
+    Excerpt(TakeExcerpt),
     /// From one buffer that holds the whole file. For the formats on the closed list of
     /// `cargo xtask test-lint`, which only gets shorter.
     WholeFile,
@@ -33,7 +40,7 @@ pub enum Reader {
 impl Reader {
     /// Whether the reader takes the parts of the file it needs, so a file on disk can stay there.
     pub(super) fn takes_parts(self) -> bool {
-        matches!(self, Self::Source(_))
+        matches!(self, Self::Source(_) | Self::Excerpt(_))
     }
 }
 
@@ -120,16 +127,24 @@ impl FileInput {
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
 /// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
 /// for a file that import options, an importer plug-in or the text readers may take: those are handed
-/// the whole file.
+/// the whole file. A file with a [`Reader::Excerpt`] reader is the exception: its caller leaves it on
+/// disk when `p` picks pages of it, and reads all of it otherwise.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
-    !load::gives_import_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
+    let reader = load::read_in_parts(name, head).map(|format| format.reader);
+    let in_parts = match reader {
+        Some(Reader::Excerpt(_)) => load::picks_pages(p),
+        Some(_) => !load::gives_import_options(p),
+        None => false,
+    };
+    in_parts && !crate::cmd::place::opens_as_text(name, head)
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes
 /// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
-/// runs first so it can check the importer's size limit before opening the file.
+/// runs first so it can check the importer's size limit before opening the file, unless they pick
+/// pages without naming an importer.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
-    if load::gives_import_options(p) {
+    if load::gives_import_options(p) && !load::picks_pages(p) {
         return whole().map(Into::into);
     }
     match super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)) {
