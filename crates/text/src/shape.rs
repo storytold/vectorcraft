@@ -1780,7 +1780,7 @@ pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec
 impl Piece<'_> {
     /// Each grapheme cluster of the piece as typed, and whether one run holds all of it.
     pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.text.grapheme_indices(true).map(|(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
+        self.text.grapheme_indices(true).map(move |(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
     }
 
     /// `cluster`, one of [`Self::clusters`], as the shaper reads it ([`cased_text`]).

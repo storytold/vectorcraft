@@ -64,8 +64,8 @@ impl GlyphNeeds {
     /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, and
     /// those of [`FontFace::composed_in_cluster`].
     pub fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
-        let clusters = self.clusters.iter().flat_map(|c| visible_chars(c).chain(face.composed_in_cluster(c)));
-        let split_compositions = self.split_clusters.iter().flat_map(|c| face.composed_in_cluster(c));
+        let clusters = self.clusters.iter().flat_map(move |c| visible_chars(c).chain(face.composed_in_cluster(c)));
+        let split_compositions = self.split_clusters.iter().flat_map(move |c| face.composed_in_cluster(c));
         self.chars.iter().copied().chain(clusters).chain(split_compositions)
     }
 }
