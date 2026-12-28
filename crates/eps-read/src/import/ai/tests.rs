@@ -9775,17 +9775,48 @@ fn legacy_hyphenation_language_is_kept() {
 }
 
 /// The line breaking value (`TG`) and the Japanese layout rules (`Xu`, `Tu`, §22.6) are not kept:
-/// a visible text object read while the value is set, or with characters set while the rules are on,
+/// visible East Asian text read while the value is set, or characters set while the rules are on,
 /// gives a warning, once for each in a file. A copy of a text object on `%_` lines gives none, and
 /// the final-form positions (§15.4.7) give none.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     const LINE_BREAKING: &str = "the Line Breaking setting of legacy type was left out";
     const JAPANESE_LAYOUT: &str = "the Japanese layout rules of legacy type were left out";
-    let r = legacy_read(&format!("{}{}", point_type("50 TG\n0 1 120 150 Xu", "a"), point_type("60 TG", "b")));
+    let east_asian = |attributes| point_type(attributes, "\\223\\372").replace("/_Helvetica", "/_HeiseiMin-W3-90ms-RKSJ-H");
+    let r = legacy_read(&format!("{}{}", east_asian("50 TG\n0 1 120 150 Xu"), east_asian("60 TG")));
     assert_eq!(r.warnings, [LINE_BREAKING, JAPANESE_LAYOUT]);
+    assert!(legacy_read(&point_type("50 TG", "ABC")).warnings.is_empty());
+    let r = legacy_read(&format!("{}{}", point_type("50 TG", "ABC"), east_asian("")));
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    let invisible = east_asian("50 TG\n3 Tr").replace("TO\n", "0 Tr\n/_Helvetica 12 Tf\n(ABC) Tx\nTO\n");
+    let r = legacy_read(&invisible);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "日ABC");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let clip = east_asian("50 TG\n7 Tr");
+    let r = legacy_read(&format!("q\n{clip}{}f\nQ\n", rect_path(0.0, 0.0, 100.0, 100.0)));
+    assert!(r.warnings.iter().any(|note| note == LINE_BREAKING), "{:?}", r.warnings);
+    let jamo = point_type("50 TG", "\\021\\022\\021\\141\\021\\253").replace("/_Helvetica", "/_Test-UniAKR-UTF16-H");
+    let r = legacy_read(&jamo);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "\u{1112}\u{1161}\u{11ab}");
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    let kana = point_type("50 TG", "\\000\\001\\260\\000").replace("/_Helvetica", "/_Test-UniJIS-UTF32-H");
+    let r = legacy_read(&kana);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "\u{1b000}");
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    for (text, decoded) in [
+        ("\\000\\000\\000A\\000\\001\\362\\020", "A\u{1f210}"),
+        ("\\000\\000\\000A\\000\\001\\362\\140", "A\u{1f260}"),
+        ("\\000\\001\\323\\140", "\u{1d360}"),
+        ("\\000\\001\\323\\162\\000\\001\\323\\166", "\u{1d372}\u{1d376}"),
+        ("\\000\\000\\040\\073\\000\\000\\0001", "\u{203b}1"),
+    ] {
+        let art = point_type("50 TG", text).replace("/_Helvetica", "/_Test-UniJIS-UTF32-H");
+        let r = legacy_read(&art);
+        assert_eq!(art_texts(&r.doc)[0].plain_text(), decoded);
+        assert_eq!(r.warnings, [LINE_BREAKING]);
+    }
     assert_eq!(legacy_read(&point_type("0 1 120 150 Tu", "a")).warnings, [JAPANESE_LAYOUT]);
-    let hidden: String = point_type("50 TG", "a").lines().map(|l| format!("%_{l}\n")).collect();
+    let hidden: String = east_asian("50 TG").lines().map(|l| format!("%_{l}\n")).collect();
     assert_eq!(legacy_read(&hidden).warnings, Vec::<String>::new());
     let final_form = point_type("1 0 0 1 10 50 Tm\n0 0 Td\nT*\n0 Tc\n0 Tw\n1 0 0 1 0 0 TR\nTe\nTM", "Hi");
     let r = legacy_read(&final_form);
@@ -9831,7 +9862,13 @@ fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
 /// `TG`, `Xu` and `Tu` with missing or non-numeric operands set nothing, so they give no warning.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_with_bad_operands_are_not_warned() {
-    for attrs in ["TG", "(a) TG", "1 120 150 Xu", "0 1 (a) 150 Xu", "Tu", "0 1 120 (a) Tu"] {
+    for attrs in ["TG", "(a) TG"] {
+        let art = point_type(attrs, "\\223\\372").replace("/_Helvetica", "/_Test-90ms-RKSJ-H");
+        let r = legacy_read(&art);
+        assert!(r.warnings.is_empty(), "{attrs}: {:?}", r.warnings);
+        assert_eq!(art_texts(&r.doc)[0].plain_text(), "日");
+    }
+    for attrs in ["1 120 150 Xu", "0 1 (a) 150 Xu", "Tu", "0 1 120 (a) Tu"] {
         let r = legacy_read(&point_type(attrs, "a"));
         assert!(r.warnings.is_empty(), "{attrs}: {:?}", r.warnings);
         assert_eq!(art_texts(&r.doc)[0].plain_text(), "a", "{attrs}");

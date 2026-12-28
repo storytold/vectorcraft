@@ -112,7 +112,7 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
-/// The warning when a visible text object is read while a line breaking value (`TG`) is set.
+/// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
@@ -1745,8 +1745,10 @@ impl Reader<'_> {
         // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
         // what shows.
         if !(t.hidden || hidden) || self.in_mask() {
+            let line_breaking = self.type_state.line_breaking
+                && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
-                (self.type_state.line_breaking, LINE_BREAKING_LEFT_OUT),
+                (line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
                 (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
                 (frame_differs, FRAME_TRANSPARENCY),
@@ -1892,7 +1894,11 @@ impl Reader<'_> {
 /// Does type `n` paint its characters, or its frame?
 pub(super) fn is_painted(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
-    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
+    t.type_path_paint.is_some() || t.runs.iter().any(run_paints)
+}
+
+fn run_paints(run: &TextRun) -> bool {
+    !(run.style.fill.is_none() && run.style.stroke.is_none())
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space
