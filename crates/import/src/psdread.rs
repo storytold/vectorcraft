@@ -332,7 +332,10 @@ pub(super) fn tiff_layer_transparency(
     let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
     let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
     let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
-    if layers.len() > 16 << 20 || used > allowance || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false)) {
+    if layers.len() > vectorcraft_doc::tiff_parts::MAX_LAYER_DATA
+        || used > allowance
+        || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false))
+    {
         return None;
     }
     let (source, _) = ImageSourceData::from_bytes(layers).ok()?;

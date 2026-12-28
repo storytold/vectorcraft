@@ -3,10 +3,11 @@
 use serde_json::json;
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
 use vectorcraft_doc::source::{HEAD, READ_STEP, SourceError};
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_testkit::TempDir;
 
 use super::access::FILES_READ;
+use super::imagepolicy::ImageProfile;
 use super::load::load_source_with;
 use super::*;
 use crate::EngineError;
@@ -145,6 +146,68 @@ fn a_canceled_read_of_a_file_on_disk_is_a_cancel() {
     assert!(matches!(reverted, Err(EngineError::Cancelled)), "{reverted:?}");
     assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
     assert_eq!(s.doc().unwrap().doc.node_count(), 3);
+}
+
+/// An RGB or gray TIFF on disk isn't read whole, and a CMYK one, whose image keeps the file, is read into
+/// one buffer. All of them open as they do from memory, with the same question about their profile.
+#[test]
+fn a_tiff_opens_from_disk_as_from_memory() {
+    use craft_image_codecs::ChannelLayout as L;
+    const SIDE: u32 = 300;
+    let dir = TempDir::new("reader-tiff");
+    // The inks of the last one become RGB, which the file doesn't store.
+    for (layout, expected) in [(L::Rgb, Some(ColorMode::Rgb)), (L::Gray, None), (L::Cmyk, Some(ColorMode::Cmyk)), (L::CmykA, None)] {
+        let samples = [90u8, 20, 200, 10, 128][..layout.channels()].repeat((SIDE * SIDE) as usize);
+        let image = craft_image_codecs::Image::from_u8(SIDE, SIDE, layout, samples).unwrap();
+        let bytes = craft_image_codecs::encode(&image, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+        assert!(bytes.len() > HEAD, "{layout:?}");
+        let path = dir.join(format!("{layout:?}.tif"));
+        std::fs::write(&path, &bytes).unwrap();
+        let name = path.to_string_lossy().into_owned();
+
+        let file = OpenFile::open(&path).unwrap();
+        let source = reader::Source::File(&file);
+        let read = load_source_with(&name, source, &LoadOptions::default()).unwrap();
+        let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+        assert_eq!((read.format.id, read.doc.images.len()), ("tiff", 1));
+        assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap(), "{layout:?}");
+        assert_eq!(read.inks.is_some(), layout == L::CmykA, "{layout:?}");
+        for loaded in [&read, &memory] {
+            let asked = match loaded.image_profile.as_ref().unwrap() {
+                ImageProfile::Missing(model) => Some(*model),
+                ImageProfile::Unasked => None,
+                ImageProfile::Embedded { .. } => panic!("{layout:?}: no profile is embedded"),
+            };
+            assert_eq!(asked, expected, "{layout:?}");
+        }
+        assert_eq!(file.is_held_whole(), layout.is_cmyk(), "{layout:?}");
+        if layout == L::Cmyk {
+            let image = read.doc.images.values().next().unwrap();
+            assert!(std::ptr::eq(image.bytes.as_slice(), source.whole().unwrap().head()), "one buffer");
+        }
+
+        let mut s = Session::new();
+        assert_eq!(read_whole(&mut s, "document.open", json!({"path": name})), [""; 0], "{layout:?}");
+    }
+}
+
+#[test]
+fn an_rgb_tiff_reports_a_cmyk_profile_left_out_from_disk_and_memory() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+    use vectorcraft_color::cms::{FOGRA52_CMYK, icc_bytes};
+
+    let profile = icc_bytes(FOGRA52_CMYK).unwrap();
+    let image = Image::from_u8(1, 1, ChannelLayout::Rgb, vec![90, 20, 200]).unwrap().with_icc(Some(profile.to_vec()));
+    let bytes = encode(&image, Format::Tiff, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let dir = TempDir::new("reader-tiff-profile");
+    let path = dir.join("art.tif");
+    std::fs::write(&path, &bytes).unwrap();
+    let name = path.to_string_lossy();
+    let file = OpenFile::open(&path).unwrap();
+    let disk = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
+    let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
+    assert!(!file.is_held_whole());
+    assert_eq!((disk.icc_left_out, memory.icc_left_out), (true, true));
 }
 
 /// The crates that only describe a format get each row's description.

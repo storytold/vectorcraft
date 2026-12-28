@@ -37,8 +37,8 @@ const VARIANT: &str = "WholeFile";
 /// source; add none.
 const WHOLE: &[&str] = &[
     "affinity", "ai", "ait", "avif", "bmp", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "freehand", "gif", "heif",
-    "hpgl", "jpeg2000", "jpg", "jxl", "pcraft", "pcx", "pdf", "pict", "png", "ps", "psb", "psd", "pxr", "rtf", "svg", "svgz", "tga", "tiff", "txt",
-    "webp", "wmf",
+    "hpgl", "jpeg2000", "jpg", "jxl", "pcraft", "pcx", "pdf", "pict", "png", "ps", "psb", "psd", "pxr", "rtf", "svg", "svgz", "tga", "txt", "webp",
+    "wmf",
 ];
 
 /// The code that opens and places files: its files, and those whose paths start so.

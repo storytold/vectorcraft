@@ -74,6 +74,7 @@ mod save;
 mod screens;
 mod svg;
 mod text;
+mod tiffread;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};

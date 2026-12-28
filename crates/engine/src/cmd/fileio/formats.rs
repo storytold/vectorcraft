@@ -526,7 +526,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: true,
         options: TIFF_OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(super::tiffread::read),
     },
     Format {
         id: "bmp",
