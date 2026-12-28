@@ -366,19 +366,41 @@ impl StrokeSelectionSnapshot {
     /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
     /// `defaultsOnly` ran on none.
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
-        if command == "command.batch" {
-            let steps = params["commands"].as_array().map_or(&[][..], Vec::as_slice);
-            return steps.iter().any(|step| self.targeted_by(step["command"].as_str().unwrap_or_default(), &step["params"]));
-        }
-        if super::paint::asks_defaults_only(params) {
-            return false;
-        }
+        let mut selected = !matches!(self.selection, StrokeSelection::Unselected);
+        if command == "command.batch" { self.batch_runs_on(params, &mut selected) } else { self.runs_on(params, selected) }
+    }
+
+    /// Does a command with `params` run on the stroke, which the selection holds when `selected`?
+    fn runs_on(&self, params: &Value, selected: bool) -> bool {
+        !super::paint::asks_defaults_only(params) && self.names(params).unwrap_or(selected)
+    }
+
+    /// Whether the `ids` or the numeric `id` of `params` name the stroke. `None` without either.
+    fn names(&self, params: &Value) -> Option<bool> {
         let holds = |id: &Value| id.as_u64().is_some_and(|id| self.holders.contains(&NodeId(id)));
         match (&params["ids"], &params["id"]) {
-            (Value::Array(ids), _) => ids.iter().any(holds),
-            (_, id @ Value::Number(_)) => holds(id),
-            _ => !matches!(self.selection, StrokeSelection::Unselected),
+            (Value::Array(ids), _) => Some(ids.iter().any(holds)),
+            (_, id @ Value::Number(_)) => Some(holds(id)),
+            _ => None,
         }
+    }
+
+    /// Does a step of the batch `params` run on the stroke? A step that picks objects runs on none: it only changes
+    /// `selected`, whether the selection holds the stroke, for the steps after it. A `select.all` or `select.none` needs
+    /// no stroke selected at playback, and neither do the steps that act on what it leaves selected.
+    fn batch_runs_on(&self, params: &Value, selected: &mut bool) -> bool {
+        steps_of(params).any(|(command, params)| {
+            let named = self.names(params);
+            match command {
+                "command.batch" => return self.batch_runs_on(params, selected),
+                "select.set" => *selected = named == Some(true),
+                "select.remove" if named.is_some() => {}
+                _ if replaces_selection(command, params) => *selected = false,
+                _ if command.starts_with("select.") && named.is_some() => *selected |= named == Some(true),
+                _ => return self.runs_on(params, *selected),
+            }
+            false
+        })
     }
 }
 
@@ -386,10 +408,26 @@ impl StrokeSelectionSnapshot {
 fn merges_only_with_selection(command: &str, params: &Value) -> bool {
     match command {
         "path.blob" => params["mergeOnlySelection"] == true,
-        "command.batch" => params["commands"].as_array().is_some_and(|steps| {
-            steps.iter().any(|step| step["command"].as_str().is_some_and(|command| merges_only_with_selection(command, &step["params"])))
-        }),
+        // A step after one that replaces the selection merges with another one.
+        "command.batch" => steps_of(params)
+            .take_while(|(command, params)| !replaces_selection(command, params))
+            .any(|(command, params)| merges_only_with_selection(command, params)),
         _ => false,
+    }
+}
+
+/// The steps of the batch `params`, each with its command and params.
+fn steps_of(params: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let steps = params["commands"].as_array().map_or(&[][..], Vec::as_slice);
+    steps.iter().map(|step| (step["command"].as_str().unwrap_or_default(), &step["params"]))
+}
+
+/// Does the step `command` with `params` drop the objects selected before it? A `select.all` of the text being edited
+/// (`editing: true`) keeps them.
+fn replaces_selection(command: &str, params: &Value) -> bool {
+    match command {
+        "select.all" => params["editing"] != true,
+        _ => matches!(command, "select.none" | "select.set"),
     }
 }
 
