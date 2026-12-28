@@ -165,8 +165,8 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
     }
 }
 
-/// The row that names a format preset being saved (Save Preset… in the ☰ menu) → Save, once a name
-/// is typed and Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
+/// The row that names a format preset being saved, shown while `fields` has `__savePreset` (Save Preset… in the ☰
+/// menu or beside Export Preset) → Save with the name typed, without the spaces around it, once Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
 /// keyboard focus; `focus` clears once the field has it.
 pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut bool) -> Option<PresetPick> {
     if !fields.contains_key("__savePreset") {

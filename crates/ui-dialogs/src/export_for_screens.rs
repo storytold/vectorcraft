@@ -1203,7 +1203,8 @@ impl ExportForScreensDialog {
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
     /// the Format Settings while `__settings` names a format. The settings close when only 3D assets are left checked.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        if self.only_3d(fields) && !text(fields, "__settings").is_empty() {
+        let only_3d = self.only_3d(fields);
+        if only_3d && !text(fields, "__settings").is_empty() {
             fields.insert("__settings".into(), json!(""));
         }
         // The labeled rows share one label column, and the check boxes among them start where the controls do.
@@ -1218,19 +1219,20 @@ impl ExportForScreensDialog {
             });
         } else if self.extended {
             labeled().show(ui, |ui, _| {
-                self.place_options(ui, fields);
-                self.format_options(ui, fields);
+                self.place_options(ui, fields, only_3d);
+                self.format_options(ui, fields, only_3d);
             });
         } else {
             // Without the Folders list no row of Export to has a label beside it: its check boxes and Scale and Format
             // stay at the pane's edge.
-            self.place_options(ui, fields);
-            labeled().show(ui, |ui, _| self.format_options(ui, fields));
+            self.place_options(ui, fields, only_3d);
+            labeled().show(ui, |ui, _| self.format_options(ui, fields, only_3d));
         }
     }
 
-    /// Export Preset (with More Options), Select (for artboards) and Export to.
-    fn place_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
+    /// Export Preset (with More Options), Select (for artboards) and Export to, whose sub-folder controls are disabled
+    /// while `only_3d`: only 3D assets are checked.
+    fn place_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
         let extended = self.extended;
         if extended {
             let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
@@ -1243,13 +1245,14 @@ impl ExportForScreensDialog {
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        let off = self.only_3d(fields).then(asset_export::only_3d_names_reason);
+        let off = only_3d.then(asset_export::only_3d_names_reason);
         crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended, off));
     }
 
-    /// Export PDFs As, the Preset list (with More Options), the format rows and Save Preset's name.
-    fn format_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        let off = self.only_3d(fields).then(asset_export::only_3d_reason);
+    /// Export PDFs As, the Preset list (with More Options), the format rows and Save Preset's name. The Preset list and
+    /// the format rows are disabled while `only_3d`: only 3D assets are checked.
+    fn format_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
+        let off = only_3d.then(asset_export::only_3d_reason);
         pdf_mode(ui, fields);
         if self.extended {
             screen_extended::platform_row(ui, fields, off);

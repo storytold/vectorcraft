@@ -557,14 +557,15 @@ fn the_controls_of_the_options_pane_start_at_one_edge() {
 /// The options stand beside the items in a wide window and under them, inside the window, in a narrow one.
 #[test]
 fn the_options_go_under_the_items_in_a_narrow_window() {
-    for (width, beside) in [(1100.0, true), (480.0, false)] {
-        let mut panel = panel(true);
+    for (extended, width, beside) in [(true, 1100.0, true), (true, 480.0, false), (false, 1100.0, true), (false, 480.0, false)] {
+        let mut panel = panel(extended);
         panel.exact_window(egui::vec2(width, 1000.0));
         for _ in 0..10 {
             panel.frame();
         }
         let items = panel.rect_role("Filename Pattern", Role::TEXT_INPUT);
-        let options = panel.rect_role("Export Preset:", Role::COMBO_BOX);
+        let (name, role) = if extended { ("Export Preset:", Role::COMBO_BOX) } else { ("Export to:", Role::TEXT_INPUT) };
+        let options = panel.rect_role(name, role);
         assert!(options.left() >= 0.0 && options.right() <= width, "{options:?} is inside the {width} pt window");
         assert_eq!(options.left() >= items.right(), beside, "{options:?} beside {items:?} at {width} pt");
         assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
