@@ -17,7 +17,9 @@
 //! reflects the selection across the line through both points (Alt on it reflects a copy, and Shift
 //! turns the line to the nearest 45° step, as the dashed line shows while hovering); a drag from
 //! there draws the axis from that first point. The dashed line of a Rotate or Reflect drag follows
-//! the turn or the axis the preview uses.
+//! the turn or the axis the preview uses. While rotating, Ctrl locks the line from the reference
+//! point to the pointer to the nearest horizontal or vertical direction (the four axis directions
+//! 0°, 90°, 180° and 270°) and the selection turns with it.
 //!
 //! A drag that starts on the reference point moves the point instead of transforming the
 //! selection (#11020): the pointer shows a move cursor over it, the dragged point snaps as a drawn
@@ -31,7 +33,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 
 use super::target_overlays;
-use crate::bbox::rotate_for_drag_ticked;
+use crate::bbox::{axis_snap_point, rotate_for_drag_axis, rotate_for_drag_ticked};
 use crate::drawn::transform_on_canvas;
 use crate::guides::level::{LevelSettings, LevelSnap, LevelTurn};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
@@ -92,10 +94,13 @@ struct Drag {
     copies: bool,
     bounds: Rect,
     axes: BoxAxes,
-    /// The snapped pointer and Shift at the last drag event, to work out the transform again
-    /// when the Alt state at the release changes what it transforms.
+    /// The snapped pointer, Shift and Ctrl at the last drag event, to work out the transform again
+    /// when the Alt state at the release changes what it transforms. Ctrl while rotating locks the
+    /// line from the reference point to the pointer to the nearest horizontal or vertical
+    /// direction.
     pointer: Point,
     shift: bool,
+    ctrl: bool,
     /// The pointer's own movement since the press, before snapping: a snapped press can turn a
     /// level drag diagonal, so Scale's Shift-drag uses this to pick an axis (#6324).
     moved: Vec2,
@@ -180,6 +185,9 @@ struct SolveDrag<'a> {
     ticks: TickSnap,
     /// The levels a Rotate drag snaps to ([`rotate_for_drag_ticked`]); `None` snaps to none.
     level: Option<LevelTurn<'a>>,
+    /// Ctrl while rotating: the line from the pivot to the pointer locks to the nearest horizontal
+    /// or vertical direction ([`rotate_for_drag_axis`]); Shift, the ticks and the levels give way.
+    ctrl: bool,
 }
 
 /// The first point of a Reflect axis set by a click, waiting for the second point, with the
@@ -382,7 +390,7 @@ impl TransformTool {
     /// The other tools do not read `angle`: Scale stretches along the page's axes, and Reflect's
     /// default axis and Shift's 45° steps start from them.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
-        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None });
+        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None, ctrl: false });
         (m, self.label(angle, a, b))
     }
 
@@ -415,10 +423,18 @@ impl TransformTool {
     /// (Scale), or the angle of the shear axis on the page ([`shear_axis`]) and the shear angle, as
     /// `object.shear` takes them (Shear).
     fn solve(&self, angle: f64, o: Point, d: SolveDrag) -> (Affine, f64, f64) {
-        let SolveDrag { start, p, moved, shift, bounds, ticks, level } = d;
+        let SolveDrag { start, p, moved, shift, bounds, ticks, level, ctrl } = d;
         match self.kind {
             TransformKind::Rotate => {
-                let (a, deg) = rotate_for_drag_ticked(o, start, p, shift, ticks, level);
+                let (a, deg) = if ctrl {
+                    // Ctrl locks the line from the pivot to the pointer to the nearest horizontal
+                    // or vertical direction; the selection turns with it. Shift, the angle ticks
+                    // and the level guides give way to it.
+                    let (a, deg, _) = rotate_for_drag_axis(o, start, p);
+                    (a, deg)
+                } else {
+                    rotate_for_drag_ticked(o, start, p, shift, ticks, level)
+                };
                 (a, deg, 0.0)
             }
             TransformKind::Reflect => {
@@ -605,6 +621,7 @@ impl Tool for TransformTool {
                     axes: BoxAxes::of(cx, self.kind),
                     pointer: p,
                     shift: false,
+                    ctrl: false,
                     moved: Vec2::ZERO,
                     last: Affine::IDENTITY,
                     revision: cx.revision,
@@ -653,7 +670,15 @@ impl Tool for TransformTool {
                 let copy = cx.drag_copies(ev.mods.alt, d.copies);
                 d.copies = copy;
                 let moved = p - d.start;
-                let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
+                // Ctrl while rotating locks the line from the pivot to the pointer to the nearest
+                // horizontal or vertical direction: the pointer is pulled onto that axis and the
+                // smart-guide pointer snap, the angle ticks and the level guides give way to it.
+                let ctrl = self.kind == TransformKind::Rotate && ev.mods.ctrl;
+                let (p, guides, hit) = if ctrl {
+                    (axis_snap_point(d.origin, p).unwrap_or(p), vec![], true)
+                } else {
+                    self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p))
+                };
                 self.hover = guides;
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
@@ -669,12 +694,12 @@ impl Tool for TransformTool {
                 let angle = d.axes.angle_for(copy, ev.backquote);
                 let turn = sample.filter(|_| level.is_some());
                 let bounds = d.axes.bounds_for(angle, d.bounds);
-                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds, ticks, level: turn };
+                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds, ticks, level: turn, ctrl };
                 let (m, a, b) = self.solve(angle, d.origin, drag);
-                if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote)) {
+                if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote && !ctrl)) {
                     self.hover.extend(level.overlays(cx, d.origin, a));
                 }
-                (d.last, d.pointer, d.shift, d.moved, d.ticks) = (m, p, ev.mods.shift, moved, ticks);
+                (d.last, d.pointer, d.shift, d.moved, d.ticks, d.ctrl) = (m, p, ev.mods.shift, moved, ticks, ctrl);
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(d.origin, drag, a);
@@ -724,6 +749,7 @@ impl Tool for TransformTool {
                                 bounds: d.axes.bounds_for(angle, d.bounds),
                                 ticks: d.ticks,
                                 level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
+                                ctrl: d.ctrl,
                             },
                         )
                         .0
@@ -759,6 +785,7 @@ impl Tool for TransformTool {
                             bounds: d.bounds,
                             ticks: TickSnap::NONE,
                             level: None,
+                            ctrl: false,
                         },
                     );
                     vec![Action::Begin(self.kind.label().into()), preview(cx, self.kind, m, copy, ev.backquote), Action::Commit]
@@ -1013,6 +1040,52 @@ mod tests {
         assert!((m * Point::new(150.0, 150.0)).distance(Point::new(150.0, 150.0)) < 1e-9);
         assert!((m * Point::new(250.0, 150.0)).distance(Point::new(150.0, 250.0)) < 1e-9);
         let up = t.pointer(&cx, &ev(PointerKind::Up, 150.0, 250.0));
+        assert_eq!(up.last(), Some(&Action::Commit));
+    }
+
+    /// Ctrl while rotating locks the dashed line from the pivot to the pointer to the nearest
+    /// horizontal or vertical direction: the pointer is pulled onto that axis and the selection
+    /// turns with the line, whichever quadrant the pointer is in.
+    #[test]
+    fn ctrl_locks_the_rotate_line_to_horizontal_and_vertical() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut c = cx(&d, &s, &p);
+        (c.smart_guides, c.snap_to_point) = (false, false);
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        // First click sets the pivot at (100, 150); the second press is level to its right.
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Up, 100.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 150.0));
+        let off = |deg: f64| {
+            let t = deg.to_radians();
+            Point::new(100.0 + 150.0 * t.cos(), 150.0 + 150.0 * t.sin())
+        };
+        // 10° down-right with Ctrl: the dashed line snaps level and the selection stays put.
+        let q = off(10.0);
+        let a = t.pointer(&c, &ev(PointerKind::Drag, q.x, q.y).with_mods(ctrl));
+        assert_eq!(a[0], Action::Begin("Rotate".into()));
+        let m = matrix(&a[1]);
+        assert!((m * Point::new(250.0, 150.0)).distance(Point::new(250.0, 150.0)) < 1e-9, "{m:?}");
+        assert!(
+            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { a, b, dashed: true, .. }
+                if a.distance(Point::new(100.0, 150.0)) < 1e-9 && (b.y - 150.0).abs() < 1e-9 && (b.x - 250.0).abs() < 1e-9)),
+            "{:?}",
+            t.overlays(&c)
+        );
+        // 80° down: the line snaps upright (90°) and the selection turns 90° with it.
+        let q = off(80.0);
+        let a = t.pointer(&c, &ev(PointerKind::Drag, q.x, q.y).with_mods(ctrl));
+        let m = matrix(&a[0]);
+        assert!((m * Point::new(250.0, 150.0)).distance(Point::new(100.0, 300.0)) < 1e-9, "{m:?}");
+        // Without Ctrl the line is free again.
+        let q = off(30.0);
+        let a = t.pointer(&c, &ev(PointerKind::Drag, q.x, q.y));
+        assert!((matrix(&a[0]) * Point::new(250.0, 150.0)).distance(q) < 1e-6, "{a:?}");
+        let up = t.pointer(&c, &ev(PointerKind::Up, q.x, q.y));
         assert_eq!(up.last(), Some(&Action::Commit));
     }
 
