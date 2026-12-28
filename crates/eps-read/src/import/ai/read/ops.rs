@@ -1128,13 +1128,9 @@ impl<'a> Reader<'a> {
         let centered = varies && draws_once_shown(look, hidden, ids, states);
         // Such a stroke's look that draws nothing but copies read from `%_` lines: an empty group,
         // with nothing to check the stroke against.
-        let drawn;
-        let look = if varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. }) {
-            drawn = emptied(look);
-            &drawn
-        } else {
-            look
-        };
+        let copies_only = varies && !centered && !hidden && matches!(look.kind, NodeKind::Group { .. });
+        let drawn = copies_only.then(|| emptied(look));
+        let look = drawn.as_ref().unwrap_or(look);
         // With pen samples, keep the drawn look if a Calligraphic setting varies with the pen
         // or an Art brush has two different pen widths and follows no width profile.
         let sampled = self.pen_samples.contains(&object.id);
