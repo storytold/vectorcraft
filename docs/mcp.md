@@ -28380,9 +28380,10 @@ key is let go.
 `type.retypeSimilar {count?}` lists font families that are not here and whose letters look like the selected outlined
 text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], truncated}`, the
 closest first, ten unless `count` (1 to 50) says otherwise. The desktop app has a table of the shapes of the Latin letters and
-digits of about 1,500 families from Google Fonts and Noto, measured in Regular, Bold, Italic and Bold Italic where a family
-has them. The command compares the selection with that table. It requests and downloads nothing, and does not change the
-document.
+digits of about 2,800 families from Google Fonts, Noto and Craft Fonts. For each family, the table measures the
+available upright and italic faces nearest Regular and Bold weight. The returned `style` is the face's own name,
+such as Medium, Book or Oblique. Families of sources the person added are not in it. The command compares the
+selection with that table. It requests and downloads nothing, and does not change the document.
 
 - Each selected shape is compared with every letter of a face, at any size, upright and unturned. A compound path of
   several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
@@ -28398,8 +28399,8 @@ document.
   a path hits a limit. A compound path past the edge limit is left out.
 - At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty. A selection
   with no closed path, compound path or readable placed image is an error.
-- A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
-  then the one with the shorter name, stands for both.
+- Faces with the same letters as an earlier face are left out. Faces from Google Fonts and Noto come first, followed by
+  Craft Fonts. Within those groups, families made for Latin text come first, then those with shorter names.
 - Letters of other scripts are not in the table. Small lettering in a picture, about 20 pixels tall, seldom lists a font.
 
 These are similar fonts, not identified ones: the lettering may be in another font. This search is VectorCraft's own.
@@ -29712,8 +29713,9 @@ Export, print, PDF and File › Package use these fonts as they use installed on
 document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
 
 In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
-list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
-into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
+list on this computer has under exactly the same family and style, or PostScript name, with their source and license,
+into the font store the Craft apps share. The list is the one the Fonts panel shows, with the sources the person added in
+Font Sources; `addedSource` marks their fonts. Looking the fonts up makes no request. Only the person using a Craft app turns
 font downloads on, with their own click. After that, a download starts when Download is pressed or, in an app without
 automation roots, when automation sets the dialog's `download` field and confirms it (`answer_dialog`). With automation
 roots, only the person's own click downloads. `docs/control-protocol.md` lists the dialog's fields. These are
