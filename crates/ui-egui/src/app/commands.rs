@@ -14,13 +14,15 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
-/// Whether the completed command `id` is a paste, or a batch that kept its steps and has a paste among them.
-fn pastes(id: &str, params: &Value) -> bool {
+/// Whether the completed command or playback kept a paste.
+fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
     let paste = |id: &str| id.starts_with("edit.paste");
-    if id == "command.batch" {
-        params["discard"] != true && params["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str()).any(paste)
-    } else {
-        paste(id)
+    match id {
+        "command.batch" => {
+            params["discard"] != true && params["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str()).any(paste)
+        }
+        "actionStudio.play" => reply["stepCommands"].as_array().into_iter().flatten().filter_map(Value::as_str).any(paste),
+        _ => paste(id),
     }
 }
 
@@ -94,7 +96,7 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                 let source_id = step.as_str().or_else(|| step["command"].as_str()).unwrap_or_default();
                 match &mut first {
                     // An undone paste or placement leaves no art. Report a lost text selection anyway.
-                    None if discard && (source_id == "file.place" || pastes(source_id, &Value::Null)) => {
+                    None if discard && (source_id == "file.place" || source_id.starts_with("edit.paste")) => {
                         let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
                         warnings.retain(|note| *note == FONT_RESELECTION);
                         first = (!warnings.is_empty()).then_some((warnings, id));
@@ -170,6 +172,29 @@ fn a_discarded_batch_does_not_report_placed_art_warnings() {
     });
     let reply = serde_json::json!({"results": [{"warnings": ["Placement warning"]}, {"warnings": ["Library note"]}]});
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Library note"], "library.use")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_clean_played_paste_clears_only_the_previous_paste_warning() {
+    use serde_json::json;
+
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let id = "actionStudio.play";
+    let params = json!({"id": 1});
+    let clean_paste = json!({"stepCommands": ["edit.pasteInPlace"], "results": [{}]});
+    let other = json!({"stepCommands": ["shape.rectangle"], "results": [{}]});
+    app.set_command_warning(id, "edit.pasteInPlace", &["Paste warning"]);
+    app.clear_command_status(id, &params, &other);
+    assert_eq!(app.ui.status, "Paste warning");
+    app.clear_command_status(id, &params, &clean_paste);
+    assert!(app.ui.status.is_empty());
+    assert!(app.ui.paste_warning.is_none());
+
+    app.set_command_warning(id, "edit.pasteInPlace", &["Paste warning"]);
+    app.status("New status");
+    app.clear_command_status(id, &params, &clean_paste);
+    assert_eq!(app.ui.status, "New status");
 }
 
 /// A batch keeps warnings from completed commands and skips the list from `cut.preview`.
@@ -823,7 +848,7 @@ impl VectorcraftApp {
                         self.ui.view.pixel_preview = true;
                     }
                 }
-                self.clear_command_status(id, &params);
+                self.clear_command_status(id, &params, v);
                 self.note_applied_font(id, &params, v);
                 if id == "text.replaceFont" {
                     self.update_replace_font_status(&params, v);
@@ -905,9 +930,9 @@ impl VectorcraftApp {
     /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
     /// run's warning or error if the status bar still shows it, and a paste, also one in a batch, the message of an
     /// earlier paste's warnings.
-    fn clear_command_status(&mut self, id: &str, params: &Value) {
+    fn clear_command_status(&mut self, id: &str, params: &Value, reply: &Value) {
         match id {
-            _ if pastes(id, params) => {
+            _ if pastes(id, params, reply) => {
                 let left = self.ui.paste_warning.take();
                 io::clear_notes_left(self, left);
             }
