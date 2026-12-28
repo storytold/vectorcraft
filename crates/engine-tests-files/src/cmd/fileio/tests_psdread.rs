@@ -667,6 +667,22 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
 }
 
+/// Opening a clipped PSD returns the inner image object's id as `imageId`, not the clip group's.
+#[test]
+fn opening_a_clipped_psd_returns_its_image_id() {
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"name": "cut.psd", "dataBase64": data})).unwrap();
+    assert_eq!(opened["format"], "psd", "{opened}");
+    let d = &s.doc().unwrap().doc;
+    let group = d.layers[0].children().unwrap()[0].id;
+    let (_, _, image) = clip_group(d, group);
+    assert_eq!(opened["imageId"], json!(image.0), "{opened}");
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "selection stays empty");
+    let info = s.execute("image.info", &json!({"id": opened["imageId"]})).unwrap();
+    assert_eq!(info["id"], json!(image.0));
+}
+
 /// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
 /// box's center, scale and turn relative to its 100% size (#11329).
 #[test]
