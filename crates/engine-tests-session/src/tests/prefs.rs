@@ -333,7 +333,7 @@ fn panel_dividers_take_gray_tint_and_glow() {
     assert_eq!(old.panel_dividers, "gray");
     let mut s = Session::new();
     assert_eq!(s.prefs.panel_dividers, "gray");
-    for (value, saved) in [("Blue Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
+    for (value, saved) in [("Accent Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
         s.execute("prefs.set", &json!({"key": "panelDividers", "value": value})).unwrap();
         assert_eq!(s.prefs.panel_dividers, saved);
     }

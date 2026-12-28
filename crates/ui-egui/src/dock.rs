@@ -1592,7 +1592,7 @@ pub(crate) mod tests {
     }
 
     /// Panel Dividers changes the lines between the sections of a replayed panel at once and moves nothing in it. Only
-    /// Blue Glow paints a glow.
+    /// Accent Glow paints a glow.
     #[test]
     fn panel_dividers_change_the_lines_of_a_replayed_panel() {
         let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
