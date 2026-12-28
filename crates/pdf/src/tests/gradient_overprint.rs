@@ -1342,3 +1342,44 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
         assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }
+
+/// A white fill, stroke or character in the brush art of an overprinting stroke knocks out with Discard White
+/// Overprint on, in CMYK and in RGB, as in printed separations: it is written as a gray, as `0 0 0 0 k` would keep
+/// the inks below it. With the setting off it keeps them, and a white spot ink overprints either way.
+#[test]
+fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
+    let spot = Paint::Solid { color: NONE, swatch: Some("Opaque White".into()), tint: 1.0 };
+    let fill = |p: Paint| square(2.0, 6.0, p);
+    let stroke = |p: Paint| {
+        let mut n = square(2.0, 6.0, Paint::None);
+        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(p, 1.0)));
+        n
+    };
+    let letter = |p: Paint| {
+        let style = CharStyle { size: 8.0, fill: p, ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(2.0, 8.0), "A", style))))
+    };
+    let kinds: [(&str, &dyn Fn(Paint) -> Node, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
+    for (what, art, op) in kinds {
+        for (white, knocks_out) in [(Paint::solid(NONE), true), (Paint::solid(Color::WHITE), true), (spot.clone(), false)] {
+            for (standard, discard) in [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true)] {
+                let below = square(0.0, 10.0, Paint::solid(CYAN));
+                let parts = vec![Arc::new(below), Arc::new(art(white.clone()))];
+                let mut d = brushed(Node::group(NodeId(0), parts), |st| st.overprint = true);
+                d.swatches.push(Swatch { name: "Opaque White".into(), paint: Paint::solid(NONE), global: true, spot: true });
+                d.setup.discard_white_overprint = discard;
+                let mut opts = options();
+                if let Some(standard) = standard {
+                    (opts.settings.standard, opts.settings.compatibility) = (standard, standard.version());
+                }
+                let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+                let written = |op: &str| pdf.contains(&format!(" {op} "));
+                let gray = if standard == Some(Standard::PdfX4) { ["1 scn", "1 SCN"] } else { ["1 g", "1 G"] };
+                let case = format!("{what}, {white:?}, {standard:?}, discard: {discard}: {pdf}");
+                assert_eq!(written(gray[usize::from(op == "K")]), knocks_out && discard, "{case}");
+                assert_eq!(written(&format!("0 0 0 0 {op}")), knocks_out && !discard, "{case}");
+                assert_eq!(pdf.contains("/Separation/Opaque#20White"), !knocks_out, "{case}");
+            }
+        }
+    }
+}

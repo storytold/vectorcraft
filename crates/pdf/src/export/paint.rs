@@ -691,6 +691,16 @@ impl Exporter<'_> {
             && self.out.standard != Standard::PdfA2b
     }
 
+    /// Is `c` a white that would be `0 0 0 0 k` where the art around it overprints, though Discard White
+    /// Overprint lets paper white knock out? That color puts nothing down and keeps the inks below it with the
+    /// overprint mode of the file, so the white is written as a gray one ([`Self::knocks_out_white`]).
+    fn is_discarded_white(&mut self, c: &Color) -> bool {
+        vectorcraft_doc::overprint::is_white(&Paint::solid(*c))
+            && self.knocks_out_white(&Color::Gray { k: 0.0 })
+            && (!self.out.tagged || self.out.device_cmyk())
+            && matches!(self.page_color(c), Color::Cmyk { c, m, y, k } if c.max(m).max(y).max(k) <= 0.0)
+    }
+
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
     /// art is in the group of an opacity, or one of its gradients covers earlier art.
     fn art_knocks_out(&self) -> bool {
@@ -1493,7 +1503,11 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
-            Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
+            Paint::Solid { color: c, swatch, tint } => {
+                let paper = Color::Gray { k: 0.0 };
+                let c = if self.is_discarded_white(c) { &paper } else { c };
+                Some(self.solid(c, swatch.as_deref(), *tint).into())
+            }
             Paint::Gradient(g) => {
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
