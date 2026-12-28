@@ -7,7 +7,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, 
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
+use vectorcraft_doc::hit::{drawn_as_stored, drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (with ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it), where two paths whose other two ends lie on one another become a closed path unless the ends were direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it), where two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless, without ids, the ends were direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -2093,6 +2093,9 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     if drawing && (subpaths.is_none() || ids.as_ref().is_none_or(|ids| ids.len() != 2)) {
         return Err(bad(C, "`drawing` needs two `ids` and `subpaths`"));
     }
+    if subpaths.is_some() && ids.is_none() {
+        return Err(bad(C, "`subpaths` needs `ids`"));
+    }
     if let Some(ids) = ids {
         if ends.is_some() && ids.len() > 2 {
             return Err(bad(C, "`ends` applies to joining exactly two paths"));
@@ -2601,8 +2604,9 @@ fn join_ends(
 
 /// An end of an open subpath of an editable path (not a guide) at `at`: the path, the subpath and
 /// whether the end is the subpath's first anchor. In isolation mode (`scope`), only a path inside
-/// the isolated node counts. Among several, one in or inside the selection `selected` comes first,
-/// then the last in paint order.
+/// the isolated node counts. A path that a blend draws elsewhere or turned is passed over, also where
+/// its end is drawn at `at`: what is added to it would be drawn turned too. Among several, one in or
+/// inside the selection `selected` comes first, then the last in paint order.
 pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeId], at: Point) -> Option<(NodeId, usize, bool)> {
     let editable = d.editable();
     let mut found: Option<((NodeId, usize, bool), bool)> = None;
@@ -2625,7 +2629,7 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
             } else {
                 continue;
             };
-            if found.is_none_or(|(_, was)| chosen || !was) {
+            if found.is_none_or(|(_, was)| chosen || !was) && drawn_as_stored(d, n.id) {
                 found = Some(((n.id, si, end), chosen));
             }
         }
@@ -2634,14 +2638,15 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
 }
 
 /// Whether `end`, given as [`open_end_at`] gives one, is an end that it could find at `at`: of an open
-/// subpath of an editable path that is not a guide and, in isolation mode (`scope`), is inside the
-/// isolated node.
+/// subpath of an editable path that is not a guide, is drawn where it is stored and, in isolation mode
+/// (`scope`), is inside the isolated node.
 pub(super) fn is_open_end_at(d: &Document, scope: Option<NodeId>, (id, si, at_first): (NodeId, usize, bool), at: Point) -> bool {
     let Some(NodeKind::Path { path, guide: false, .. }) = d.node(id).map(|n| &n.kind) else { return false };
     let ends = path.subpaths.get(si).filter(|sp| !sp.closed).and_then(end_points);
     ends.is_some_and(|(first, last)| if at_first { first } else { last }.distance(at) < 1e-6)
         && d.is_editable(id)
         && scope.is_none_or(|s| d.ancestry(id).unwrap_or_default().contains(&s))
+        && drawn_as_stored(d, id)
 }
 
 /// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
