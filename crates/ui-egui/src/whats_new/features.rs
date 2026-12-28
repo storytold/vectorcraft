@@ -35,9 +35,6 @@ pub(super) enum Shows {
 pub(super) enum When {
     /// Shows in every window.
     Always,
-    /// The app uses ArtCraft.
-    #[cfg(not(target_arch = "wasm32"))]
-    ArtCraft,
     /// Image Trace offers AI Enlarge.
     #[cfg(not(target_arch = "wasm32"))]
     AiEnlarge,
@@ -115,19 +112,6 @@ const FIRST: &[Feature] = &[
         ),
         pictures: pictures!("mockup"),
         shows: Shows::Panel(panels::mockup::ID),
-        ..FEATURE
-    },
-    // On the web, the panel only links to the desktop app.
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.generateImage",
-        name: tl_later!("Generate Image"),
-        line: tl_later!(
-            "Describe a picture and place it in your drawing. It needs an ArtCraft sign-in, and each picture uses credits. The ArtCraft Library panel shows the pictures in your account."
-        ),
-        pictures: pictures!("generate-image"),
-        shows: Shows::Panel(crate::artcraft_generate::ID),
-        when: When::ArtCraft,
         ..FEATURE
     },
     Feature {

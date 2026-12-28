@@ -36,10 +36,10 @@ fn list_of(mut app: VectorcraftApp) -> Panel {
 /// The entry that shows the setting `rotationLevelGuides`, and the setting's row in Preferences.
 const GUIDES: [&str; 2] = ["Smarter Guides", "Level Guides While Rotating"];
 
-/// What the list has in a window that offers `ai_enlarge`, uses `artcraft` and picks no color outside itself.
-fn features(ai_enlarge: bool, artcraft: bool) -> Vec<&'static Feature> {
+/// What the list has in a window that offers `ai_enlarge` and picks no color outside itself.
+fn features(ai_enlarge: bool) -> Vec<&'static Feature> {
     let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
-    shown(MadeFor { lang: Lang::EN, ai_enlarge, artcraft, screen_colors: false, avif }).map(|(_, feature)| feature).collect()
+    shown(MadeFor { lang: Lang::EN, ai_enlarge, screen_colors: false, avif }).map(|(_, feature)| feature).collect()
 }
 
 /// The window uses ArtCraft with nobody signed in, and has the model of AI Enlarge. Nothing is sent.
@@ -128,7 +128,7 @@ fn every_entry_has_two_decodable_pictures_at_the_expected_size() {
 #[test]
 fn the_turn_on_switches_set_settings_that_start_off() {
     let mut app = app();
-    let switches: Vec<&str> = features(true, true).iter().filter_map(|feature| feature.turn_on).collect();
+    let switches: Vec<&str> = features(true).iter().filter_map(|feature| feature.turn_on).collect();
     assert!(!switches.is_empty());
     for key in switches {
         assert_eq!(app.session.prefs.to_json().get(key), Some(&json!(false)), "{key}");
@@ -140,18 +140,16 @@ fn the_turn_on_switches_set_settings_that_start_off() {
 /// What a window does not offer leaves its entry out, or the entry tells of the other features in it. An id shows once.
 #[test]
 fn the_entries_are_of_what_the_window_offers() {
-    let has = |list: &[&Feature], id: &str| list.iter().any(|feature| feature.id == id);
-    for (ai_enlarge, artcraft) in [(false, false), (false, true), (true, true)] {
-        let list = features(ai_enlarge, artcraft);
-        assert_eq!(has(&list, "0.28.generateImage"), artcraft);
+    for ai_enlarge in [false, true] {
+        let list = features(ai_enlarge);
         let ids: std::collections::HashSet<&str> = list.iter().map(|feature| feature.id).collect();
         assert_eq!(ids.len(), list.len());
-        assert_eq!(list.len(), features(true, true).len() - usize::from(!artcraft), "only Generate Image goes");
+        assert_eq!(list.len(), features(true).len());
         let trace = list.iter().find(|feature| feature.id == "0.28.cleanerTrace").expect("Image Trace has an entry");
         assert_eq!(trace.line.contains("AI Enlarge"), ai_enlarge);
     }
     for screen_colors in [false, true] {
-        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors, avif: false })
+        let mut colors = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, screen_colors, avif: false })
             .filter(|(_, feature)| feature.name == "Colors Close at Hand");
         let (_, feature) = colors.next().expect("the colors have an entry");
         assert_eq!(feature.line.contains("Eyedropper"), screen_colors);
@@ -160,8 +158,8 @@ fn the_entries_are_of_what_the_window_offers() {
         assert!(colors.next().is_none(), "there is one entry about the colors");
     }
     for avif in [false, true] {
-        let mut images = shown(MadeFor { lang: Lang::EN, ai_enlarge: true, artcraft: true, screen_colors: false, avif })
-            .filter(|(_, feature)| feature.id == "0.28.avifAndJpegXl");
+        let mut images =
+            shown(MadeFor { lang: Lang::EN, ai_enlarge: true, screen_colors: false, avif }).filter(|(_, feature)| feature.id == "0.28.avifAndJpegXl");
         let (_, feature) = images.next().expect("the image formats have an entry");
         assert_eq!(feature.name.contains("AVIF"), avif);
         assert!(images.next().is_none(), "there is one entry about the image formats");
@@ -229,7 +227,7 @@ fn a_dialog_that_opens_beside_the_list_leaves_its_scroll_position() {
         panel.frame();
     }
     // Its name depends on whether the build reads AVIF.
-    let last = &format!("Show Me: {}", features(false, false).last().expect("the list has entries").name);
+    let last = &format!("Show Me: {}", features(false).last().expect("the list has entries").name);
     assert!(!panel.in_view(last));
     panel.key(egui::Key::End, egui::Modifiers::NONE);
     for _ in 0..60 {
@@ -267,14 +265,17 @@ fn show_me_closes_a_flyout_that_hides_the_floating_help_panel() {
     assert_eq!(app.ui.open_panel, None);
 }
 
-/// Generate Image is not in the app while Use ArtCraft in This App is off.
+/// AI Enlarge is not in the app while Use ArtCraft in This App is off, and the list is made again without it.
 #[test]
 fn the_list_follows_what_the_window_offers() {
     let mut app = app();
     offer_everything(&mut app);
-    let with = listed(&mut app).entries().len();
-    app.ui.artcraft.on = false;
-    assert_eq!(listed(&mut app).entries().len(), with - 1);
+    for on in [true, false] {
+        app.ui.artcraft.on = on;
+        listed(&mut app);
+        let (made, _) = app.whats_new.listed.as_ref().expect("the list was made");
+        assert_eq!(made.ai_enlarge, on);
+    }
 }
 
 #[test]
@@ -504,6 +505,6 @@ fn the_entries_follow_the_language() {
 #[test]
 fn a_picture_that_does_not_decode_is_replaced() {
     assert!(Arc::ptr_eq(&pixels(b"not a picture"), &brand::image()));
-    let [light, _] = features(true, true).first().expect("the list has entries").pictures;
+    let [light, _] = features(true).first().expect("the list has entries").pictures;
     assert!(!Arc::ptr_eq(&pixels(light), &brand::image()));
 }

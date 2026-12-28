@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::Lang;
 use crate::panels::option_rows;
-use crate::{VectorcraftApp, ai_enlarge, artcraft_generate, brand, font_studio, panel_docking, panels, prefs_dialog, screen_color};
+use crate::{VectorcraftApp, ai_enlarge, brand, font_studio, panel_docking, panels, prefs_dialog, screen_color};
 
 mod features;
 
@@ -37,8 +37,6 @@ struct MadeFor {
     lang: Lang,
     /// Image Trace offers AI Enlarge.
     ai_enlarge: bool,
-    /// The Window menu lists Generate Image.
-    artcraft: bool,
     /// The Eyedropper can pick a color outside the window.
     screen_colors: bool,
     /// The build reads AVIF images.
@@ -56,7 +54,6 @@ pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
     let now = MadeFor {
         lang: app.ui_language(),
         ai_enlarge: ai_enlarge::offered(app),
-        artcraft: artcraft_generate::listed(app),
         // In a browser, the Eyedropper does not read the screen outside the page.
         screen_colors: cfg!(not(target_arch = "wasm32")) && screen_color::available(app),
         avif: vectorcraft_engine::cmd::fileio::readable_format("avif").is_some(),
@@ -144,8 +141,6 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
 fn shown(made: MadeFor) -> impl Iterator<Item = (&'static Section, &'static Feature)> {
     let has = move |when: When| match when {
         When::Always => true,
-        #[cfg(not(target_arch = "wasm32"))]
-        When::ArtCraft => made.artcraft,
         #[cfg(not(target_arch = "wasm32"))]
         When::AiEnlarge => made.ai_enlarge,
         When::NoAiEnlarge => !made.ai_enlarge,

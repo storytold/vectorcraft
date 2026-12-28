@@ -10303,11 +10303,10 @@ list's "Show a dot when there is something new" check box turns the dot off for 
 first start with no saved interface state has nothing unread. The web build saves none, so there the
 list opens from the menu, the bell and Home, and the bell has no dot.
 
-The list leaves out what the app does not have. The web build has no entry for Generate Image, the Fonts panel, dragging
+The list leaves out what the app does not have. The web build has no entry for the Fonts panel, dragging
 art between windows, automatic saves or files that are read from disk in parts, and its other entries do not name installing a font, similar fonts to
-download, AI Enlarge or picking colors outside the window. In the desktop app, Generate Image has an entry
-while Use ArtCraft in This App is on, and the Image Trace entry names AI Enlarge while Image Trace offers
-it. On a system where the app cannot sample the screen, the entry about colors does not name the Eyedropper.
+download, AI Enlarge or picking colors outside the window. In the desktop app, the Image Trace entry names
+AI Enlarge while Image Trace offers it. On a system where the app cannot sample the screen, the entry about colors does not name the Eyedropper.
 In a build that cannot read AVIF, the entry about AVIF and JPEG XL is about JPEG XL only.
 
 The entries and their pictures are part of the app, so the list needs no network; its Release Notes link
