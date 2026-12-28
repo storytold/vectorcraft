@@ -64,6 +64,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
     ("showClippedArtInIsolation", "In isolation mode, the art that a clipping mask hides shows dimmed around the mask."),
+    (
+        "isolateActiveLayerWhenNothingSelected",
+        "Enter Isolation Mode with nothing selected isolates the active layer, when the document has more than one layer and no isolation mode is active. When off, it asks for a selection instead.",
+    ),
     ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",

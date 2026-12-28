@@ -389,6 +389,7 @@ pub(super) fn load(name: &str, file: FileSource<'_>, path: Option<&str>, plugin:
         if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
             board.rect = artboard_rect(bounds);
         }
+        doc.recenter_canvas();
     } else {
         set_artboards(&mut doc, artboards);
     }
@@ -568,6 +569,7 @@ fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
     let Some(template) = doc.artboards.first().cloned() else { return };
     doc.artboards =
         boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
+    doc.recenter_canvas();
 }
 
 /// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high

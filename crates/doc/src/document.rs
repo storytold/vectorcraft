@@ -58,6 +58,7 @@ impl Document {
             color_mode,
             normal_char_default_color,
             canvas,
+            canvas_center,
             artboards,
             layers: _,
             swatches,
@@ -99,6 +100,7 @@ impl Document {
             color_profiles,
             profile_owners: _,
             export_settings,
+            large_canvas,
             extra,
             slices,
             slices_clip_to_artboard,
@@ -151,6 +153,7 @@ impl Document {
             && *color_mode == other.color_mode
             && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
+            && *canvas_center == other.canvas_center
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
@@ -202,6 +205,7 @@ impl Document {
             && *layers_open == other.layers_open
             && *color_profiles == other.color_profiles
             && *export_settings == other.export_settings
+            && *large_canvas == other.large_canvas
             && *extra == other.extra
             && *slices == other.slices
             && *slices_clip_to_artboard == other.slices_clip_to_artboard
@@ -296,6 +300,31 @@ impl Document {
         Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
+    /// Center of the union of all artboards (or [`Point::ORIGIN`] when there are none).
+    pub fn artboards_center(&self) -> Point {
+        self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).map_or(Point::ORIGIN, |r| r.center())
+    }
+
+    /// Sets [`Self::canvas_center`] to the center of all current artboards, and switches to Large
+    /// Canvas mode when the union of those artboards exceeds [`crate::DRAWING_AREA_SIDE`].
+    pub fn recenter_canvas(&mut self) {
+        if let Some(u) = self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)) {
+            self.canvas_center = Some(u.center());
+            if !self.canvas.is_infinite() && (u.width() > crate::DRAWING_AREA_SIDE || u.height() > crate::DRAWING_AREA_SIDE) {
+                self.large_canvas = true;
+            }
+        } else {
+            self.canvas_center = Some(Point::ORIGIN);
+        }
+    }
+
+    /// Ensure the document has a fixed canvas center, initializing it from the artboards if unset.
+    pub fn ensure_canvas_center(&mut self) {
+        if self.canvas_center.is_none() {
+            self.recenter_canvas();
+        }
+    }
+
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
     pub fn new(width: f64, height: f64) -> Self {
         Self::new_with_mode(width, height, ColorMode::Rgb)
@@ -316,6 +345,7 @@ impl Document {
             color_mode: mode,
             normal_char_default_color: None,
             canvas: CanvasKind::Standard,
+            canvas_center: Some(Point::new(width / 2.0, height / 2.0)),
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -368,6 +398,7 @@ impl Document {
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
             export_settings: Default::default(),
+            large_canvas: width > crate::DRAWING_AREA_SIDE || height > crate::DRAWING_AREA_SIDE,
             extra: Default::default(),
             slices: vec![],
             slices_clip_to_artboard: true,
