@@ -1,7 +1,8 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
-use vectorcraft_doc::{AppearanceItem, Node};
+use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::{AppearanceItem, FillLayer, Node, StrokeLayer};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -91,6 +92,40 @@ fn halftone_keeps_the_dots_of_scaled_type_with_an_outward_gradient() {
     let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
     let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
     assert!(b.x0 < own.x0 - 20.0 && b.x1 > own.x1 + 20.0, "{b:?} around {own:?}");
+}
+
+#[test]
+fn halftone_samples_outward_gradients_where_geometry_effects_move_them() {
+    for case in ["type fill row", "type stroke row", "path fill row", "path stroke row", "path object", "group member paint", "group own paint"] {
+        let mut s = session();
+        let id = if case.starts_with("type") {
+            NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "H", "size": 40})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            red_rect(&mut s)
+        };
+        let target = if case.starts_with("group") { NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()) } else { id };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(if case == "group own paint" { target } else { id }).unwrap();
+        let contour = ContourGradient { distance: 12.0, direction: ContourDirection::Outward, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint {
+            contour: Some(contour),
+            ..GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() })
+        }));
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs[0].style.fill = Paint::None;
+        }
+        n.appearance.items = vec![if case.contains("stroke") {
+            AppearanceItem::Stroke(StrokeLayer::new(paint, 4.0))
+        } else {
+            AppearanceItem::Fill(FillLayer::new(paint))
+        }];
+        let item = if case.ends_with("row") { json!(0) } else { serde_json::Value::Null };
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "item": item, "params": {"moveH": 150}})).unwrap();
+        let own = node(&s, target).geometric_bounds().unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap_or_else(|err| panic!("{case}: {err}"));
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        assert!(b.x1 > own.x1 + 150.0, "{case}: {b:?} around {own:?}");
+    }
 }
 
 #[test]

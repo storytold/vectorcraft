@@ -5703,24 +5703,34 @@ fn drop_clip_group_pathfinder(n: &mut Node) {
 /// with [`has_transform_art`] is always reshaped. The fills and strokes in the art whose own
 /// Transform effects reach their appearance become objects of their own ([`transform_items`]).
 pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    let own =
-        !geometry_effects(n).is_empty() || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters();
-    let type_rows = has_type_row_raster(n);
-    if !has_transform_art(n) && (!(own || type_rows) || !needs_outline(n)) {
+    if !reshapes_for_drawing(n) {
         return None;
     }
     let _painted = PaintedType::enter(n);
     if let Some(art) = marked_frame_art(doc, n, false) {
         return Some(art);
     }
-    if !type_rows {
+    if !has_type_row_raster(n) {
         return as_art(doc, n, symbol_art);
     }
-    if !own {
+    if !has_shape_effects(n) {
         return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster(TypeRowLayout::default()));
     }
     let flags = (false, None, OutlinePaint::RowRaster(TypeRowLayout::default()));
     as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), flags)
+}
+
+/// Whether drawing `n` calls for reshaped art.
+pub(crate) fn reshapes_for_drawing(n: &Node) -> bool {
+    has_transform_art(n) || needs_outline(n) && (has_shape_effects(n) || has_type_row_raster(n))
+}
+
+fn has_shape_effects(n: &Node) -> bool {
+    crate::has_geometry(&n.appearance.effects)
+        || n.projection().is_some()
+        || has_item_geometry(n)
+        || has_instance_row_raster(n)
+        || n.combines_letters()
 }
 
 /// [`reshape`] of type drawn as its outlines only for the raster effects on its own fills and strokes
