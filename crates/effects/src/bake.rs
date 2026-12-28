@@ -933,8 +933,10 @@ fn within_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
             made::set_in_instances(self.1);
         }
     }
+    // Dropped last: the outermost budget clears both instance counts when it ends.
+    let _outer = Outer(REPEATER_LEFT.with(|c| c.get()), made::in_instances());
     let _budget = RepeaterBudget::enter();
-    let _outer = Outer(REPEATER_LEFT.with(|c| c.replace(Some(limit))), made::in_instances());
+    REPEATER_LEFT.with(|c| c.set(Some(limit)));
     made::set_in_instances((0, 0));
     let out = f();
     (out, REPEATER_LEFT.with(|c| c.get()).unwrap_or_default())
@@ -1566,6 +1568,9 @@ struct MaskKey {
     undrawn: bool,
     /// Whether the groups in it that lose their effects count ([`group_effects_left_out`]).
     shows: Shows,
+    /// What the export writes in the layer it is in ([`Placing::layers`]), which decides which of the two
+    /// limits on instance art its objects count toward ([`made::in_instances`]).
+    layers: Option<WrittenLayers>,
 }
 
 impl MaskKey {
@@ -1578,6 +1583,7 @@ impl MaskKey {
             no_repeaters: REPEATER_LEFT.get() == Some(0),
             undrawn: PLACE.get() == Place::Undrawn,
             shows: SHOWS.get(),
+            layers: PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get())),
         }
     }
 }
@@ -1597,6 +1603,8 @@ struct BakedMask {
     nested: u64,
     /// What its distorted Repeaters generated ([`REPEATER_LEFT`]).
     generated: usize,
+    /// The objects that its effects added to written and omitted instance art ([`made::in_instances`]).
+    in_instances: (usize, usize),
     /// The groups in it that lost their effects ([`group_effects_left_out`]).
     effects_lost: u64,
     /// The live objects in it that were left as they are ([`art_left_out`]).
@@ -1625,7 +1633,7 @@ impl Drop for FreshMasks {
 
 /// The layers and objects an exporter writes besides the shown, printing ones, and whether it writes
 /// the art of masks and tiles ([`bake_document_placing_symbols`]). Template layers are never written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WrittenLayers {
     /// Hidden layers (written turned off, as PDF layers and DXF write them).
     pub hidden: bool,
@@ -2219,6 +2227,9 @@ impl Placing {
             return None;
         }
         let left = REPEATER_LEFT.with(|c| c.get()).unwrap_or_default().checked_sub(m.generated)?;
+        if !made::take_again(m.in_instances) {
+            return None;
+        }
         NESTED_NODES.set(nested);
         GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + m.effects_lost));
         ART_LOST.set(ART_LOST.get() + m.art_lost);
@@ -2232,8 +2243,9 @@ impl Placing {
 /// parts a clipping path paints do, share the baked art, so writers still tell that they share it
 /// ([`vectorcraft_doc::OpacityMask::shared_by`]) and masks nested in one another are not baked for
 /// each part again. Art baked with an instance left out for its size or depth is not kept, and neither
-/// is art whose copies count for each object that has the mask ([`copies::counts_alone`]). A hidden root
-/// is baked as the shown one that a mask draws, and stays hidden.
+/// is art that the limit on the instance around it refused ([`made::instance_refused`]) or whose copies
+/// count for each object that has the mask ([`copies::counts_alone`]). A hidden root is baked as the
+/// shown one that a mask draws, and stays hidden.
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
     let alone = copies::counts_alone(art);
@@ -2244,8 +2256,9 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let left = || REPEATER_LEFT.get().unwrap_or_default();
     let (placed, nested, left_out) = (PLACED_NODES.get(), NESTED_NODES.get(), LEFT_OUT.get());
     let (generating, lost, art_lost) = (left(), GROUP_EFFECTS_LOST.get(), ART_LOST.get());
+    let in_instances = made::in_instances();
     let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
-    if !alone && LEFT_OUT.get() == left_out {
+    if !alone && LEFT_OUT.get() == left_out && !made::instance_refused() {
         let kept = BakedMask {
             _source: art.clone(),
             art: baked.clone(),
@@ -2253,6 +2266,7 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
             placed: PLACED_NODES.get().saturating_sub(placed),
             nested: NESTED_NODES.get().saturating_sub(nested),
             generated: generating.saturating_sub(left()),
+            in_instances: made::added_since(in_instances),
             effects_lost: GROUP_EFFECTS_LOST.get().saturating_sub(lost),
             art_lost: ART_LOST.get().saturating_sub(art_lost),
         };
@@ -2923,19 +2937,102 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 
 /// How many objects `n` has with its blends and Repeats drawn, and each path of several subpaths counted
 /// as the compound path it becomes ([`crate::reshape::compound_members`]). A step of a blend counts as
-/// the larger of the keys beside it.
+/// the larger of the keys beside it. The art of enabled opacity masks counts wherever it is drawn, in an
+/// export that writes masks.
 fn drawn_objects(d: &Document, n: &Node) -> usize {
-    let own = 1 + n.path_data().map_or(0, crate::reshape::compound_members);
-    let members: Vec<usize> = n.children().into_iter().flatten().map(|c| drawn_objects(d, c)).collect();
-    let once = members.iter().fold(own, |sum, count| sum.saturating_add(*count));
-    match &n.kind {
-        NodeKind::Blend { children, spec } => {
-            let steps = vectorcraft_doc::blend::blend_steps(children, spec);
-            let in_steps = members.windows(2).zip(steps).map(|(beside, steps)| steps.saturating_mul(beside[0].max(beside[1])));
-            in_steps.fold(once, usize::saturating_add)
+    let masks = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.get().masks));
+    let drawn = DrawnCount { d, masks, done: HashMap::new() }.of(n);
+    drawn.art.saturating_add(drawn.in_masks).saturating_add(drawn.mask)
+}
+
+/// The objects that one draws ([`drawn_objects`]).
+#[derive(Clone, Copy)]
+struct Drawn {
+    /// Those outside opacity masks.
+    art: usize,
+    /// Those in the masks of its members.
+    in_masks: usize,
+    /// Those in its own mask, which the steps between it and another key do not have.
+    mask: usize,
+}
+
+/// Counts for [`drawn_objects`].
+struct DrawnCount<'a> {
+    d: &'a Document,
+    /// Whether the art of masks counts.
+    masks: bool,
+    /// The counts of the mask art and blends looked into so far, by address: objects can share a mask,
+    /// and a blend looks into its keys more than once.
+    done: HashMap<*const Node, Drawn>,
+}
+
+impl DrawnCount<'_> {
+    /// The count of `n`, without masks in what the export leaves out ([`unwritten`]).
+    fn of(&mut self, n: &Node) -> Drawn {
+        let mut drawn = self.shown(n);
+        if self.masks && unwritten(n) {
+            (drawn.in_masks, drawn.mask) = (0, 0);
         }
-        NodeKind::Repeat(spec) => once.saturating_mul(spec.instances(Some(d)).max(1)),
-        _ => once,
+        drawn
+    }
+
+    /// The count of `n` as an object that the export writes, as it writes the root of a mask.
+    fn shown(&mut self, n: &Node) -> Drawn {
+        if let Some(done) = self.done.get(&std::ptr::from_ref(n)) {
+            return *done;
+        }
+        let mut mask = 0;
+        if let Some(m) = n.extras().mask.as_ref().filter(|m| self.masks && !m.disabled) {
+            let art = with_blend(false, || self.shown(&m.art));
+            self.done.insert(Arc::as_ptr(&m.art), art);
+            mask = art.art.saturating_add(art.in_masks).saturating_add(art.mask);
+        }
+        let members: Vec<Drawn> = for_members(n, || n.children().into_iter().flatten().map(|c| self.of(c)).collect());
+        let mut drawn = Drawn { art: 1 + n.path_data().map_or(0, crate::reshape::compound_members), in_masks: 0, mask };
+        for member in &members {
+            drawn.art = drawn.art.saturating_add(member.art);
+            drawn.in_masks = drawn.in_masks.saturating_add(member.in_masks).saturating_add(member.mask);
+        }
+        match &n.kind {
+            NodeKind::Blend { children, spec } => {
+                let steps = vectorcraft_doc::blend::blend_steps(children, spec);
+                for ((beside, keys), steps) in members.windows(2).zip(children.windows(2)).zip(steps).filter(|(_, steps)| *steps > 0) {
+                    let (from_a, from_b) = for_members(n, || self.masks_in_step(&keys[0], &keys[1]));
+                    let sides = [(beside[0].art, from_a), (beside[1].art, from_b)];
+                    let (art, masks) = if sides[0].0.saturating_add(from_a) >= sides[1].0.saturating_add(from_b) { sides[0] } else { sides[1] };
+                    drawn.art = drawn.art.saturating_add(steps.saturating_mul(art));
+                    drawn.in_masks = drawn.in_masks.saturating_add(steps.saturating_mul(masks));
+                }
+                self.done.insert(std::ptr::from_ref(n), drawn);
+            }
+            NodeKind::Repeat(spec) => {
+                let cells = spec.instances(Some(self.d)).max(1);
+                // The cells do not copy a Repeater's boundary, and its masks are not drawn.
+                let boundary = spec.boundary().and(members.last());
+                let (once, masks) = boundary.map_or((0, 0), |b| (b.art, b.in_masks.saturating_add(b.mask)));
+                drawn.art = drawn.art.saturating_sub(once).saturating_mul(cells).saturating_add(once);
+                drawn.in_masks = drawn.in_masks.saturating_sub(masks).saturating_mul(cells);
+            }
+            _ => {}
+        }
+        drawn
+    }
+
+    /// How many objects a step between keys `a` and `b` has in masks where it is nearer to `a`, and where
+    /// it is nearer to `b`. The members of keys that pair are made anew without their masks, and so are
+    /// paths. Other steps are copies of the nearer key, which lose only its own mask.
+    fn masks_in_step(&mut self, a: &Node, b: &Node) -> (usize, usize) {
+        let copied = (self.of(a).in_masks, self.of(b).in_masks);
+        if copied == (0, 0) || [a, b].iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })) {
+            return (0, 0);
+        }
+        let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) else { return copied };
+        // A member without a partner grows out of a point, as a copy of itself.
+        let pairs = pairs.into_iter().filter_map(|(x, y)| x.or(y).zip(y.or(x)));
+        pairs.fold((0, 0), |sum: (usize, usize), (x, y)| {
+            let (from_a, from_b) = self.masks_in_step(x, y);
+            (sum.0.saturating_add(from_a), sum.1.saturating_add(from_b))
+        })
     }
 }
 

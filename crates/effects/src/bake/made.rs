@@ -49,6 +49,25 @@ pub(super) fn set_in_instances((written, unwritten): (usize, usize)) {
     IN_UNWRITTEN_INSTANCES.set(unwritten);
 }
 
+/// What both counts gained since [`in_instances`] gave `before`.
+pub(super) fn added_since(before: (usize, usize)) -> (usize, usize) {
+    let (written, unwritten) = in_instances();
+    (written.saturating_sub(before.0), unwritten.saturating_sub(before.1))
+}
+
+/// Takes what art baked before added ([`added_since`]) once more, for another object that uses it. When
+/// it does not fit, nothing is taken: the caller bakes the art again, which refuses it.
+pub(super) fn take_again(added: (usize, usize)) -> bool {
+    let (written, unwritten) = in_instances();
+    let total = (written.saturating_add(added.0), unwritten.saturating_add(added.1));
+    let fits = |added: usize, total: usize| added == 0 || total <= limit();
+    if !fits(added.0, total.0) || !fits(added.1, total.1) {
+        return false;
+    }
+    set_in_instances(total);
+    true
+}
+
 /// Selects the counter for the art being baked.
 fn instance_count() -> &'static std::thread::LocalKey<Cell<usize>> {
     if UNWRITTEN.get() { &IN_UNWRITTEN_INSTANCES } else { &IN_WRITTEN_INSTANCES }
@@ -58,6 +77,11 @@ fn instance_count() -> &'static std::thread::LocalKey<Cell<usize>> {
 /// set the limit drops it.
 pub(super) fn refused() -> bool {
     REFUSED.get() || !reserve_placement_work(|| 0)
+}
+
+/// Has the limit on the art of instances refused the instance being baked ([`in_instance`])?
+pub(super) fn instance_refused() -> bool {
+    REFUSED.get()
 }
 
 /// Take `count` more objects from the limit on the art of instances, when baking is in one outside
