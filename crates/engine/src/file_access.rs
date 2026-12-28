@@ -287,7 +287,23 @@ fn resolved(scope: Option<Scope>, process: Option<&Arc<AutomationRoots>>) -> Sco
 /// This thread's scope, with the gate of the script command it runs, to carry to work it hands to
 /// another thread ([`ScopeHandle::run`]).
 #[derive(Clone, Debug)]
-pub struct ScopeHandle(Option<Scope>, Option<Arc<ScriptGate>>, bool);
+pub struct ScopeHandle(Option<Scope>, Option<ActiveGate>, bool);
+
+/// Captured work shares this identity. Each new command or intersection gets a fresh
+/// number, so a cache outliving the gate cannot match a reused allocation address.
+#[derive(Clone, Debug)]
+struct ActiveGate {
+    gate: Arc<ScriptGate>,
+    id: u64,
+}
+
+impl ActiveGate {
+    fn new(gate: ScriptGate) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { gate: Arc::new(gate), id: NEXT.fetch_add(1, Ordering::Relaxed) }
+    }
+}
 
 impl ScopeHandle {
     /// The scope of the calling thread.
@@ -310,7 +326,7 @@ impl ScopeHandle {
     fn covers(&self, other: &Self) -> bool {
         let gate = match (&self.1, &other.1) {
             (None, _) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => a.id == b.id,
             (Some(_), None) => false,
         };
         gate && self.roots_cover(other)
@@ -346,7 +362,7 @@ impl ScopeHandle {
     pub fn same_reads(&self, other: &Self) -> bool {
         let gates = match (&self.1, &other.1) {
             (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => a.id == b.id,
             _ => false,
         };
         let roots = match (self.roots(), other.roots()) {
@@ -380,8 +396,8 @@ impl ScopeHandle {
         let gate = match (self.1.clone(), here.1.clone()) {
             (None, None) => None,
             (Some(g), None) | (None, Some(g)) => Some(g),
-            (Some(a), Some(b)) if Arc::ptr_eq(&a, &b) => Some(a),
-            (Some(a), Some(b)) => Some(Arc::new(a.followed_by(b))),
+            (Some(a), Some(b)) if a.id == b.id => Some(a),
+            (Some(a), Some(b)) => Some(ActiveGate::new(a.gate.followed_by(b.gate))),
         };
         let exempt = self.2 && here.2;
         let scope = match (self.roots(), here.roots()) {
@@ -499,11 +515,11 @@ impl ScriptGate {
 
 thread_local! {
     /// The gate of the script command this thread runs ([`with_script_gate`]).
-    static GATE: RefCell<Option<Arc<ScriptGate>>> = const { RefCell::new(None) };
+    static GATE: RefCell<Option<ActiveGate>> = const { RefCell::new(None) };
 }
 
 /// Puts the gate it replaced back when dropped (also when `f` panics).
-struct RestoreGate(Option<Arc<ScriptGate>>);
+struct RestoreGate(Option<ActiveGate>);
 
 impl Drop for RestoreGate {
     fn drop(&mut self) {
@@ -512,7 +528,7 @@ impl Drop for RestoreGate {
     }
 }
 
-fn with_gate<T>(gate: Option<Arc<ScriptGate>>, f: impl FnOnce() -> T) -> T {
+fn with_gate<T>(gate: Option<ActiveGate>, f: impl FnOnce() -> T) -> T {
     let _restore = RestoreGate(GATE.with(|g| g.replace(gate)));
     f()
 }
@@ -523,7 +539,7 @@ fn with_gate<T>(gate: Option<Arc<ScriptGate>>, f: impl FnOnce() -> T) -> T {
 /// [`unconfined`] the command enters, are not checked; writes there are, so a script's command
 /// does not save into the app's libraries.
 pub(crate) fn with_script_gate<T>(gate: ScriptGate, f: impl FnOnce() -> T) -> T {
-    with_gate(Some(Arc::new(gate)), || with_gate_reads_exempt(false, f))
+    with_gate(Some(ActiveGate::new(gate)), || with_gate_reads_exempt(false, f))
 }
 
 /// May `path` be read (or written) by the script command this thread runs? Always outside one,
@@ -532,7 +548,7 @@ fn check_gate(path: &str, access: Access) -> Result<(), String> {
     if matches!(access, Access::Read) && GATE_READS_EXEMPT.with(std::cell::Cell::get) {
         return Ok(());
     }
-    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check(path, access))
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.gate.check(path, access))
 }
 
 /// Whether this thread runs a command a script runs ([`with_script_gate`]).
@@ -566,7 +582,7 @@ pub fn read_authority() -> u64 {
         r.read.iter().for_each(|root| root.resolved.hash(&mut h));
         r.read.is_empty().hash(&mut h);
     }
-    gate.as_ref().map(Arc::as_ptr).hash(&mut h);
+    gate.as_ref().map(|g| g.id).hash(&mut h);
     exempt.hash(&mut h);
     // Never 0: that is the unconfined reader's.
     h.finish() | 1
@@ -587,7 +603,7 @@ pub(crate) fn check_read_real(real: &Path) -> Result<(), String> {
     if GATE_READS_EXEMPT.with(std::cell::Cell::get) {
         return Ok(());
     }
-    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Read))
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.gate.check_real(real, Access::Read))
 }
 
 /// What [`check_read_unnamed`] says about a file the system failed to name.
@@ -741,7 +757,7 @@ pub(crate) fn check_write_unguarded(path: &str) -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_real(real, Access::Write))?;
-    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Write))?;
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.gate.check_real(real, Access::Write))?;
     check_write_guard(real)
 }
 
@@ -1332,10 +1348,16 @@ mod tests {
             };
             narrowed.run(|| (check_read(&inside).is_ok(), check_read(&other).is_ok()))
         };
+        let first = with_script_gate(gate("in"), || {
+            let first = read_authority();
+            assert_eq!(first, ScopeHandle::capture().run(read_authority));
+            first
+        });
+        assert_ne!(first, with_script_gate(gate("outside"), read_authority));
         let plain = ScopeHandle(None, None, false);
         assert_eq!(reads(plain.clone(), Some(gate("in"))), (true, false), "the confirming command's gate");
-        assert_eq!(reads(ScopeHandle(None, Some(Arc::new(gate("in"))), false), None), (true, false), "the saved gate");
-        assert_eq!(reads(ScopeHandle(None, Some(Arc::new(gate("in"))), false), Some(gate("outside"))), (false, false), "both gates");
+        assert_eq!(reads(ScopeHandle(None, Some(ActiveGate::new(gate("in"))), false), None), (true, false), "the saved gate");
+        assert_eq!(reads(ScopeHandle(None, Some(ActiveGate::new(gate("in"))), false), Some(gate("outside"))), (false, false), "both gates");
         assert_eq!(reads(ScopeHandle(None, None, true), Some(gate("in"))), (true, false), "exempt only where both are");
         assert_eq!(reads(plain, None), (true, true));
         let _ = std::fs::remove_dir_all(base);

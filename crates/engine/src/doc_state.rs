@@ -415,6 +415,7 @@ struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
     outside: (u64, u64, u64),
+    authority: u64,
     trim: u64,
     any: bool,
 }
@@ -849,6 +850,7 @@ impl DocState {
     /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
     /// ([`vectorcraft_doc::placed_document::reads_revision`]).
     pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+        let authority = crate::file_access::read_authority();
         let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
@@ -860,6 +862,7 @@ impl DocState {
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
             && k.indices == indices
             && k.outside == outside
+            && k.authority == authority
             && k.trim == trim
         {
             return k.any;
@@ -869,7 +872,7 @@ impl DocState {
         // One renderer measures every artboard: each object once.
         let mut r = vectorcraft_render::Renderer::new();
         let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
-        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
+        *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, authority, trim, any });
         any
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that

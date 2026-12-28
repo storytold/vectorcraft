@@ -761,9 +761,10 @@ impl Cache {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         self.entries.insert((e.key.clone(), e.preview, authority()), Entry { e, used: self.clock });
-        // The least recently used go while over both limits.
+        // A new authority can name another copy of a tiny file. Bound those entries
+        // independently of bytes, while retaining the usual minimum for large drawings.
         let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
-        while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
+        while self.entries.len() > CACHE_SIZE && (total > CACHE_BYTES || self.entries.len() > MAX_PLACED_READS) {
             let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
