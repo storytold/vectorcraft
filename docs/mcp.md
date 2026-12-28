@@ -5377,7 +5377,8 @@ another format takes is accepted and not used, and the reply's `warnings` name i
 export. A key in a format's settings gets a warning only when no row of that format, as the export writes it, reads it.
 A row's own keys (`format`, `scale`, `ppi`, `width`, `height`, `suffix` and `folder`) are used only in a row of
 `formats`. In a format's settings they are accepted and not used, and `warnings` name them
-("`settings.png.ppi` was not used: only a row of `formats` sets it"). In a row, `width` wins over
+("`settings.png.ppi` was not used: only a row of `formats` sets it"). `scale` in `settings.dxf` and `settings.dwg` is
+the drawing's own scale and is used. In a row, `width` wins over
 `height`, `height` over `ppi`, and `ppi` over `scale`, so to export at 300 ppi, give the row `"scale": "300ppi"` or
 `"ppi": 300` and none of the keys that win over it. Both set the number of pixels in every raster file, and the file
 stores the resolution except in GIF, WebP, JPEG XL and Targa: write another format, such as PNG, when the file has to state it.
@@ -23227,9 +23228,10 @@ Batch exports (#1935):
   clipping layer counts by the part of its bounds that the outline of the clip shows, and not at all when the outline
   shows none of it. A part that the outline shows by less than 0.01 pt along the edge of the object's bounds does not
   count. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
-  the group or layer has effects, fills or strokes of its own. `selection: "each"` writes no file for an object that
-  its clips hide, and any other export whose objects are all hidden that way fails; a text export still writes the type.
-  Export Selection to DXF, DWG, WMF, PICT and CMX, which write clipped objects whole, measures them whole.
+  the group or layer has effects, fills or strokes of its own. With `selection: "each"`, rows that apply clips skip
+  objects their clips hide. DXF, DWG, WMF, PICT and CMX rows write clipped objects whole, so they still write a file
+  for each of those objects. Other exports that apply clips fail when clips hide every object. A text export still
+  writes the type. Export Selection to DXF, DWG, WMF, PICT and CMX measures clipped objects whole.
   An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
@@ -23242,6 +23244,19 @@ Batch exports (#1935):
   extension, per item, or item then extension).
 - **Formats:** rows may also be `eps`, `ai` and `vectorcraft` (a document of the item alone). A PDF row with
   `marks` (`{trim, registration, colorBars, pageInfo}`) and a suffix such as `-print` sits next to a plain PDF row.
+- **Plots, drawings and metafiles:** rows may also be `hpgl` (a `.plt` file), `dxf`, `dwg`, `emf`, `wmf`, `pict` and
+  `cmx`, with the options `document.export` takes for the format. `artboards`, `range` and `selection` choose the art,
+  so the export ignores a row's `useArtboards` and a drawing's `selectedOnly`. A row's size (`scale`, `ppi`, `width`, `height`)
+  does not apply to them. The `scale` in `settings.dxf` or `settings.dwg` is the drawing's own scale. Each file is
+  cropped as an export of that format alone is, so a plot of an object in a clip group is cropped to the part that
+  shows, and a DXF drawing of it to the whole object. A `dxf` or `dwg` row of artboards writes in each file only the
+  art on that artboard. With `fullDocument`, a plot or a drawing has the bounds of the art it holds. The images that a
+  DXF or DWG drawing links to are written once into the drawing's folder, or into the `.zip`, and are listed in
+  `files`. In a browser, the dialog and the Asset Export panel download a drawing and its images as one `.zip`. The
+  plots of one row share one pen table, so a color has the same pen in each of them. A `dxfPreset` in a row sets its
+  options over `settings`. With `selection: "each"`, an object has a file in each format that shows some of it. Builds
+  without the DWG converter refuse `dwg` rows, and the dialog does not list the format. `subfolders` puts plots in a
+  folder named `PLT`. `txt` and `template` are refused.
 - **Presets:** `document.exportPresets.list` (built-in: Logo Package, Print-Ready PDF), `.save {name, settings}`
   (kept with the preferences; a saved name is replaced) and `.delete {name}`; `exportPreset: "<name>"` uses one under
   the call's own params. `.export {names?, path?}` writes presets (every saved one, or the named ones, built-in ones too)

@@ -747,9 +747,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     export_screens(s, &q, p).map_err(|e| of_cmd(EXPORT, e))
 }
 
-/// The path, relative to the export folder, of every file `assets.export` with params `p` writes,
-/// in the order it writes them: rows that make the same file write it once. It encodes and writes
-/// nothing. The Asset Export panel's web build downloads one file as itself and several as one ZIP.
+/// The paths, relative to the export folder, of the row files `assets.export` with params `p` writes,
+/// in the order it writes them. Rows that make the same file write it once. The export reply also
+/// lists the images linked by DXF and DWG drawings. This function encodes and writes nothing.
+/// The Asset Export panel's web build downloads one file as itself and several as one ZIP.
 pub fn export_file_names(s: &Session, p: &Value) -> Result<Vec<String>> {
     screen_file_names_of(s, &export_params(s, p)?).map_err(|e| of_cmd(EXPORT, e))
 }

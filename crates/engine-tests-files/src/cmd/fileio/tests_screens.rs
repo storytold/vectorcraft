@@ -1066,6 +1066,7 @@ fn listed(text: &str, start: &str, end: char) -> Vec<String> {
 /// can't have list exactly the formats a row writes.
 #[test]
 fn the_params_and_the_refusal_list_every_format_a_row_writes() {
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(1);
     let (mut written, mut refusals) = (vec![], vec![]);
     for f in FORMATS.iter().filter(|f| f.write) {
@@ -1080,8 +1081,14 @@ fn the_params_and_the_refusal_list_every_format_a_row_writes() {
     }
     written.sort();
     let params = crate::cmd::find_command("document.exportForScreens").unwrap().params;
-    assert_eq!(listed(params, "[{format: ", ','), written, "a row's format");
-    assert_eq!(listed(params, "settings?: {", ':'), written, "the keys of settings");
+    // The text is the same in builds that can't write DWG.
+    let named = |before: &str, end: char| {
+        let mut ids = listed(params, before, end);
+        ids.retain(|id| vectorcraft_cad::dwg::DECODES || id != "dwg");
+        ids
+    };
+    assert_eq!(named("[{format: ", ','), written, "a row's format");
+    assert_eq!(named("settings?: {", ':'), written, "the keys of settings");
     assert!(!refusals.is_empty());
     for msg in refusals {
         let list = msg.strip_prefix("Export for Screens writes ").unwrap_or_else(|| panic!("{msg}"));

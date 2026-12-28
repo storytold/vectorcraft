@@ -1299,7 +1299,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the Assets tab of Export for Screens holds 3D assets and exports them as mesh files with the pictures ([#14035](https://github.com/storytold/vectorcraft/pull/14035)), as the Asset Export panel does;
 
-- TIFF choices and settings are implemented;
+- Export for Screens and Asset Export write TIFF, DXF, PLT, EMF, WMF, PICT, and CMX. Builds with DWG output also write DWG. TIFF has its own Format Settings.
 
 - anti-aliasing ghost borders are fixed (#983);
 

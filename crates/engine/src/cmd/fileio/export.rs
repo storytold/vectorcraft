@@ -1204,7 +1204,7 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 /// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
 /// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
 /// symbols that the exported ones show.
-fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
+pub(super) fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom::Rect> {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
     let apart = alone.with_read_symbols_apart();
@@ -1291,8 +1291,8 @@ fn all_crops(doc: &Document, ids: &[NodeId]) -> Document {
 }
 
 /// What the crop of exported objects holds, by what the file draws of them.
-#[derive(Clone, Copy)]
-enum CropKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CropKind {
     /// All they draw, brush art included, inside the clips around them.
     Art,
     /// The same without brush art: HP-GL draws a brushed stroke along its path, in live objects and
@@ -1307,7 +1307,7 @@ enum CropKind {
 
 impl CropKind {
     /// The crop of a `format` file.
-    fn of(format: &str) -> Self {
+    pub(super) fn of(format: &str) -> Self {
         match format {
             "hpgl" => Self::Plot,
             "dxf" | "dwg" => Self::Drawing,
@@ -1534,9 +1534,13 @@ impl OutputCrops {
         self.isolated_as(ids, name, CropKind::Art)
     }
 
-    /// [`Self::isolated`] with the crop of `kind`.
-    fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
-        let bounds = self.crop_as(ids, kind)?;
+    /// [`Self::isolated`] with the crop of `kind`. Plots and drawings are measured by the art as it is
+    /// held, without reading placed files back.
+    pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
+        let bounds = match kind {
+            CropKind::Plot | CropKind::Drawing => crop_by(&self.doc, ids, kind),
+            CropKind::Art | CropKind::Whole => self.crop_as(ids, kind),
+        }?;
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
