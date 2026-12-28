@@ -5190,8 +5190,12 @@ object can carry several formats' options). A command that takes its own reply b
 
 The app's own commands are not checked against their descriptions, but those listed here refuse a value of the wrong
 type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`mode`), `window.panel` (`toggle`,
-`toggleGroup`), `file.revert` (`confirmed`), `file.close` (`index`), `ui.newSwatch` (`spot`, `global`),
-`ui.symbolOptions` (`edit`), `ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
+`toggleGroup`), `file.revert` (`confirmed`), `file.close` (`index`), `ui.newSwatch` (`spot`, `global`, `group`),
+`ui.newColorGroup` (`swatches`), `ui.symbolOptions` (`name`, `edit`, `keepArt`), `ui.brushOptions` and
+`ui.graphicStyleOptions` (`name`),
+`ui.printPresetDialog` and `ui.pdfPresetDialog` (`name`, `preset`), `ui.printPresetsDialog`, `ui.pdfPresetsDialog`,
+`ui.flattenerPresetsDialog`, `ui.tracingPresetsDialog` and `ui.perspectivePresetsDialog` (`selected`),
+`ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with two exceptions: `ui.click`'s `count` and `ui.drag`'s
@@ -18238,6 +18242,15 @@ direction. A menu field also takes the value it already holds, and an empty tile
 refuses a value that is not a number. In Hue Shift mode `keyColor` takes a color such as `"#446688"`,
 `{"c": 100, "m": 50, "y": 0, "k": 25}` or a color object with a `model`, as `brush.get` returns it, whose components are
 kept as they are. It refuses any other value.
+
+`ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.flattenerPresetsDialog` and `ui.perspectivePresetsDialog` take a
+`selected` preset name. For print, PDF, and flattener presets, only the letters A to Z match in either case.
+Perspective preset names also match non-ASCII letters in either case. The print and PDF commands also accept
+`default`. The flattener command also accepts `high`, `medium`, and `low`.
+In an open dialog, `ui.dialog.set` accepts only preset names for `selected`, including presets saved after the
+dialog opened. An unknown name prevents the command from opening a dialog or leaves the current selection in place.
+If a command deletes the selected preset, the dialog selects the first preset. Delete in the dialog selects the
+preset above the deleted one.
 
 `shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
 cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
