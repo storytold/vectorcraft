@@ -461,7 +461,13 @@ pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// picture of `n` alone covers. Without brush art it is [`drawn_bounds`], which leaves less room around
 /// some live objects and type than [`output_bounds`].
 pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
-    as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
+    as_drawn(doc, n, |symbols, n| drawn_bounds_with_brush_art_each(symbols, |measure| measure(n)))
+}
+
+/// Measure objects as [`drawn_bounds_with_brush_art`] does, using one brush measurement pass.
+/// The objects share the brush lookups, placement allowance and cached measurements.
+pub fn drawn_bounds_with_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    fx::brush_art_bounds_each(symbols, |brush_art| f(&|n| craft_geom::union_opt(drawn_bounds_with(symbols, n), brush_art(n))))
 }
 
 /// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by
