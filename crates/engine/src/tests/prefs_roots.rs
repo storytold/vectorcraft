@@ -36,6 +36,35 @@ fn the_recorded_place_of_a_folder_is_the_one_the_roots_allowed() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A folder kept to roots of its own in a confined save has to lie inside both sets of roots, and a refused one leaves
+/// every preference of the save as it was.
+#[test]
+fn a_folder_with_roots_of_its_own_keeps_to_the_callers_too() {
+    let base = folder("two-scopes");
+    let dirs = ["callers", "own", "both"].map(|name| base.join("in").join(name));
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let [callers, own, both] = &dirs;
+    let caller_roots = AutomationRoots::new(&[callers, both], &[]).unwrap();
+    let own_roots = AutomationRoots::new(&[own, both], &[]).unwrap().unwrap();
+    let mut s = Session::new();
+    let before = s.prefs.to_json();
+    let mut save = |dir: &Path| {
+        let params = json!({"values": {"fontsFolder": text(dir), "showToolTips": false}});
+        let saved = confine(caller_roots.as_ref(), || {
+            crate::cmd::prefscmds::with_folder_roots(own_roots.clone(), vec!["fontsFolder"], || s.execute("prefs.set", &params))
+        });
+        (saved.is_ok(), s.prefs.to_json())
+    };
+    for dir in [callers, own] {
+        assert_eq!(save(dir), (false, before.clone()), "{}", dir.display());
+    }
+    let (saved, prefs) = save(both);
+    assert_eq!((saved, &prefs["fontsFolder"], &prefs["showToolTips"]), (true, &json!(text(both)), &json!(false)));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A confined caller that loads another plug-in folder has the folder saved in the preferences
 /// looked up only where its roots allow it.
 #[test]

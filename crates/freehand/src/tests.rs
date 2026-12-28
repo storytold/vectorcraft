@@ -638,6 +638,24 @@ fn picture_tie_break_requires_complete_records_with_known_type_ids() {
     }
 }
 
+/// A list of more records than one chunk may have, as a longer file can hold.
+#[test]
+fn a_drawing_with_the_records_of_several_chunks_has_its_structure() {
+    let count = u32::try_from(Limits::default().max_records + 1).unwrap();
+    let mut after = b"\0\x01\0\0\0\x01MList\0".to_vec();
+    after.extend(count.to_be_bytes());
+    for _ in 0..count {
+        after.extend(1u16.to_be_bytes());
+    }
+    let file = synth::envelope(9, &[0, 0], &after);
+    assert!(has_drawing_structure(&file));
+    assert!(may_be_drawing(&file[..file.len() - 2]) && !has_drawing_structure(&file[..file.len() - 2]));
+    let refused = "the FreeHand file claims more records than can be read";
+    assert_eq!(message(&file), refused);
+    let two = read(&file, Limits::default().for_chunks(2)).unwrap_err().to_string();
+    assert_ne!(two, refused, "two chunks may have them");
+}
+
 #[test]
 fn incomplete_wrapped_drawing_and_invalid_dictionary_are_distinct() {
     let drawing = synth::demo();

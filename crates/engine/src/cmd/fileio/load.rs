@@ -6,7 +6,7 @@ use std::sync::Arc;
 use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::source::SourceError;
+use vectorcraft_doc::source::{SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
@@ -1468,7 +1468,7 @@ pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOpti
 
 /// [`load_with`] of a file that is on disk or that the caller shares: read without a copy of the whole
 /// file ([`FileBytes::Shared`]), and one on disk in parts when its format's reader takes them.
-pub(super) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
+pub(crate) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
     load_through(name, file, opts, None)
 }
 
@@ -1660,9 +1660,9 @@ fn read_source(
             read.inks = noted;
             Ok((None, read))
         }
-        Err(error) if format.id != "freehand" || matches!(error, EngineError::Cancelled) => Err(error),
+        Err(error) if format.id != "freehand" || !blames_the_file(&error) => Err(error),
         // Any settings noted were for the drawing that couldn't be read.
-        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
+        Err(error) => picture_in(file)?.map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
 }
 
@@ -1672,16 +1672,36 @@ fn read_boxed(read: reader::ReadSource, file: FileSource<'_>, reading: &Reading<
     read(file, reading).map(Box::new)
 }
 
+/// Whether `error` is about what the file holds, so that it may be a file of another format. A canceled
+/// read and one that the memory ended don't tell.
+pub(super) fn blames_the_file(error: &EngineError) -> bool {
+    match error {
+        EngineError::Cancelled => false,
+        EngineError::Other(why) => *why != SourceError::Memory.to_string(),
+        _ => true,
+    }
+}
+
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
 /// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
-fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
-    if file.len() > super::freehand_input_limit() as u64 || !vectorcraft_metafile::is_pict(file.head()) {
-        return None;
+/// Returns `Ok(None)` when no picture can be read or the PICT format is missing. Propagates
+/// whole-file read errors and errors from decoding such as cancellation or insufficient memory.
+pub(super) fn picture_in(file: FileSource<'_>) -> Result<Option<(&'static Format, reader::Read)>> {
+    if !vectorcraft_metafile::is_pict(file.head()) {
+        return Ok(None);
     }
-    let pict = super::format("pict")?;
-    let whole = file.whole().ok()?;
-    let (doc, warnings) = FontWait::current().waiting().run(|| super::metafile::import_pict(whole.head())).ok()?;
-    Some((pict, reader::Read::of(doc, warnings)))
+    let Some(pict) = super::format("pict") else { return Ok(None) };
+    // The picture is read whole, so a file on disk past the limit of one chunk needs free memory for that.
+    // Where the free memory isn't known, the error of the drawing says what the limit is.
+    if file.len() > vectorcraft_freehand::Limits::default().max_input as u64 && matches!(file, FileSource::File(_)) {
+        if file.len() > super::freehand_input_limit() as u64 {
+            return Ok(None);
+        }
+        need_memory(file.len())?;
+    }
+    let whole = file.whole()?;
+    let read = FontWait::current().waiting().run(|| super::metafile::pict_in(whole.head()))?;
+    Ok(read.map(|read| (pict, read)))
 }
 
 /// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]
@@ -1726,7 +1746,7 @@ pub(super) fn cdr_past_head(name: &str, file: &reader::OpenFile) -> Result<Optio
     }
     match super::cdr::is_cdr_file(file) {
         Ok(true) => Ok(cdr_format(name).filter(|format| format.reader.takes_parts())),
-        Ok(false) | Err(SourceError::Memory | SourceError::Io(_)) => Ok(None),
+        Ok(false) | Err(SourceError::Memory | SourceError::Disk | SourceError::Io(_)) => Ok(None),
         Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
     }
 }
@@ -1876,7 +1896,9 @@ fn load_through(
     let stores_rgb = std::cell::Cell::new(None);
     let reading = Reading { name, options: opts, through, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
     let mut excerpt = None;
+    let original_len = source.len();
     let source = excerpted(format, source, &reading, &mut excerpt)?;
+    let original_len = (source.len() != original_len).then_some(original_len);
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
@@ -1893,7 +1915,7 @@ fn load_through(
         }
         _ => None,
     };
-    loaded(format, source, &reading, read, &raster_inks, fonts_generation)
+    loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len)
 }
 
 /// What a [`Reader::Source`] made of a file, with the file's format when it is another one.
@@ -1911,6 +1933,7 @@ fn loaded(
     read: Option<SourceRead>,
     raster_inks: &std::sync::Arc<Cms>,
     fonts_generation: u64,
+    original_len: Option<u64>,
 ) -> Result<Loaded> {
     let opts = reading.options;
     let file = FileBytes::at_hand(source);
@@ -1982,7 +2005,7 @@ fn loaded(
             let imported_placeholder = std::cell::Cell::new(None);
             let imported = || {
                 let result = match &opened {
-                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
+                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf", original_len),
                     Err(e) => Err(err(e)),
                 };
                 imported_placeholder.set(Some(result.as_ref().is_err_and(is_placeholder)));
@@ -2176,7 +2199,7 @@ fn loaded(
                 && let Ok(o) = &opened
             {
                 let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
-                let imported = super::pdfimport::import(bytes, o, &fallback, true)?;
+                let imported = super::pdfimport::import(bytes, o, &fallback, true, original_len)?;
                 read.0 = imported.document;
                 read.1.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
                 for warning in imported.warnings {
@@ -3031,6 +3054,11 @@ const IMPORT_OPTIONS: [&str; 19] = [
 /// none.
 pub fn gives_import_options(p: &Value) -> bool {
     gives_any(p, &IMPORT_OPTIONS)
+}
+
+/// Whether the `document.open` params `p` give an import option that isn't how a text file is read (`text`).
+pub(super) fn gives_options_besides_text(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| *key != "text" && gives_any(p, &[key]))
 }
 
 /// Whether `p` has a value for one of `keys`: `null` and `{}` are none.
@@ -4265,7 +4293,7 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
     if reading.options.import_slices
         && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
     {
-        let (slices, notes) = super::psd_slices(&file, canvas);
+        let (slices, notes) = super::psd_slices(&file, canvas)?;
         for (rect, options) in slices {
             crate::cmd::slices::add_slice(&mut doc, rect, options);
         }
@@ -4280,7 +4308,8 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
 /// file doesn't list is an error.
 fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Result<(Document, Vec<String>)> {
     let opts = reading.options;
-    let comp = super::psdcomps::chosen(file, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+    let comp = super::psd_chosen_comp(file, opts.layer_comp.as_ref())
+        .map_err(|e| super::psd_comp_cancelled(&e).unwrap_or_else(|| bad("document.open", e)))?;
     let mut notes = Vec::new();
     let mut merged_error = None;
     if comp.is_none() {

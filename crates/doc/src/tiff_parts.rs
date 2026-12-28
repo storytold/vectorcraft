@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::ops::Range;
 
-use crate::cmyk::{MAX_TIFF_CHUNKS, zeroed};
+use crate::cmyk::{chunk_tables_fit, zeroed};
 use crate::source::{Source, SourceError};
 use crate::tiff_page::{MAX_DIRECTORIES, MAX_ENTRIES, MAX_SUB_IFDS, shown_page, type_size};
 
@@ -302,7 +302,10 @@ impl<'a> Tables<'a> {
         if offsets.count != lengths.count {
             return Ok(None);
         }
-        let (offsets, lengths) = (self.values(offsets, MAX_TIFF_CHUNKS)?, self.values(lengths, MAX_TIFF_CHUNKS)?);
+        if !chunk_tables_fit(offsets.count) {
+            return Err(Stop::Whole);
+        }
+        let (offsets, lengths) = (self.values(offsets, offsets.count)?, self.values(lengths, lengths.count)?);
         let end = self.source.len();
         let mut spans = Vec::new();
         for (at, len) in offsets.into_iter().zip(lengths).filter(|&(_, len)| len != 0) {
@@ -399,8 +402,8 @@ fn wide(mut spans: Vec<Span>) -> Vec<Span> {
 mod tests {
     use super::*;
     use crate::cancel::{CancelToken, ProgressSink, scope};
-    use crate::cmyk::with_image_room;
-    use crate::source::OpenFile;
+    use crate::cmyk::{MAX_TIFF_CHUNKS, with_image_room};
+    use crate::source::{OpenFile, with_free};
 
     /// One image of a [`tiff`]: its size, its kind (NewSubfileType), its PhotometricInterpretation
     /// and more entries of bytes.
@@ -514,6 +517,36 @@ mod tests {
     }
 
     const SIDE: u32 = 400;
+
+    #[test]
+    fn file_backed_parts_require_memory_for_strip_tables_past_one_chunk() {
+        let strips = (MAX_TIFF_CHUNKS + 1) as u32;
+        let reduced = Page::gray(SIDE, 1);
+        let omitted = 9..9 + reduced.len();
+        let mut bytes = tiff(&[Page::gray(1, 0), reduced], false, false);
+        let mut tables = Tables::of(Source::Borrowed(&bytes)).unwrap();
+        let Ok(first) = tables.directory(tables.first) else { panic!("the first directory can't be read") };
+        let Ok(Some(height)) = first.entry(257) else { panic!("missing image height") };
+        let at = height.values.start as usize;
+        bytes[at..at + 4].copy_from_slice(&strips.to_le_bytes());
+
+        // Only the first strip is populated. The SHORT tables keep the fixture small.
+        for (tag, first_value) in [(273, 8u16), (279, 1)] {
+            let Ok(Some(entry)) = first.entry(tag) else { panic!("missing strip table {tag}") };
+            let pointer = (bytes.len() as u32).to_le_bytes();
+            let at = entry.count_at as usize;
+            bytes[at - 2..at].copy_from_slice(&3u16.to_le_bytes());
+            bytes[at..at + 4].copy_from_slice(&strips.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&pointer);
+            bytes.extend(first_value.to_le_bytes());
+            bytes.resize(bytes.len() + 2 * (strips as usize - 1), 0);
+        }
+
+        assert!(with_free(Some(0), None, || parts_of(&bytes)).is_none());
+        let parts = with_free(Some(u64::MAX), None, || parts_of(&bytes)).unwrap();
+        bytes[omitted].fill(0);
+        assert!(parts == bytes);
+    }
 
     #[test]
     fn tiled_and_big_endian_files_leave_out_other_images() {

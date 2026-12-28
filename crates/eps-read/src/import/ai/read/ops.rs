@@ -5,9 +5,11 @@ use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::masks::weight_with_looks;
 use super::member_looks::{MemberLooks, Moves, PutBack};
+#[cfg(test)]
+use super::types::MAX_NODES;
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor,
-    URL_TAG, default_black, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor, URL_TAG,
+    default_black, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -215,7 +217,7 @@ impl<'a> Reader<'a> {
     /// its drawn look if a Calligraphic setting varies with the pen or an Art brush has two different
     /// pen widths and follows no width profile ([`Self::style_marker`]).
     fn pen_samples_op(&mut self) {
-        if !self.after_object || self.pen_samples.len() >= MAX_NODES {
+        if !self.after_object || self.pen_samples.len() >= self.node_room.most {
             return;
         }
         if let Some(n) = self.frames.last().and_then(|f| f.children.last()) {
@@ -1059,7 +1061,7 @@ impl<'a> Reader<'a> {
         // An object whose effects aren't all as its style has them isn't linked to that style.
         if left_out {
             self.warn(super::types::APPEARANCE_LEFT_OUT);
-        } else if !hidden && self.style_links.len() < MAX_NODES {
+        } else if !hidden && self.style_links.len() < self.node_room.most {
             self.style_links.push((id, style.to_string()));
         }
     }
@@ -1379,7 +1381,10 @@ impl<'a> Reader<'a> {
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
-            if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
+            if slot_of(object.name.as_deref()).is_some()
+                && crate::import::ai::envelope::warps(&appearance)
+                && self.warped_type.len() < self.node_room.most
+            {
                 let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
@@ -1422,7 +1427,7 @@ impl<'a> Reader<'a> {
                 self.member_looks.keep(&object, look);
             }
             // Linked to the style when the style list has its name ([`Reader::finish`]).
-            if self.style_links.len() < MAX_NODES {
+            if self.style_links.len() < self.node_room.most {
                 self.style_links.push((object.id, style.clone()));
             }
             let id = object.id;

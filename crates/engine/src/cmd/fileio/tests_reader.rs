@@ -105,20 +105,32 @@ fn only_a_native_file_is_placed_from_disk_as_one() {
     }
 }
 
+/// A placed native file longer than one chunk is read when the free memory has room for it. Otherwise
+/// it is refused before it is read, and the error names what ran out.
 #[test]
-fn an_oversized_native_file_is_refused_without_being_read_whole() {
+fn a_native_file_longer_than_a_chunk_needs_the_free_memory_for_it() {
+    use crate::cmd::place::document::{MAX_FILE, file_room};
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);
-    let max = crate::cmd::place::document::MAX_FILE as u64;
+    let max = MAX_FILE as u64;
+    let room = |len, free| with_free(Some(free), None, || file_room(len));
+    assert_eq!(room(max, 0), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max + 1), MAX_FILE + 1);
+
     std::fs::File::options().write(true).open(&path).unwrap().set_len(max + 1).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let nodes = s.doc().unwrap().doc.node_count();
 
-    FILES_READ.with(|r| r.borrow_mut().clear());
-    let error = s.execute("file.place", &json!({"path": path, "link": false})).unwrap_err().to_string();
-    assert!(error.contains("is over 256 MB"), "{error}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
-    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    for link in [false, true] {
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let place = || s.execute("file.place", &json!({"path": path, "link": link}));
+        let error = with_free(Some(SPARE_MEMORY + max), None, place).unwrap_err().to_string();
+        assert!(error.contains(&SourceError::Memory.to_string()), "link {link}: {error}");
+        assert_eq!(FILES_READ.with(|r| r.take()), [""; 0], "link {link}");
+        assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    }
 }
 
 /// `p` with the keys of `more`.
@@ -315,7 +327,8 @@ fn a_file_for_an_importer_or_linked_pages_is_read_whole() {
     assert!(opens_in_parts("art.vectorcraft", &head, &Value::Null));
     assert!(opens_in_parts("renamed.svg", &head, &Value::Null), "the content tells the format");
     assert!(opens_in_parts("art.txt", &head, &Value::Null), "a text file");
-    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}, "params": {"a": 1}})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"importer": "plugin.any"})));
     assert!(opens_in_parts("art.vectorcraft", &head, &json!({"importer": null, "colorMode": "cmyk"})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"linkPages": true})));
@@ -894,6 +907,15 @@ fn a_cancel_while_the_records_of_a_freehand_drawing_are_read_stops_the_read() {
     }
 }
 
+/// A drawing that needs more memory than is free is not opened as the picture beside it.
+#[test]
+fn only_an_error_of_the_file_lets_it_be_another_format() {
+    let blames = |error: EngineError| super::load::blames_the_file(&error);
+    assert!(blames(EngineError::Other("the FreeHand file is cut off in a record".into())));
+    assert!(!blames(SourceError::Memory.into()));
+    assert!(!blames(EngineError::Cancelled));
+}
+
 /// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
 #[test]
 fn a_picture_that_looks_like_a_freehand_drawing_opens_from_disk() {
@@ -1231,6 +1253,20 @@ fn a_picture_that_may_belong_to_a_drawing_is_read_whole() {
     }
 }
 
+/// The read of a picture that looks like a drawing passes on why it stopped, and only a file that is no
+/// picture gives none.
+#[test]
+fn a_picture_that_looks_like_a_drawing_says_why_its_read_stopped() {
+    let picture = metafiles().into_iter().find_map(|(id, bytes)| (id == "pict").then_some(bytes)).unwrap();
+    let read = |bytes: &[u8]| load::picture_in(reader::Source::Borrowed(bytes)).map(|read| read.map(|(format, _)| format.id));
+    assert_eq!(read(&picture).unwrap(), Some("pict"));
+    assert_eq!(read(b"no picture").unwrap(), None);
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, || read(&picture));
+    assert!(matches!(canceled, Err(EngineError::Cancelled)), "{canceled:?}");
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
@@ -1399,6 +1435,117 @@ fn a_drawing_opens_from_disk_as_from_memory_without_being_read_whole() {
         assert_eq!(read_whole(&mut s, "document.dxfInfo", json!({"path": path})), [""; 0]);
         assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "dxf": {"fit": true}})), [""; 0]);
     }
+}
+
+/// A drawing larger than Place holds stays on disk, and comes in as the same drawing does from memory. One left
+/// on disk by import options that changes before it is placed is an error.
+#[test]
+fn a_large_drawing_is_placed_from_disk_as_from_memory() {
+    let small = super::tests_dxfimport::plan();
+    let mut large = small.clone();
+    // The reader stops at the end-of-file marker, before these lines.
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, &large).unwrap();
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let read = read_whole(&mut s, "file.place", p);
+        (read, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    for dxf in [json!({}), json!({"fit": true})] {
+        let (read, disk) = placed(json!({"path": name, "dxf": dxf}));
+        assert_eq!(read, [""; 0]);
+        let (_, memory) = placed(json!({"name": "plan.dxf", "dataBase64": vectorcraft_format::base64_encode(&small), "dxf": dxf}));
+        assert_eq!(disk, memory);
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let comp = s.execute("file.place", &json!({"path": name, "layerComp": 1})).unwrap_err().to_string();
+    assert!(comp.contains(crate::cmd::place::LAYER_COMP_ONLY), "{comp}");
+    let job = || s.prepare_place(&json!({"path": name})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    assert!(job().read().is_ok());
+    let kept = job();
+    std::fs::write(&path, &small).unwrap();
+    assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
+}
+
+/// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
+/// read again for the object it replaces too.
+#[test]
+fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
+    let (dir, plot) = plot_file(1 << 20);
+    let plot = std::fs::read(plot).unwrap();
+    for (id, bytes) in metafiles().into_iter().chain([("plt", plot)]) {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{id}: {} bytes", bytes.len());
+        let name = format!("art.{id}");
+        let path = dir.join(&name);
+        std::fs::write(&path, &bytes).unwrap();
+        for replace in [false, true] {
+            let placed = |mut p: Value| {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                if replace {
+                    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                    p["replace"] = json!(true);
+                }
+                let read = read_whole(&mut s, "file.place", p);
+                let doc = &s.doc().unwrap().doc;
+                (read, doc.node_count(), serde_json::to_value(&doc.layers).unwrap())
+            };
+            let (read, objects, disk) = placed(json!({"path": path.to_string_lossy()}));
+            assert_eq!(read, [""; 0], "{id}, replace {replace}");
+            // The layer, the group and at least the two lines of the plot.
+            assert!(objects > 3, "{id}: {objects}");
+            let (_, _, memory) = placed(json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+            assert_eq!(disk, memory, "{id}, replace {replace}");
+        }
+    }
+}
+
+/// A plot that changes while Place reads it from disk places nothing.
+#[test]
+fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let changed = path.clone();
+    let change = move || std::fs::File::options().write(true).open(&changed).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.execute("file.place", &json!({"path": path})));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// A plot on disk that is gone when it has to be read again places nothing.
+#[test]
+fn a_large_plot_that_is_gone_when_it_is_read_again_is_an_error() {
+    let (_dir, path) = plot_file(1 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(s.place_read(read).unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+#[test]
+fn a_large_plot_that_changes_during_the_replacement_read_is_an_error() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+    let change = move || std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.place_read(read));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
 #[test]

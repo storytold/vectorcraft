@@ -5,9 +5,7 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
-use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
-};
+use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
@@ -1183,7 +1181,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-    let links = with_copies(links, room.copies());
+    let links = with_copies(links, room.copies(), r.node_room.most);
     if !links.is_empty() {
         for symbol in &mut r.doc.symbols {
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
@@ -2654,7 +2652,7 @@ impl<'a> Reader<'a> {
         // VectorCraft wrote may be sRGB numbers: those images stay untagged.
         let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
         let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
-        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let Some(into) = IntoProfile::new(doc, &images, &groups, self.node_room.chunks) else { return untagged };
         let mut into = into.with_tiles(&tiles);
         doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
         if let Some(lib) = brushes {
@@ -2964,7 +2962,7 @@ impl<'a> Reader<'a> {
         let styles_read = !styles.is_empty();
         if styles_read {
             let links = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-            let links = with_copies(links, &self.step_copies);
+            let links = with_copies(links, &self.step_copies, self.node_room.most);
             if !links.is_empty() {
                 self.link_art_to_styles(&mut doc, &links, &styles);
                 for art in self.drawn_steps.objects_mut() {
@@ -3146,10 +3144,10 @@ fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links:
 }
 
 /// `links`, the graphic styles of objects by id, with those of the copies `copies` made of them for the
-/// steps of blends ([`StepRoom::copies`]), up to as many as the reader keeps.
-fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)]) -> HashMap<NodeId, u32> {
+/// steps of blends ([`StepRoom::copies`]), up to `most`, as many as the reader keeps.
+fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)], most: usize) -> HashMap<NodeId, u32> {
     let copied = for_copies(copies, &links);
-    let room = MAX_NODES.saturating_sub(links.len());
+    let room = most.saturating_sub(links.len());
     links.extend(copied.into_iter().take(room));
     links
 }

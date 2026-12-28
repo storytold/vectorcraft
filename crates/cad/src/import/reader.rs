@@ -8,6 +8,7 @@ use craft_dxf::model::{self, EntityRecord};
 use craft_geom::Point;
 
 use super::entity::Referenced;
+use super::parts::Parts;
 use super::refs::Refs;
 
 /// The first bytes of a binary DXF file (its format's signature).
@@ -51,6 +52,9 @@ pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
     pub records: Vec<EntityRecord<'a>>,
+    /// For the art of a referenced drawing whose entities are not in memory: what gives those of its
+    /// ENTITIES section, drawn before `records`.
+    pub batches: Option<&'a Parts<'static>>,
     /// What these records look up in the drawing that owns them.
     pub refs: Rc<Refs>,
     /// A reference to another drawing whose art isn't in this file (not found, or not read).
@@ -196,6 +200,7 @@ impl<'a> Drawing<'a> {
                 lwdefault: None,
                 images: None,
                 records: b.entities,
+                batches: None,
                 refs: d.refs.clone(),
             };
             d.blocks.insert(b.name.to_uppercase(), def);
@@ -250,8 +255,9 @@ impl<'a> Drawing<'a> {
     /// model space, and `child`'s layers, linetypes, text styles and blocks come in named
     /// `<block>|<name>`, as CAD apps name them (its layer 0 is this drawing's). Its linetypes are
     /// scaled by its `$LTSCALE` over this drawing's. `path` is the file `child` was read from: its
-    /// images' relative paths are found from that file's folder.
-    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, path: Option<&str>) {
+    /// images' relative paths are found from that file's folder. `batches` gives the entities of a
+    /// `child` that doesn't have them in memory.
+    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, (path, batches): (Option<&str>, Option<&'a Parts<'static>>)) {
         let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
         let upper = name.to_uppercase();
         let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
@@ -289,7 +295,9 @@ impl<'a> Drawing<'a> {
         for (k, family) in &child.styles {
             self.styles.insert(format!("{upper}|{k}"), family.clone());
         }
-        let records = child.layout(MODEL).map(|m| child.layout_records(m)).unwrap_or_default();
+        // Without its entities in memory, those it has are only what the import looks up among them.
+        let records = |m| if batches.is_some() { child.layout_art(m).1 } else { child.layout_records(m) };
+        let records = child.layout(MODEL).map(records).unwrap_or_default();
         let base = child.header.insbase;
         // Resolved only for the images its art uses, when its blocks are read.
         let images = Rc::new(RefImages { drawing: path.map(str::to_string), files: std::mem::take(&mut child.images) });
@@ -308,6 +316,7 @@ impl<'a> Drawing<'a> {
         }
         if let Some(b) = self.blocks.get_mut(key) {
             b.records = records;
+            b.batches = batches;
             b.refs = child.refs;
             b.xref = false;
             b.attached = true;

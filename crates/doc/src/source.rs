@@ -8,6 +8,10 @@
 //! read ([`crate::cancel::progress`], as [`READ_STEP`]). A reader ends with [`Source::finish`], which
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
 //! mix two versions of it.
+//!
+//! Readers can use [`Chunks`] to scale selected limits by chunk count. Format-specific and
+//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room, and [`Room`]
+//! checks it while what a file makes is counted.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -17,8 +21,13 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cancel;
 
+mod chunks;
 mod detached;
 
+pub use chunks::{Chunks, Room, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use chunks::{with_art_chunk, with_free};
 pub use detached::DetachedReader;
 
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
@@ -42,6 +51,8 @@ pub enum SourceError {
     Changed,
     /// There is not enough memory for the bytes asked for.
     Memory,
+    /// There is not enough free disk space for what the read keeps in a temporary file.
+    Disk,
     /// The system can't read the file.
     Io(io::Error),
 }
@@ -52,6 +63,7 @@ impl std::fmt::Display for SourceError {
             Self::Cancelled => cancel::Cancelled.fmt(f),
             Self::Changed => f.write_str("the file was changed or removed while it was read: open it again"),
             Self::Memory => f.write_str("there isn't enough memory to read the file"),
+            Self::Disk => f.write_str("there isn't enough free disk space to read the file"),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -117,22 +129,34 @@ pub struct OpenFile {
 impl OpenFile {
     /// Opens the file at `path` and reads its first bytes. A folder, a pipe or a device is an error.
     pub fn open(path: &Path) -> Result<Self, SourceError> {
-        let not_a_file = || SourceError::Io(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        Self::open_as(path, None)
+    }
+
+    /// [`Self::open`], and nothing is read of a file that is not of `version`, when one is given.
+    fn open_as(path: &Path, expected: Option<Version>) -> Result<Self, SourceError> {
         // Asked first: opening a pipe waits for its other end.
         if !std::fs::metadata(path)?.is_file() {
-            return Err(not_a_file());
+            return Err(if expected.is_some() { SourceError::Changed } else { io::Error::new(io::ErrorKind::InvalidInput, "not a file").into() });
         }
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(not_a_file());
+            return Err(SourceError::Changed);
         }
         let version = Version::of(&meta);
+        if expected.is_some_and(|expected| expected != version) {
+            return Err(SourceError::Changed);
+        }
         let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
         Ok(open)
+    }
+
+    /// The open file, for what the system says of it.
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     /// Its size when it was opened.
@@ -166,6 +190,11 @@ impl OpenFile {
             whole: OnceLock::new(),
             read: Arc::default(),
         })
+    }
+
+    /// What it takes to open the same version of the file later, without keeping it open until then.
+    pub fn to_reopen(&self) -> ClosedFile {
+        ClosedFile { path: self.path.clone(), version: self.version }
     }
 
     /// Fills `out` with the bytes at `at`, all of which were there when the file was opened.
@@ -214,6 +243,39 @@ impl OpenFile {
         cancel::check()?;
         let same = |meta: io::Result<Metadata>| meta.is_ok_and(|meta| Version::of(&meta) == self.version);
         if same(self.file.metadata()) && same(std::fs::metadata(&self.path)) { Ok(()) } else { Err(SourceError::Changed) }
+    }
+}
+
+/// One version of a file on disk that is not open ([`OpenFile::to_reopen`]).
+#[derive(Clone, Debug)]
+pub struct ClosedFile {
+    path: PathBuf,
+    version: Version,
+}
+
+impl ClosedFile {
+    /// Whether the open file has the same recorded version, regardless of its path.
+    pub fn is_version_of(&self, file: &OpenFile) -> bool {
+        self.version == file.version
+    }
+
+    /// Its size when it was first opened.
+    pub fn len(&self) -> u64 {
+        self.version.len
+    }
+
+    /// Whether it had no bytes when it was first opened.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Opens it again. A file that was changed, replaced or removed meanwhile is [`SourceError::Changed`],
+    /// and nothing is read of it.
+    pub fn open(&self) -> Result<OpenFile, SourceError> {
+        match OpenFile::open_as(&self.path, Some(self.version)) {
+            Err(SourceError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(SourceError::Changed),
+            opened => opened,
+        }
     }
 }
 
@@ -401,7 +463,7 @@ mod tests {
     #[test]
     fn a_file_changed_replaced_or_removed_while_it_is_read_is_an_error() {
         type Change = fn(&Path);
-        let changes: [(&str, Change); 4] = [
+        let changes: [(&str, Change); 5] = [
             ("cut short", |p| File::options().write(true).open(p).unwrap().set_len(HEAD as u64).unwrap()),
             ("longer", |p| File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap()),
             ("replaced", |p| {
@@ -410,15 +472,21 @@ mod tests {
                 std::fs::rename(&new, p).unwrap();
             }),
             ("removed", |p| std::fs::remove_file(p).unwrap()),
+            ("replaced with a directory", |p| {
+                std::fs::remove_file(p).unwrap();
+                std::fs::create_dir(p).unwrap();
+            }),
         ];
         for (what, change) in changes {
             let (_dir, path, _) = file_of(HEAD * 2);
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
+            assert_eq!(open.to_reopen().open().unwrap().head(), open.head(), "{what}: opened again before");
             change(&path);
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
             assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
+            assert!(matches!(open.to_reopen().open(), Err(SourceError::Changed)), "{what}: opened again");
         }
         // Bytes that are gone are never made up.
         let (_dir, path, _) = file_of(HEAD * 2);

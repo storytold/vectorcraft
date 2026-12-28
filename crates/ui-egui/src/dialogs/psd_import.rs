@@ -283,7 +283,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
     app.ui.psd_import = json!({ "layers": layers, "hiddenLayers": import_hidden, "importSlices": slices });
     match &source.target {
         Target::Place(place, file) => {
-            let mut p = with_file(place, source.path.as_deref(), &source.name, file);
+            let mut p = with_file(place, source.path.as_deref(), &source.name, &file.bytes);
             p["layers"] = json!(layers);
             if layers || has_slices {
                 // Layers and slices are always embedded; a file from bytes may carry the Place dialog's
@@ -299,7 +299,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file)
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), file.held(), &file.origin)
         }
         target @ (Target::Open(_) | Target::OpenOnDisk(_)) => {
             let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
