@@ -24468,11 +24468,14 @@ resource with a missing or invalid list, a list item that isn't an object, or a 
 A file that is not a PSD or PSB file is an error.
 
 `document.open` and `document.psdInfo` read a PSD or PSB file given by `path` in parts: its header, image
-resources and layer records, then the image data in use. Opening the layers normally skips decoding the merged
-image. A damaged spot channel can cause VectorCraft to try to decode the merged image first. `document.psdInfo`
-and PSD Import Options decode no pixels. A file that changes while it is read is an error, and nothing opens.
-`document.open` with import options other than `layers`, `hiddenLayers`, `layerComp` and
-`importSlices` reads the whole file first, and so does `file.place`.
+resources and layer records, then the image data in use. With layers requested and no `layerComp`, VectorCraft
+tries to decode the merged image only if named spot channels open as plates, the spot channels are damaged,
+the file has no layers, or its layers can't be read. `document.psdInfo` and PSD Import Options decode no pixels.
+A file that changes during the initial read opens nothing. If it changes before its inks are read again for
+new color settings, it keeps the colors from the first read and adds a note. `file.place` reads the whole file
+first. So does `document.open` when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
+`legacyNameEncoding`, `linkPages`, `colorMode`, `profileChoice`, `dxf`, `text`, `importer`, or `params`.
+`null` and empty objects count as omitted. `layers`, `hiddenLayers`, `layerComp`, and `importSlices` allow reads in parts.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)

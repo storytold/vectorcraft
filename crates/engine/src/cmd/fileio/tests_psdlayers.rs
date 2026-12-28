@@ -3858,6 +3858,30 @@ fn the_layer_options_leave_the_file_on_disk() {
     assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [path.as_str()]);
 }
 
+/// A layer comp reads its settings and the shape's vector mask at their offsets on disk.
+#[test]
+fn a_layer_comp_reads_its_settings_and_vector_mask_from_disk() {
+    let offset = D::Obj(vec![("Hrzn", D::Long(3)), ("Vrtc", D::Long(2))]);
+    let shape = solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 0.25, 0.25)]);
+    let shape = with_comps(shape, vec![comp_setting(&[1], vec![("Ofst", offset)])]);
+    let shaped = file_in(16, 16, &[shape], 8, (false, false), 3, &comps_resource(&[(1, "Move", "", 2)]));
+    let opts = LoadOptions { layer_comp: Some(PsdCompChoice::Id(1)), hidden_layers: true, ..LoadOptions::default() };
+    for (f, has_shape) in [(comps_file(), false), (shaped, true)] {
+        let (_dir, path) = on_disk(&f);
+        let file = OpenFile::open(&path).unwrap();
+        let read = load::load_source_with("layers.psd", reader::Source::File(&file), &opts);
+        assert!(!file.is_held_whole());
+        let layers = &read.as_ref().unwrap().doc.layers;
+        if has_shape {
+            assert_eq!(path_of(&layers[0].children().unwrap()[0]).0, [3.0, 2.0, 7.0, 6.0]);
+        } else {
+            let visibility = layers.iter().map(|l| (name(l), l.visible)).collect::<Vec<_>>();
+            assert_eq!(visibility, [("One", true), ("Two", false)]);
+        }
+        assert_eq!(outcome(read), outcome(load_with("layers.psd", &f, &opts)));
+    }
+}
+
 /// PSD info reports a source fault while reading resources, even though it decodes no pixels.
 #[test]
 fn psd_info_reports_a_file_that_stops_being_readable() {
@@ -3919,4 +3943,64 @@ fn a_layered_file_that_stops_being_readable_opens_nothing() {
         assert_eq!(opened.unwrap_err().to_string(), expected.to_string());
         assert_eq!(s.documents().len(), 0);
     }
+}
+
+/// Canceling a disk read in the ZIP decoder reports the cancel and opens nothing.
+#[test]
+fn canceling_a_zipped_layer_read_opens_nothing() {
+    use std::io::Write;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::READ_STEP;
+
+    const SIDE: i32 = 2048;
+    let mut state = 0x1234_5678u32;
+    let alpha: Vec<u8> = (0..SIDE * SIDE / 4)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()
+        })
+        .collect();
+    let mut zip = flate2::write::ZlibEncoder::new(2u16.to_be_bytes().to_vec(), flate2::Compression::default());
+    zip.write_all(&alpha).unwrap();
+    let zip = zip.finish().unwrap();
+    assert!(zip.len() > 3 << 20);
+
+    let layers = [L { zip: Some(false), ..layer("One", [0, 0, SIDE, SIDE], [255, 0, 0, 255]) }];
+    let mut f = file(SIDE as u32, SIDE as u32, &layers, 8, false, false);
+    // The layer and mask section follows the header and the two empty sections.
+    const SECTION: usize = 34;
+    let length = |bytes: &[u8], at: usize| u32::from_be_bytes(*bytes[at..].first_chunk().unwrap()) as usize;
+    let old_section = length(&f, SECTION);
+    let info_len = length(&f, SECTION + 4);
+    let mut info = f[SECTION + 8..SECTION + 8 + info_len].to_vec();
+    // The four channel entries follow the layer count, bounds and channel count.
+    const FIRST_LENGTH: usize = 2 + 16 + 2 + 2;
+    // The extra data follows the four channel entries, blend signature and key, and flags.
+    const EXTRA_LENGTH: usize = FIRST_LENGTH - 2 + 4 * 6 + 12;
+    let start = EXTRA_LENGTH + 4 + length(&info, EXTRA_LENGTH);
+    let end = start + (0..4).map(|i| length(&info, FIRST_LENGTH + i * 6)).sum::<usize>();
+    let old_alpha = length(&info, FIRST_LENGTH);
+    info.truncate(end);
+    info.splice(start..start + old_alpha, zip.iter().copied());
+    info.resize(info.len().next_multiple_of(2), 0);
+    info[FIRST_LENGTH..FIRST_LENGTH + 4].copy_from_slice(&(zip.len() as u32).to_be_bytes());
+    let section = [&(info.len() as u32).to_be_bytes()[..], &info, &[0; 4]].concat();
+    f.splice(SECTION..SECTION + 4 + old_section, (section.len() as u32).to_be_bytes().into_iter().chain(section));
+
+    let (_dir, path) = on_disk(&f);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total && !stop.is_cancelled() {
+            stop.cancel();
+        }
+    });
+    super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+    let mut s = Session::new();
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+    assert_eq!(opened.unwrap_err().to_string(), crate::EngineError::Cancelled.to_string());
+    assert_eq!(s.documents().len(), 0);
+    assert_eq!(super::access::FILES_READ.with(|r| r.take()), [""; 0]);
 }

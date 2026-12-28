@@ -4104,10 +4104,14 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
     let mut notes = Vec::new();
     let mut merged_error = None;
     if comp.is_none() {
-        let has_layers = || super::psd_info(file).is_ok_and(|info| info.layers > 0);
+        let has_layers = || -> Result<bool> {
+            let has_layers = super::psd_info(file).is_ok_and(|info| info.layers > 0);
+            file.check()?;
+            Ok(has_layers)
+        };
         match psd_spot_image(file, &vectorcraft_color::cms::active()) {
             Ok(Some(mut img)) => {
-                if has_layers() {
+                if has_layers()? {
                     notes.push(PSD_KEEP_SPOTS.into());
                 }
                 notes.extend(img.note.take());
@@ -4118,8 +4122,9 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                 file.check()?;
                 notes.push(error.note());
                 if matches!(error, SpotError::Damaged(_)) {
-                    let layered = has_layers();
+                    let layered = has_layers()?;
                     let merged = if layered { psd_composite_before_layers(file) } else { psd_composite(file) };
+                    file.check()?;
                     match merged {
                         Ok(mut img) => {
                             if layered {
