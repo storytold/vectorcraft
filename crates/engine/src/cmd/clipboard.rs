@@ -94,14 +94,14 @@ pub fn looks_like_svg(text: &str) -> bool {
     (t.starts_with("<svg") || t.starts_with("<?xml") || t.starts_with("<!--") || t.starts_with("<!DOCTYPE svg")) && t.contains("<svg")
 }
 
-/// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
-/// unique within a process.
-fn process_tag() -> u64 {
-    static TAG: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u32(std::process::id());
-        h.finish()
+/// Tells this process, or this load of the web app, from another: document ids
+/// ([`Clipboard::source_doc`]) are only unique within one. `None` when the system gives no random
+/// numbers: a copy then names no source document, and SVG Source edits and patches are refused.
+pub(super) fn process_tag() -> Option<u64> {
+    static TAG: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        getrandom::u64()
+            .inspect_err(|e| log::warn!("copies name no source document, and SVG Source edits and patches are refused: no random numbers ({e})"))
+            .ok()
     });
     *TAG
 }

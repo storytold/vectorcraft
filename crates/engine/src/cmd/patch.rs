@@ -116,8 +116,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.replaying() {
         let st = s.doc()?;
         let stale = || bad(CMD, "The document changed. Read it again before patching.");
-        let identity = st.svg_source_draft_identity();
-        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || p.get("identity").and_then(Value::as_str) != Some(identity.as_str()) {
+        if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || !st.has_draft_identity(CMD, p.get("identity").and_then(Value::as_str))? {
             return Err(stale());
         }
         let revision = p.get("revision").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "revision must be the document's revision"))?;

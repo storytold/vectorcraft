@@ -1,6 +1,5 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
 use craft_geom::{PathData, Point};
@@ -17,14 +16,23 @@ use crate::session::EditValidation;
 
 const QUERY: &str = "document.svgSource";
 const EDIT: &str = "document.editSvgSource";
+const NO_SCOPE: &str = "the system gave no random numbers when VectorCraft started, so an edit can't be matched to its drawing";
+const OTHER_DRAWING: &str = "This SVG Source action belongs to its original open drawing";
 
 // Document IDs start again in a new process. Drafts and recordings belong to the original open drawing.
-static ACTION_SCOPE: LazyLock<String> = LazyLock::new(|| format!("{:016x}", RandomState::new().build_hasher().finish()));
+// `None` when the system gives no random numbers.
+static ACTION_SCOPE: LazyLock<Option<String>> = LazyLock::new(|| super::clipboard::process_tag().map(|tag| format!("{tag:016x}")));
+
+/// The `scope` of this process, for `cmd`. Without one, `cmd` can't tell its own drafts and recordings from
+/// those of another process.
+fn known_scope<'a>(cmd: &str, scope: Option<&'a str>) -> Result<&'a str> {
+    scope.ok_or_else(|| crate::EngineError::Disabled(cmd.into(), NO_SCOPE.into()))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordedEdit {
-    scope: String,
+    scope: Option<String>,
     uid: u64,
     reverts: u64,
     targets: BTreeMap<NodeId, u64>,
@@ -73,14 +81,23 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
+    known_scope(QUERY, ACTION_SCOPE.as_deref())?;
     let source = encode(st, QUERY)?.source;
     Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
 }
 
 impl crate::DocState {
+    /// Whether `identity`, from the draft or the patch that `cmd` got, is this document's
+    /// [`Self::svg_source_draft_identity`]. An error when the system gives no random numbers, because
+    /// another process can then have the same.
+    pub(super) fn has_draft_identity(&self, cmd: &str, identity: Option<&str>) -> Result<bool> {
+        known_scope(cmd, ACTION_SCOPE.as_deref())?;
+        Ok(identity == Some(self.svg_source_draft_identity().as_str()))
+    }
+
     /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
     pub fn svg_source_draft_identity(&self) -> String {
-        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), self.uid, self.reverts, self.history_restores, self.rollbacks)
+        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_deref().unwrap_or("none"), self.uid, self.reverts, self.history_restores, self.rollbacks)
     }
 }
 
@@ -97,9 +114,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
     let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
     let rebasing = revision != st.revision;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
-        || p.get("identity").and_then(Value::as_str) != Some(st.svg_source_draft_identity().as_str())
-    {
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || !st.has_draft_identity(EDIT, p.get("identity").and_then(Value::as_str))? {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
@@ -132,7 +147,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let recorded = json!({
-        "scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts,
+        "scope": ACTION_SCOPE.as_deref(), "uid": st.uid, "reverts": st.reverts,
         "targets": targets, "patches": patches, "peer_paths": peer_paths, "peer_opacities": peer_opacities, "global_edit": global_edit
     });
     s.note_journal("recorded", recorded);
@@ -142,8 +157,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     let recorded = RecordedEdit::deserialize(value).map_err(|e| bad(EDIT, e.to_string()))?;
     let st = s.doc()?;
-    if recorded.scope != ACTION_SCOPE.as_str() || recorded.uid != st.uid || recorded.reverts != st.reverts {
-        return Err(bad(EDIT, "This SVG Source action belongs to its original open drawing"));
+    let scope = known_scope(EDIT, ACTION_SCOPE.as_deref())?;
+    if recorded.scope.as_deref() != Some(scope) || recorded.uid != st.uid || recorded.reverts != st.reverts {
+        return Err(bad(EDIT, OTHER_DRAWING));
     }
     if recorded.patches.iter().map(|patch| patch.node).chain(recorded.peer_paths.keys().copied()).chain(recorded.peer_opacities.keys().copied()).any(
         |node| {
@@ -1184,6 +1200,33 @@ mod tests {
         mixed["recorded"] = params["recorded"].clone();
         let error = session.execute(EDIT, &mixed).unwrap_err();
         assert!(error.to_string().contains("Use either the current SVG Source draft or a recorded edit"));
+    }
+
+    #[test]
+    fn a_recorded_edit_of_another_process_is_refused() {
+        let mut session = editing_session();
+        session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let start = session.journal.len();
+        apply_source(&mut session, &base, base["source"].as_str().unwrap().replace("L50 10", "L60 10"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        for scope in [json!("0123456789abcdef"), Value::Null] {
+            let mut other = params.clone();
+            other["recorded"]["scope"] = scope;
+            let error = session.execute(command, &other).unwrap_err();
+            assert_eq!(error.to_string(), bad(EDIT, OTHER_DRAWING).to_string());
+        }
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], base["source"]);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+    }
+
+    #[test]
+    fn a_process_without_random_numbers_refuses_drafts_and_says_why() {
+        assert_eq!(known_scope(EDIT, Some("a")).unwrap(), "a");
+        let error = known_scope(EDIT, None).unwrap_err();
+        assert!(matches!(&error, crate::EngineError::Disabled(cmd, why) if cmd == EDIT && why == NO_SCOPE), "{error}");
     }
 
     #[test]

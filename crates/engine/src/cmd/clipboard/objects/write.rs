@@ -186,8 +186,11 @@ impl<'a> Writer<'a> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
-        self.payload.source =
-            self.clip.source_doc.map(|uid| Source { document_uid: format!("{:016x}-{uid}", super::super::process_tag()), page_id: String::new() });
+        self.payload.source = self
+            .clip
+            .source_doc
+            .zip(super::super::process_tag())
+            .map(|(uid, tag)| Source { document_uid: format!("{tag:016x}-{uid}"), page_id: String::new() });
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
