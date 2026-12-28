@@ -776,6 +776,8 @@ fn a_guide_error_stays_while_another_document_has_one() {
 /// The status bar draws before the canvas, so a pass whose canvas sets or clears a message asks for another one.
 #[test]
 fn a_message_from_the_canvas_asks_for_a_pass_that_shows_it() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     let ctx = crate::testing::ui_context();
     let settle = |app: &mut VectorcraftApp| assert!((0..50).any(|_| !window_pass(app, &ctx)), "the window comes to rest");
