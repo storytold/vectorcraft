@@ -1502,7 +1502,7 @@ mod mask_tests {
         doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(Node::group(NodeId(50), members)), dynamic: false });
         let instance = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
         let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 10.0, 7.0);
-        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { unreachable!() };
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("expected a Grid Repeat") };
         (*rows, *cols) = (500, 500);
         let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec));
         let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
