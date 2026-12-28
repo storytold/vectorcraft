@@ -292,6 +292,13 @@ impl<'a> Archive<'a> {
             entries.push(Entry { name, flags, method, crc, packed, size, local });
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
         }
+        // A count of 65,535 can also be one that a damaged ZIP64 record was to give: a file more is listed then.
+        if count == usize::from(u16::MAX)
+            && directory.start.checked_add(directory.size).is_some_and(|end| (at as u64) < end)
+            && records.get(at, 4).is_some_and(|record| u32_at(record, 0) == Some(0x0201_4b50))
+        {
+            return Err(damaged());
+        }
         let mut names = HashMap::with_capacity(count);
         for (i, e) in entries.iter().enumerate() {
             names.entry(e.name.to_ascii_lowercase()).or_insert(i);

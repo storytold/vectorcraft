@@ -200,6 +200,8 @@ mod tests {
             assert_eq!(archive.read("a", 5), Ok(Some(b"first".to_vec())), "{count}");
             assert_eq!(Archive::open(&zip, count - 1).err(), Some(ReadError::TooManyFiles));
         }
+        // Without the ZIP64 records that count them, 65,536 files are not taken for 65,535.
+        assert_eq!(Archive::open(&listed(65_536), 65_536).err(), Some(ReadError::Damaged(String::new())));
     }
 
     /// The comment of the last of 65,535 files can hold the bytes of a ZIP64 locator. They are no locator
