@@ -752,6 +752,24 @@ fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
 }
 
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
+/// printed separations: it stays DeviceGray, which sets every process plate. With the setting off it leaves the
+/// inks below it as they are, as a white in CMYK does.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
+    for discard in [true, false] {
+        let mut art = square(0.0, 10.0, Paint::solid(Color::gray(0.4)));
+        let white = square(2.0, 6.0, Paint::solid(Color::gray(0.0)));
+        art = Node::group(NodeId(0), vec![Arc::new(art), Arc::new(white)]);
+        let mut d = brushed(art, |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        let written = |op: &str| pdf.lines().any(|l| l.trim() == op);
+        assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
+        assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}
+
 /// The yellow points of a patch at 0% opacity, next to one that fades out, print nothing.
 #[test]
 fn an_invisible_patch_of_a_mesh_adds_no_plate() {
