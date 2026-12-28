@@ -75,8 +75,8 @@ pub fn graph_block_from_text(text: &str, at: (usize, usize)) -> Vec<Vec<String>>
                     // The sheet's first row and first column hold labels, which stay as they are.
                     if sep == ';'
                         && !quoted
-                        && at.0 + row > 0
-                        && at.1 + col > 0
+                        && (at.0 > 0 || row > 0)
+                        && (at.1 > 0 || col > 0)
                         && let Some(number) = decimal_point(t.trim())
                     {
                         return graph_cell_text(&number);

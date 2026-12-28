@@ -85,6 +85,7 @@ enum Quotes {
 /// For each of the first `count` lines of `text` that aren't blank, read with `separator` between
 /// cells: whether it has a `separator`, and whether it has one of `others`, outside quotes. A cell
 /// that starts with a straight quote (`quotes`) runs to its closing quote, line breaks included.
+/// For semicolons, return no lines if a quoted cell never closes.
 /// For a graph sheet, count separator-only lines and return no lines if any unquoted tab is found.
 fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quotes, count: usize) -> Vec<(bool, bool)> {
     let sheet = quotes != Quotes::AtStart;
@@ -112,7 +113,7 @@ fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quo
             '\n' => {
                 if !blank && lines.len() < count {
                     lines.push(line);
-                    if !sheet && lines.len() == count {
+                    if separator != ';' && lines.len() == count {
                         return lines;
                     }
                 }
@@ -132,6 +133,9 @@ fn unquoted_separators(text: &str, separator: char, others: &[char], quotes: Quo
             }
         }
         start = false;
+    }
+    if separator == ';' && in_quotes {
+        return Vec::new();
     }
     if !blank && lines.len() < count {
         lines.push(line);
@@ -183,6 +187,7 @@ mod tests {
             "Name; full\nAnn\nBob",
             "\"Name;City\"\nAnn;Paris",
             "Name;City\tZip\na;b\tc",
+            "Name;City\nAnn;\"Paris",
             "Name; full\n\"\"\n",
             "Name; full\n\" \"",
             "",

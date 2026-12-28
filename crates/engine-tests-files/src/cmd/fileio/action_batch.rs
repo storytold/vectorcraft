@@ -2438,25 +2438,28 @@ mod tests {
 
     #[test]
     fn batch_artboard_export_keeps_existing_output() {
-        let dest = tmp("choice-existing-artboard-export");
-        let existing = dest.join("Alpha-Artboard-1.png");
-        std::fs::write(&existing, b"keep").unwrap();
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
-        s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
-        let r = s
-            .execute(
-                "action.batch",
-                &json!({
-                    "source": "datasets", "datasetFileNaming": "dataSetName",
-                    "destinationFolder": dest.to_string_lossy(),
-                    "commands": [{"command": "document.export", "params": {"format": "png", "useArtboards": true}}]
-                }),
-            )
-            .unwrap();
-        assert_eq!(r["failed"], 0, "{r}");
-        assert_eq!(std::fs::read(existing).unwrap(), b"keep");
-        assert_eq!(file_names(&dest), ["Alpha-2-Artboard-1.png", "Alpha-2-Artboard-2.png", "Alpha-Artboard-1.png"]);
+        for (command, ext, joiner) in [("document.export", "png", "-"), ("document.exportEps", "eps", "_"), ("document.exportDxf", "dwg", "-")] {
+            let dest = vectorcraft_testkit::TempDir::new("choice-existing-artboard-export");
+            let file = |stem, board| format!("{stem}{joiner}Artboard-{board}.{ext}");
+            let existing = dest.join(file("Alpha", 1));
+            std::fs::write(&existing, b"keep").unwrap();
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
+            s.execute("dataset.new", &json!({"name": "Alpha"})).unwrap();
+            let r = s
+                .execute(
+                    "action.batch",
+                    &json!({
+                        "source": "datasets", "datasetFileNaming": "dataSetName",
+                        "destinationFolder": dest.to_string_lossy(),
+                        "commands": [{"command": command, "params": {"format": ext, "useArtboards": true}}]
+                    }),
+                )
+                .unwrap();
+            assert_eq!(r["failed"], 0, "{command}: {r}");
+            assert_eq!(std::fs::read(existing).unwrap(), b"keep", "{command}");
+            assert_eq!(file_names(&dest), [file("Alpha-2", 1), file("Alpha-2", 2), file("Alpha", 1)], "{command}");
+        }
     }
 
     #[test]
@@ -3145,6 +3148,7 @@ mod tests {
             ("document.exportForWeb", json!({"preset": "PNG-24"}), "png"),
             ("document.exportForOffice", json!({}), "png"),
             ("cut.export", json!({"machine": "generic-dmpl"}), "dmpl"),
+            ("cut.export", json!({"machine": "summa-s2-75"}), "dmp"),
         ] {
             let dest = vectorcraft_testkit::TempDir::new("batch-every-export");
             let there = dest.join(format!("Alpha.{ext}"));
@@ -3200,6 +3204,25 @@ mod tests {
             assert_eq!(images, file_names(&dest.join("Beta").join("images")), "{params}");
             assert_eq!(dest.join("Beta").join("Beta.html").exists(), page, "{params}");
         }
+    }
+
+    #[test]
+    fn batch_removes_the_empty_folder_of_a_failed_web_export() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-web-failed");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.exportForWeb", "params": {"output": "html", "slices": "selected"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 1, "{result}");
+        assert!(result["processed"][0]["error"].as_str().unwrap().contains("no selected slice"), "{result}");
+        assert!(file_names(&dest).is_empty(), "{result}");
     }
 
     /// A second page of the same action goes into a folder inside the first one's, and a step without

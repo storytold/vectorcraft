@@ -591,8 +591,8 @@ const CUT_EXPORT: &str = "cut.export";
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
-/// Documents, Export Cut File, Export CSS or Print step that gives a `path`; a Save step without a `path` when the
-/// document has a file of its own (saved, and not converted from an older version or restored by
+/// Documents, Export Cut File, Export CSS or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
+/// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
 /// was opened from ([`super::saves_library_graphic`]); an Export for Screens step whose `folder`, given or from its
@@ -627,7 +627,8 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             id if redirects_export_file(id) => !export && path,
             // The batch does not point these into `destinationFolder`: pictures that a style sheet
             // refers to are named after the objects, and a print is no export.
-            "css.export" | "file.print" => path,
+            "css.export" => path,
+            "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
             // Asset exports use the step's folder. Paired PDFs refuse to replace existing files.
@@ -1298,7 +1299,7 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, na
         params[super::REMEMBERS_EACH_PAINT] = json!(true);
     }
     let mut assigned: Option<PathBuf> = None;
-    let mut web_root = None;
+    let mut web_folders = WebFolders::default();
     // The file the steps play on, which keeps its name after a Save As step moves the document.
     let input = s.active().and_then(|st| st.path.clone().or_else(|| st.links_from.clone()));
     // The files the steps put in place, as the file writers report them, until a step completes.
@@ -1321,10 +1322,11 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, na
                     .flatten()
                     .chain(input.as_deref())
                     .map(Path::new);
-                rewrite_paths(run, &st.doc, names, step, written, sources, &mut web_root)
+                rewrite_paths(run, &st.doc, names, step, written, sources, &mut web_folders)
             });
         }
         Step::Completed(result) => {
+            web_folders.pending = None;
             if let Some(path) = assigned.take() {
                 written.extend(written_names(&path, result));
             }
@@ -1342,6 +1344,16 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, na
     });
     // A step that failed may have written files before it stopped.
     keep_writes(written);
+    if result.is_err()
+        && let Some(folder) = run.dest_folder
+        && let Some((path, id)) = web_folders.pending
+        && file_identity(&path) == Some(id)
+        && std::fs::remove_dir(&path).is_ok()
+    {
+        for name in names_in_destination(&path, Path::new(folder)) {
+            written.remove(&name);
+        }
+    }
     let kept = s.batch_input_notes.take();
     s.batch_input_notes = outer;
     let notes = match kept {
@@ -2322,15 +2334,20 @@ impl<'a> PassNames<'a> {
     }
 }
 
-/// The first folder this pass created for Save for Web, with its identity.
 #[cfg(not(target_arch = "wasm32"))]
-type WebRoot = Option<(PathBuf, FileIdentity)>;
+#[derive(Default)]
+struct WebFolders {
+    /// The first folder this pass created for Save for Web.
+    root: Option<(PathBuf, FileIdentity)>,
+    /// The folder the current step created, until the step completes.
+    pending: Option<(PathBuf, FileIdentity)>,
+}
 
 /// Pick a free folder for a Save for Web page or set of slice images. Later pages go inside the
 /// first folder this pass made for them. If creation fails, the export reports the error.
 #[cfg(not(target_arch = "wasm32"))]
-fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut HashSet<String>, root: &mut WebRoot) -> Option<PathBuf> {
-    let parent = root.as_ref().filter(|(path, id)| path.is_dir() && file_identity(path).as_ref() == Some(id));
+fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut HashSet<String>, folders: &mut WebFolders) -> Option<PathBuf> {
+    let parent = folders.root.as_ref().filter(|(path, id)| path.is_dir() && file_identity(path).as_ref() == Some(id));
     let nested = parent.is_some();
     let parent = parent.map_or(Cow::Borrowed(folder), |(path, _)| path.to_string_lossy());
     let first = if nested { 2 } else { 1 };
@@ -2346,9 +2363,12 @@ fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut Ha
             && super::create_dir(folder).is_ok()
         {
             match std::fs::create_dir(&path) {
-                Ok(()) if !nested => {
-                    written.insert(name);
-                    *root = file_identity(&path).map(|id| (path.clone(), id));
+                Ok(()) => {
+                    folders.pending = file_identity(&path).map(|id| (path.clone(), id));
+                    if !nested {
+                        written.insert(name);
+                        folders.root.clone_from(&folders.pending);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 _ => {}
@@ -2370,7 +2390,7 @@ fn rewrite_paths<'a>(
     step: &mut Value,
     written: &mut HashSet<String>,
     sources: impl Iterator<Item = &'a Path>,
-    web_root: &mut WebRoot,
+    web_folders: &mut WebFolders,
 ) -> Option<PathBuf> {
     let PassNames { stem, ext, ref saved, .. } = *pass;
     let folder = run.dest_folder?;
@@ -2411,7 +2431,7 @@ fn rewrite_paths<'a>(
         );
     }
     if output.folder && step["command"] == WEB_EXPORT {
-        let inner = web_folder(folder, pass, step, written, web_root)?;
+        let inner = web_folder(folder, pass, step, written, web_folders)?;
         return set_output_path(step, folder, stem, &output, Some(inner));
     }
     set_output_path(step, folder, stem, &output, None)
@@ -4008,6 +4028,22 @@ mod tests {
         let unlock = json!({"source": "datasets", "commands": [{"command": "object.unlockAll", "params": {}}]});
         let r = s.execute("action.batch", &unlock).unwrap();
         assert!(r.get("warning").is_none(), "{r}");
+    }
+
+    #[test]
+    fn batch_does_not_warn_when_print_only_counts_pages() {
+        let path = tmp("count-print-pages").join("print.pdf");
+        let mut s = with_data_sets(&["A", "B"]);
+        let mut p = json!({
+            "source": "datasets",
+            "commands": [{"command": "file.print", "params": {"path": path, "maxPages": 0}}]
+        });
+        let r = s.execute("action.batch", &p).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(r.get("warning").is_none(), "{r}");
+        assert!(!path.exists());
+        p["commands"][0]["params"]["maxPages"] = json!(1);
+        assert!(batch_overwrites_one_file(&s, &p));
     }
 
     /// The same for a document opened from a library graphic, which each data set's save replaces.

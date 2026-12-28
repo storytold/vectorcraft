@@ -82,7 +82,7 @@ fn separated<'a>(text: &'a str, kinds: &BTreeMap<String, VariableKind>, cmd: &st
     match separator_line(text) {
         Some((separator, rows)) => (separator, rows, 2),
         None if semicolon_separated(text) => {
-            let header = text.lines().next().unwrap_or_default();
+            let header = text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
             let known = csv_rows(header, ',', 1, cmd).is_ok_and(|rows| {
                 let Some((_, cells, _)) = rows.first() else { return false };
                 let [cell] = cells.as_slice() else { return false };

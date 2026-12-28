@@ -1813,8 +1813,10 @@ fn datasets_csv_reads_tab_separated_files() {
     let imp = one.execute("dataset.import", &json!({"csv": csv})).unwrap();
     assert_eq!(imp["defined"], json!([]), "{imp}");
     assert_eq!(value(&one, "Data Set 1", "Tab\tName"), text_value("v"));
-    let unclosed = s.execute("dataset.import", &json!({"csv": "Title\t\"Show\nx\ttrue"})).unwrap_err().to_string();
-    assert!(unclosed.contains("unclosed quote"), "{unclosed}");
+    for csv in ["Title\t\"Show\nx\ttrue", "Title;Show\nx;y\n\"open", "sep=;\nTitle;Show\nx;\"open"] {
+        let unclosed = s.execute("dataset.import", &json!({"csv": csv})).unwrap_err().to_string();
+        assert!(unclosed.contains("unclosed quote"), "{unclosed}");
+    }
 }
 
 /// The names and values of the data sets that importing `csv` into a new document gives, and the reply.
@@ -1861,9 +1863,11 @@ fn datasets_csv_keeps_a_legacy_semicolon_in_an_existing_header() {
     let name = "Product;Variant";
     s.execute("variable.define", &json!({"name": name, "kind": "text"})).unwrap();
     let csv = "Product;Variant\nBlue;Large\n";
-    let reply = s.execute("dataset.import", &json!({"csv": csv})).unwrap();
-    assert_eq!(reply["separator"], ",");
-    assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values[name], vectorcraft_doc::DataValue::Text("Blue;Large".into()));
+    for rows in [csv.to_string(), format!("\n \t\r\n{csv}")] {
+        let reply = s.execute("dataset.import", &json!({"csv": rows})).unwrap();
+        assert_eq!(reply["separator"], ",");
+        assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values[name], vectorcraft_doc::DataValue::Text("Blue;Large".into()));
+    }
 
     s.execute("variable.define", &json!({"name": "Photo;Variant", "kind": "image"})).unwrap();
     let reply = s.execute("dataset.import", &json!({"csv": "@Photo;Variant\nBlue;Large.png\n"})).unwrap();
@@ -2399,12 +2403,14 @@ fn a_tab_separated_graph_data_file_keeps_semicolons_in_its_labels() {
     assert_eq!(grid, [vec!["Category", "Q1 Actual"], vec!["North", "1.5"]]);
 }
 
-/// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
+/// An unclosed quote after a comma or semicolon stays literal in a tab-separated graph data file.
 #[test]
-fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
-    let grid = crate::cmd::graph_grid_from_text("Size,\"large\t12\nOther\t3");
-    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
-    assert_eq!(cells, vec![vec!["Size,\"large", "12"], vec!["Other", "3"]]);
+fn a_graph_data_file_with_an_unclosed_quote_stays_tab_separated() {
+    for sep in [',', ';'] {
+        let label = format!("Size{sep}\"large");
+        let grid = crate::cmd::graph_grid_from_text(&format!("{label}\t12\nOther\t3"));
+        assert_eq!(grid, [vec![label.as_str(), "12"], vec!["Other", "3"]]);
+    }
 }
 
 /// A `%` column's file that is missing, a folder, larger than 1 MB, or gives a graph value longer
