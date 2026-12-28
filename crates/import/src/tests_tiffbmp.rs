@@ -100,13 +100,44 @@ fn a_large_tiff_keeps_both_layer_and_extra_channel_notes() {
 /// A cancel stops a TIFF read a group of strips at a time.
 #[test]
 fn a_canceled_read_of_a_tiff_past_the_limit_is_a_cancel() {
-    use vectorcraft_doc::{cancel, source::with_free};
+    use vectorcraft_doc::{cancel, decode, source::with_free};
     let token = cancel::CancelToken::new();
     token.cancel();
     let striped = striped_tiff(8, None);
+    let before = decode::decodes();
     let read =
         cancel::scope(&token, None, || with_free(Some(1 << 40), None, || vectorcraft_doc::with_max_raster_alloc(8_000, || raster_image(&striped))));
     assert!(matches!(read, Err(super::EngineError::Cancelled)), "{:?}", read.err());
+    assert_eq!(decode::decodes(), before);
+}
+
+#[test]
+fn a_large_tiff_needs_room_for_its_finished_png() {
+    use craft_image_codecs::{Limits, TiffBands};
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let allowance = 1_500;
+    let mut state = 1u32;
+    let pixels: Vec<_> = (0..64 * 256 * 3)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(64, 256).unwrap();
+    image.rows_per_strip(1).unwrap();
+    image.write_data(&pixels).unwrap();
+    let file = file.into_inner();
+    let open = |room| with_free(Some(SPARE_MEMORY + room), None, || vectorcraft_doc::with_max_raster_alloc(allowance, || raster_image(&file)));
+    let png = open(1 << 20).unwrap().blob.bytes;
+    let bands = TiffBands::open(&file, None, &Limits { max_alloc: allowance, ..Limits::default() }).unwrap();
+    let room = 8_000;
+    assert!(4 * bands.group_bytes().unwrap() as u64 + bands.decode_scratch_bytes() <= room);
+    assert!(png.len() as u64 > room);
+    assert_eq!(open(room).err().unwrap().to_string(), SourceError::Memory.to_string());
 }
 
 /// An image read in tiles where it is enlarged has no note; one whose file is too short for its size

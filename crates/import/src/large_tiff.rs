@@ -56,7 +56,6 @@ pub(super) fn image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Re
     if !(color || matches!(layout, ChannelLayout::Gray | ChannelLayout::GrayA)) || !matches!(sample, SampleType::U8 | SampleType::U16) {
         return Ok(None);
     }
-    vectorcraft_doc::decode::note_decode();
     // The layers an image read whole gets its transparency from, when they have it. Their copy is let go of.
     let layers = bands.meta.photoshop_layers.take().is_some() && layout == ChannelLayout::Rgb && sample == SampleType::U8;
     let group = bands.group_bytes().map_err(err)? as u64;
@@ -68,6 +67,8 @@ pub(super) fn image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Re
     let fits = |icc: &Vec<u8>| vectorcraft_doc::cmyk::icc_color_space(icc) == Some(space);
     let icc_left_out = color && icc.as_ref().is_some_and(|icc| !fits(icc));
     let png = png_from_bands::<Stop>(Rows { width, height, layout, sample }, icc.filter(fits), |push| {
+        cancel::check().map_err(SourceError::from)?;
+        vectorcraft_doc::decode::note_decode();
         bands.decode(|_, _, rows| {
             cancel::check().map_err(SourceError::from)?;
             // The PNG has grown since the last group.

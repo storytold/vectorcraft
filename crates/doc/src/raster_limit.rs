@@ -66,9 +66,7 @@ fn file_allowance(bytes: &[u8]) -> u64 {
     allowance_for_len(bytes.len().saturating_mul(pixels_per_byte(bytes)))
 }
 
-/// Whether an image of `pixels` pixels past the memory one image may take is read in parts, each within
-/// that limit: its file `bytes` is long enough to hold the pixels. Always `false` in the web app, which
-/// keeps its limit for the whole image.
+/// Checks that the build is outside the web app and that the file is long enough for `pixels` pixels.
 pub fn reads_in_parts(bytes: &[u8], pixels: u64) -> bool {
     let held = (bytes.len() as u64).saturating_mul(pixels_per_byte(bytes) as u64);
     !cfg!(target_family = "wasm") && pixels <= held.saturating_mul(MAX_EXPANSION / 4)

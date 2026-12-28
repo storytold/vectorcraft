@@ -110,18 +110,36 @@ fn the_smaller_copy_is_drawn_where_the_tiles_are_not() {
 
 #[test]
 fn a_clipped_window_needs_room_for_the_whole_tiles_it_intersects() {
-    let mut d = document(pattern(6));
-    let image = Arc::clone(&d.layers[0].children().unwrap()[0]);
-    let mut clip = rect_node(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), Paint::None, Paint::None, 0.0);
-    clip.set_clipping_path(true);
-    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), image], clip: true });
-    d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
+    let d = clipped(document(pattern(6)));
     let draw = |room| paint::with_decode_room(room, || view(&d, 1.0, 0, &hard_pixels()));
     let whole_tiles = draw(6_000_000);
     let small_copy = draw(2_000_000);
     let at = 20 * 100 + 20;
     assert!(near(&whole_tiles[at..at + 10], &(20..30).map(|x| color(x, 20, 6)).collect::<Vec<_>>()));
     assert!(!near(&small_copy[at..at + 10], &whole_tiles[at..at + 10]));
+}
+
+fn clipped(mut d: Document) -> Document {
+    let image = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut clip = rect_node(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), Paint::None, Paint::None, 0.0);
+    clip.set_clipping_path(true);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), image], clip: true });
+    d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
+    d
+}
+
+#[test]
+fn a_clipped_tinted_tile_needs_room_for_the_converted_tile() {
+    let mut d = document(pattern(7));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let d = clipped(d);
+    let draw = |room| paint::with_decode_room(room, || view(&d, 1.0, 0, &hard_pixels()));
+    let small_copy = draw(5_000_000);
+    let whole_tile = draw(10_000_000);
+    let at = 20 * 100 + 20;
+    assert!(whole_tile[at..at + 10].iter().all(|p| p[0] > p[1] && p[1] == p[2]));
+    assert!(!near(&small_copy[at..at + 10], &whole_tile[at..at + 10]));
 }
 
 #[test]
@@ -152,6 +170,36 @@ fn the_tiles_are_drawn_without_room_for_the_smaller_copy() {
     let off = (0..100 * 100).map(|i| (i % 100, i / 100)).find(|&(x, y)| r.pixel(x, y)[0].abs_diff((x % 7 * 30 + y % 5 * 10) as u8) > 1);
     assert_eq!(off, None);
     assert_eq!(blobs::blob_key(&d.images["large"]).2, None, "no copy");
+}
+
+#[test]
+fn tiles_are_drawn_when_the_preview_decode_is_refused_for_room() {
+    let height = 240_000;
+    let gray = |y: u32| ((y * 73 + y / 257) % 241 + 7) as u8;
+    let img = image::ImageBuffer::from_fn(1, height, |_, y| image::Rgb([u16::from(gray(y)) * 257; 3]));
+    let mut d = document(encoded(image::DynamicImage::ImageRgb16(img), image::ImageFormat::Png));
+    let id = d.layers[0].children().unwrap()[0].id;
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("the image") };
+    (im.width, im.height) = (1, height);
+    let file = &d.images["large"].bytes;
+    // The preview estimate fits, but the whole-image room check runs before the fallback.
+    let room = 850_000;
+    with_allowance(1_000_000, || {
+        assert!(paint::tiled_sizes(file).unwrap().copy_bytes + 3072 < room);
+        paint::with_decode_room(room, || {
+            assert_eq!(paint::decode_pixmap_or_why(file).err(), Some(paint::Undecoded::NoRoom));
+            let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &hard_pixels());
+            assert!((0..100).all(|y| shown.pixel(0, y)[0].abs_diff(gray(y)) <= 1));
+        });
+    });
+}
+
+#[test]
+fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
+    let file = pattern(8);
+    let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, false)));
+    assert_eq!(scan(560_000), None);
+    assert_eq!(scan(650_000), Some(false));
 }
 
 /// A block at the image's edge is the mean of the pixels it has. Tiles aren't read after a cancel, and
@@ -193,6 +241,74 @@ fn a_gif_past_the_limit_needs_memory_for_its_canvas_and_frame() {
     // The copy, canvas and conversion band take 45,208 bytes. The frame takes 19,200 more.
     assert_eq!(read(50_000).err(), Some(paint::Undecoded::NoRoom));
     assert!(read(65_000).is_ok());
+}
+
+#[test]
+fn an_animated_webp_past_the_limit_needs_its_frame_and_canvas() {
+    let (w, h) = (80, 60);
+    let still =
+        encoded(image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([30, 120, 200, 160]))), image::ImageFormat::WebP);
+    let mut file = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0".to_vec();
+    let size = [(w - 1) as u8, 0, 0, (h - 1) as u8, 0, 0];
+    file.extend(size);
+    file.extend(b"ANIM\x06\0\0\0\0\0\0\0\0\0");
+    file.extend(b"ANMF");
+    let chunks = &still[if &still[12..16] == b"VP8X" { 30 } else { 12 }..];
+    assert_eq!(&chunks[..4], b"VP8L");
+    file.extend((16 + chunks.len() as u32).to_le_bytes());
+    file.extend([0; 6]);
+    file.extend(size);
+    file.extend([1, 0, 0, 2]);
+    file.extend(chunks);
+    let len = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&len.to_le_bytes());
+
+    let read = |free| with_free(Some(SPARE_MEMORY + free), None, || with_allowance(16_000, || paint::decode_pixmap_or_why(&file)));
+    assert_eq!(read(50_000).err(), Some(paint::Undecoded::NoRoom));
+    assert_eq!(read(70_000).err(), Some(paint::Undecoded::NoRoom));
+    let pm = read(90_000).ok().expect("the frame and canvas fit");
+    assert!(u32::from(pm.width()) < w);
+    assert_eq!(pm.sample(0, 0).a, 160);
+}
+
+#[test]
+fn a_cmyk_jpeg_past_the_allowance_stays_undecodable_with_ample_memory() {
+    let mut file = Vec::new();
+    jpeg_encoder::Encoder::new(&mut file, 90).encode(&[30, 60, 90, 120].repeat(80 * 60), 80, 60, jpeg_encoder::ColorType::Cmyk).unwrap();
+    with_free(Some(1 << 40), None, || {
+        assert!(with_allowance(20_000, || paint::decode_pixmap_fit(&file, 40, 30)).is_some());
+        with_allowance(16_000, || {
+            assert_eq!(paint::reduced_size(&file), None);
+            assert_eq!(paint::decode_pixmap_or_why(&file).err(), Some(paint::Undecoded::Unreadable));
+        });
+    });
+}
+
+#[test]
+fn a_jpeg_whose_decoded_samples_exceed_the_allowance_needs_free_memory() {
+    let file = encoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(80, 60, image::Rgb([30, 120, 200]))), image::ImageFormat::Jpeg);
+    check_whole_reduction(&file, 12_000);
+}
+
+#[test]
+fn an_interlaced_png_whose_decoded_samples_exceed_the_allowance_needs_free_memory() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+    let img = Image::from_u16(80, 60, ChannelLayout::Rgb, &[30 * 257, 120 * 257, 200 * 257].repeat(80 * 60)).unwrap();
+    let file = encode(&img, Format::Png, &EncodeOptions { png_interlaced: true, ..Default::default() }).unwrap();
+    assert_eq!(file[28], 1);
+    check_whole_reduction(&file, 16_000);
+}
+
+fn check_whole_reduction(file: &[u8], allowance: u64) {
+    let format = craft_image_codecs::detect(file).unwrap();
+    let (w, h, sample_bytes) = vectorcraft_doc::decode::decoded_layout(file, format).unwrap();
+    assert!(u64::from(w) * u64::from(h) * sample_bytes > allowance);
+    let read = |free| with_free(Some(SPARE_MEMORY + free), None, || with_allowance(allowance, || paint::decode_pixmap_or_why(file)));
+    let pm = read(1 << 20).ok().expect("decoded at reduced size");
+    assert!(u32::from(pm.width()) < w && u32::from(pm.height()) < h);
+    let c = pm.sample(0, 0);
+    assert!([c.r, c.g, c.b].into_iter().zip([30, 120, 200]).all(|(got, want)| got.abs_diff(want) <= 2));
+    assert_eq!(read(allowance).err(), Some(paint::Undecoded::NoRoom));
 }
 
 #[test]

@@ -452,7 +452,14 @@ impl ImageStore {
     /// while a frame holds it.
     pub(crate) fn note_window(&mut self, pm: &Arc<Pixmap>) {
         self.windows.retain(|held| held.strong_count() > 0);
-        self.windows.push(Arc::downgrade(pm));
+        let window = Arc::downgrade(pm);
+        RASTERS.with_borrow_mut(|rasters| {
+            if let Some(raster) = rasters.last_mut() {
+                raster.windows.retain(|held| held.strong_count() > 0);
+                raster.windows.push(window.clone());
+            }
+        });
+        self.windows.push(window);
     }
 
     /// Note in each raster being drawn on this thread ([`RasterRoom`]) that there was no room for an
@@ -473,7 +480,7 @@ impl ImageStore {
             // A raster also lets go of the images that the rasters drawn inside it took.
             let mut own = 0;
             for (raster, bytes) in rasters.iter_mut().zip(taken).rev() {
-                own += bytes;
+                own += bytes + raster.windows.iter().filter_map(Weak::upgrade).map(|pm| pixmap_bytes(&pm) as u64).sum::<u64>();
                 let room = room(pinned.saturating_sub(own));
                 raster.room = Some(raster.room.map_or(room, |least| least.min(room)));
             }
@@ -521,6 +528,8 @@ impl ImageStore {
 struct RasterImages {
     /// The images it took that nothing else held: its render context holds them until it is done.
     taken: HashSet<ImageKey>,
+    /// Tracks the tile windows made by this raster.
+    windows: Vec<Weak<Pixmap>>,
     /// The least room, in bytes, there was beside the images other draws hold when an image in it
     /// was refused.
     room: Option<u64>,
@@ -1395,6 +1404,24 @@ mod tests {
         assert_eq!(store.pinned_bytes(), 400);
         drop(window);
         assert_eq!(store.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn a_raster_does_not_count_its_own_tile_windows_as_taking_room() {
+        let mut store = ImageStore::new(1 << 20);
+        let elsewhere = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&elsewhere);
+        let raster = RasterRoom::start();
+        let own = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&own);
+        let released = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&released);
+        drop(released);
+
+        let room = |pinned| 2000 - pinned;
+        store.note_refused(store.pinned_bytes() as u64, room);
+        drop(own);
+        assert_eq!(raster.least(), Some(room(store.pinned_bytes() as u64)));
     }
 
     /// Clear white and translucent paper need different filtering even with identical darkness.

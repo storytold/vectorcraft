@@ -1112,7 +1112,7 @@ fn window_pixmap(
 /// kept are read from the file in one pass. `None` to draw the copy of reduced size instead: for any
 /// other image, where that copy is as fine as the device pixels, for a tiny area, when there is no room
 /// for the tiles or they can't be read, and with [`RenderOptions::kept_images_only`] when one of them
-/// isn't kept. `Some(None)` after a cancel, and when a preview ([`keep_preview`]) can't be made.
+/// isn't kept. `Some(None)` after a cancel or when the preview read finds an undecodable image.
 ///
 /// [`RenderOptions::kept_images_only`]: crate::RenderOptions::kept_images_only
 fn file_tiles(
@@ -1143,10 +1143,10 @@ fn file_tiles(
     }
     let tiles = Window::of_tiles(window.cols, window.rows, window.level);
     let bytes = |(w, h)| u64::from(w) * u64::from(h) * 4;
-    if bytes(tiles.size) + bytes(window.size) > crate::paint::decode_room() {
-        return None;
-    }
-    if images::store().is_undecodable(&key.content) {
+    let tile_bytes = bytes((tiles.size.0.min(images::TILE), tiles.size.1.min(images::TILE)));
+    let window_bytes = bytes(tiles.size) + bytes(window.size);
+    let room = crate::paint::decode_room();
+    if window_bytes > room || images::store().is_undecodable(&key.content) {
         return None;
     }
     // An opaque tint is applied to the file's pixels before they are averaged, any other to the tiles.
@@ -1156,12 +1156,12 @@ fn file_tiles(
     let keep = !f.opts.kept_images_only;
     // Where there is room for it, beside the table of a tint; the tiles are drawn without it too.
     let previews = keep && f.opts.image_mips && size.is_none() && copy_bytes.saturating_add(256 * 3 * 4) <= crate::paint::decode_room();
-    if previews && !keep_preview(f, im, blob, embedded, tint, threads) {
+    if previews && preview_blocks_tiles(&key.content, || keep_preview(f, im, blob, embedded, tint, threads)) {
         return Some(None);
     }
     let mut tiles: Vec<_> = window.tiles().map(|tile| (tile, lookup(&shown_key(f, read_key(tile), false, tint.cloned()), keep))).collect();
     if tiles.iter().any(|(_, shown)| shown.is_none()) {
-        if !keep {
+        if !keep || tile_bytes * tile_conversion_copies(f, tint) > room - window_bytes {
             return None;
         }
         // Held here until they are drawn, in case the store drops some for the others.
@@ -1195,6 +1195,25 @@ fn file_tiles(
     let pm = Arc::new(out);
     images::store().note_window(&pm);
     Some(Some(Shown { pm, level: window.level, at: window.at }))
+}
+
+/// The extra pixmaps held at once while one file tile is converted.
+fn tile_conversion_copies(f: &Frame, tint: Option<&images::Tint>) -> u64 {
+    if let Some(tint) = tint {
+        return u64::from(tint.paper.is_none());
+    }
+    let ink = f.ink;
+    let copies = match ink {
+        Ink::Display | Ink::RichBlack | Ink::Proofed(_) => 0,
+        Ink::Cmy | Ink::K => 2,
+        _ => 1,
+    };
+    copies.max(u64::from(f.plates.is_some()) + u64::from(copies > 0))
+}
+
+/// A failed preview stops tile reads after a cancel or a permanent decode failure.
+fn preview_blocks_tiles(content: &str, keep: impl FnOnce() -> bool) -> bool {
+    !keep() && (vectorcraft_doc::cancel::is_cancelled() || images::store().is_undecodable(content))
 }
 
 /// Whether all pixels of image `im`, drawn from tiles of its file ([`file_tiles`]), are black and white

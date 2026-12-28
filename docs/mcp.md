@@ -22552,8 +22552,9 @@ is long enough for the size it declares; 512 MiB in the web app;
 32-bit builds keep 2 GiB. So do CMYK TIFFs and BigTIFFs and gray TIFFs with 32-bit offsets when their extra channels
 don't fit. The image decoder reads gray BigTIFFs with extra channels within the usual allowance. An image with a side over
 65,535 pixels is drawn within 2 GiB at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
-reduced size"; the document keeps the whole file; a PNG that isn't interlaced has no `note`, except in the web app, since
-its own pixels are read in tiles where it is drawn larger than that) or, when it can't be read that way, or its file is too short
+reduced size"; the document keeps the whole file; outside the web app, a PNG has no reduced-size `note` if it is neither
+interlaced nor animated, its rows can be read one at a time within the limit, and its file is long enough for the size it
+declares) or, when it can't be read that way, or its file is too short
 for its pixels and they are more than the allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance, or without them for a TIFF refused for how it is laid out, such as one of more than 2,097,152 strips or tiles); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel, but return an error for a TIFF file refused for its layout; an image of at most 134,217,728 pixels, 33,554,432 in the web app, never has a `note` in `links.list`, also when its TIFF is refused for its layout). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,
 counter-clockwise), `placement` and, for a linked file, `fileName`, `location`, `fileSize`, `created`, `modified`.

@@ -122,9 +122,13 @@ fn png_in_bands(samples: Samples, icc: Option<Vec<u8>>, band_bytes: usize) -> Re
 /// The size and the samples of an image whose rows [`png_from_bands`] is given.
 #[derive(Clone, Copy)]
 pub struct Rows {
+    /// Each row has this many pixels.
     pub width: u32,
+    /// The image has this many rows.
     pub height: u32,
+    /// Each pixel uses this channel layout.
     pub layout: ChannelLayout,
+    /// Each channel uses this sample type.
     pub sample: SampleType,
 }
 
@@ -147,7 +151,12 @@ pub fn png_from_bands<E: From<CodecError>>(
     let options = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
     let mut out = PngParts(Vec::new());
     let mut png = PngRows::new(&mut out, &first, height, &options)?;
-    read(&mut |band| Ok(png.push(band)?))?;
+    read(&mut |band| {
+        if band.layout() != layout || band.sample_type() != sample {
+            return Err(CodecError::InvalidImage("the band has a different channel layout or sample type".into()).into());
+        }
+        Ok(png.push(band)?)
+    })?;
     png.finish()?;
     Ok(out)
 }
@@ -231,6 +240,16 @@ mod tests {
         assert!(written(&[0..1, 1..4]).is_err(), "a row is missing");
         let failed = png_from_bands(rows, None, |_| Err(CodecError::InvalidImage("damaged".into()))).err();
         assert!(matches!(failed, Some(CodecError::InvalidImage(why)) if why == "damaged"));
+    }
+
+    #[test]
+    fn bands_must_match_the_declared_layout_and_sample_type() {
+        let rows = Rows { width: 4, height: 2, layout: ChannelLayout::Rgb, sample: SampleType::U8 };
+        let wrong_layout = Image::from_u8(4, 2, ChannelLayout::Gray, vec![0; 8]).unwrap();
+        let wrong_sample = Image::from_u16(4, 2, ChannelLayout::Rgb, &[0; 24]).unwrap();
+        for band in [wrong_layout, wrong_sample] {
+            assert!(matches!(png_from_bands::<CodecError>(rows, None, |push| push(&band)), Err(CodecError::InvalidImage(_))));
+        }
     }
 
     /// Without the memory for a band of rows, a part or the file, there is an error.

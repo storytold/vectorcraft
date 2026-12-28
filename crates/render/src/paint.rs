@@ -389,10 +389,15 @@ pub(crate) fn tiled_sizes(bytes: &[u8]) -> Option<Tiled> {
 /// Whether all pixels of the image `bytes`, one that is [`drawn_in_tiles`], are black and white once
 /// colorized ([`crate::images::bilevel`]), and opaque too for an opaque `stencil`
 /// ([`crate::images::opaque_stencil_bilevel`]). The rows are read from the top until one is not. `None`
-/// when a row can't be read, and after a cancel.
+/// when a row can't be read, when the buffers don't fit, or after a cancel.
 pub(crate) fn rows_bilevel(bytes: &[u8], stencil: bool) -> Option<bool> {
     use craft_image_codecs::{CodecError, PngDecodeRows};
     let r = tiled(bytes)?;
+    let per_pixel = std::mem::size_of::<[u64; 4]>() + std::mem::size_of::<u64>() + std::mem::size_of::<vello_cpu::color::PremulRgba8>();
+    let row_bytes = u64::from(r.size.0) * per_pixel as u64;
+    if r.scratch.saturating_add(row_bytes) > decode_room() {
+        return None;
+    }
     let mut dec = PngDecodeRows::new_bounded_streaming(bytes, &r.row_limits(allowance_for(bytes))).ok().filter(PngDecodeRows::streamable)?;
     let hdr = dec.header();
     let bilevel = |row: &[vello_cpu::color::PremulRgba8]| row.iter().all(|px| crate::images::bilevel_pixel(*px) && (!stencil || px.a == 255));
@@ -474,6 +479,9 @@ fn reduction(bytes: &[u8], allowance: u64) -> Option<Reduction> {
     if pixels == 0 || (pixels.saturating_mul(4) <= allowance && total_bytes <= allowance) {
         return None;
     }
+    if total_bytes > allowance && format == F::Jpeg && vectorcraft_doc::cmyk::jpeg_components(bytes) == Some(4) {
+        return None;
+    }
     // An image of more pixels than the allowance has bytes (four times what it holds as RGBA) is
     // read only from a file that is long enough for them.
     let parts = vectorcraft_doc::reads_in_parts(bytes, pixels);
@@ -507,11 +515,12 @@ fn reduction(bytes: &[u8], allowance: u64) -> Option<Reduction> {
         if total_bytes <= allowance {
             return total_bytes.saturating_add(band);
         }
-        // Past the allowance, count the decoder's copies, JPEG coefficients, and the GIF frame beside the canvas.
+        // Count the decoder's copies, JPEG coefficients and animation buffers.
         let held = vectorcraft_doc::decode::drawn_layout(bytes, format).map_or(0, |l| pixels.saturating_mul(l.held));
         let decoder = match format {
             F::Jpeg => craft_image_codecs::jpeg_worst_case_coefficients(bytes),
             F::Gif => pixels.saturating_mul(4),
+            F::WebP => webp_animation_bytes(bytes, pixels),
             _ => 0,
         };
         total_bytes.max(held).saturating_add(band).saturating_add(decoder)
@@ -519,6 +528,12 @@ fn reduction(bytes: &[u8], allowance: u64) -> Option<Reduction> {
     let past = !rows && total_bytes > allowance;
     let read = !past || (parts && vectorcraft_doc::source::free_memory().is_some());
     read.then_some(Reduction { size: (w, h), to, rows, scratch, convert, past })
+}
+
+/// An animated WebP holds an RGBA canvas and a first frame no larger than the canvas.
+fn webp_animation_bytes(bytes: &[u8], pixels: u64) -> u64 {
+    let animated = bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 2 != 0);
+    if animated { pixels.saturating_mul(8) } else { 0 }
 }
 
 /// Streaming retains rows, not the declared full image. Preserve the renderer's source-pixel
