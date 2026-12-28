@@ -125,6 +125,7 @@ fn encode_checked(
         guides: Vec::new(),
         warnings: Vec::new(),
         left_out: Default::default(),
+        open_curves_filled: None,
     };
     // The limits `document.open` reads the parts of `.cmx` files with. The document it makes of them may
     // hold less, which `opens_whole` checks.
