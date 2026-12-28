@@ -396,7 +396,7 @@ fn reshape_area_takes_untrusted_params() {
 }
 
 /// The coordinate limit applies to a frame as it is on the page, not in the type's own space: a frame
-/// scaled down reaches 5000 pt in each of the commands that reshape it, and one scaled up is refused
+/// scaled down reaches 4000 pt in each of the commands that reshape it, and one scaled up is refused
 /// 5,000,000 pt out.
 #[test]
 fn a_scaled_frame_is_limited_on_the_page() {
@@ -407,14 +407,14 @@ fn a_scaled_frame_is_limited_on_the_page() {
     let all = [[0, 0], [0, 1], [0, 2], [0, 3]];
 
     let (mut s, id) = scaled_area(0.001, "Area");
-    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 5000, "dy": 0})).unwrap();
-    on_page(&s, id, Rect::new(5000.0, 0.0, 5000.12, 0.04));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 4000, "dy": 0})).unwrap();
+    on_page(&s, id, Rect::new(4000.0, 0.0, 4000.12, 0.04));
     // Widened as a bounding box: the frame takes the change, and the type keeps its size.
     s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 1, 0, 0], "typeAreas": true})).unwrap();
-    on_page(&s, id, Rect::new(10000.0, 0.0, 10000.24, 0.04));
+    on_page(&s, id, Rect::new(8000.0, 0.0, 8000.24, 0.04));
     assert_eq!(text(&s, id).xf, Affine::scale(0.001));
     s.execute("text.areaOptions", &json!({"ids": [id.0], "width": 6000})).unwrap();
-    on_page(&s, id, Rect::new(10000.0, 0.0, 16000.0, 0.04));
+    on_page(&s, id, Rect::new(8000.0, 0.0, 14000.0, 0.04));
 
     // A size that would take the frame past the limit is an error, and the options given with it are
     // not set either.
