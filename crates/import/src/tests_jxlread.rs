@@ -383,9 +383,9 @@ fn the_resolution_of_a_large_exif_block_is_read_by_itself() {
         [&super::jxlread::CONTAINER[..], &size, b"Exif", &[0; 4], tiff].concat()
     };
     let (whole, cut) = (file(&tiff), file(&tiff[..tiff.len() - 1]));
-    assert_eq!(super::ppi::jxl(Source::Borrowed(&whole)).unwrap(), Some((300.0, 300.0)));
+    assert_eq!(super::ppi::jxl(Source::Borrowed(&whole)).unwrap().ppi, Some((300.0, 300.0)));
     // A value that ends past the block is none, also when the file goes on.
-    assert_eq!(super::ppi::jxl(Source::Borrowed(&[&cut[..], &[0; 64]].concat())).unwrap(), None);
+    assert_eq!(super::ppi::jxl(Source::Borrowed(&[&cut[..], &[0; 64]].concat())).unwrap().ppi, None);
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("exif.jxl");
@@ -394,7 +394,7 @@ fn the_resolution_of_a_large_exif_block_is_read_by_itself() {
     let read = Rc::new(Cell::new(0));
     let seen = Rc::clone(&read);
     let found = scope(&CancelToken::new(), Some(Rc::new(move |done, _, _| seen.set(done))), || super::ppi::jxl(Source::File(&open)));
-    assert_eq!(found.unwrap(), Some((300.0, 300.0)));
+    assert_eq!(found.unwrap().ppi, Some((300.0, 300.0)));
     // Progress is told once for each MiB that is read.
     assert_eq!(read.get(), 0, "bytes read");
 }

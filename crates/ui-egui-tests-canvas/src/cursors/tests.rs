@@ -253,13 +253,14 @@ fn the_line_tools_add_their_mark_to_the_same_crosshair() {
 }
 
 /// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
-/// new path, a closing release, a straight line and a continued path, the Paintbrush where a stroke closes, and the Pen
-/// family.
+/// new path, a closing release, a straight line and a continued path, the Paintbrush where a stroke closes, the Scissors
+/// where a click cuts nothing, and the Pen family.
 #[test]
 fn a_tools_states_keep_its_point_and_change_its_badge() {
     for states in [
         &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
         &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
+        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
         &drawn([
             Cursor::PenDrawing,
             Cursor::Pen,
