@@ -121,7 +121,7 @@ fn art_width(brush: &Brush, stroke: &StrokeLayer) -> f64 {
     let BrushKind::Art(art) = &set.as_ref().unwrap_or(brush).kind else { return 0.0 };
     let across = art.art.geometric_bounds().map_or(0.0, |b| b.height());
     let widest = stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile).map_or(1.0, |p| p.widest());
-    across * art.width / 100.0 * stroke.width * widest
+    across * art.unrecorded_width(stroke) / 100.0 * stroke.width * widest
 }
 
 /// The bounds of the art that the strokes at `strokes` in type `live` draw with the brushes `named`

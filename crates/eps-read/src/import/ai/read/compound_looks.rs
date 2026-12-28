@@ -10,9 +10,9 @@
 
 use vectorcraft_doc::StrokeAlign;
 
-use super::ops::{look_alike, path_rule, take_checks, varied_stroke};
+use super::ops::{holds_row_copies, look_alike, path_rule, take_checks, varied_stroke};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
-use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, take_place};
+use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, copies_rows, take_place};
 use crate::import::ai::transform_copies;
 
 /// The drawn look of a part of a compound path on the layers, kept until that compound path ends.
@@ -127,13 +127,19 @@ impl Reader<'_> {
 
     /// Does compound path `n` draw as `look`, the drawn looks of its parts, which don't reach into each other's
     /// boxes when `apart`? Each part that `n` paints in another way than the part was compared with is compared
-    /// by itself, so that a large part's paint doesn't hide what a small one differs by. All are then compared
+    /// by itself, so that a large part's paint doesn't hide what a small one differs by, and its look has to
+    /// hold the copies of the Transforms on the fills and strokes. All are then compared
     /// together, unless `n` paints each part as it paints the part alone ([`by_part`]).
     fn draws_as_parts(&mut self, n: &Node, look: &Node, apart: bool) -> bool {
         let (Some(parts), Some(looks)) = (n.children(), look.children()) else { return false };
         for (part, look) in parts.iter().zip(looks) {
             let compared = matches!(part.kind, NodeKind::Path { .. }) && part.appearance == n.appearance && path_rule(part) == path_rule(n);
-            if !compared && !self.painted_as_look(&painted_by(part, n), look, true) {
+            if compared {
+                continue;
+            }
+            let part = painted_by(part, n);
+            let copies = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
+            if !holds_row_copies(&part, &part.appearance, (look, true), copies) || !self.painted_as_look(&part, look, true) {
                 return false;
             }
         }
@@ -149,7 +155,8 @@ impl Reader<'_> {
         if widths && varied.is_none() && n.appearance.items.iter().any(shows_widths) {
             return false;
         }
-        let stroked = varied.is_some() || aligns_dashes(&n.appearance) || transform_copies(&n.appearance) == 0;
+        let copied = transform_copies(&n.appearance) > 0 || copies_rows(&n.appearance);
+        let stroked = varied.is_some() || aligns_dashes(&n.appearance) || !copied;
         if !take_checks(n, &n.appearance, stroked, &mut self.dash_checks, &mut self.copy_checks) {
             return false;
         }

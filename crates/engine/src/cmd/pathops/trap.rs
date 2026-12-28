@@ -77,7 +77,7 @@ fn trap_fill(n: &Node, path: &PathData) -> Paint {
             g.pin(t.local_bounds());
             g.transform(t.xf);
         }
-        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = t.xf * *xf,
+        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf),
         (_, Paint::Gradient(g)) => {
             if let Some(bounds) = path.bounds() {
                 g.pin(bounds);

@@ -13,6 +13,7 @@ use vectorcraft_doc::{
 use super::*;
 
 mod copies;
+mod effect_pixels;
 mod expanded;
 mod on_path;
 mod placed_brushes;
@@ -8440,6 +8441,7 @@ fn a_pattern_is_placed_by_its_tiles_written_height() {
 fn a_pattern_swatch_that_places_nothing_is_reported_left_out() {
     let odd = [
         ("flat", Affine::scale_non_uniform(1.0, 0.0)),
+        ("flat until its numbers are rounded", Affine::new([1.0 / 3.0, 2.0 / 3.0, 1.0, 2.0, 0.0, 0.0])),
         ("not a number", Affine::translate((f64::NAN, 0.0))),
         ("too large", Affine::scale(1e200)),
         ("too small", Affine::scale(1e-7)),
@@ -10568,6 +10570,42 @@ fn bunri_kinshi_comes_back_with_or_without_a_pair() {
     }
 }
 
+/// Each paragraph's Roman Hanging Punctuation, Kurikaeshi Moji Shori and Single-line or Every-line
+/// Composer come back, and nothing is reported. The Standard and Balanced Composers are reported, and
+/// come back as the Single-line Composer when they break one line at a time, else as the Every-line one.
+#[test]
+fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
+    use vectorcraft_doc::{Composer, ParaStyle};
+    let para = |(roman_hanging, kurikaeshi_moji_shori, composer): (bool, bool, Composer)| ParaStyle {
+        roman_hanging,
+        kurikaeshi_moji_shori,
+        composer,
+        ..ParaStyle::default()
+    };
+    let read = |cases: &[(bool, bool, Composer)]| -> (Vec<_>, Vec<String>) {
+        let paras: Vec<ParaStyle> = cases.iter().copied().map(para).collect();
+        let doc = in_paragraph_styles((200.0, 100.0), &[], &paras);
+        let back = first_type(&read_back(&doc));
+        let settings = back.paragraph_styles().iter().map(|p| (p.roman_hanging, p.kurikaeshi_moji_shori, p.composer)).collect();
+        (settings, export_ai_editing(&doc, &opts()).unwrap().warnings)
+    };
+    let held = [
+        (true, false, Composer::SingleLine),
+        (false, true, Composer::EveryLine),
+        (false, false, Composer::SingleLine),
+        (true, true, Composer::EveryLine),
+    ];
+    assert_eq!(read(&held), (held.to_vec(), vec![]));
+    for (composer, back) in [
+        (Composer::StandardSingleLine, Composer::SingleLine),
+        (Composer::StandardEveryLine, Composer::EveryLine),
+        (Composer::Balanced, Composer::EveryLine),
+    ] {
+        let reported = vec![writer::TYPE_ATTRIBUTES.to_string()];
+        assert_eq!(read(&[(false, false, composer)]), (vec![(false, false, back)], reported), "{composer:?}");
+    }
+}
+
 /// Each paragraph's Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi come back, and
 /// nothing is reported: every value of each, mixed across the paragraphs of one object, Burasagari
 /// and Bunri-Kinshi kept under Kinsoku None. The text document lists the Hard and Soft sets, and
@@ -10640,7 +10678,7 @@ fn kinsoku_settings_come_back_on_each_paragraph() {
     let mut lossy = doc.clone();
     let id = lossy.layers[0].children().unwrap()[0].id;
     if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
@@ -10864,6 +10902,89 @@ fn type_painted_with_a_pattern_reads_back_with_the_pattern_in_place() {
     assert_eq!(letters.iter().filter(|(_, [fill, _])| fill.is_some()).count(), "DOTSTURNEDMovedAreaPath".len());
     assert_eq!(letters.iter().filter(|(_, [_, stroke])| stroke.is_some()).count(), "TURNED".len());
     assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// Type and a path whose pattern is placed by a matrix that flattens it, so that it paints nothing,
+/// are written with that pattern and read back with it, with no warning.
+#[test]
+fn a_pattern_that_paints_nothing_is_kept_on_type_and_on_a_path() {
+    // GUARDS: the type was written as its outlines in gray, and the path in gray.
+    let flat = patterned("Dots", Affine::new([0.0, 0.0, 0.0, 0.0, 30.0, 40.0]));
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let look = vectorcraft_doc::CharStyle { fill: flat.clone(), ..style(24.0, Color::BLACK) };
+    let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Clear", look));
+    put(&mut doc, n);
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), vec![AppearanceItem::Fill(FillLayer::new(flat.clone()))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(patterned_letters(&doc).iter().filter(|(_, [fill, _])| fill.is_some()).count(), "Clear".len());
+    assert_same_patterns(&back, &doc);
+    let kept = back.layers[0].children().unwrap().iter().filter(|n| n.appearance.fill_paint() == flat).count();
+    assert_eq!(kept, 1, "{:?}", lines(&back));
+
+    // Turned type with a tile flattened to a line, which the type's matrix would round to a sliver.
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let line = patterned("Dots", Affine::new([0.25, 0.5, 0.75, 1.5, 0.0, 0.0]));
+    let look = vectorcraft_doc::CharStyle { fill: line, ..style(24.0, Color::BLACK) };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Turned", look);
+    t.xf = Affine::translate((100.0, 100.0)) * Affine::rotate(1.0);
+    let n = text_node(&mut doc, t);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let letters = patterned_letters(&read_back(&doc));
+    assert_eq!(letters.iter().map(|(c, _)| *c).collect::<String>(), "Turned");
+    for (c, [fill, _]) in &letters {
+        let Some((name, at)) = fill else { panic!("{c}: no pattern") };
+        assert_eq!(name, "Dots");
+        assert!(at.determinant().abs() < 1e-12, "{c}: {at:?}");
+    }
+
+    // A path on a large canvas, whose art is written at a tenth of its size.
+    let mut doc = on_large_canvas(named_patterns(&["Dots"], vec![]));
+    let line = patterned("Dots", Affine::new([1.0, 3.0, 3.0, 9.0, 0.0, 0.0]));
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 40.0, 140.0, 80.0)), vec![AppearanceItem::Fill(FillLayer::new(line))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let flat = |n: &&Arc<Node>| matches!(n.appearance.fill_paint(), Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0);
+    assert_eq!(back.layers[0].children().unwrap().iter().filter(flat).count(), 1, "{:?}", lines(&back));
+}
+
+/// A pattern whose matrix is flat but for its last digit paints, so a path isn't written with a flat
+/// matrix for it: it is gray, with a warning. A flat matrix is written as it is.
+#[test]
+fn a_pattern_that_is_nearly_flat_is_not_written_as_one_that_paints_nothing() {
+    for (last, written) in [(1.0, true), (1.0 + f64::EPSILON, false)] {
+        let mut doc = named_patterns(&["Dots"], vec![]);
+        let fill = patterned("Dots", Affine::new([1.0, 1.0, 1.0, last, 0.0, 0.0]));
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), vec![AppearanceItem::Fill(FillLayer::new(fill))]);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        // GUARDS: the nearly flat matrix was written as zeros, with no warning.
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), !written, "{last}: {:?}", out.warnings);
+        let text = program(&doc);
+        // The swatch and the document's first rectangle have the pattern unscaled.
+        let fills: Vec<[f64; 4]> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("(Dots) 0 0 1 1 0 0 0 0 0 [")?.strip_suffix("] p"))
+            .map(|m| m.split(' ').map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>())
+            .map(|m| [m[0], m[1], m[2], m[3]])
+            .filter(|m| *m != [1.0, 0.0, 0.0, 1.0])
+            .collect();
+        assert_eq!(fills.len(), usize::from(written), "{last}: {fills:?}");
+        assert!(fills.iter().all(|[a, b, c, d]| a * d == b * c && *a != 0.0), "{last}: {fills:?}");
+        let back = read_back(&doc);
+        let paints: Vec<Paint> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.fill_paint()).collect();
+        let [Paint::Pattern { .. }, paint] = &paints[..] else { panic!("{last}: {paints:?}") };
+        match paint {
+            Paint::Pattern { pattern, xf } => assert!(written && pattern == "Dots" && xf.determinant() == 0.0, "{last}: {xf:?}"),
+            other => assert!(!written && *other == solid(Color::gray(0.5)), "{last}: {other:?}"),
+        }
+    }
 }
 
 /// On a large canvas, whose art is written at a tenth of its size, type keeps its patterns where
@@ -11703,11 +11824,11 @@ fn insert_aki_comes_back() {
         assert_eq!(decoded.matches(key).count(), count, "{key}: {decoded}");
     }
     assert_eq!(decoded.matches("/49 ").count() + decoded.matches("/50 ").count(), 5, "{decoded}");
-    // Underline is still left out, and reported.
+    // No Break is still left out, and reported.
     let mut lossy = doc.clone();
     let id = lossy.layers[0].children().unwrap()[0].id;
     if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
@@ -11766,6 +11887,45 @@ fn kerning_turned_off_or_optical_comes_back() {
         assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, want, "{kerning} {optical}");
         let first = texts(&read_back(&other))[0].runs[0].style.clone();
         assert_eq!((first.kerning, first.optical_kerning), (read, optical), "{kerning} {optical}");
+    }
+}
+
+/// Proportional Metrics of East Asian type with automatic kerning comes back on or off: on, the run
+/// writes no kerning method, and off, the method that kerns Roman type alone (3). It can't be written
+/// beside another method or for other characters, which is reported.
+#[test]
+fn proportional_metrics_of_east_asian_type_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let on = CharStyle { proportional_metrics: true, ..style(14.0, Color::BLACK) };
+    let off = style(14.0, Color::BLACK);
+    let kerned = |st: &CharStyle, kerning: f64| CharStyle { kerning: Some(kerning), ..st.clone() };
+    let optical = CharStyle { optical_kerning: true, ..on.clone() };
+    // The text and its style, the method written, and whether it comes back as it was.
+    for (text, st, method, kept) in [
+        ("かな", on.clone(), None, true),
+        ("かな", off.clone(), Some(3), true),
+        ("かな", kerned(&on, 40.0), None, true),
+        ("かな", kerned(&off, 40.0), Some(3), true),
+        ("かな", kerned(&off, 0.0), Some(0), true),
+        ("かな", kerned(&on, 0.0), Some(0), false),
+        ("かな", optical, Some(2), false),
+        ("Kana", off, None, true),
+        ("Kana", on, None, false),
+    ] {
+        let case = format!("{text} {:?} {} {}", st.kerning, st.optical_kerning, st.proportional_metrics);
+        let doc = one_text(TextObject::point(craft_geom::Point::new(20.0, 40.0), text, st.clone()));
+        let want: &[&str] = if kept { &[] } else { &[writer::TYPE_ATTRIBUTES] };
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, want, "{case}");
+        // A paragraph's keys 11 and 12 are its hyphenation.
+        let decoded = text_document(&program(&doc)).replace("/11 3 /12 3 ", "");
+        let methods: Vec<i32> = (0..4).filter(|m| decoded.contains(&format!("/11 {m} "))).collect();
+        assert_eq!(methods, Vec::from_iter(method), "{case}: {decoded}");
+        let back = only_text(&read_back(&doc)).runs[0].style.clone();
+        assert_eq!(
+            (back.proportional_metrics, back.kerning, back.optical_kerning),
+            (st.proportional_metrics && kept, st.kerning, st.optical_kerning),
+            "{case}"
+        );
     }
 }
 
@@ -12205,12 +12365,12 @@ fn the_language_of_type_comes_back() {
 
 /// A paragraph's hyphenation options (keys 10 to 15) and justification spacing and Auto Leading
 /// (keys 17 to 19 and 7) come back, at the ends of their ranges too, with nothing reported; a
-/// paragraph with the defaults writes none of these keys. Single Word Justification, an Auto Leading
-/// of 0 and hyphenation options out of the reader's ranges are reported and come back as the
-/// defaults, the options next to them as they were.
+/// paragraph with the defaults writes none of these keys. An Auto Leading of 0 and hyphenation
+/// options out of the reader's ranges are reported and come back as the defaults, the options next to
+/// them as they were.
 #[test]
 fn hyphenation_and_justification_options_come_back() {
-    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaStyle, SingleWordJustify, TextObject};
+    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaStyle, TextObject};
     let point = |text: &str| TextObject::point(craft_geom::Point::new(20.0, 40.0), text, style(14.0, Color::BLACK));
     let own = |hyphenation: HyphenationOptions, justification: JustificationOptions| ParaStyle { hyphenation, justification, ..ParaStyle::default() };
     let (h, j) = (HyphenationOptions::default(), JustificationOptions::default());
@@ -12264,7 +12424,6 @@ fn hyphenation_and_justification_options_come_back() {
     assert_eq!((read.letter_spacing, read.auto_leading), ([0.0, 33.3333, 50.0], 114.9902));
     // What the reader doesn't read, and what comes back in its place.
     let cases = [
-        (h.clone(), JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..j.clone() }, h.clone(), j.clone()),
         (h.clone(), JustificationOptions { auto_leading: 0.0, ..j.clone() }, h.clone(), j.clone()),
         (
             HyphenationOptions { words_longer_than: 26, hyphen_limit: 2, ..h.clone() },
@@ -12288,10 +12447,73 @@ fn hyphenation_and_justification_options_come_back() {
     }
 }
 
+/// Single Word Justification (key 20) and the side of a justified paragraph's last line (key 0) come
+/// back with nothing reported. A right-to-left paragraph's left and right are written as each other's,
+/// as other apps read them.
+#[test]
+fn single_word_justification_and_the_last_lines_side_come_back() {
+    use vectorcraft_doc::{JustificationOptions, Justify, ParaDirection, ParaStyle, SingleWordJustify, TextObject};
+    let rtl = Some(ParaDirection::RightToLeft);
+    let para = |justify: Justify, single_word: SingleWordJustify, direction: Option<ParaDirection>| ParaStyle {
+        justify,
+        direction,
+        justification: JustificationOptions { single_word, ..JustificationOptions::default() },
+        ..ParaStyle::default()
+    };
+    for (justify, single_word, direction, side, single) in [
+        (Justify::JustifyLeft, SingleWordJustify::AlignLeft, None, 3, 0),
+        (Justify::JustifyRight, SingleWordJustify::AlignRight, None, 4, 1),
+        (Justify::JustifyCenter, SingleWordJustify::AlignCenter, None, 5, 2),
+        (Justify::JustifyRight, SingleWordJustify::AlignRight, rtl, 3, 0),
+        (Justify::JustifyLeft, SingleWordJustify::AlignLeft, rtl, 4, 1),
+        (Justify::JustifyCenter, SingleWordJustify::AlignCenter, rtl, 5, 2),
+    ] {
+        let own = para(justify, single_word, direction);
+        let label = format!("{justify:?} {single_word:?} {direction:?}");
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "Word", style(14.0, Color::BLACK));
+        t.set_all_paras(own.clone());
+        let doc = one_text(t);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{label}: {warnings:?}");
+        let back = only_text(&read_back(&doc)).para.clone();
+        assert_eq!((back.justify, back.justification, back.direction), (own.justify, own.justification, own.direction), "{label}");
+        let decoded = text_document(&program(&doc));
+        assert!(decoded.contains(&format!("/5 << /0 {side} ")), "{label}: {decoded}");
+        assert!(decoded.contains(&format!("/19 [ 1.0 1.0 1.0 ] /20 {single} ")), "{label}: {decoded}");
+    }
+}
+
+/// A paragraph style that sets only a direction, over a Normal that aligns single words left, writes
+/// that alignment turned round for its direction: it and its paragraphs keep it. A paragraph in the
+/// style with Full Justify keeps that.
+#[test]
+fn single_word_justification_keeps_its_side_in_a_style_of_the_other_direction() {
+    use serde_json::json;
+    use vectorcraft_doc::{JustificationOptions, ParaDirection, ParaStyle, SingleWordJustify};
+    let options = |single_word| JustificationOptions { single_word, ..JustificationOptions::default() };
+    let left = options(SingleWordJustify::AlignLeft);
+    let styles = [(NORMAL_PARAGRAPH, json!({"justification": left})), ("Arabic", json!({"direction": ParaDirection::RightToLeft}))];
+    let arabic = |justification: JustificationOptions| ParaStyle {
+        style_name: Some("Arabic".into()),
+        direction: Some(ParaDirection::RightToLeft),
+        justification,
+        ..ParaStyle::default()
+    };
+    let paras = [ParaStyle { justification: left.clone(), ..ParaStyle::default() }, arabic(left.clone()), arabic(JustificationOptions::default())];
+    let doc = in_paragraph_styles((200.0, 100.0), &styles, &paras);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let back = read_back(&doc);
+    assert_eq!(numbers(&paragraph_style_attr(&back, NORMAL_PARAGRAPH, "justification")), numbers(&json!(left)));
+    assert!(set_attributes(&back.para_styles, "Arabic").get("justification").is_none(), "the style still takes Normal's options");
+    let held = |p: &ParaStyle| (p.style_name.clone(), p.direction, p.justification.clone());
+    assert_eq!(first_type(&back).paragraph_styles().iter().map(held).collect::<Vec<_>>(), paras.iter().map(held).collect::<Vec<_>>());
+}
+
 /// A paragraph's tab stops come back at their positions with their alignments, with nothing reported
-/// (key 30), and the type lays out as it did; a paragraph without stops writes no key 30. Leaders, a
-/// decimal stop aligned on another character and a stop past the reader's positions are reported and
-/// left out, the other stops kept.
+/// (key 30), and the type lays out as it did; a paragraph without stops writes no key 30. So do their
+/// leaders and the characters decimal stops align on. A leader's characters past the eighth, control
+/// characters and a stop past the reader's positions are reported and left out, the other stops kept.
 #[test]
 fn tab_stops_come_back() {
     use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
@@ -12317,13 +12539,17 @@ fn tab_stops_come_back() {
     let decoded = text_document(&program(&doc));
     let key = "/30 << /0 [ << /0 0.0 /1 0 >> << /0 60.25 /1 1 >> << /0 120.0 /1 2 >> << /0 180.5 /1 3 >> ] >>";
     assert_eq!((decoded.matches(key).count(), decoded.matches("/30 ").count()), (1, 1), "{decoded}");
-    // The character of a stop that isn't decimal draws nothing: nothing is lost.
-    let comma = TabStop { align_on: ',', ..stop(50.0, TabAlign::Right) };
-    assert!(export_ai_editing(&one_text(text("a\tb", vec![comma])), &opts()).unwrap().warnings.is_empty());
+    let led = |position: f64, leader: &str| TabStop { leader: leader.into(), ..stop(position, TabAlign::Right) };
+    let on = |position: f64, align: TabAlign, align_on: char| TabStop { align_on, ..stop(position, align) };
+    let marked = vec![led(50.0, ". "), led(90.0, "(\\)·→…12"), on(130.0, TabAlign::Decimal, ','), on(170.0, TabAlign::Right, '€')];
+    let doc = one_text(text("a\tb\tc\t1,50\td", marked.clone()));
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new());
+    assert_eq!(only_text(&read_back(&doc)).para.tabs, marked);
     let kept = stop(20.0, TabAlign::Left);
     for (lossy, read) in [
-        (TabStop { leader: ". ".into(), ..stop(50.0, TabAlign::Right) }, Some(stop(50.0, TabAlign::Right))),
-        (TabStop { align_on: ',', ..stop(50.0, TabAlign::Decimal) }, Some(stop(50.0, TabAlign::Decimal))),
+        (led(50.0, "123456789"), Some(led(50.0, "12345678"))),
+        (led(50.0, "\u{1}."), Some(led(50.0, "."))),
+        (on(50.0, TabAlign::Decimal, '\t'), Some(stop(50.0, TabAlign::Decimal))),
         (stop(100_001.0, TabAlign::Left), None),
     ] {
         let doc = one_text(text("a\tb", vec![kept.clone(), lossy.clone()]));
@@ -12345,6 +12571,60 @@ fn tab_stops_come_back() {
     for doc in [full, over] {
         assert_eq!(only_text(&read_back(&doc)).para.tabs.len(), crate::import::MAX_TABS);
     }
+}
+
+/// Underline, Strikethrough and the OpenType features the text document has keys for come back in
+/// type, and in character and paragraph styles, with nothing reported. Type that turns off what its
+/// style turns on stays so. Of a list with another feature, the held ones come back, with a warning.
+#[test]
+fn lines_and_open_type_settings_come_back() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let set = |underline: bool, strikethrough: bool, features: &[&str]| CharStyle {
+        underline,
+        strikethrough,
+        features: features.iter().map(|f| f.to_string()).collect(),
+        ..style(14.0, Color::BLACK)
+    };
+    let lines = |runs: &[TextRun]| -> Vec<_> {
+        runs.iter().map(|r| (r.text.trim_end().to_string(), r.style.underline, r.style.strikethrough, r.style.features.clone())).collect()
+    };
+    let warnings = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings;
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", style(14.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("Both ", set(true, true, &[])),
+        TextRun::new("many ", set(true, false, &["-liga", "-calt", "dlig", "frac", "onum", "ordn", "swsh", "salt", "titl", "pnum"])),
+        TextRun::new("123 ", set(false, true, &["tnum", "lnum"])),
+        TextRun::new("plain", set(false, false, &[])),
+    ];
+    let doc = one_text(t.clone());
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    assert_eq!(lines(&only_text(&read_back(&doc)).runs), lines(&t.runs));
+    let decoded = text_document(&program(&doc));
+    assert_eq!(decoded.matches("/15 1 /16 1 ").count(), 1, "{decoded}");
+    t.runs = vec![TextRun::new("Alternates", set(false, false, &["ss01", "dlig"]))];
+    let doc = one_text(t);
+    assert_eq!(warnings(&doc), [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(only_text(&read_back(&doc)).runs[0].style.features, ["dlig"]);
+
+    let attrs = json!({"underline": true, "strikethrough": false, "features": ["-liga", "dlig"]});
+    let linked = |st: CharStyle| CharStyle { style_name: Some("Lined".into()), ..st };
+    let runs = vec![linked(set(true, false, &["-liga", "dlig"])), linked(set(false, true, &[]))];
+    let doc = in_character_styles((200.0, 100.0), &[("Lined", attrs.clone())], runs);
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    let back = read_back(&doc);
+    assert_eq!(character_style_attributes(&back, "Lined"), ["features", "strikethrough", "underline"]);
+    for key in ["features", "strikethrough", "underline"] {
+        assert_eq!(character_style_attr(&back, "Lined", key), attrs[key], "{key}");
+    }
+    assert_eq!(lines(&first_type(&back).runs), lines(&first_type(&doc).runs));
+
+    let runs = vec![TextRun::new("In the style ", set(true, false, &["-liga", "dlig"])), TextRun::new("not", set(false, true, &[]))];
+    let doc = in_type_styles((200.0, 100.0), &[("Body", attrs.clone())], &[Some("Body")], runs.clone());
+    assert_eq!(warnings(&doc), Vec::<String>::new());
+    let back = read_back(&doc);
+    assert_eq!(type_attributes(&back, "Body"), attrs);
+    assert_eq!(lines(&first_type(&back).runs), lines(&runs));
 }
 
 /// Type that is scaled keeps the lengths it draws: its tab stops and hyphenation zone come back
@@ -12812,7 +13092,7 @@ fn a_story_split_between_frames_comes_back_whole() {
     let second_id = doc.text_threads[0][1];
     let mut lossy = doc.clone();
     if let NodeKind::Text(t) = &mut lossy.node_mut(second_id).unwrap().kind {
-        t.runs[0].style.underline = true;
+        t.runs[0].style.no_break = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
     // So is a paragraph split between the frames whose second part has other attributes.
@@ -12993,9 +13273,11 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         HyphenationOptions, JustificationOptions, Mojikumi, MojikumiSet, ParaDirection, ParaStyle, SingleWordJustify, TabAlign, TabStop,
     };
     let stop = |position: f64, align: TabAlign, leader: &str, align_on: char| TabStop { position, align, leader: leader.into(), align_on };
-    let leading = JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() };
+    let single_word = JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..JustificationOptions::default() };
     for (attrs, set) in [
-        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (json!({"korean_line_break_anywhere": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (json!({"composer": "standardSingleLine", "space_after": 4.0}), json!({"composer": "singleLine", "space_after": 4.0})),
+        (json!({"composer": "balanced", "space_after": 4.0}), json!({"composer": "everyLine", "space_after": 4.0})),
         (
             json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
             json!({"direction": null, "justify": "Left", "left_indent": 7.0, "space_after": 4.0}),
@@ -13003,12 +13285,11 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         (json!({"left_indent": "wide", "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 1e9, "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
-        (json!({"tabs": [stop(30.0, TabAlign::Right, ". ", '.')]}), json!({"tabs": [stop(30.0, TabAlign::Right, "", '.')]})),
-        (json!({"tabs": [stop(40.0, TabAlign::Decimal, "", ',')]}), json!({"tabs": [stop(40.0, TabAlign::Decimal, "", '.')]})),
         (
-            json!({"justification": JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..leading.clone() }}),
-            json!({"justification": leading}),
+            json!({"tabs": [stop(30.0, TabAlign::Right, "123456789", '.'), stop(40.0, TabAlign::Decimal, "", ',')]}),
+            json!({"tabs": [stop(30.0, TabAlign::Right, "12345678", '.'), stop(40.0, TabAlign::Decimal, "", ',')]}),
         ),
+        (json!({"justification": JustificationOptions { auto_leading: 0.0, ..single_word.clone() }}), json!({"justification": single_word})),
         (
             json!({"hyphenation": HyphenationOptions { words_longer_than: 26, after_first: 2, ..HyphenationOptions::default() }}),
             json!({"hyphenation": HyphenationOptions { after_first: 2, ..HyphenationOptions::default() }}),
@@ -13023,7 +13304,9 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
     }
     // The warning lists the options and tab stops as held.
-    for held in ["hyphenation on or off and its options", "justification spacing and auto leading", "tab stops (without leaders"] {
+    for held in
+        ["hyphenation on or off and its options", "justification spacing and auto leading, Single Word Justification", "tab stops with their leaders"]
+    {
         assert!(writer::PARAGRAPH_STYLES.contains(held), "{held}: {}", writer::PARAGRAPH_STYLES);
     }
 }
@@ -13148,6 +13431,10 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         ("Hyphenate", json!({"hyphenate": true}), json!({"hyphenate": true})),
         ("Bunri", json!({"bunri_kinshi": true}), json!({"bunri_kinshi": true})),
         ("Burasagari", json!({"burasagari": Burasagari::Forced}), json!({"burasagari": Burasagari::Forced})),
+        same("Hanging", json!({"roman_hanging": true})),
+        same("Repeat", json!({"kurikaeshi_moji_shori": true})),
+        same("Single-line", json!({"composer": "singleLine"})),
+        same("Every-line", json!({"composer": "everyLine"})),
         ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
         ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
         ("Mojikumi", json!({"mojikumi": Mojikumi::BetaGumi}), json!({"mojikumi": Mojikumi::BetaGumi, "mojikumi_set": null})),
@@ -13188,7 +13475,7 @@ fn character_attributes_of_a_paragraph_style_are_reported() {
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
         doc.para_styles[0].char_attrs = json!({"size": 18.0}).as_object().unwrap().clone();
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
-        doc.para_styles[0].char_attrs = json!({"size": 18.0, "underline": true}).as_object().unwrap().clone();
+        doc.para_styles[0].char_attrs = json!({"size": 18.0, "noBreak": true}).as_object().unwrap().clone();
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{name}");
         let back = read_back(&doc);
         assert_eq!(paragraph_style_attr(&back, name, "left_indent"), json!(7.0), "{name}");
@@ -13443,7 +13730,9 @@ fn character_styles_the_reader_would_not_take_are_reported() {
 
     let (lab, red) = (solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 }), solid(Color::rgb(1.0, 0.0, 0.0)));
     for (attrs, set) in [
-        (json!({"underline": true}), vec![]),
+        (json!({"noBreak": true}), vec![]),
+        // OpenType features without a key, beside one that has one.
+        (json!({"features": ["ss01", "dlig"]}), vec!["features"]),
         // Leading that type can't have.
         (json!({"leading": -30.0}), vec![]),
         // Manual kerning, whichever automatic kerning is beside it.
@@ -13480,7 +13769,7 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
     // a warning: type in the style looks the same. A stroke's attributes at those values come back.
     let attrs = json!({
-        "tracking": 5.0, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false,
+        "tracking": 5.0, "stroke_dash": null, "warichuLines": 2, "noBreak": false,
         "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
     });
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
@@ -14112,8 +14401,8 @@ fn type_keeps_its_look_over_a_character_style_and_paragraph_styles() {
 fn character_attributes_of_paragraph_styles_the_data_cant_hold_are_reported() {
     use serde_json::json;
     for (paragraph, chars, set) in [
-        (json!({}), json!({"underline": true, "size": 9.0}), json!({"size": 9.0})),
-        (json!({"roman_hanging": true}), json!({"underline": true, "size": 9.0}), json!({"size": 9.0})),
+        (json!({}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
+        (json!({"korean_line_break_anywhere": true}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
         (json!({}), json!({"size": "large", "tracking": 5.0}), json!({"tracking": 5.0})),
         (json!({}), json!({"size": 1e9}), json!({})),
     ] {
@@ -14468,7 +14757,7 @@ fn type_the_data_cant_hold_is_written_as_its_outlines() {
 fn type_attributes_the_data_cant_hold_are_reported() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    let st = vectorcraft_doc::CharStyle { underline: true, ..style(18.0, Color::BLACK) };
+    let st = vectorcraft_doc::CharStyle { features: vec!["ss01".into()], ..style(18.0, Color::BLACK) };
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Under", st);
     let t = text_node(&mut doc, t);
     doc.insert(Some(layer), usize::MAX, t).unwrap();
@@ -15142,6 +15431,71 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
         let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
         assert_eq!((t.area.first_baseline, t.area.first_baseline_min), (kind, min), "{kind:?}");
     }
+}
+
+/// Area type's inset spacing comes back, also from type drawn larger and from a large canvas,
+/// without a warning. One longer than the reader takes is left out and reported, and the type stays.
+#[test]
+fn area_type_s_inset_spacing_comes_back() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    // The warnings, the inset read back in document points, and whether the frame has a key for it
+    // (after its gutter between columns), of area type drawn at `drawn` times its size on a page
+    // `width` wide.
+    let saved = |inset: f64, drawn: f64, width: f64| {
+        let mut d = Document::new(width, 200.0);
+        let layer = d.layers[0].id;
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
+        area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
+        area.xf = Affine::scale(drawn);
+        area.area.inset = inset;
+        let area_gutter = area.area.gutter;
+        let n = text_node(&mut d, area);
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&d, &opts()).unwrap();
+        let back = read_back(&d);
+        let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
+        assert_eq!(t.plain_text(), "Area", "inset {inset}, drawn at {drawn}");
+        // A large canvas is written at a tenth of its size.
+        let gutter = area_gutter * drawn / if width > 10_000.0 { 10.0 } else { 1.0 };
+        let decoded = text_document(&program(&d));
+        assert!(decoded.contains(&format!("/8 {gutter:?} ")), "{decoded}");
+        (out.warnings, r3(t.area.inset * t.xf.as_coeffs()[0]), decoded.contains(&format!("/8 {gutter:?} /9 ")))
+    };
+    for (inset, drawn, width) in [(0.0, 1.0, 300.0), (8.0, 1.0, 300.0), (8.0, 2.0, 300.0), (8.0, 1.0, 20_000.0)] {
+        assert_eq!(saved(inset, drawn, width), (vec![], r3(inset * drawn), inset > 0.0), "inset {inset}, drawn at {drawn}, on {width}");
+    }
+    // The large canvas's own units hold 20,000 points, but the reader caps the length in points.
+    for width in [300.0, 20_000.0] {
+        assert_eq!(saved(20_000.0, 1.0, width), (vec![writer::TYPE_ATTRIBUTES.to_string()], r3(0.0), false), "on {width}");
+    }
+}
+
+/// Each frame of threaded area type comes back with its own inset spacing.
+#[test]
+fn threaded_frames_come_back_with_their_own_insets() {
+    use vectorcraft_doc::{TextKind, TextObject, TextRun};
+    let mut d = Document::new(300.0, 200.0);
+    let layer = d.layers[0].id;
+    let mut first = TextObject::point(craft_geom::Point::ZERO, "A story that runs from one frame into the next.", style(12.0, Color::BLACK));
+    first.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    first.xf = Affine::IDENTITY;
+    first.area.inset = 3.0;
+    let mut second = first.clone();
+    second.runs = vec![TextRun::new("", style(12.0, Color::BLACK))];
+    second.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 80.0, 120.0, 180.0)) };
+    second.area.inset = 5.0;
+    let (first, second) = (text_node(&mut d, first), text_node(&mut d, second));
+    d.text_threads.push(vec![first.id, second.id]);
+    d.insert(Some(layer), usize::MAX, first).unwrap();
+    d.insert(Some(layer), usize::MAX, second).unwrap();
+    let warnings = export_ai_editing(&d, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let back = read_back(&d);
+    let insets = back.text_threads.iter().flatten().map(|id| match back.node(*id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => r3(t.area.inset),
+        other => panic!("type: {other:?}"),
+    });
+    assert_eq!(insets.collect::<Vec<_>>(), [r3(3.0), r3(5.0)]);
 }
 
 /// A minimum first baseline with the Ascent first baseline is reported, and kept with the others.
@@ -19068,7 +19422,7 @@ fn type_with_an_effect_keeps_its_variable() {
 /// path, or on a large canvas, dashes aligned to corners on two strokes, on a hidden stroke alone, too
 /// fine to compare with the outlines, beside a brushed stroke, of more lengths than a style holds, under
 /// a drop shadow, which the outlines leave out, or with an arrowhead), its story leaves out what it
-/// paints (an underline, its type path's fill, a character's pattern that can't be written as a pattern:
+/// paints (small capitals at a size of their own, its type path's fill, a character's pattern that can't be written as a pattern:
 /// bricks, one repeat of them past the object limit), it is in a thread with a frame whose appearance is
 /// one of these, or it is somewhere a style isn't written on type (in perspective, an opacity mask's
 /// art, a clipping object). So is type with a Warp, a brush, a gradient, a pattern or dashes aligned to
@@ -19098,10 +19452,10 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             t.runs[0].style.fill = patterned("Dots", Affine::IDENTITY);
             put(doc, n);
         }),
-        ("an underline", |doc| {
+        ("small capitals at another size than the document's", |doc| {
             let mut n = with(doc, vec![], vec![drop_shadow()]);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.runs[0].style.underline = true;
+            t.runs[0].style.small_caps = Some(80.0);
             put(doc, n);
         }),
         ("a painted type path", |doc| {
@@ -19218,9 +19572,9 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![tiled_stroke("Dots", Affine::IDENTITY, 2.0)], vec![]);
             put(doc, n);
         }),
-        ("a pattern with a flat placement", |doc| {
+        ("a pattern with a placement that is flat only as it is written", |doc| {
             *doc = tiled_document(200.0, 100.0, &["Dots"]);
-            let n = with(doc, vec![tiled_fill("Dots", Affine::scale_non_uniform(1.0, 0.0))], vec![]);
+            let n = with(doc, vec![tiled_fill("Dots", Affine::scale_non_uniform(1.0, 1e-13))], vec![]);
             put(doc, n);
         }),
         ("one pattern at two places", |doc| {
@@ -19584,15 +19938,15 @@ fn threaded_type_with_appearances_and_opacity_masks_keeps_both() {
     assert_eq!(text.matches("(AI9_Mask)").count(), 3, "{text}");
 }
 
-/// A frame without an appearance of its own whose underline the text document leaves out only warns,
+/// A frame without an appearance of its own whose No Break the text document leaves out only warns,
 /// as in a thread without appearances: the other frames keep theirs.
 #[test]
 fn a_plain_frame_that_loses_attributes_leaves_its_thread_type() {
     let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
     doc.node_mut(ids[0]).unwrap().appearance = sky_over_type().into();
     let NodeKind::Text(t) = &mut doc.node_mut(ids[2]).unwrap().kind else { panic!("type") };
-    t.runs[0].style.underline = true;
-    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "an underline in the last frame");
+    t.runs[0].style.no_break = true;
+    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "No Break in the last frame");
 }
 
 /// A frame whose own effect is hidden draws nothing but its characters: its thread stays type, with
@@ -19679,7 +20033,7 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
         }),
         ("a Warp without a map version", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![old_warp()]),
-        ("an underline in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.underline = true),
+        ("No Break in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.no_break = true),
         ("a paragraph with other attributes in the next frame", |doc, ids| {
             text_of(doc, ids[1]).set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
         }),
@@ -20376,10 +20730,47 @@ fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
                 }
             }
         });
-        if scale == 0.00001 {
-            assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine must survive serialization");
-        } else {
+        if scale == 1e-9 {
             assert!(paints.is_empty() && out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+        } else {
+            // GUARDS: a pattern that paints nothing was written as a gray fill.
+            assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine and a flat one must survive serialization");
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{scale}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A pattern fill or stroke whose placement flattens the tiles draws nothing, and is written as that
+/// placement: the file read back has no color in its place.
+#[test]
+fn a_path_with_a_flat_pattern_reads_back_with_it() {
+    for (flat, written) in [
+        ([0.0, 0.0, 0.0, 0.0, 30.0, 40.0], "[0 0 0 0 30 -40]"),
+        ([1.0, 2.0, 2.0, 4.0, 0.0, 0.0], "[1 -2 -2 4 20 -40]"),
+        // Rounded to ten decimals, the four numbers of these two would no longer be flat: their origin is.
+        ([1.0 / 3.0, 2.0 / 3.0, 1.0, 2.0, 3.0, 4.0], "[0 0 0 0 3 -4]"),
+        ([1.0, 2.0, 1.0 / 3.0, 2.0 / 3.0, 5.0, 6.0], "[0 0 0 0 5 -6]"),
+    ] {
+        let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+        let flat = Affine::new(flat);
+        for (fill, stroke, width) in [(patterned("Dots", flat), Paint::None, 0.0), (Paint::None, patterned("Dots", flat), 2.0)] {
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, width));
+            put(&mut doc, art);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{written}: {:?}", out.warnings);
+        let text = program(&doc);
+        for op in ["p", "P"] {
+            assert!(text.contains(&format!("(Dots) 0 0 1 1 0 0 0 0 0 {written} {op}\n")), "{written} {op}: {text}");
+        }
+        let back = read_back(&doc);
+        let mut paints = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+            paints.extend(n.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()));
+        });
+        assert_eq!(paints.len(), 2, "{written}: {paints:?}");
+        for p in &paints {
+            assert!(matches!(p, Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0), "{written}: {p:?}");
         }
     }
 }
@@ -22667,9 +23058,9 @@ fn a_group_with_an_effect_over_other_members_loses_it_with_the_warning() {
         }),
         // GUARDS: the group kept its effect and the image was written moved, its Transform gone.
         ("an image with a random Transform", |d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "random": true}))])),
-        ("an image with a blur and a shadow", |d| {
+        ("an image with a blur in linear light", |d| {
             let photo = image_node(d, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
-            with_effects(photo, &[fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()])
+            with_effects(photo, &[fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true}))])
         }),
         ("a path whose fill has an effect", |d| {
             let mut n = square(d, Rect::new(10.0, 10.0, 40.0, 40.0), LEAF);
@@ -23619,7 +24010,7 @@ fn effects_in_a_styled_objects_mask_are_warned_about() {
         Rect::new(10.0, 10.0, 40.0, 25.0),
         solid(Color::gray(0.0)),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     n.extras_mut().mask = Some(OpacityMask { art: Arc::new(blurred), clip: true, invert: false, disabled: false, linked: true }.into());
     doc.insert(Some(layer), usize::MAX, n).unwrap();
@@ -24297,6 +24688,26 @@ fn a_path_keeps_a_warp_on_a_fill_or_a_stroke() {
             assert!((got.origin() - want.origin()).hypot() < 1e-2 && (got.size() - want.size()).to_vec2().hypot() < 1e-2, "{what}: {got:?}");
             assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "{what}:\n  got  {:?}\n  want {ap:?}", n.appearance);
         }
+    }
+}
+
+/// A stroked path's Warp measured with the stroke comes back measured with it, and one measured by the
+/// outline comes back that way.
+#[test]
+fn a_warped_stroked_path_keeps_the_bounds_it_is_measured_from() {
+    // GUARDS: the file holds no setting for it, so the warp came back measured by the outline, or as its
+    // drawn look.
+    for stroked in [true, false] {
+        let mut warp = arc();
+        if stroked {
+            warp.params["strokeBounds"] = true.into();
+        }
+        let (n, warnings, _) =
+            read_one(|doc| styled_rect(doc, "Bent", Rect::new(20.0, 20.0, 90.0, 70.0), solid(SKY), black_fill(), vec![warp.clone()]));
+        assert_eq!(warnings, Vec::<String>::new(), "{stroked}");
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{stroked}: {n:?}");
+        let [e] = n.appearance.effects.as_slice() else { panic!("{stroked}: {:?}", n.appearance) };
+        assert_eq!((e.id.as_str(), e.params.get("strokeBounds").is_some_and(|v| v == true)), ("warp.arc", stroked));
     }
 }
 
@@ -25124,6 +25535,166 @@ fn a_default_add_is_written_with_the_default_pathfinder_dictionary() {
         1 /Real (TrapMaxTint) ,\n0 /Bool (TrapReverse) ,\n0.25 /Real (TrapThickness) ,\n0.4 /Real (TrapTint) ,\n\
         0.05 /Real (TrapTintTolerance) ,\n";
     assert!(p.contains(dictionary), "{p}");
+}
+
+/// A Pathfinder effect that applies to the members is written before the stack of the group's chain,
+/// and one that applies after the paint is written after it with its name. Both are read back as they
+/// were, with a drop shadow after them too.
+#[test]
+fn a_pathfinder_effect_is_written_on_its_side_of_the_paint() {
+    use serde_json::json;
+    for (id, label) in [("pathfinder.subtract", "Subtract"), ("pathfinder.minusBack", "Minus Back"), ("pathfinder.crop", "Crop")] {
+        for after in [false, true] {
+            let effects = vec![fx(id, if after { json!({"afterPaint": true}) } else { json!({}) }), drop_shadow()];
+            let (n, warnings, p) = read_one(|doc| squares_with(doc, 0.0, effects.clone()));
+            let what = format!("{id}, after the paint: {after}");
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            // Is the filter `name` past the stack of its chain?
+            let past_stack = |name: &str| {
+                let (chain, _) = p.split_once(name).unwrap_or_else(|| panic!("{what}: no {name} in {p}"));
+                chain.rfind("(Stack Style Filter)") > chain.rfind("(Chain Style Filter)")
+            };
+            assert_eq!(past_stack("(Adobe Pathfinder)"), after, "{what}: {p}");
+            assert!(past_stack("(Adobe Drop Shadow)"), "{what}: {p}");
+            assert_eq!(p.contains(&format!("\n({label}) /UnicodeString (DisplayString) ,")), after, "{what}: {p}");
+            assert!(writer::same_appearance(&n.appearance, &Appearance { effects, ..Appearance::default() }), "{what}: {:?}", n.appearance);
+        }
+    }
+    // Add after the paint draws nothing, and the group keeps it.
+    let nothing = fx("pathfinder.add", json!({"afterPaint": true}));
+    let (n, warnings, _) = read_one(|doc| squares_with(doc, 0.0, vec![nothing.clone()]));
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!(n.appearance.effects.as_slice(), [nothing]);
+    // One that takes the members can't follow one that takes the paint.
+    let (n, _, p) = read_one(|doc| squares_with(doc, 0.0, vec![fx("pathfinder.crop", json!({"afterPaint": true})), fx("pathfinder.add", json!({}))]));
+    assert!(!p.contains("(Adobe Pathfinder)"), "{p}");
+    assert!(n.appearance.effects.is_empty(), "{:?}", n.appearance.effects);
+
+    // The group's own fill paints over what Crop leaves.
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let (n, _, p) = read_one(|doc| {
+        let mut g = squares_with(doc, 0.0, vec![fx("pathfinder.crop", json!({"afterPaint": true}))]);
+        g.appearance.set_fill(solid(green));
+        g
+    });
+    assert!(!p.contains("(Adobe Pathfinder)"), "{p}");
+    assert!(n.appearance.effects.is_empty(), "{:?}", n.appearance.effects);
+    let mut paths = vec![];
+    filled_paths(&[n], &mut paths);
+    assert!(paths.iter().any(|(_, color)| color.to_rgb() == green.to_rgb()), "{paths:?}");
+}
+
+/// Hard Mix and Soft Mix are written as their drawn look when the file holds a fill in another color
+/// model, in which they would mix to another color. An effect that mixes nothing stays live.
+#[test]
+fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_draws() {
+    use vectorcraft_doc::ColorMode::{Cmyk, Rgb};
+    let rgb = Color::rgb(1.0, 0.0, 0.0);
+    let cmyk = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let lab = Color::Lab { l: 50.0, a: 40.0, b: 20.0 };
+    // The document's mode, the back fill, whether that names a global swatch, and whether a mix stays live.
+    let cases = [
+        (Cmyk, rgb, false, false),
+        (Cmyk, rgb, true, false),
+        (Cmyk, lab, false, false),
+        (Cmyk, lab, true, true),
+        (Cmyk, cmyk, false, true),
+        (Rgb, rgb, false, true),
+        (Rgb, lab, false, false),
+        (Rgb, lab, true, true),
+    ];
+    // The color where the two squares overlap.
+    let overlap = |nodes: &[Arc<Node>]| {
+        let mut paths = vec![];
+        filled_paths(nodes, &mut paths);
+        let both = Rect::new(30.0, 20.0, 50.0, 50.0);
+        let near = |b: &Rect| (b.x0 - both.x0).abs() + (b.y0 - both.y0).abs() + (b.x1 - both.x1).abs() + (b.y1 - both.y1).abs() < 0.1;
+        paths.iter().find(|(b, _)| near(b)).unwrap_or_else(|| panic!("no overlap in {paths:?}")).1.to_cmyk()
+    };
+    for (mode, back, linked, mix_stays) in cases {
+        for (id, stays) in [("pathfinder.hardMix", mix_stays), ("pathfinder.softMix", mix_stays), ("pathfinder.divide", true)] {
+            let mut made = None;
+            let (n, _, p) = read_one(|doc| {
+                doc.color_mode = mode;
+                let mut behind = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), back);
+                if linked {
+                    doc.swatches.push(Swatch { name: "Moss".into(), paint: solid(back), global: true, spot: false });
+                    behind.appearance.set_fill(Paint::Solid { color: back, swatch: Some("Moss".into()), tint: 1.0 });
+                }
+                let members = vec![behind, square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), cmyk)];
+                let mut g = group(doc, members, false);
+                g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+                made.insert(g).clone()
+            });
+            let what = format!("{id}, {back:?} in {mode:?}, linked: {linked}");
+            assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "{what}: {p}");
+            assert_eq!(n.appearance.effects.len(), usize::from(stays), "{what}: {:?}", n.appearance.effects);
+            if !stays {
+                let (want, got) = (overlap(&pieces_of(&made.unwrap())), overlap(&[n]));
+                assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 1e-3), "{what}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// A Pathfinder effect listed after a drop shadow stays live. It is written and read back ahead of the
+/// shadow, with several in their order, hidden ones too, and the group still draws the same.
+#[test]
+fn a_pathfinder_effect_after_a_drop_shadow_stays_live() {
+    const SHADOW: &str = "stylize.dropShadow";
+    // The effects of the group, and those read back.
+    let cases: [(&[&str], &[&str]); _] = [
+        (&[SHADOW, "pathfinder.add"], &["pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.intersect"], &["pathfinder.intersect", SHADOW]),
+        (&[SHADOW, "pathfinder.exclude"], &["pathfinder.exclude", SHADOW]),
+        (&[SHADOW, "pathfinder.subtract"], &["pathfinder.subtract", SHADOW]),
+        (&[SHADOW, "pathfinder.minusBack"], &["pathfinder.minusBack", SHADOW]),
+        (&[SHADOW, "pathfinder.crop"], &["pathfinder.crop", SHADOW]),
+        (&["pathfinder.divide", SHADOW, "pathfinder.trim", "pathfinder.add"], &["pathfinder.divide", "pathfinder.trim", "pathfinder.add", SHADOW]),
+        (&[SHADOW, "pathfinder.divide"], &["pathfinder.divide", SHADOW]),
+    ];
+    for (effects, read) in cases {
+        for visible in [true, false] {
+            let what = format!("{effects:?}, shown: {visible}");
+            let made = |id: &&str| vectorcraft_doc::Effect { visible: visible || *id == SHADOW, ..fx(id, serde_json::json!({})) };
+            let own = Appearance { effects: effects.iter().map(made).collect(), ..Appearance::default() };
+            let mut group = None;
+            let (n, warnings, _) = read_one(|doc| group.insert(squares_with(doc, 0.0, own.effects.clone())).clone());
+            if visible {
+                same_pieces(&what, &pieces_of(&group.unwrap()), &pieces_of(&n));
+            }
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            let got: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+            let want: Vec<_> = read.iter().map(|id| (*id, visible || *id == SHADOW)).collect();
+            assert_eq!(got, want, "{what}");
+            assert!(writer::same_appearance(&n.appearance, &own), "{what}: {:?}", n.appearance);
+            assert_eq!(n.children().map(Vec::len), Some(2), "{what}");
+        }
+    }
+    // One that applies after the paint goes ahead of the shadow too, with a Divide after it.
+    let crop = fx("pathfinder.crop", serde_json::json!({"afterPaint": true}));
+    let effects = vec![drop_shadow(), crop, fx("pathfinder.divide", serde_json::json!({}))];
+    let mut group = None;
+    let (n, warnings, _) = read_one(|doc| group.insert(squares_with(doc, 0.0, effects)).clone());
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    let got: Vec<_> = n.appearance.effects.iter().map(|e| (e.id.as_str(), e.is_after_paint())).collect();
+    assert_eq!(got, [("pathfinder.crop", true), ("pathfinder.divide", false), (SHADOW, false)]);
+    let group = group.unwrap();
+    same_pieces("Crop after the paint, then Divide", &pieces_of(&group), &pieces_of(&n));
+    // Pathfinder effects run before the others wherever they are listed.
+    let round = || fx("stylize.roundCorners", serde_json::json!({"radius": 5.0}));
+    for other in [drop_shadow(), round()] {
+        let drawn = |effects: [vectorcraft_doc::Effect; 2]| {
+            let mut g = group.clone();
+            g.appearance = Appearance { effects: effects.into(), ..Appearance::default() }.into();
+            serde_json::to_value(vectorcraft_effects::evaluate_container(None, &g).unwrap()).unwrap()
+        };
+        let add = fx("pathfinder.add", serde_json::json!({}));
+        assert_eq!(drawn([other.clone(), add.clone()]), drawn([add, other.clone()]), "{}", other.id);
+    }
+    // The order of two Pathfinder effects counts.
+    let of = |ids: [&str; 3]| Appearance { effects: ids.map(|id| fx(id, serde_json::json!({}))).into(), ..Appearance::default() };
+    assert!(!writer::same_appearance(&of([SHADOW, "pathfinder.divide", "pathfinder.add"]), &of([SHADOW, "pathfinder.add", "pathfinder.divide"])));
 }
 
 /// The pieces that the Pathfinder effects of group `g` leave.
@@ -27219,6 +27790,31 @@ fn assert_effect_read(got: &vectorcraft_doc::Effect, want: &vectorcraft_doc::Eff
     }
 }
 
+/// A Scribble's angle is written counterclockwise, as the format has it, under a header comment that
+/// says so, and reads back as it was. Data written before that has it clockwise, without the comment,
+/// and reads as it was too.
+#[test]
+fn a_scribbles_angle_is_written_counterclockwise_and_earlier_data_keeps_its_own() {
+    let mark = format!("%{SCRIBBLE_ANGLES}\r\n");
+    let mut doc = Document::new(200.0, 100.0);
+    let n = plain_rect(&mut doc, "One", vec![fx("stylize.scribble", serde_json::json!({"angle": 30.0}))]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(String::from_utf8_lossy(&out.header).contains(&mark));
+    let program = String::from_utf8(out.program).unwrap();
+    assert_eq!(program.matches("\r\n-30 /Real (Angle) ,").count(), 1, "{program}");
+    let earlier = program.replacen(&mark, "", 1).replacen("\r\n-30 /Real (Angle) ,", "\r\n30 /Real (Angle) ,", 1);
+    for (what, data) in [("marked", program), ("earlier", earlier)] {
+        let back = crate::ai_alone(data.as_bytes()).unwrap().0;
+        let n = &back.layers[0].children().unwrap()[0];
+        let [e] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), ("stylize.scribble", Some(30.0)), "{what}");
+    }
+    // Art without a Scribble has no comment.
+    let (_, _, plain) = read_one(|doc| plain_rect(doc, "One", vec![]));
+    assert!(!plain.contains(SCRIBBLE_ANGLES), "{plain}");
+}
+
 /// Outline Object, every Convert to Shape form and size, Offset Path's joins, Inner Glow's sources
 /// and a stroke's width profile, each on an object, read back as they are. Drop Shadow and the glows
 /// keep their colors, in CMYK too.
@@ -29196,17 +29792,16 @@ fn an_image_with_a_shadow_keeps_its_graphic_style_and_its_variable() {
     assert_eq!(back.node(back.variables.objects_of("picture")[0]).unwrap().appearance.effects.len(), 1);
 }
 
-/// An image with an effect that no style of the data holds, or a blur with a shadow, is written
-/// once, with no art style, and its effects are left out with a warning. So are the effects of an
-/// image in a symbol.
+/// An image with an effect that no style of the data holds is written once, with no art style, and
+/// its effects are left out with a warning. So are the effects of an image in a symbol.
 #[test]
 fn image_effects_that_no_style_holds_are_left_out_with_a_warning() {
-    let blur = |linear: bool| fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": linear}));
+    let blur = || fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true}));
     let cases = [
-        ("a blur in linear light", vec![blur(true)]),
+        ("a blur in linear light", vec![blur()]),
         ("another effect", vec![fx("artistic.coloredPencil", serde_json::json!({}))]),
         ("another effect with a shadow", vec![drop_shadow(), fx("artistic.coloredPencil", serde_json::json!({}))]),
-        ("a blur with a shadow", vec![blur(false), drop_shadow()]),
+        ("a blur in linear light with a shadow", vec![blur(), drop_shadow()]),
     ];
     for (what, effects) in cases {
         let doc = photo_doc(|d| warped_photo(d, effects));
@@ -29452,7 +30047,8 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
     let moved = || fx("distort.transform", json!({"moveH": 30.0, "moveV": -4.5, "rotate": 30.0, "scaleH": 50.0, "scaleV": 75.0}));
     let mirrored = || fx("distort.transform", json!({"moveH": 40.0, "reflectX": true, "reference": 0}));
     let copied = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
-    let feather = || fx("stylize.feather", json!({"radius": 3.5}));
+    // The file holds a Feather's radius alone, and what is read back has the wide fade.
+    let feather = || fx("stylize.feather", json!({"radius": 3.5, "wide": true}));
     let blur = || fx("blur.gaussian", json!({"radius": 2.5}));
     let halved = || fx("distort.transform", json!({"moveH": 30.0, "rotate": 30.0, "scaleH": 50.0, "scaleV": 50.0, "reflectY": true}));
     let stepped = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0, "scaleV": 80.0}));
@@ -29485,6 +30081,9 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
         (vec![flag(), mirrored(), arc()], None),
         (vec![arc(), blur(), halved()], None),
         (vec![arc(), drop_shadow(), moved(), feather()], None),
+        (vec![blur(), feather()], None),
+        (vec![blur(), drop_shadow(), blur()], None),
+        (vec![blur(), halved(), drop_shadow()], Some(1)),
     ];
     let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
     for (kind, make) in makes {
@@ -29505,7 +30104,7 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
 /// A Gaussian Blur before what VectorCraft draws before it, or in a way the file doesn't, isn't
 /// written on an image, and the save warns: before a Transform that scales more one way than the
 /// other, that makes copies of an image with a linked opacity mask or that scales the blur past the
-/// largest radius drawn, a Warp and a Feather.
+/// largest radius drawn, and a Warp.
 #[test]
 fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
     use serde_json::json;
@@ -29516,7 +30115,6 @@ fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
         ("copied under a mask", vec![blur(2.5), copied()], true),
         ("scaled past the largest radius", vec![blur(600.0), fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}))], false),
         ("before a warp", vec![blur(2.5), fx("warp.arc", json!({"bend": 40.0}))], false),
-        ("before a feather", vec![blur(2.5), fx("stylize.feather", json!({"radius": 3.5}))], false),
     ];
     for (what, effects, masked) in cases {
         let doc = photo_doc(|d| {
@@ -30394,7 +30992,7 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     }
 }
 
-/// An image whose Gaussian Blur comes with a shadow, which no style holds, takes no room from the
+/// An image with a shadow and a Gaussian Blur in linear light, which no style holds, takes no room from the
 /// Transform of an image below it: without room for both twice, the Transform stays live.
 #[test]
 fn a_transformed_image_stays_live_under_an_image_whose_effects_have_no_style() {
@@ -30403,7 +31001,7 @@ fn a_transformed_image_stays_live_under_an_image_whose_effects_have_no_style() {
     below.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
     put(&mut doc, below);
     let mut above = speckled_photo(&mut doc);
-    above.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()];
+    above.appearance.effects = vec![fx("blur.gaussian", serde_json::json!({"radius": 2.0, "linear": true})), drop_shadow()];
     put(&mut doc, above);
     let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * (SPECKLED_WHOLE - 2) - 1));
     let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
@@ -30981,7 +31579,7 @@ fn appearances_written_as_their_drawn_look() {
                 g
             }),
         ),
-        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({}))]))),
+        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({"linear": true}))]))),
         (
             "a group whose member's stroke is written as its outline",
             Box::new(|doc| {
@@ -32054,7 +32652,7 @@ fn effects_in_a_pattern_a_styled_look_uses_are_warned_about() {
         Rect::new(2.0, 2.0, 8.0, 8.0),
         solid(Color::BLACK),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     let mut grid = vectorcraft_doc::PatternDef::new("Grid", vec![Arc::new(dot)]);
     grid.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
@@ -32082,7 +32680,7 @@ fn a_style_that_isnt_written_defines_no_gradient() {
             AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(graded) }),
             AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 2.0)),
         ],
-        effects: vec![fx("blur.gaussian", serde_json::json!({}))],
+        effects: vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
         contents_index: None,
     };
     let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
@@ -32243,6 +32841,10 @@ fn same_appearance_tells_appearances_apart() {
     let mut other = base();
     other.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
     assert!(same(&other, &base()));
+    // A Feather is written as its radius alone, and one that is read has the wide fade.
+    let feathered = |params| Appearance { effects: vec![fx("stylize.feather", params)], ..base() };
+    assert!(same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 4.0}))));
+    assert!(!same(&feathered(json!({"radius": 4.0, "wide": true})), &feathered(json!({"radius": 5.0}))));
     // A width profile draws unless the stroke's brush doesn't follow it.
     let profiled = |brush: Option<&str>, follows: bool, profile: bool| {
         let mut st = StrokeLayer::new(black_fill(), 4.0);
@@ -32678,12 +33280,106 @@ fn a_calligraphic_path_that_its_pen_recording_changes_is_written_as_drawn() {
     }
 }
 
-/// Art brushes at another width, flipped along or across, scaled proportionately or stretched
-/// between guides (flipped along too, or at guides the written numbers round) are written with those
-/// options, and a path with each comes back as the path with the brush on its stroke.
+/// A path whose Art brush takes its width from the pen comes back with the brush, or with the width it
+/// has of its own, when it has no recording, one that is half way, or a width profile that the brush
+/// follows. One whose recording changes the width is written as it is drawn, with a warning.
+#[test]
+fn an_art_brushed_path_comes_back_brushed_unless_its_pen_recording_changes_the_width() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Variation};
+    let flat = |v: f64| vectorcraft_doc::PressureProfile { points: vec![(0.0, v), (1.0, v)] };
+    let kind = BrushKind::Art(ArtBrush {
+        art: brush_art_node(),
+        width: 50.0,
+        width_mode: Some(Variation::Pressure),
+        width_max: Some(200.0),
+        ..ArtBrush::default()
+    });
+    let ribbon = Brush { name: "Ribbon".into(), kind };
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let own_width = serde_json::json!({"width": 100.0, "width_mode": Variation::Tilt, "width_max": 300.0});
+    for own in [serde_json::json!({}), own_width] {
+        let written = |v: Option<f64>| {
+            own_settings_line(board, &ribbon, &own, &|_, line| {
+                let st = line.appearance.stroke_mut().unwrap();
+                (st.pressure, st.tilt) = (v.map(flat), v.map(flat));
+            })
+        };
+        for v in [None, Some(0.5)] {
+            let (n, warned) = written(v);
+            assert!(!warned, "{own} {v:?}");
+            let st = n.appearance.stroke().unwrap();
+            assert_eq!((st.brush.as_deref(), &serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), &own), "{v:?}");
+        }
+        let (n, warned) = written(Some(1.0));
+        assert!(warned && n.appearance.stroke().is_none_or(|s| s.brush.is_none()), "{own}: {n:#?}");
+    }
+    // A fixed width of the path's own: the brush's second width doesn't draw.
+    let (n, warned) = own_settings_line(board, &ribbon, &serde_json::json!({"width_mode": null}), &|_, _| {});
+    let st = n.appearance.stroke().unwrap();
+    let fixed = serde_json::json!({"width": 50.0, "width_mode": null, "width_max": null});
+    assert_eq!((warned, st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (false, Some("Ribbon"), fixed));
+    // A width profile the brush follows takes the place of the pen's width, an even one too.
+    for (widths, mixed) in [([1.0, 1.0], false), ([1.0, 2.0], false), ([1.0, 1.0], true), ([1.5, 1.5], true)] {
+        let points = vec![(0.0, widths[0], widths[0]), (1.0, widths[1], widths[1])];
+        let (n, warned) = own_settings_line(board, &ribbon, &serde_json::json!({}), &|_, line| {
+            if mixed {
+                let closed = shapes::rectangle(Rect::new(60.0, 100.0, 180.0, 150.0));
+                line.path_data_mut().unwrap().subpaths.extend(closed.subpaths);
+            }
+            let st = line.appearance.stroke_mut().unwrap();
+            st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: points.clone() }));
+            (st.brush_uses_width_profile, st.pressure) = (true, Some(flat(1.0)));
+            if mixed {
+                st.profile_start = 0.25;
+            }
+        });
+        assert!(!warned, "{widths:?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.brush_uses_width_profile), (Some("Ribbon"), true), "{widths:?}");
+        assert_eq!(st.profile.as_ref().map(|p| &p.points), Some(&points));
+        assert_eq!(st.profile_start_norm(), 0.0);
+    }
+}
+
+/// A pressure stroke writes its pen width dictionary. Pressure and tilt strokes reopen with the brush.
+#[test]
+fn an_art_brushed_path_writes_a_pen_width_dictionary_for_pressure() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Variation};
+    let dictionary = "/Dictionary : /NotRecorded ,\n\
+        1 /Int (BSWidthSource) ,\n\
+        1.25 /Real (BSScale) ,\n\
+        0.5 /Real (BSScaleMin) ,\n\
+        2 /Real (BSScaleMax) ,\n\
+        1 /Int (BSAdvStrokeDictionaryVersion) ,\n\
+        0 /Int (BSTabletDataSource) ,\n\
+        ; (kAIBeautifulStrokesParamsDictKey) ,\n";
+    for mode in [Variation::Pressure, Variation::Tilt] {
+        let mut doc = Document::new(300.0, 200.0);
+        let kind =
+            BrushKind::Art(ArtBrush { art: brush_art_node(), width: 50.0, width_mode: Some(mode), width_max: Some(200.0), ..ArtBrush::default() });
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Ribbon".into(), kind }]);
+        brushed(&mut doc, "Ribbon", (20.0, 50.0), (280.0, 60.0), 1.0);
+        let text = program(&doc);
+        if mode == Variation::Pressure {
+            assert!(text.contains(dictionary));
+        } else {
+            assert!(!text.contains("(BSWidthSource)"));
+        }
+        let back = read_back(&doc);
+        let paths = back.layers[0].children().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(matches!(paths[0].kind, NodeKind::Path { .. }), "{mode:?}");
+        assert_eq!(paths[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"), "{mode:?}");
+    }
+}
+
+/// Art brushes at another width or one that follows the pen, flipped along or across, scaled
+/// proportionately or stretched between guides (flipped along too, or at guides the written numbers
+/// round) are written with those options, and a path with each comes back as the path with the brush on
+/// its stroke.
 #[test]
 fn art_brushes_with_options_are_read_back_with_them() {
-    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Variation};
     let thirds = ArtScale::BetweenGuides { start: 1.0 / 3.0, end: 2.0 / 3.0 };
     let options: Vec<(&str, ArtBrush)> = vec![
         ("Wide", ArtBrush { width: 250.0, ..ArtBrush::default() }),
@@ -32693,6 +33389,7 @@ fn art_brushes_with_options_are_read_back_with_them() {
         ("Guides", ArtBrush { scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, ..ArtBrush::default() }),
         ("Guides along", ArtBrush { scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, flip_along: true, ..ArtBrush::default() }),
         ("Thirds", ArtBrush { scale: thirds, flip_along: true, ..ArtBrush::default() }),
+        ("Pen", ArtBrush { width: 50.0, width_mode: Some(Variation::Pressure), width_max: Some(200.0), ..ArtBrush::default() }),
     ];
     let lib: Vec<Brush> = options
         .iter()
@@ -32701,7 +33398,7 @@ fn art_brushes_with_options_are_read_back_with_them() {
     let mut doc = Document::new(300.0, 200.0);
     vectorcraft_brush::store(&mut doc, &lib);
     for (i, b) in lib.iter().enumerate() {
-        let y = 20.0 + 25.0 * i as f64;
+        let y = 20.0 + 22.0 * i as f64;
         brushed(&mut doc, &b.name, (20.0, y), (280.0, y), 1.0);
     }
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -34171,13 +34868,12 @@ fn brushes_write_the_same_bytes_again() {
 /// beside a brush that comes back, and each changed from a brush that comes back by the one setting
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
-/// brushes, Art brushes overlapping, with a width that varies, in another direction or with guides
-/// that leave no art between them, Art and Scatter brushes in Hue Shift, a
-/// brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
+/// brushes, Art brushes overlapping, in another direction or with guides that leave no art between
+/// them, Art and Scatter brushes in Hue Shift, a brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
 fn brushes_the_reader_cant_read_are_left_out() {
-    use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Colorization, Direction, PatternBrush, Variation};
+    use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Colorization, Direction, PatternBrush};
     let lib = brush_library();
     let keep = lib[0].clone();
     let (BrushKind::Scatter(scatter), BrushKind::Art(art)) = (&lib[1].kind, &lib[2].kind) else { panic!("library") };
@@ -34197,7 +34893,6 @@ fn brushes_the_reader_cant_read_are_left_out() {
         ("pattern", BrushKind::Pattern(PatternBrush::default())),
         ("bristle", BrushKind::Bristle(Bristle::default())),
         ("overlap", art_with(&|a| a.overlap = true)),
-        ("width varies", art_with(&|a| a.width_mode = Some(Variation::Pressure))),
         ("direction", art_with(&|a| a.direction = Direction::RightToLeft)),
         ("guides with no art between them", art_with(&|a| a.scale = ArtScale::BetweenGuides { start: 0.5, end: 0.5 })),
         ("art hue shift", art_with(&|a| a.colorization = hue)),
@@ -36640,6 +37335,40 @@ fn an_envelope_mapping_from_its_contents_strokes_is_read_back() {
     let NodeKind::Envelope { options, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
     // test-lint: allow all-unguarded both margins are [f32; 4]
     assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
+}
+
+/// Keep Stroke Weight survives a round trip for a warp and a mesh, including in Edit Contents
+/// and with unstroked contents. An envelope with the option off omits the key.
+#[test]
+fn an_envelope_that_keeps_its_stroke_weight_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 80.0, h: 0.0, v: 60.0, horizontal: true, version: WARP_NET };
+    let points = [(40.0, 40.0), (160.0, 40.0), (40.0, 60.0), (160.0, 60.0)].map(kurbo::Point::from).to_vec();
+    let low = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    for (kind, editing, stroked) in [(warp, false, true), (low.clone(), false, true), (low.clone(), true, true), (low.clone(), false, false)] {
+        let what = format!("{kind:?}, editing {editing}, stroked {stroked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let options = EnvelopeOptions { keep_stroke_weight: true, ..EnvelopeOptions::NEW };
+        let mut envelope = envelope_node(&mut doc, kind.clone(), 50.0, editing, options);
+        if stroked {
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+            for c in content.iter_mut() {
+                let c = Arc::make_mut(c);
+                let fill = c.appearance.fill_paint();
+                c.appearance = Appearance::basic(fill, solid(Color::BLACK), 10.0).into();
+            }
+        }
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+        let (back, warnings, notes) = envelope_back(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{what}: {warnings:?}");
+        let NodeKind::Envelope { kind: got, editing: e, options: read, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+        assert_eq!((*e, *read), (editing, options), "{what}");
+        assert!(same_envelope_kind(&kind, got), "{what}: {got:?}");
+    }
+    let data = program(&envelope_doc(low, 50.0, false, EnvelopeOptions::NEW));
+    assert!(data.contains("(AIDeformStyle)"));
+    assert!(!data.contains(crate::import::KEEP_STROKE_WEIGHT_KEY));
 }
 
 /// A stroked straight line, with no height without its stroke, saves the size of its box with its
@@ -41539,8 +42268,45 @@ fn same_blend_spec(got: &BlendSpec, want: &BlendSpec) -> bool {
         _ => false,
     };
     spines
+        && got.even_along_curves == want.even_along_curves
         && (&got.spacing, got.orientation, &got.key_anchors, &got.ease, got.color_shift, &got.starts)
             == (&want.spacing, want.orientation, &want.key_anchors, &want.ease, want.color_shift, &want.starts)
+}
+
+/// Curve spacing survives with one step at the midpoint of a symmetric curve.
+#[test]
+fn a_blend_keeps_its_curve_spacing_when_both_layouts_match() {
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 30.0).into()),
+        kurbo::PathEl::CurveTo((30.0, 110.0).into(), (230.0, 110.0).into(), (230.0, 30.0).into()),
+    ]));
+    for even_along_curves in [false, true] {
+        let mut doc = Document::new(300.0, 150.0);
+        let keys = vec![
+            key_square(&mut doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)),
+            key_square(&mut doc, 220.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0)),
+        ];
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(1),
+            spine: Some(curve.clone()),
+            key_anchors: vec![0, 1],
+            even_along_curves,
+            ..Default::default()
+        };
+        let blend = blend_of(&mut doc, keys, spec.clone());
+        put(&mut doc, blend);
+        let data = program(&doc);
+        let key = crate::import::EVEN_ALONG_CURVES_KEY;
+        assert_eq!(data.contains(key), even_along_curves);
+        if even_along_curves {
+            assert!(data.contains(&format!("%_(S) /String (ShapeBlendPathType) ,\n%_1 /Bool ({key}) ,\n%_;")));
+        }
+        let (back, _) = crate::ai_alone(data.as_bytes()).unwrap();
+        let blends = blends_in(&back);
+        let [blend] = blends.as_slice() else { panic!("{:#?}", back.layers) };
+        let NodeKind::Blend { spec: got, .. } = &blend.kind else { panic!("{:?}", blend.kind) };
+        assert!(same_blend_spec(got, &spec), "{got:?} for {spec:?}");
+    }
 }
 
 /// Each blend comes back live ([`assert_blends_read_back_live`]): no spine of its own, a spine
@@ -42183,7 +42949,7 @@ fn blends_write_the_same_bytes_again() {
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask
 /// or a fill of its own (one with a blur or a drop shadow comes back live); more objects than the reader lays out for
-/// one blend (5,006); a key that is type stretched to twice its width, or type whose underline the text document
+/// one blend (5,006); a key that is type stretched to twice its width, or type whose No Break the text document
 /// leaves out; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
@@ -42268,10 +43034,10 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             })),
         ),
         (
-            "underlined type key",
+            "type key with No Break",
             Box::new(with_keys(|doc| {
-                let underlined = vectorcraft_doc::CharStyle { underline: true, ..vectorcraft_doc::CharStyle::default() };
-                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", underlined);
+                let unbroken = vectorcraft_doc::CharStyle { no_break: true, ..vectorcraft_doc::CharStyle::default() };
+                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", unbroken);
                 vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
             })),
         ),
@@ -42968,12 +43734,23 @@ fn paths_held(nodes: &[Arc<Node>]) -> usize {
 }
 
 /// On a large canvas, blends in Smooth Color, Specified Steps and Specified Distance (10 mm too,
-/// which a 32-bit float rounds), and one on a spine of its own aligned to the path, are written live
+/// which a 32-bit float rounds), one on a spine of its own aligned to the path, and one on a curved
+/// spine with its steps at even parameters of the curve, are written live
 /// at 1/10 and open at their size with the same spacing, keys and steps, from the editing data
 /// alone and beside the page; and again when saved as they opened.
 #[test]
 fn blends_on_a_large_canvas_are_read_back_live() {
     let ten_mm = 72.0 / 25.4 * 10.0;
+    // A short handle at the first key and a long one at the last.
+    let p = craft_geom::Point::new;
+    let first = craft_geom::Anchor::with_handles(p(30.0, 30.0), p(30.0, 30.0), p(30.0, 80.0));
+    let last = craft_geom::Anchor::with_handles(p(430.0, 30.0), p(430.0, 330.0), p(430.0, 30.0));
+    let curved = BlendSpec {
+        spine: Some(PathData::single(craft_geom::SubPath::new(vec![first, last], false))),
+        key_anchors: vec![0, 1],
+        even_along_curves: true,
+        ..BlendSpec::default()
+    };
     let spined = BlendSpec {
         orientation: BlendOrientation::AlignToPath,
         spine: Some(spine_through(&[20.0, 420.0], 20.0)),
@@ -42986,6 +43763,7 @@ fn blends_on_a_large_canvas_are_read_back_live() {
         ("Specified Distance", BlendSpec::default(), BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
         ("Specified Distance of 10 mm", BlendSpec::default(), BlendSpacing::Distance(ten_mm), BlendSpacing::Distance(28.346457)),
         ("on a spine", spined, BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
+        ("on a curve", curved, BlendSpacing::Steps(5), BlendSpacing::Steps(5)),
     ];
     for (what, spec, spacing, read) in cases {
         let mut doc = on_large_canvas(Document::new(400.0, 100.0));

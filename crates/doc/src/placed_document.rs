@@ -998,6 +998,14 @@ pub const RESOURCE_PREFIX: &str = "placed:";
 /// [`set_loader`].
 pub type Loader = fn(&PlacedDocument, &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)>;
 
+/// What `loader` gives, on the heap: a file read for drawing can place others, each read here in turn, so
+/// a level holds no document on the stack.
+#[inline(never)]
+fn loaded_art(loader: Loader, p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Arc<Document>, Arc<Node>, Rect)> {
+    let (doc, art, frame) = loader(p, bytes)?;
+    Some((Arc::new(doc), Arc::new(art), frame))
+}
+
 static LOADER: OnceLock<Loader> = OnceLock::new();
 
 std::thread_local! {
@@ -2093,15 +2101,15 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         return Some(e);
     }
     let loader = LOADER.get()?;
-    let (loaded, inks) = watch_inks(|| loader(p, bytes));
+    let (loaded, inks) = watch_inks(|| loaded_art(*loader, p, bytes));
     let (doc, art, frame) = loaded?;
     let e = Arc::new(ReadDocument {
         key: p.key.clone(),
         preview: false,
         bytes: bytes.clone(),
         frame,
-        art: Arc::new(art),
-        doc: Arc::new(doc),
+        art,
+        doc,
         linked: None,
         replaced: None,
         caches: Default::default(),

@@ -61,9 +61,9 @@ fn open_exts_cover_every_readable_format() {
     assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        17 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
         "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
-         presets, composite fonts, shortcut sets, scripts, plug-ins"
+         presets, composite fonts, Mojikumi sets, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];

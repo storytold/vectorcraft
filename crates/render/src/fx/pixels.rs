@@ -1,11 +1,11 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{
-    Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, feather_outline, raster_bytes,
+    Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, StackPart, feather_outline, raster_bytes,
 };
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_owner, image_size, linear_key,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner, linear_key,
     margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
     restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap, view_margin,
 };
@@ -18,6 +18,8 @@ use super::{
 };
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::pattern::with_nesting;
+use crate::thin::Outline;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use vectorcraft_doc::contour_corners::{painted_box, region_box};
@@ -380,7 +382,7 @@ impl Renderer {
         let (size, around_budget) = margin_view(tile_side, (screen.width(), screen.height()), crop_budget(f.opts.dragging));
         let margin = view_margin(chain.iter().copied(), line, f.own_px(), size, around_budget).map(|(m, _)| m);
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
+        let key = content.cache.filter(|_| !content.part.cropped).map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
@@ -576,7 +578,8 @@ impl Renderer {
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let charged = feathers_loose_art(content, &chain).then(|| self.draw_work());
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
-        let image = TileId::image(image_owner(content.node), colors, f.opts.plans_coverage());
+        let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
+        let image = TileId::image(owner, colors, f.opts.plans_coverage());
         let side = tile_raster_side(tile_side, crop_margin, full, k);
         let tile = std::mem::replace(&mut self.tile_side, side);
         let (((mut pm, grid), lobe_fallback), nesting) = with_nesting(|| {
@@ -1099,6 +1102,7 @@ impl Renderer {
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
     /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
     /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
+    /// whether thin shapes are widened,
     /// whether large Rasterize images can be drawn in bands ([`draws_in_bands`]), whether
     /// the draw is inside a Rasterize band, and whether it uses a nested Rasterize image's fixed grid,
     /// the hidden objects and the instance left out during symbol editing, whether
@@ -1144,6 +1148,7 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
+        self.widens(f).hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
         // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]). The size of
@@ -1430,7 +1435,7 @@ impl Renderer {
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
         // The image is the same whichever tile of a picture shows it.
         let tile = self.tile_side.take();
-        self.inside_layer(|s| paint(s, &mut off, &frame));
+        self.on_own_pixels(|r| r.inside_layer(|r| paint(r, &mut off, &frame)));
         self.tile_side = tile;
         self.rasterize_band_fixed_grid = fixed_grid;
         off.flush();
@@ -1612,7 +1617,9 @@ impl Renderer {
         if matches!(grid, SourceGrid::Filtered) {
             return None;
         }
-        if frame.opts.coverage_opacity && matches!(grid, SourceGrid::Output) {
+        // The pixels that earlier effects painted are the silhouette as they are. A Rasterize first in
+        // the chain replaces these with its image ([`Self::apply_pixel_chain`]).
+        if content.part.painted || (frame.opts.coverage_opacity && matches!(grid, SourceGrid::Output)) {
             return Some(pm.clone());
         }
         let opts = crate::RenderOptions { coverage_opacity: true, ..frame.opts.clone() };
@@ -1674,6 +1681,7 @@ impl Renderer {
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
+        let own_pixels = matches!(grid, SourceGrid::Image(..) | SourceGrid::Composed);
         for (i, fx) in chain.iter().enumerate() {
             let before = bounds;
             bounds = fx.spread(before, space.line);
@@ -1686,11 +1694,15 @@ impl Renderer {
                     let blur = if *linear { effects::pixel::gaussian_rgba_linear } else { effects::pixel::gaussian_rgba };
                     blur(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px)
                 }
-                RasterFx::Feather { radius } => {
+                RasterFx::Feather { radius, wide } => {
                     let art = art.as_ref().filter(|_| image_outline.is_none());
-                    effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
-                    if let Some((g, rule)) = outline {
-                        self.feather_pixels(pm, frame, (g, rule), art, radius / space.px);
+                    // The wide fade leaves the art itself sharp. Without an outline to fade, Feather blurs.
+                    if !*wide || outline.is_none() {
+                        effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
+                    }
+                    if let Some(outline) = outline {
+                        let (g, rule) = self.cut_outline(frame, own_pixels, outline);
+                        self.feather_pixels(pm, frame, (&g, rule), art, (radius / space.px, *wide));
                     }
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
@@ -1711,15 +1723,17 @@ impl Renderer {
                     if bitmap {
                         coverage.bitmap_step(pm.data_as_u8_slice_mut(), native, r.cell(space.line) >= space.px);
                     }
-                    if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
-                        self.clip_pixels(pm, frame, g, rule);
+                    if let Some(outline) = outline.filter(|_| r.clipping_mask) {
+                        let (g, rule) = self.cut_outline(frame, own_pixels, outline);
+                        self.clip_pixels(pm, frame, &g, rule);
                     }
                     if r.white && !r.clipping_mask {
                         image_outline = Some(bounds.to_path(0.1));
                     }
                     if let Some(art) = art.as_mut().filter(|_| i == 0 || r.white) {
-                        if bitmap {
-                            // The pixels a transparent Bitmap keeps are opaque whatever the art's opacity.
+                        if bitmap || content.part.painted {
+                            // The pixels a transparent Bitmap keeps are opaque whatever the art's opacity,
+                            // and the image of what earlier effects painted is the silhouette.
                             art.clone_from(pm);
                         } else {
                             r.apply(art.data_as_u8_slice_mut(), wz, hz, space, before, source_anti_alias);
@@ -1937,6 +1951,13 @@ impl Renderer {
         true
     }
 
+    /// The outline that an effect cuts art in `frame` to, from the art's own outline `g` filled by `rule`: the
+    /// one the frame draws. An image that Rasterize made on pixels of its own (`own_pixels`) shows its thin
+    /// shapes no thicker, so it is cut to their own edges.
+    fn cut_outline<'p>(&self, frame: &Frame, own_pixels: bool, (g, rule): (&'p BezPath, FillRule)) -> (Cow<'p, BezPath>, FillRule) {
+        if own_pixels { (Cow::Borrowed(g), rule) } else { self.shown_under(frame.view, frame, Cow::Borrowed(g), Outline::Fill(rule)) }
+    }
+
     /// The silhouette of `g` filled by `rule` as `frame` draws it, on a grid the size of `pm`.
     fn silhouette(&mut self, pm: &vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) -> vello_cpu::Pixmap {
         let mut m = frame.offscreen_context(pm.width(), pm.height());
@@ -1950,7 +1971,8 @@ impl Renderer {
         mask
     }
 
-    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (Feather's clip).
+    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (the clipping mask of
+    /// Rasterize).
     fn clip_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) {
         let mask = self.silhouette(pm, frame, g, rule);
         scale_pixels(pm, mask.data().iter().map(|c| c.a));
@@ -1960,13 +1982,22 @@ impl Renderer {
     /// pixels inside it, by each pixel's distance from the outline. The blurred content alone is
     /// still half opaque on the outline, so clipping it there left a hard edge (#9761). A grid too
     /// large to measure is clipped to `g`. `art` is the content at full opacity before the blur, when
-    /// it can leave parts of `g` clear, which are then outside the silhouette too.
-    fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, (g, rule): (&BezPath, FillRule), art: Option<&Pixmap>, radius: f64) {
+    /// it can leave parts of `g` clear, which are then outside the silhouette too. A `wide` fade is
+    /// [`effects::pixel::wide_feather_fade`]'s.
+    fn feather_pixels(
+        &mut self,
+        pm: &mut vello_cpu::Pixmap,
+        frame: &Frame,
+        (g, rule): (&BezPath, FillRule),
+        art: Option<&Pixmap>,
+        (radius, wide): (f64, bool),
+    ) {
         let mask = self.silhouette(pm, frame, g, rule);
         let clip: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
         let mut coverage = clip.clone();
         for (c, p) in coverage.iter_mut().zip(art.into_iter().flat_map(|art| art.data())) {
-            *c = (*c).min(p.a);
+            // The wide fade blurs the coverage, so faint art covers as much of it as opaque art.
+            *c = if wide && p.a > 0 { *c } else { (*c).min(p.a) };
         }
         let (w, h) = (pm.width() as usize, pm.height() as usize);
         // Below half scale the grid's margin is under a pixel, so an outline near the grid's edge
@@ -1983,7 +2014,8 @@ impl Renderer {
             let at = (y + t) * pw + l;
             padded[at..at + w].copy_from_slice(row);
         }
-        let fade = effects::pixel::feather_fade(&padded, pw, h + t + b, radius)
+        let measure = if wide { effects::pixel::wide_feather_fade } else { effects::pixel::feather_fade };
+        let fade = measure(&padded, pw, h + t + b, radius)
             .map(|fade| fade.chunks_exact(pw).skip(t).take(h).flat_map(|row| row[l..l + w].to_vec()).collect::<Vec<u8>>())
             .unwrap_or(clip);
         scale_pixels(pm, fade);
@@ -2197,7 +2229,7 @@ impl Renderer {
                 node: n,
                 owner: None,
                 instance: None,
-                cache: Some((j + 1) << 8),
+                cache: Some((j + 1) * super::renderer::ITEM_SLOTS),
                 reach,
                 object: reach,
                 outline: brushed.map(|(g, _)| (&**g, FillRule::NonZero)).or(outline.as_ref().map(|g| (g, orule))),
@@ -2209,6 +2241,7 @@ impl Renderer {
                 // Effects that change the item's pixels draw it apart from the art below, so what they
                 // make blends with that art in the item's mode. Shadows and glows have modes of their own.
                 blend: crate::renderer::coverage_item(f, item).blend(),
+                part: StackPart::default(),
             };
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
@@ -2292,8 +2325,7 @@ impl Renderer {
                     {
                         r.draw_contour(ctx, f, g, ig, rule, true);
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
-                        ctx.set_fill_rule(fill_rule(rule));
-                        Self::fill_effect_path(ctx, f, ig);
+                        r.fill_effect_path(ctx, f, ig, rule);
                     }
                 });
             }
@@ -2377,9 +2409,10 @@ fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, 
     item.paint().contour().map_or(bounds, |contour| painted_box(contour, bounds, || outline.clone()))
 }
 
-/// Whether a Feather in `chain` follows the pixels that `content` draws ([`Content::loose`]).
+/// Whether a Feather in `chain` follows the pixels that `content` draws ([`Content::loose`]), or those
+/// that earlier effects painted ([`super::entries::StackPart::painted`]).
 fn feathers_loose_art(content: &Content, chain: &[&RasterFx]) -> bool {
-    content.loose && chain.iter().any(|fx| matches!(fx, RasterFx::Feather { .. }))
+    (content.loose || content.part.painted) && chain.iter().any(|fx| matches!(fx, RasterFx::Feather { .. }))
 }
 
 /// Multiply each of `pm`'s premultiplied pixels by the matching value in `alphas` (0 clear, 255 kept).

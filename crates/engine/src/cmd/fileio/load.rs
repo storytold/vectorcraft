@@ -410,21 +410,26 @@ fn from_editing_data_alone(
             &decoded
         }
     };
-    Some(editing_copy_alone(data, opts, Default::default(), None))
+    Some(editing_copy_alone(data, opts, Default::default(), None, true))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
 /// can't be decoded, with `widths`, the widths the file's PDF part gives the characters of its
 /// fonts, which tell installed copies of a font apart, and any PDF fonts to use when fitting text.
-/// A canceled read is [`EngineError::Cancelled`], not editing data that can't be read.
+/// With `leave_out`, for a file with no page art, objects that can't be read are left out with a note;
+/// else they are an error. A canceled read is [`EngineError::Cancelled`], not editing data that can't
+/// be read.
 pub(super) fn editing_copy_alone(
     decoded: &std::result::Result<Vec<u8>, String>,
     opts: &LoadOptions,
     widths: vectorcraft_pdf::PageWidths,
     fonts: Option<&vectorcraft_eps::PageFonts>,
+    leave_out: bool,
 ) -> Result<(Document, Vec<String>)> {
-    let read =
-        decoded.as_ref().map_err(Clone::clone).and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts));
+    let read = decoded
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|data| vectorcraft_eps::ai_alone_decoded_with_fonts(data, opts.legacy_names, widths, fonts, leave_out));
     vectorcraft_doc::cancel::check()?;
     read.map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
@@ -2099,7 +2104,8 @@ fn loaded(
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
-                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
+                            // A page of text can hold what the copy has and this can't read.
+                            Some(editing_copy_alone(private, opts, widths(), Some(&fonts), empty))
                         };
                         let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
@@ -2130,15 +2136,21 @@ fn loaded(
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
-                    // name every page read it as the whole file).
+                    // name every page read it as the whole file). The notice's page still has the
+                    // document's bleed and CMYK profile.
                     Err(e) if is_placeholder(&e) => {
                         vectorcraft_doc::cancel::check()?;
                         opened
                             .as_ref()
                             .ok()
-                            .and_then(|o| from_editing_data_alone(o, opts, layers.as_ref()))
-                            .unwrap_or(Err(e))
-                            .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
+                            .and_then(|o| Some((o, from_editing_data_alone(o, opts, layers.as_ref())?)))
+                            .map_or(Err(e), |(o, read)| {
+                                let (mut doc, mut warnings) = read?;
+                                let bleed = if opts.explicit_crop_box { [0.0; 4] } else { o.trim_pages().bleed };
+                                with_page_setup(&mut doc, &mut warnings, o, bleed);
+                                vectorcraft_doc::cancel::check()?;
+                                Ok(outlined_if_asked(doc, warnings, opts))
+                            })
                             .inspect(|_| editing_data = true)
                     }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
@@ -2172,6 +2184,9 @@ fn loaded(
                         read.1.push(warning);
                     }
                 }
+                let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
             // The type read from the editing copy names its own fonts, which can differ from those the

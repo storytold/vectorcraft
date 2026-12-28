@@ -300,6 +300,17 @@ pub(super) fn image_owner(n: &Node) -> u64 {
     }
 }
 
+/// [`image_owner`] of the image that holds the first `effects` effects of `n` for a later drawing pass
+/// ([`super::entries::Kept::effects`]), or of its Rasterize image when that is 0.
+pub(super) fn kept_image_owner(n: &Node, effects: usize) -> u64 {
+    if effects == 0 {
+        return image_owner(n);
+    }
+    let mut h = DefaultHasher::new();
+    (image_owner(n), effects).hash(&mut h);
+    h.finish()
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -1119,7 +1130,9 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 /// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius: blur }
+        // A blur's three boxes reach three σ together.
+        RasterFx::Feather { radius, wide: true } => Some(3.0 * crate::effects::pixel::WIDE_FEATHER_BLUR * radius),
+        RasterFx::Feather { radius: blur, .. }
         | RasterFx::GaussianBlur { radius: blur, .. }
         | RasterFx::DropShadow { blur, .. }
         | RasterFx::OuterGlow { blur, .. }
@@ -1220,6 +1233,17 @@ pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], lin
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)
+}
+
+/// How far (document units) around what shows the Inner Glows of `fx` read the content's alpha, with
+/// device pixels `px` document units wide. 0 when they follow its outline and not what earlier effects
+/// `painted`.
+pub(super) fn inner_glows_look_around(painted: bool, fx: &[RasterFx], px: f64) -> f64 {
+    let looks = |fx: &RasterFx| match fx {
+        RasterFx::InnerGlow { opacity, blur, .. } if painted && *opacity > 0.0 => 2.0 * blur + 4.0 * px,
+        _ => 0.0,
+    };
+    fx.iter().map(looks).fold(0.0, f64::max)
 }
 
 /// The part of the content that the effects `after` it need ([`carried_window`]) in a view of

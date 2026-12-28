@@ -135,34 +135,37 @@ pub(crate) use ai::principal_axes;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::with_type_paint_limit;
 pub use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
-    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_BRUSHED_ART, MAX_BRUSHED_TYPE,
-    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME,
-    MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS, MAX_PATTERNS, MAX_SYMBOLS,
-    MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners, art_strokes, blend_reads,
-    brush_plugin_name, brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left, gradient_size, holds_blend,
-    holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_links_swatch, mesh_reads, nested_cost, parse_art_style, parsed_moves_with,
-    parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
-    puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable, reshapes_whole, same_steps_scaled,
-    short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over, type_as_read, type_paint_limit,
-    warp_number, warps, wrapped_around,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EVEN_ALONG_CURVES_KEY, EnvelopeGridPoint,
+    IMAGE_RASTER_EFFECTS, KEEP_STROKE_WEIGHT_KEY, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
+    MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS,
+    MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners,
+    art_strokes, blend_reads, brush_plugin_name, brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left,
+    gradient_size, holds_blend, holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_links_swatch, mesh_reads, nested_cost, parse_art_style,
+    parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision,
+    pathfinder_removes_unpainted, puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable,
+    reshapes_whole, same_steps_scaled, short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
+    type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
+pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub use ai::{blurs_follow, image_checks};
+pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
-    MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
-    dictionary_language_code, justification_percent, length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
+    MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
+    MAX_SPACING_NUMBER, MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE,
+    NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent, length_fraction,
+    linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
+    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key, put_back_on_layers,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
@@ -375,9 +378,10 @@ pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEn
 }
 
 /// [`import_names`] for a `.ai` (or `.ait`) in PostScript form: a program in the legacy format
-/// that comes in through its layers keeps the artboard its header gives, with its art outside it,
-/// where an EPS comes in on its page, its art's box. A `.ai` of versions 3 and 4, which doesn't
-/// give its artboard's size, has a US Letter artboard around its template box's center.
+/// keeps the artboard its header gives, with its art outside it, whether it comes in through its
+/// layers or as its page, where an EPS comes in on its page, its art's box. A `.ai` of versions 3
+/// and 4, which doesn't give its artboard's size, has a US Letter artboard around its template
+/// box's center.
 pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
     read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
 }
@@ -471,8 +475,14 @@ fn read_names(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEn
         None => why,
     };
     vectorcraft_doc::cancel::check()?;
-    drop(held);
-    preview_or_drawn(file, frame, ran, &why)
+    // Only a `.ai` still needs its program, for the artboard.
+    let held = held.filter(|_| ai_file && editing_data);
+    let mut read = preview_or_drawn(file, frame, ran, &why)?;
+    // What a legacy `.ai` drew before the error keeps the file's artboard, as its whole page does.
+    if let Some(ps) = held.as_deref().filter(|_| !read.preview) {
+        native::on_header_artboard(&mut read, ps, page);
+    }
+    Ok(read)
 }
 
 /// A program to run: one in memory, or one that is read in order as it runs.

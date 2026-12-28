@@ -45,8 +45,8 @@ pub use blend::blend_lays_turned;
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
-    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
-    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    EVEN_ALONG_CURVES_KEY, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads,
+    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{
@@ -69,10 +69,10 @@ pub(crate) use envelope::{
     ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
 };
 pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
-    last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
+    CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave,
+    copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
-pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
+pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};
 pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
@@ -92,6 +92,9 @@ pub use read::objects_read;
 pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
+pub(crate) use read::{
+    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
+};
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
@@ -104,10 +107,10 @@ pub use read::{
     read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
-    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, read_locks, read_over_page,
-    read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, default_black, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard, read_eps_locks,
+    read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
@@ -427,4 +430,18 @@ fn too_large() -> String {
 
 fn too_large_at(limit: u64) -> String {
     format!("it decompresses to more than {} MB", limit >> 20)
+}
+
+/// Name the unread kinds that keep a file from opening without page art.
+pub(super) fn unread_error<'a>(unread: impl Iterator<Item = &'a String>) -> String {
+    use std::collections::BTreeSet;
+
+    let kinds: BTreeSet<&str> = unread.map(String::as_str).collect();
+    let (ops, other): (Vec<&str>, Vec<&str>) = kinds.into_iter().partition(|k| k.starts_with('`'));
+    let mut list: BTreeSet<String> = other.into_iter().map(String::from).collect();
+    if !ops.is_empty() {
+        list.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+    }
+    let list: Vec<&str> = list.iter().map(String::as_str).collect();
+    format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list))
 }

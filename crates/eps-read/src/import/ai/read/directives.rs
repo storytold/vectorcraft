@@ -8,8 +8,8 @@ use super::placed_pdf::PlacedParts;
 use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
-    Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    APPEARANCE_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS,
+    MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -56,6 +56,19 @@ impl<'a> Reader<'a> {
 
     // ---- comments --------------------------------------------------------------------------
 
+    /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
+    fn header_mark(&mut self, c: &[u8]) -> bool {
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        let marks = [
+            (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
+            (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
+            (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+        ];
+        let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
+        *mark = true;
+        true
+    }
+
     pub(super) fn comment(&mut self, c: &[u8], hidden: bool) -> Result<(), String> {
         let line = String::from_utf8_lossy(c);
         let line = line.trim_end();
@@ -90,18 +103,19 @@ impl<'a> Reader<'a> {
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
                 self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.type_state.own_file |= creator.starts_with(b"VectorCraft ");
                 self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
+                self.straight_previews = self.illustrator_creator;
                 return Ok(());
             }
-            if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
-                self.pattern_raster_canvas = true;
+            if let Some(v) = bytes.strip_prefix(b"%DocumentSuppliedResources:") {
+                self.type_state.own_file |= v.trim_ascii().strip_prefix(b"procset ") == Some(crate::legacy_ai::PROCSET.as_bytes());
                 return Ok(());
             }
-            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
-                self.template_layers_flagged = true;
+            if self.header_mark(bytes) {
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -123,8 +137,13 @@ impl<'a> Reader<'a> {
             return definition_read();
         }
         if m == "BeginSymbol" {
+            let art_space = line.starts_with("AI10_");
             let section = self.section("EndSymbol")?;
-            self.define_symbol(section);
+            if art_space {
+                self.define_symbol_in_art_space(section);
+            } else {
+                self.define_symbol(section);
+            }
             return definition_read();
         }
         if m == "BeginSymbolList" {
@@ -151,7 +170,8 @@ impl<'a> Reader<'a> {
                 // Art read so far may paint with the patterns of the styles this section replaces.
                 let painted: Vec<String> = self.style_patterns().cloned().collect();
                 self.painted_patterns.extend(painted);
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
+                let writer = crate::import::ai::style::StyleWriter { own: self.symbols_own_size, clockwise_scribbles: self.clockwise_scribbles() };
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi, writer);
                 self.read_arrowheads();
             }
             return Ok(());
@@ -201,6 +221,7 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginLayer") {
             return self.begin_layer();
         }
+        self.placed_file_comment(line);
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
@@ -235,7 +256,8 @@ impl<'a> Reader<'a> {
             }
         } else if line.starts_with("AI5_EndPlace") {
             // One that `~` didn't end isn't read.
-            if self.place.is_some() {
+            if let Some(p) = self.place.as_mut() {
+                p.named = false;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {
@@ -276,8 +298,12 @@ impl<'a> Reader<'a> {
             && let Ok(n) = v.trim().parse::<u8>()
         {
             self.ruler_units = Some(n);
-        } else if self.frames.is_empty() && line.starts_with("AI5_FileFormat") {
+        } else if self.frames.is_empty()
+            && let Some(v) = line.strip_prefix("AI5_FileFormat")
+        {
             self.file_format = true;
+            // Version 10, whose format is 6.0, is the first that writes `Xw`.
+            self.says_hidden = !v.trim().parse::<f64>().is_ok_and(|format| format < 6.0);
         } else if let Some(v) = line.strip_prefix("AI5_ArtSize:") {
             self.art_size = two(v);
         } else if let Some(v) = line.strip_prefix("AI3_TemplateBox:").or_else(|| line.strip_prefix("%TemplateBox:")) {
@@ -293,6 +319,15 @@ impl<'a> Reader<'a> {
             self.cmyk_header = model == Some(true);
         }
         Ok(())
+    }
+
+    /// `%%FileType:` and `%%IncludeFile:` in a placed file: its kind, and that it is only named.
+    fn placed_file_comment(&mut self, line: &str) {
+        let Some(p) = self.place.as_mut() else { return };
+        if let Some(kind) = line.strip_prefix("%FileType:") {
+            p.raster = kind.trim() == "1";
+        }
+        p.named |= line.starts_with("%IncludeFile:");
     }
 
     /// `%AI24_LargeCanvasScale:` with its value `v`.
@@ -728,12 +763,13 @@ impl<'a> Reader<'a> {
             let shown = self.global_names.get(Global::Pattern, &head.name);
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
+            self.pattern_appearance_left_out.remove(shown);
             if head.tile.is_some() {
                 self.global_names.pattern_unread(head.name);
             }
             // Why the swatch is missing.
             if without_foreign {
-                for w in &sub.warnings {
+                for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
                     self.warn(w);
                 }
             }
@@ -779,6 +815,12 @@ impl<'a> Reader<'a> {
             self.v7_patterns.remove(&head.name);
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
+        // Noted at the end of the reading, when no later definition has replaced this one.
+        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.pattern_appearance_left_out.insert(def.name.clone());
+        } else {
+            self.pattern_appearance_left_out.remove(&def.name);
+        }
         self.doc.patterns.push(def);
         self.mesh_link_bytes = sub.mesh_link_bytes;
         self.rgb_rasters.extend(sub.rgb_rasters);
@@ -791,7 +833,7 @@ impl<'a> Reader<'a> {
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
-        for w in &sub.warnings {
+        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
             self.warn(w);
         }
     }
@@ -821,6 +863,19 @@ impl<'a> Reader<'a> {
     /// unbalanced groups, art it leaves out) isn't kept: its instances come in as the page draws
     /// them, within its art's box when that can be measured.
     fn define_symbol(&mut self, section: &[u8]) {
+        self.define_symbol_from(section, SymbolHead::default());
+    }
+
+    /// [`Self::define_symbol`] for a definition whose art is written in art space
+    /// ([`SymbolHead::art_space`]). Without a template box to place the art by, it isn't kept.
+    fn define_symbol_in_art_space(&mut self, section: &[u8]) {
+        if self.canvas_origin().is_some() {
+            self.define_symbol_from(section, SymbolHead { art_space: true, ..Default::default() });
+        }
+    }
+
+    /// [`Self::define_symbol`], its reader starting from `head`.
+    fn define_symbol_from(&mut self, section: &[u8], head: SymbolHead) {
         if self.symbol.is_some()
             || self.pattern.is_some()
             || self.symbols_checked
@@ -837,7 +892,7 @@ impl<'a> Reader<'a> {
         sub.names = self.names.part();
         sub.set_color_model(self.color_model);
         sub.subreader_depth = self.subreader_depth + 1;
-        sub.symbol = Some(SymbolHead::default());
+        sub.symbol = Some(head);
         sub.template = self.template;
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -946,6 +1001,9 @@ impl<'a> Reader<'a> {
         self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         if sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN) {
             self.symbol_blends_drawn.insert(named.clone());
+        }
+        if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.symbol_appearance_left_out.insert(named.clone());
         }
         self.symbol_names.entry(name).or_insert(named);
         self.rgb_rasters.extend(sub.rgb_rasters);
@@ -1238,15 +1296,14 @@ impl<'a> Reader<'a> {
         self.v7_patterns = std::mem::take(&mut sub.v7_patterns);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.names.absorb(std::mem::take(&mut sub.names));
-        // Images aren't kept: the document's images don't count a brush's art among their users. Art
-        // read with a note (something left out of it) isn't kept either, unless the note is only that
-        // meshes lose their links to swatches.
+        // The document's images don't count a brush's art among their users, so images are left out.
+        // Brush art can lose mesh swatch links or some appearance and still be kept.
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT)
+            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT || w == APPEARANCE_LEFT_OUT)
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
@@ -1261,8 +1318,13 @@ impl<'a> Reader<'a> {
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
         self.mesh_link_bytes = sub.mesh_link_bytes;
-        if !sub.warnings.is_empty() {
+        if sub.warnings.iter().any(|w| w == MESH_LINKS_LIMIT) {
             self.warn(MESH_LINKS_LIMIT);
+        }
+        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.brush_art_appearance_left_out.insert(name.clone());
+        } else {
+            self.brush_art_appearance_left_out.remove(&name);
         }
         self.brushes_kept.art.remove(&name);
         let mut colors = BrushArtColors {
@@ -1296,6 +1358,9 @@ impl<'a> Reader<'a> {
         rename(&mut self.brush_art, name, &aside);
         rename(&mut self.brush_art_looks, name, &aside);
         rename(&mut self.brush_art_colors, name, &aside);
+        if self.brush_art_appearance_left_out.remove(name) {
+            self.brush_art_appearance_left_out.insert(aside.clone());
+        }
         for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
             if taken.get() {
                 draft.kind.rename_art(name, &aside);
@@ -1311,18 +1376,20 @@ impl<'a> Reader<'a> {
     /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs and the
     /// swatch names of gradient mesh points ([`Reader::take_back_budgets`] takes back what is left; only
     /// a kept definition commits its mesh link bytes), with the scale to compare the outlines at and the
-    /// patterns and spot inks kept from placed PDFs. What it reads is finished with what this reader
-    /// reads.
+    /// patterns and spot inks kept from placed PDFs, and whether VectorCraft wrote the file's type. What
+    /// it reads is finished with what this reader reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.finishes = self.finishes;
         sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
+        sub.type_state.own_file = self.type_state.own_file;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.move_checks = self.move_checks;
+        sub.look_pairs = self.look_pairs;
         sub.outlines.left = self.outlines.left;
         sub.outlines.scale = if self.pattern.is_some() || self.symbol.is_some() {
             self.outlines.scale
@@ -1344,6 +1411,7 @@ impl<'a> Reader<'a> {
         (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
+        sub.straight_previews = self.straight_previews;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
@@ -1365,6 +1433,7 @@ impl<'a> Reader<'a> {
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
         self.move_checks = sub.move_checks;
+        self.look_pairs = sub.look_pairs;
         self.outlines.left = sub.outlines.left;
         self.copy_checks = sub.copy_checks;
         self.brush_checks = sub.brush_checks;

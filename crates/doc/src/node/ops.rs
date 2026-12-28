@@ -191,14 +191,15 @@ impl Node {
     /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
     /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
-    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]). An effect that leaves the
+    /// letters as they are does not combine them ([`crate::Effect::leaves_members`]).
     pub fn combines_letters(&self) -> bool {
         self.would_combine_letters() && !self.is_clipping_path()
     }
 
     /// [`Node::combines_letters`], whether or not this is a clipping path.
     pub(crate) fn would_combine_letters(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art()) && !self.has_faces()
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art() && !e.leaves_members()) && !self.has_faces()
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
@@ -1598,6 +1599,13 @@ impl Node {
     /// which files don't write. A path made from another object may carry the mark in either.
     pub fn is_clipping_path(&self) -> bool {
         matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
+    }
+
+    /// Can an effect in the list `item` names (a fill's or stroke's, or the object's own for `None`)
+    /// have [`ON_ART`](crate::appearance::ON_ART) on? Those of a whole path or compound path can, and
+    /// a guide's or clipping path's can't.
+    pub fn accepts_on_art(&self, item: Option<usize>) -> bool {
+        item.is_none() && !self.is_clipping_path() && matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
     }
 
     /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).

@@ -48,6 +48,46 @@ impl Effect {
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
+
+    /// Whether this Pathfinder effect has the parameter that applies it after the fills and strokes of
+    /// its group.
+    pub fn is_after_paint(&self) -> bool {
+        self.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    /// Whether this is a Subtract or Minus Back that applies after the paint, which leaves the members
+    /// as they are.
+    pub fn leaves_members(&self) -> bool {
+        matches!(self.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && self.is_after_paint()
+    }
+
+    /// Whether this effect and `other` are one row of a selection of several objects: they are equal,
+    /// leaving aside the `onArt` of an effect that takes it ([`takes_on_art`]), which a new effect
+    /// has on for a path and not for type or a group.
+    pub fn same_row(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        if self.id != other.id || self.visible != other.visible || !takes_on_art(&self.id) {
+            return false;
+        }
+        // An effect saved without parameters has null for them.
+        let (a, b) = (&self.params, &other.params);
+        if ![a, b].iter().all(|params| params.is_object() || params.is_null()) {
+            return false;
+        }
+        let rest = |params: &serde_json::Value| params.as_object().map_or(0, |params| params.keys().filter(|key| *key != ON_ART).count());
+        rest(a) == rest(b) && a.as_object().into_iter().flatten().all(|(key, value)| key == ON_ART || b.get(key) == Some(value))
+    }
+}
+
+/// The option of Outline Stroke, Scribble and Convert to Shape with which they work on what an
+/// object's fills and strokes draw instead of on its path. An effect without it has it off.
+pub const ON_ART: &str = "onArt";
+
+/// Does effect `id` read [`ON_ART`]?
+pub fn takes_on_art(id: &str) -> bool {
+    matches!(id, "path.outlineStroke" | "stylize.scribble") || id.starts_with("convertToShape.")
 }
 
 fn yes() -> bool {
@@ -136,6 +176,10 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
+    /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
+    /// used for stroke bounds.
+    #[serde(skip)]
+    pub measure_in_clip_fill: bool,
     /// Weight in points.
     pub width: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -287,6 +331,7 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            measure_in_clip_fill: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

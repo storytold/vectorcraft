@@ -3982,10 +3982,15 @@ that print, otherwise with the visible layers. That comparison can fail, for exa
 visible layer that doesn't print, whose art is on the page. The page of any other EPS is compared
 with the layers that print. A file whose editing data can't be decompressed or has symbols, pattern fills, placed
 files or anything else the reader doesn't read on a layer that shows, or whose layers look
-different from its page, opens as before: an EPS as its printed page, on a layer above its own layers, which come in
-empty (left out when they can't be read), and a `.ai` file from its PDF content (where plain groups open ungrouped), with a warning saying why. Where only
+different from its page, opens as its page: an EPS, or a `.ai` file in the legacy format, as its printed page. Its art goes
+on the file's own layers when they can be read, the box of their art has the page's size, and at least three quarters of
+the page's objects lie on objects of those layers; layers that the page doesn't draw then come in empty. Otherwise the art
+is on a layer above the file's own layers, which come in empty (left out when they can't be read). Any other `.ai` file opens
+from its PDF content (where plain groups open ungrouped). A warning says why the layers weren't used. Where only
 some objects look different, the import first tries to replace each of them with the page's art in its place. When the
 layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
+Where the editing data doesn't say which objects are hidden, an object that the page leaves out stays live and shown
+instead, also over other objects of the same bounds, and a second warning counts these objects on each layer.
 A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
 clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
@@ -5087,7 +5092,19 @@ switch), is refused the same way:
 
 A key the effect has a default for takes a value of its default's type. A key only the `params` text names takes the
 type the effect reads: the earlier 3D `perspective`, `lightAzimuth` and `lightElevation` and Scribble's `variation` are
-numbers, an Outline Stroke's `width` is a number and a Gaussian Blur's `linear` is true or false. A number written as
+numbers, an Outline Stroke's `width` is a number, and a Gaussian Blur's `linear`, a Feather's `wide` and the `onArt` of
+Outline Stroke, Scribble and Convert to Shape are true or false. With `onArt` on, these effects work on what the fills and strokes draw.
+Outline Stroke and Scribble leave a stroke with a brush, or with a gradient along or across it, as it is, so a path with
+only such a stroke is neither outlined nor hatched.
+`effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
+guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
+other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes
+`defaultOnArt` (true or false, default true): `false` leaves the option off on a path too. The journal records the
+`defaultOnArt` used, and a step that `ui.action.insertMenuItem` inserts holds `defaultOnArt: true`. An action or journal
+step saved without either plays with `onArt` off, as does a call from a filter plug-in. In the Appearance panel, the
+option is the Apply to Fills and Strokes checkbox of the effect's row. `effect.move` leaves it out
+of an effect that it moves or copies to a fill or stroke. An aligned edit matches two effects that differ only in
+`onArt`. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
 default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the
 types its manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history
@@ -12105,8 +12122,9 @@ such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it
 objects is no longer what the confirmed drawing has, and so is `ui.dialog.confirm` of Edit on the question (control
 protocol, Effect dialogs).
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
-value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within an
-identical object effect list or within a shared fill or stroke. Copies and moves between lists require equal appearances.
+value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within object
+effect lists that are identical or differ only in `onArt`, or within a shared fill or stroke. Copies and moves between
+lists require equal appearances.
 
 Effect dialogs use the targeted object, group, or layer shown in Appearance. When `item` is omitted, the
 standard effect dialog keeps the active fill or stroke row from the opening. For another object, the dialog uses the equal row
@@ -14860,6 +14878,19 @@ the nearest bound, and setting a precision that differs from the stored one is a
 a Pathfinder effect's name or a double-click on its row in the Appearance panel opens Pathfinder Options for it (Soft
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
+
+Hard Mix and Soft Mix mix the top fill that paints of each member that covers a face. When all the fills are gray they mix
+as gray, when they are RGB or gray they mix as RGB, and otherwise they mix as CMYK. Hard Mix takes the highest amount of
+each ink, which in RGB is the lowest value of each of red, green and blue. Soft Mix averages the fills: the front one
+counts in full, and each one behind it counts `mixingRate` percent as much as the one in front of it. A face that one
+fill covers keeps that fill, and one with a gradient or pattern in front keeps the front fill. A gradient or pattern
+behind a solid fill takes no part in the mix. Outline draws its edges as hairlines of 0.25 pt.
+
+`afterPaint` (true or false, false when it is missing) applies a Pathfinder effect after the group's fills and strokes, as
+a `.ai` file can hold it. Add, Intersect and Exclude then draw nothing. Subtract and Minus Back leave the members as they
+are. Crop leaves the front object without its stroke, or what it crops when that object has no fill. The other
+operations ignore it. The group's own fills and strokes still paint: those above its Contents row over what the operation
+leaves, and those below it behind that.
 
 On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
@@ -18840,8 +18871,8 @@ makes, and 32 for each symbol instance whose art is measured. Past any of these 
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
 moves the object by the box measured without those effects.
 Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
-the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
-and glows before them. Blurs and filters change the art separately. A 100 pt square with
+the ink of its glyphs without the reach of its raster effects. Each effect is measured around what the effects listed
+before it paint: a shadow after a blur falls from the blurred art. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
@@ -24472,7 +24503,9 @@ the 3D asset's Format is picked in Asset Export, with USDA first; the file layou
 selected objects (or `ids`) with, one rule per object, as Window › Web and Scripting › CSS Properties shows it: a rectangle's or ellipse's
 fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its stroke as `border`, its corners as
 `border-radius`; type's font, `color`, spacing and alignment; opacity, blend mode, shadows and glows (`box-shadow`,
-`text-shadow`) and blur (`filter`). Layers and plain groups stand for what they hold. Properties SVG export writes too
+`text-shadow`) and blur (`filter`, with `drop-shadow()` for a shadow or outer glow listed after a blur with a positive radius).
+The outer glow is approximate and marked `unsupported`. An inner glow after an effect that paints past the art or fades it is
+left out and marked `unsupported`. Layers and plain groups stand for what they hold. Properties SVG export writes too
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has
@@ -26643,6 +26676,32 @@ the name in another case (`BETAGUMI`) as the document's. `from` names the set a 
 styles that use an edited set take its new rules and name, and those that use a set left out take its base.
 `type.mojikumiSets.list` returns `{sets}`.
 
+`type.mojikumiSets.export {path?, names?}` writes the document's sets, all or those named, to an `.mjk` file of up to
+256 sets and 4 MB. Without `path` the file's bytes come back as `dataBase64`. The result has `count` and `warnings`.
+A pair without a rule is written with the space that `base` gives it. Two Japanese characters (hiragana, katakana or
+ideographs) without a rule are written with a range of 0 to 1 em that is adjusted last, which is how far a justified line
+can open them. Export puts katakana in the file's class for ideographs, so they take the spacing of ideographs, and small
+kana take that of hiragana. The file's class for spaces holds the ideographic space only, and a file numbers ten
+priorities. `warnings` names each set with rules that this changes. Export also warns when rules that match the base are
+dropped or renumbering turns inherited gaps into rules.
+
+`type.mojikumiSets.import {path | dataBase64, apply?}` reads up to 256 sets from an `.mjk` file of up to 4 MB and returns
+`{sets, imported: [name], warnings}`. The sets join the document as one undo step. With `apply: false`, import only
+returns the sets. Import compares names in lowercase. An existing set with the same name or its numbered import name,
+the same base, the same spacing, and rules for the same pairs is reused, with the same name preferred. A new set whose
+name is taken gets a number after its name, once when the file repeats the set. Only adjustable gaps compare priority.
+Symbols (such as …, ？ and ％) and full-width digits take their spacing from `base`. Import prefers presets that match
+their ranges and adjustable priorities, then presets with matching ranges. Symbols that the file puts in one class with
+letters or other characters only decide between presets that match the other symbols equally. Among equally matching
+presets, it picks the one that needs the fewest rules. If none matches, it uses `yakumonoHankaku`. Pairs that
+match the base's spacing and, for adjustable gaps, its priority inherit the base behavior. Pairs of Japanese characters
+use their default justification when the file lets them open by up to an em after all other pairs. `imported` names the
+sets added.
+`warnings` reports range or adjustable priority differences at paragraph starts, separate spacing of small hiragana or
+small katakana, symbol or full-width digit spacing without an exact preset match, and different priorities for the two
+sides of a pair. A justified line can open a gap next to a symbol that the file keeps closed, and import does not report
+it. File Open and file drops import `.mjk` files and enforce the same 4 MB limit.
+
 `text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
 lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists
 the document's sets after the built-in ones, and adds "(custom)" to the name of one that reads the same as a built-in
@@ -26651,7 +26710,8 @@ the line's width.
 
 In the window, Type › Mojikumi Settings… (with the East Asian options) and the last row of the Paragraph panel's Mojikumi
 Set open the Mojikumi Settings dialog (`key` `type.mojikumiSets.set` in `ui.inspect`), which creates, duplicates,
-renames, edits and deletes the sets. Each row of its table edits the pairs of two kinds of character together, in percent
+renames, edits and deletes the sets. Import… adds the sets of an `.mjk` file to the dialog, and Export… writes the picked
+set to one. Each row of its table edits the pairs of two kinds of character together, in percent
 of an em. A row is blank when its pairs have different spacing or the preset has no range for them. The table lists a
 pair that none of its usual rows covers, such as two middle dots, only when a set has a rule for it, so the first rule of
 such a pair comes from the command. OK runs `type.mojikumiSets.set`. It is refused, with the dialog left open, when the
@@ -29693,6 +29753,12 @@ along that side are shares of the other side. While `distortAppearance` is on, t
 is off, the content maps from its geometric bounds. Leaving Edit Contents measures the margins again when the content's
 strokes reach differently than when Edit Contents began, and always for an envelope whose file opened in Edit Contents.
 New envelopes have no margins, and no command sets them.
+
+With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
+paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
+opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
+reports it when it is on. New envelopes have it off unless `object.envelope.options` turned it on with no envelope
+selected.
 
 `object.envelope.release` gives back the content and the envelope's shape (a grey gradient mesh for warp and mesh
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
