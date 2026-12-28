@@ -1952,13 +1952,21 @@ fn brush_freehand_continued_by_one_point_refuses_a_bad_connect() {
     let mut s = session();
     let r = s.execute("brush.freehand", &json!({"points": [[10, 10], [60, 40], [120, 10]], "style": "brush", "brush": "Charcoal"})).unwrap();
     let p = NodeId(r["id"].as_u64().unwrap());
+    let art = rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    let clip = NodeId(s.execute("path.create", &json!({"d": "M290 290 L320 290 L320 320"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[art, clip]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
     let a = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
     select(&mut s, &[a]);
     let undo = undo_steps(&s);
     let one = json!({"points": [[120, 10]], "extend": {"id": p.0, "end": "end"}, "brush": "Dots"});
-    for connect in
-        [json!({"id": p.0, "end": "end"}), json!({"id": a.0, "end": "middle"}), json!({"end": "end"}), json!({"id": 999_999, "end": "end"})]
-    {
+    for connect in [
+        json!({"id": p.0, "end": "end"}),
+        json!({"id": a.0, "end": "middle"}),
+        json!({"end": "end"}),
+        json!({"id": 999_999, "end": "end"}),
+        json!({"id": clip.0, "end": "start"}),
+    ] {
         let mut params = one.clone();
         params["connect"] = connect;
         assert!(s.execute("brush.freehand", &params).is_err(), "{params}");

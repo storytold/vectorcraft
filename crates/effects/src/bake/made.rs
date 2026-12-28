@@ -10,7 +10,9 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::Node;
-use vectorcraft_doc::live::{MAX_GENERATED, charging_unreserved, reserve_placement_work};
+#[cfg(test)]
+use vectorcraft_doc::live::MAX_GENERATED;
+use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work};
 
 use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN};
 
@@ -35,7 +37,7 @@ pub(super) fn limit() -> usize {
     #[cfg(test)]
     return LIMIT.get();
     #[cfg(not(test))]
-    MAX_GENERATED
+    vectorcraft_doc::live::max_generated()
 }
 
 /// The counts of objects added to written and omitted instance art, in that order.

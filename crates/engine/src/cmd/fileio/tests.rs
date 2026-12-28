@@ -36,6 +36,36 @@ fn planar_tiffs_with_more_strips_than_can_be_counted_are_too_large() {
     assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&file), Some((3, 1 << 31 | 1)));
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_large_tiff_reports_omitted_photoshop_layers_from_disk_and_bytes() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    use vectorcraft_doc::source::{OpenFile, Source, with_free};
+
+    let mut file = Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(64, 64).unwrap();
+    image.rows_per_strip(8).unwrap();
+    image.encoder().write_tag(Tag::Unknown(37724), vec![51u8; (16 << 20) + 1].as_slice()).unwrap();
+    image.write_data(&[90; 64 * 64 * 3]).unwrap();
+    let bytes = file.into_inner();
+    let dir = vectorcraft_testkit::TempDir::new("tiff-layer-warning");
+    let path = dir.join("layers.tiff");
+    std::fs::write(&path, &bytes).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+
+    with_free(Some(1 << 40), None, || {
+        vectorcraft_doc::with_max_raster_alloc(8_000, || {
+            for source in [Source::File(&file), Source::Borrowed(&bytes)] {
+                let opened = load::load_source("layers.tiff", source).unwrap();
+                assert!(opened.warnings.iter().any(|note| note == "this TIFF image is too large to read transparency from its layers"));
+            }
+        });
+    });
+    assert!(!file.is_held_whole());
+}
+
 /// `vectorcraft-import` has its own list of the image formats it reads, since [`FORMATS`] is above it.
 #[test]
 fn the_image_reader_reads_the_formats_listed_as_readable_images() {

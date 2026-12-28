@@ -44,15 +44,21 @@ pub mod eps;
 mod export;
 pub(crate) use freehand::{freehand_font, seat_shape};
 
-/// Maximum input accepted by the FreeHand reader, in bytes.
+/// The bytes after which a file that is read whole is refused when it is a FreeHand drawing. Where the
+/// free memory is known, a drawing may have any number of chunks, so this is `usize::MAX`. Elsewhere, as
+/// in the web app, a drawing is one chunk, and this is the limit of its reader.
 pub fn freehand_input_limit() -> usize {
-    vectorcraft_freehand::Limits::default().max_input
+    match vectorcraft_doc::source::free_memory() {
+        Some(_) if !cfg!(target_family = "wasm") => usize::MAX,
+        _ => vectorcraft_freehand::Limits::default().max_input,
+    }
 }
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
+pub use importer::MAX_HELD_DRAWING;
 mod in_order;
 mod legacy_ai;
 mod load;
@@ -75,6 +81,7 @@ mod psdinfo;
 mod reader;
 mod save;
 mod screens;
+mod screens_last;
 mod svg;
 mod text;
 mod tiffread;
@@ -122,6 +129,7 @@ pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
 pub(crate) use load::load_shared_with;
 pub(crate) use load::load_source;
+pub(crate) use load::load_source_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
@@ -136,6 +144,7 @@ pub use load::{
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) use load::{image_to_place, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_OTHER_FILES, OtherLosses};
 #[cfg(test)]
@@ -181,6 +190,7 @@ pub use screens::{
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, readable_settings as readable_screen_settings, validate_naming as validate_screen_naming,
 };
+pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{
     art_page_bounds as svg_art_page_bounds, lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing,
 };
@@ -199,6 +209,12 @@ pub use vectorcraft_format::write_atomic;
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
+
+/// Converts a layer comp cancellation message to the engine's cancellation error.
+pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
+    let cancelled = vectorcraft_doc::cancel::Cancelled;
+    (error == cancelled.to_string()).then_some(cancelled.into())
+}
 
 mod access;
 mod commands;

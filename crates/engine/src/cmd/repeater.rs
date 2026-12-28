@@ -26,9 +26,11 @@ use vectorcraft_doc::repeater::{
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
+use vectorcraft_doc::repeater_sources::SourceSelection;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared, TextKind, TextObject};
+use vectorcraft_render::effects::preview::letter_boxes;
 use vectorcraft_render::effects::{
     appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
 };
@@ -68,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie; with the default boundary, checks clipped Grids of 1 to 64 copies and can return an error if the only shapes are plain type on a path, some larger than the boundary, and none of the letters' boxes overlap the boundary's bounding box), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -1193,6 +1195,53 @@ fn first_choice(s: &Session, p: &Value, cmd: &str) -> Result<Option<bool>> {
     Ok((given(p, FIRST_CHOICE).is_some() || s.notes_preferences()).then_some(on))
 }
 
+/// Why Make Repeater refuses text on a path that is larger than the path it would fill and shows no letter in it.
+pub const REPEATER_LARGEST_IS_TEXT: &str =
+    "the largest object is text, which cannot be the boundary; add a path larger than the text, or click the path to fill with the Repeater tool";
+
+/// Most copies [`only_hidden_path_text`] looks at. With more, Make Repeater goes ahead unchecked.
+const MOST_HIDDEN_COPIES: usize = 64;
+
+/// The text of `n` when it is type on a path that paints nothing but its letters, inside the boxes that
+/// [`letter_boxes`] gives: no strokes, inline graphics, effects or perspective, and no paint on its path.
+fn plain_path_text(n: &Node) -> Option<&TextObject> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let letters_only = n.appearance.is_basic()
+        && n.appearance.outset() == 0.0
+        && t.runs.iter().all(|run| !run.style.has_stroke() && run.inline.is_none())
+        && t.type_path_appearance().is_none()
+        && n.projection().is_none();
+    (matches!(t.kind, TextKind::OnPath { .. }) && letters_only).then_some(t)
+}
+
+/// Whether the Repeater `spec`, with `grid` and `copies` copies, repeats only plain type on a path, some of it larger
+/// than the boundary, and clips away every letter of every copy. Text around a circle has nothing in its middle, so a
+/// small boundary in the middle of one copy shows nothing. False when that is not certain.
+fn only_hidden_path_text(spec: &RepeatSpec, grid: &RepeaterGrid, copies: Option<usize>, doc: &Document) -> bool {
+    // With another source selection, each cell centers a source of its own, which `transforms` does not tell.
+    let certain = grid.geometry == RepeaterGeometry::Grid
+        && grid.clipped
+        && grid.source_selection == SourceSelection::Together
+        && !grid.needs_backdrop()
+        && grid.boundary_distortion.is_none();
+    if !certain || !copies.is_some_and(|count| (1..=MOST_HIDDEN_COPIES).contains(&count)) {
+        return false;
+    }
+    let Some((boundary, shapes)) = spec.source.split_last() else { return false };
+    let (Some(area), Some(texts)) = (boundary.geometric_bounds(), shapes.iter().map(|n| plain_path_text(n)).collect::<Option<Vec<_>>>()) else {
+        return false;
+    };
+    if !texts.iter().filter_map(|t| t.bounds()).any(|text| text.area() > area.area()) {
+        return false;
+    }
+    let places = spec.transforms(Some(doc));
+    let shows = |letter: Rect| letter.x0 < area.x1 && area.x0 < letter.x1 && letter.y0 < area.y1 && area.y0 < letter.y1;
+    !texts.iter().any(|t| {
+        let letters = letter_boxes(t);
+        places.iter().any(|place| letters.iter().any(|b| shows((*place * t.xf).transform_rect_bbox(*b))))
+    })
+}
+
 /// What Make Repeater (`object.repeater.make`) makes from `p` before it edits the document: the outermost objects it
 /// wraps (`p`'s `ids`, else the selected objects, less the template group `templateId` names), the boundary they fill
 /// (`p`'s `boundary`, else the largest path or compound path among them, the backmost of equals) and the Repeater's
@@ -1311,6 +1360,12 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     vectorcraft_doc::cancel::check()?;
     if copies.is_none() {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
+    }
+    // A replayed step makes its Repeater without this check, since later steps can change its cells.
+    let hidden_text = !s.replaying() && p.get("boundary").is_none() && only_hidden_path_text(&proposed, &grid, copies, doc);
+    vectorcraft_doc::cancel::check()?;
+    if hidden_text {
+        return Err(bad(C, REPEATER_LARGEST_IS_TEXT));
     }
     Ok((roots, boundary, grid, supplied))
 }

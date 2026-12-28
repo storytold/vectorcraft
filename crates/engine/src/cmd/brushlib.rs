@@ -1404,7 +1404,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the document has no brushes to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&lib.doc, &vectorcraft_format::SaveOptions::for_doc(&lib.doc)).map_err(|e| bad(C, e.to_string()))?;
     s.brush_libraries.write(p, &lib.name, BRUSHES_EXT, FileData::Binary(bytes), &mut out, C)?;
     Ok(out)
 }

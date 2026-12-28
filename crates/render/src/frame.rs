@@ -218,10 +218,10 @@ pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrush
 /// the pattern tiles in it.
 pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FxArtWarnings {
     pub(crate) lobes: bool,
-    pub(crate) uncut: u64,
+    pub(crate) export: crate::paint::DrawWarnings,
     /// The pattern tiles painted to make the art (Vector Halftone's dots).
     pub(crate) nesting: crate::pattern::Nesting,
 }
@@ -289,8 +289,8 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) image: Arc<Pixmap>,
     /// The contour gradients that each reuse of these pixels counts again.
     pub(crate) contours: crate::contour::ContourCounts,
-    /// How many Rasterize band fallbacks each reuse of these pixels reports.
-    pub(crate) rasterize_band_fallbacks: u64,
+    /// Export warnings that each reuse of these pixels reports.
+    pub(crate) warnings: crate::paint::DrawWarnings,
     /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
     pub(crate) band_pixels: fx::BandPixels,
 }
@@ -713,6 +713,16 @@ impl Frame<'_> {
         #[cfg(test)]
         OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
         let mut ctx = single_threaded_context(w, h);
+        ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
+        ctx
+    }
+
+    /// [`Self::offscreen_context`] that rasterizes on `threads` threads, for art drawn apart from the
+    /// frame's own multithreaded context.
+    pub(crate) fn threaded_context(&self, w: u16, h: u16, threads: u16) -> RenderContext {
+        #[cfg(test)]
+        OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
+        let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: threads, ..Default::default() });
         ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
         ctx
     }

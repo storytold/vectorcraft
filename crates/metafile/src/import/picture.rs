@@ -9,8 +9,8 @@
 //! - A path filled with a pattern, hatched, texture or gradient brush is filled with a pattern
 //!   whose art is one image, the brush's tile, repeating from where the file starts it. Brushes
 //!   with the same tile at the same size share a pattern. A tile of one color is a solid fill, and
-//!   past [`MAX_PATTERNS`] patterns or [`MAX_TILE_PIXELS`] pixels of tiles in one file a brush
-//!   fills with the average color of its tile.
+//!   a brush fills with its tile's average color past [`MAX_PATTERNS`] patterns per file or
+//!   [`MAX_TILE_PIXELS`] tile pixels per chunk.
 //! - A bitmap becomes an image (its pixels as PNG) placed where the picture draws it, turned or
 //!   skewed with it.
 //! - Text becomes point type in the font the file names, underlined or struck through as the font
@@ -42,22 +42,31 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, shapes};
 use craft_metafile::{Cap, ClipPath, EmfPhysicalSize, HAlign, Item, Join, LineStyle, Seg, UnitFacts, VAlign};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
     NodeKind, PatternDef, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
 };
 
 use super::cut::{cut_to, wide};
-use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, rgb, sane};
+use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, chunks, rgb, sane};
 use crate::dib::Rgba;
 use crate::{Imported, Kind, ReadError};
 
 /// Most patterns made for one file. An object finds its pattern by name among all of them.
 const MAX_PATTERNS: usize = 1000;
-/// Most pixels of brush tiles read into patterns in one file, tiles that share a pattern included.
+/// Most pixels of brush tiles read into patterns for each chunk of a file, tiles that share a pattern
+/// included.
 const MAX_TILE_PIXELS: usize = 1 << 24;
+/// Past the objects of one chunk, how many times the import checks the free memory while it makes as
+/// many again.
+const MEMORY_CHECKS: usize = 8;
+/// The memory of an object's own parts, with its clips.
+const OBJECT_BYTES: usize = size_of::<(Vec<Arc<Clip>>, Node)>();
+/// How many items are made into objects between looks at whether the work is canceled.
+const CANCEL_CHECK: usize = 1024;
 /// Most positions a fill may give a pattern: `PatternDef::offsets_covering` gives none past them.
 const MAX_POSITIONS: f64 = 250_000.0;
 /// Most colors of a tile whose pixels keep hard edges: a hatch or a bitmap of a few colors. One of
@@ -67,7 +76,7 @@ const HARD_COLORS: usize = 16;
 
 const PATTERNS: &str = "pattern brushes that can't be kept as patterns are filled with their average color";
 const ENDS_EARLY: &str = "the file ends early: what it held was imported";
-const TOO_MANY: &str = "objects past the most one file may hold were left out";
+const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
 const AT_LIMIT: &str = "the file or a picture inside it reached a limit on what one file may hold: what came after the limit was not read";
 const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
 
@@ -176,6 +185,14 @@ struct Mapper {
     patterns: HashMap<(String, [u64; 2], bool), String>,
     /// Pixels of brush tiles that may still be read into patterns.
     tile_pixels: usize,
+    /// The pixels past those of one chunk, which are read only while memory is free for them.
+    more_tile_pixels: usize,
+    /// Most objects that one chunk of the file may make: [`MAX_NODES`], or fewer in a test.
+    chunk_nodes: usize,
+    /// Most objects that all the chunks of the file may make.
+    most_nodes: usize,
+    /// The free memory ran out: nothing more is made, and [`Mapper::finish`] fails.
+    no_memory: bool,
 }
 
 fn color(c: [u8; 4]) -> Paint {
@@ -242,7 +259,19 @@ impl Mapper {
             fills: HashMap::new(),
             patterns: HashMap::new(),
             tile_pixels: MAX_TILE_PIXELS,
+            more_tile_pixels: 0,
+            chunk_nodes: MAX_NODES,
+            most_nodes: MAX_NODES,
+            no_memory: false,
         }
+    }
+
+    /// Allows the file the limits of one chunk for each of its `chunks`.
+    fn in_chunks(mut self, chunks: Chunks) -> Self {
+        self.tile_pixels = chunks.count(MAX_TILE_PIXELS);
+        self.more_tile_pixels = self.tile_pixels - MAX_TILE_PIXELS;
+        self.most_nodes = chunks.count(self.chunk_nodes);
+        self
     }
 
     fn warn(&mut self, w: &str) {
@@ -320,7 +349,10 @@ impl Mapper {
     }
 
     fn push(&mut self, clips: Vec<Arc<Clip>>, mut node: Node) {
-        if self.out.len() >= MAX_NODES {
+        if self.no_memory {
+            return;
+        }
+        if self.out.len() >= self.most_nodes {
             return self.warn(TOO_MANY);
         }
         if !node.visual_bounds().is_none_or(sane) {
@@ -328,7 +360,16 @@ impl Mapper {
         }
         node.id = self.doc.alloc_id();
         node.blend = self.blend;
-        self.out.push((clips, node));
+        // Past the objects of one chunk, the free memory is checked now and then, and when the objects move
+        // to a buffer for twice as many.
+        let made = self.out.len();
+        let grown = if made == self.out.capacity() { 2 * made } else { 0 };
+        if made >= self.chunk_nodes && (grown > 0 || made.is_multiple_of(self.chunk_nodes / MEMORY_CHECKS)) {
+            self.no_memory = need_memory(grown.saturating_mul(OBJECT_BYTES) as u64).is_err();
+        }
+        if !self.no_memory {
+            self.out.push((clips, node));
+        }
     }
 
     /// Add the strokes waiting to be joined.
@@ -530,6 +571,11 @@ impl Mapper {
         }
         let pixels = (width as usize).checked_mul(height as usize).filter(|n| *n <= self.tile_pixels)?;
         self.tile_pixels -= pixels;
+        // The tile's pixels and the image file made of them, each up to 4 bytes a pixel.
+        if self.tile_pixels < self.more_tile_pixels && need_memory(8 * pixels as u64).is_err() {
+            self.no_memory = true;
+            return None;
+        }
         let blob = ImageBlob::new("image/png", Rgba { width, height, pixels: tile.rgba.clone() }.to_png().ok()?);
         let key = blob.content_key();
         let hard = !tile.sampled && few_colors(&tile.rgba);
@@ -789,7 +835,7 @@ impl Mapper {
     /// no room for both.
     fn add_text(&mut self, chain: &[Arc<Clip>], out: TextOut) {
         let TextOut { mut backs, texts } = out;
-        let keep = MAX_NODES.saturating_sub(self.out.len()).saturating_sub(texts.len());
+        let keep = self.most_nodes.saturating_sub(self.out.len()).saturating_sub(texts.len());
         if backs.len() > keep {
             backs.truncate(keep);
             self.warn(TOO_MANY);
@@ -936,9 +982,35 @@ impl Mapper {
         kept
     }
 
-    /// The document: what was drawn on one layer, clipped art in clipping groups.
-    fn finish(mut self, kind: Kind, lost: Lost) -> Imported {
+    /// Makes the objects of `items`, each with how it mixes with those below. It stops when the memory runs
+    /// out, and fails when the work is canceled.
+    fn items(&mut self, items: impl Iterator<Item = (Item, BlendMode)>) -> Result<(), SourceError> {
+        for (i, (item, blend)) in items.enumerate() {
+            if i.is_multiple_of(CANCEL_CHECK) {
+                cancel::check()?;
+            }
+            if self.no_memory {
+                break;
+            }
+            self.blended(item, blend);
+        }
+        Ok(cancel::check()?)
+    }
+
+    /// Whether the art has room to move into the document: past the objects of one chunk, there is free
+    /// memory for a second copy of the objects' own parts.
+    fn has_room_to_finish(&self) -> bool {
+        let size = OBJECT_BYTES.saturating_mul(self.out.len());
+        !self.no_memory && (self.out.len() <= self.chunk_nodes || need_memory(size as u64).is_ok())
+    }
+
+    /// The document: what was drawn on one layer, clipped art in clipping groups. An error when there is
+    /// not enough memory for it.
+    fn finish(mut self, kind: Kind, lost: Lost) -> Result<Imported, SourceError> {
         self.flush();
+        if !self.has_room_to_finish() {
+            return Err(SourceError::Memory);
+        }
         let out = std::mem::take(&mut self.out);
         let out = self.cut_wide(out);
         let s = |n: u32| if n == 1 { "" } else { "s" };
@@ -984,7 +1056,7 @@ impl Mapper {
             *c = children;
         }
         self.doc.layers = vec![Arc::new(layer)];
-        Imported { document: self.doc, kind, warnings: self.warnings }
+        Ok(Imported { document: self.doc, kind, warnings: self.warnings })
     }
 }
 
@@ -1291,7 +1363,7 @@ pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
         craft_metafile::Error::NoRecords => format!("the {} file holds no records", kind.id().to_uppercase()),
     })?;
     let k = unit(file.unit_facts()?);
-    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k);
+    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k).in_chunks(chunks(source));
     if file.ends_early(wire_kind)? {
         m.warn(ENDS_EARLY);
     }
@@ -1299,10 +1371,8 @@ pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
         m.warn(AT_LIMIT);
     }
     let lost = Lost { skipped: pic.skipped_records, images: pic.dropped_images, clips: pic.ignored_clips, rops: pic.unplayed_raster_ops };
-    for item in pic.items {
-        m.item(item);
-    }
-    Ok(m.finish(kind, lost))
+    m.items(pic.items.into_iter().map(|item| (item, BlendMode::Normal)))?;
+    Ok(m.finish(kind, lost)?)
 }
 
 fn blend_mode(b: craft_metafile::Blend) -> BlendMode {
@@ -1318,26 +1388,36 @@ fn blend_mode(b: craft_metafile::Blend) -> BlendMode {
 }
 
 /// Turn a metafile picture into a document. `blends` holds how each item mixes with those below
-/// it; the items after its end draw over them.
-pub(crate) fn convert(pic: craft_metafile::Picture, blends: Vec<Option<craft_metafile::Blend>>) -> crate::Picture {
-    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), (1.0, 1.0));
+/// it; the items after its end draw over them. Each of the file's `chunks` gets the limits of an
+/// import. An error when the memory runs out or the work is canceled.
+pub(crate) fn convert(
+    pic: craft_metafile::Picture,
+    blends: Vec<Option<craft_metafile::Blend>>,
+    chunks: Chunks,
+) -> Result<crate::Picture, SourceError> {
+    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), (1.0, 1.0)).in_chunks(chunks);
     if pic.truncated {
         m.warn(PICT_TRUNCATED);
     }
     let lost = Lost { skipped: pic.skipped_records, images: pic.dropped_images, clips: pic.ignored_clips, rops: pic.unplayed_raster_ops };
-    for (item, blend) in pic.items.into_iter().zip(blends.into_iter().chain(std::iter::repeat(None))) {
-        m.blended(item, blend.map_or(BlendMode::Normal, blend_mode));
-    }
-    let imported = m.finish(Kind::Wmf, lost);
+    let blends = blends.into_iter().chain(std::iter::repeat(None)).map(|blend| blend.map_or(BlendMode::Normal, blend_mode));
+    m.items(pic.items.into_iter().zip(blends))?;
+    let imported = m.finish(Kind::Wmf, lost)?;
     let mut p = crate::Picture { document: imported.document, warnings: imported.warnings };
     if p.document.layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())) {
         p.warnings.push("the picture draws nothing VectorCraft reads".to_string());
     }
-    p
+    Ok(p)
 }
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    #[cfg(not(target_family = "wasm"))]
+    use super::super::CHUNK_BYTES;
     use super::*;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -1461,6 +1541,84 @@ mod tests {
         assert_eq!(fill.paint.color().map(|c| c.to_rgba8(1.0)), Some([128, 0, 128, 255]));
         assert_eq!(m.warnings, [PATTERNS]);
         assert_eq!((m.tile_pixels, m.doc.patterns.len()), (1, 1));
+    }
+
+    /// The tiles of the first chunk need no look at the free memory, and those past them are an error without
+    /// the memory for them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn tiles_past_the_pixels_of_one_chunk_need_free_memory() {
+        let four = tile(&[RED, BLUE, BLUE, RED], 2, [0.0, 0.0]);
+        for (free, fits) in [(SPARE_MEMORY, false), (u64::MAX, true)] {
+            let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0)).in_chunks(Chunks::of(2 * CHUNK_BYTES, CHUNK_BYTES));
+            m.tile_pixels = m.more_tile_pixels + 4;
+            with_free(Some(free), None, || {
+                placed(&mut m, &four);
+                assert!(!m.no_memory);
+                assert_eq!(m.pattern(&four).is_some(), fits);
+            });
+            let finished = m.finish(Kind::Emf, Lost { skipped: 0, images: 0, clips: 0, rops: 0 });
+            assert_eq!(
+                finished.map(|i| i.document.patterns.len()).map_err(|e| e.to_string()),
+                if fits { Ok(1) } else { Err(SourceError::Memory.to_string()) }
+            );
+        }
+    }
+
+    /// A filled square of the picture.
+    fn square() -> Item {
+        let segs = vec![Seg::Move(0.0, 0.0), Seg::Line(9.0, 0.0), Seg::Line(9.0, 9.0), Seg::Line(0.0, 9.0), Seg::Close];
+        Item::Path { segs, fill: Some(RED), stroke: None, line: LineStyle::default(), even_odd: false, region: None, clips: vec![] }
+    }
+
+    /// Each chunk of a file gets the objects of one, and the pixels of tiles.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_object_limit_holds_for_each_chunk_of_a_file() {
+        // The objects of one chunk here: the limit of the app would take gigabytes.
+        const NODES: usize = 1 << 14;
+        // `free` while the objects are made, and `left` when they move into the document.
+        let made = |chunks: u64, free: u64, left: u64| {
+            let m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+            assert_eq!(m.chunk_nodes, MAX_NODES);
+            let mut m = Mapper { chunk_nodes: NODES, ..m }.in_chunks(Chunks::of(chunks * CHUNK_BYTES, CHUNK_BYTES));
+            assert_eq!(m.tile_pixels, chunks as usize * MAX_TILE_PIXELS);
+            let squares = std::iter::repeat_with(|| (square(), BlendMode::Normal)).take(2 * NODES + 1);
+            with_free(Some(free), None, || m.items(squares)).unwrap();
+            let made = m.out.len();
+            let lost = Lost { skipped: 0, images: 0, clips: 0, rops: 0 };
+            let finished = with_free(Some(left), None, || m.finish(Kind::Emf, lost));
+            finished.map(|i| (made, i.warnings)).map_err(|e| (made, e.to_string()))
+        };
+        let all = u64::MAX;
+        let too_many = vec![TOO_MANY.to_string()];
+        // The first chunk's objects need no look at the free memory.
+        assert_eq!(made(1, 0, 0), Ok((NODES, too_many.clone())));
+        assert_eq!(made(2, all, all), Ok((2 * NODES, too_many)));
+        assert_eq!(made(3, all, all), Ok((2 * NODES + 1, vec![])));
+        // Without the memory for more, the import stops after the first chunk's objects.
+        let memory = SourceError::Memory.to_string();
+        assert_eq!(made(3, 0, all), Err((NODES, memory.clone())));
+        // Enough to make the objects, and not enough to move them into the document.
+        assert_eq!(made(3, all, SPARE_MEMORY), Err((2 * NODES + 1, memory)));
+    }
+
+    #[test]
+    fn a_canceled_import_stops_making_objects() {
+        let token = CancelToken::new();
+        let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+        let squares = (0..3 * CANCEL_CHECK).map(|i| {
+            if i == 1 {
+                token.cancel();
+            }
+            (square(), BlendMode::Normal)
+        });
+        let read = scope(&token, None, || m.items(squares));
+        assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
+        assert_eq!(m.out.len(), CANCEL_CHECK);
+        // Canceled among the last items, too.
+        let read = scope(&token, None, || m.items(std::iter::empty()));
+        assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
     }
 
     #[test]

@@ -11,6 +11,21 @@ use crate::*;
 
 include!("support/brushlib.rs");
 
+/// Brush and symbol library saves report a native save error without writing a file.
+#[test]
+fn oversized_libraries_fail_before_writing() {
+    let mut s = session();
+    run(&mut s, "brush.addFromLibrary", json!({"library": "dry-media", "name": "Wax Crayon"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "symbol.new", json!({"name": "Box"}));
+    let dir = crate::tests_links::Folder::new("library-too-much-art");
+    for (command, file) in [("brush.saveLibrary", "brushes.vectorcraft"), ("symbol.saveLibrary", "symbols.vectorcraft")] {
+        let err = vectorcraft_format::with_save_node_budget(0, || s.execute(command, &json!({"path": dir.file(file)}))).unwrap_err();
+        assert!(err.to_string().contains(&vectorcraft_format::FormatError::TooMuchArt.to_string()), "{command}: {err}");
+        assert!(!dir.0.join(file).exists(), "{command}");
+    }
+}
+
 /// Whether `p` lies inside the polygon through `pts` (even-odd ray cast).
 fn inside(p: craft_geom::Point, pts: &[craft_geom::Point]) -> bool {
     let mut odd = false;

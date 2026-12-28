@@ -21,6 +21,7 @@ use crate::perspective::{Bend, Projection, SLANTED_TEXT, art_box, art_size, has_
 use crate::records::{
     ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, PerspectiveRec, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec,
 };
+use crate::room::Room;
 use frame::Frame;
 
 /// Red, green, blue and alpha, each 0…1.
@@ -227,14 +228,13 @@ pub struct Document {
 const KAPPA: f64 = 0.5522847498307936;
 const DEPTH: u8 = 64;
 const CUT_OFF: &str = "cyclic or deeply nested objects were left out";
-/// Most steps the blends of one drawing make in all. One live blend draws at most this many (`MAX_BLEND_STEPS` in the document crate).
-const MAX_STEPS: usize = 100_000;
 /// The warning for text on a path that has no usable path and no place of its own.
 const PATHLESS_TEXT: &str = "text whose path could not be read was placed at the top left of the first page";
 /// The warning for a perspective envelope whose art takes more than envelopes may spend.
 const ENVELOPE_PAST_LIMIT: &str = "art in perspective envelopes past the safety limit was left out";
 
-/// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
+/// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for. They are those of a
+/// file of one chunk, so the caller passes [`Limits::for_chunks`] for a longer one.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
     let limits = limits.for_file(bytes.len());
     let raw = container::open(bytes, &limits)?;
@@ -267,6 +267,7 @@ fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
             layers.push(layer);
         }
     }
+    b.room.check()?;
     if layers.is_empty() {
         b.note("no layers were found, so no art was read");
     }
@@ -280,6 +281,9 @@ fn stroke_width(width: f64) -> f64 {
 
 struct Builder<'a> {
     raw: &'a RawFile,
+    /// The memory the drawing takes. A refusal is an error of the whole drawing, also where the art that
+    /// met it is left out with a warning.
+    room: Room,
     depth_cap: u8,
     /// Visits of object records still allowed. Starts at `Limits::max_items`.
     budget: usize,
@@ -298,7 +302,7 @@ struct Builder<'a> {
     /// blend count theirs in `step_art`. Starts at `Limits::max_geometry`.
     arrow_geometry: usize,
     /// Steps of blends still allowed. They are drawn from the blend later and are not built here.
-    /// Starts at [`MAX_STEPS`].
+    /// Starts at `Limits::max_blend_steps`.
     steps: usize,
     /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
     step_art: usize,
@@ -386,6 +390,7 @@ impl<'a> Builder<'a> {
     fn new(raw: &'a RawFile, limits: &Limits) -> Self {
         Self {
             raw,
+            room: Room::new(limits),
             depth_cap: u8::try_from(limits.max_depth).unwrap_or(DEPTH).min(DEPTH),
             // One visit of a record spends one unit. Sharing is not a cycle: the stack has
             // already dropped a record before its sibling names it again, so a list of the
@@ -409,7 +414,7 @@ impl<'a> Builder<'a> {
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
             arrow_geometry: limits.max_geometry,
-            steps: MAX_STEPS,
+            steps: limits.max_blend_steps,
             step_art: limits.max_geometry,
             shape_art: limits.max_geometry,
             blends: 0,
@@ -505,7 +510,7 @@ impl<'a> Builder<'a> {
             return Err("the FreeHand file claims more objects than can be read".into());
         }
         self.budget -= n;
-        Ok(())
+        self.room.take_all::<Item>(n)
     }
 
     /// Spend `n` bytes of expanded paragraph text from [`Limits::max_decompressed`].
@@ -515,7 +520,7 @@ impl<'a> Builder<'a> {
             return false;
         }
         self.text_budget -= n;
-        true
+        self.room.take(n as u64).is_ok()
     }
 
     /// Reserve `n` cubic segments from [`Limits::max_geometry`], before the points are allocated.
@@ -524,7 +529,7 @@ impl<'a> Builder<'a> {
             return Err("the FreeHand file claims more path geometry than can be read".into());
         }
         self.geometry -= n;
-        Ok(())
+        self.room.take_all::<[[f64; 2]; 3]>(n)
     }
 
     /// Charge `steps` steps that hold `size` art each. False when they do not fit in what is left.
@@ -630,7 +635,7 @@ impl<'a> Builder<'a> {
 
     fn charge_attributes(&mut self, bytes: usize) -> Result<(), Error> {
         self.attribute_bytes = self.attribute_bytes.checked_sub(bytes).ok_or_else(crate::entries)?;
-        Ok(())
+        self.room.take(bytes as u64)
     }
 
     fn layer(&mut self, id: u32, matrix: Matrix) -> Result<Option<Layer>, Error> {
@@ -895,10 +900,11 @@ impl<'a> Builder<'a> {
             self.note("perspective envelopes with bent sides were drawn from their four corners");
         }
         let halvings = self.halvings;
-        let mut bend = Bend::new(&map, &mut self.halvings, &mut self.step_art);
+        let mut bend = Bend::new(&map, &mut self.halvings, &mut self.step_art, &mut self.room);
         let items = bend.items(items);
         let placed = bend.clips_of(placed);
         let (notes, lost) = (bend.notes, bend.lost);
+        self.room.check()?;
         self.page_text.extend(placed);
         self.lost += lost;
         self.added += halvings - self.halvings;
@@ -1232,7 +1238,7 @@ impl<'a> Builder<'a> {
             return Ok(file);
         }
         let mut joined = Vec::new();
-        if size > self.image_budget || joined.try_reserve_exact(size).is_err() {
+        if size > self.image_budget || self.room.take(size as u64).is_err() || joined.try_reserve_exact(size).is_err() {
             return Err("placed images past the safety limit were left out");
         }
         self.image_budget -= size;
@@ -2409,6 +2415,17 @@ impl RawFile {
 mod tests {
     use super::*;
     use crate::arrow::ArrowRec;
+
+    #[test]
+    fn a_drawing_past_the_memory_is_an_error_also_when_its_art_would_be_left_out() {
+        let refuse = Limits { unasked: 0, more_memory: |_| false, ..Limits::default() };
+        let raw = container::open(&crate::synth::perspective_envelope(9), &Limits::default()).unwrap();
+        assert!(build(&raw, &Limits::default()).is_ok());
+        assert_eq!(build(&raw, &refuse), Err(crate::no_memory()));
+        let mut builder = Builder::new(&raw, &refuse);
+        assert!(!builder.spend_text(1), "the text ends here");
+        assert_eq!(builder.room.check(), Err(crate::no_memory()), "and so does the drawing");
+    }
 
     #[test]
     fn page_origin_prefers_position_over_alternate_coordinates() {

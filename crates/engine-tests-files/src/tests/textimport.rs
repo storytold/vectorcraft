@@ -3,6 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
@@ -49,6 +50,20 @@ fn crlf_with_returns_removed_places_one_paragraph_per_block_as_area_type() {
     let (body, frame) = placed(&s, &r);
     assert_eq!(body, "Dear reader,\nthis is the first\nparagraph.\n\nAnd   here\nthe second.");
     assert!(close(frame, Rect::new(10.0, 20.0, 110.0, 70.0)), "{frame:?}");
+}
+
+/// A paragraph that can be read but not set in the memory that is free is refused, and the document stays
+/// as it was.
+#[test]
+fn a_paragraph_too_long_for_the_free_memory_is_not_placed() {
+    let mut s = session();
+    let text = vec![b'a'; (4 << 20) + 1];
+    let params = json!({"name": "notes.txt", "dataBase64": vectorcraft_format::base64_encode(&text)});
+    let before = s.doc().unwrap().doc.clone();
+    let refused = with_free(Some(SPARE_MEMORY + (256 << 20)), None, || s.execute("file.place", &params)).unwrap_err();
+    assert_eq!(refused.to_string(), SourceError::Memory.to_string());
+    let st = s.doc().unwrap();
+    assert!(st.doc == before && st.history.undo.is_empty(), "nothing is placed");
 }
 
 /// Placed at a point on an artboard's right or bottom edge, the frame takes that artboard's size less
@@ -2905,12 +2920,12 @@ fn doc_property_runs_paragraphs_and_properties_read_are_limited() {
         let e = place(&mut s, &Word97 { pieces: vec![(text.leak(), true)], chpx, ..Word97::default() }).unwrap_err();
         assert!(e.contains("at most 100000 paragraphs"), "{e}");
     }
-    // 270 character styles of 64,800 bytes of properties each: more than 16 MB.
+    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    // 270 character styles of 64,800 bytes of properties each: more than 16 MB, which a file that long
+    // may have.
     let filler = prls(&[(0x0835, &[0])]).repeat(21_600);
     let styles = (0..270).map(|_| Some((2, 0x0FFF, vec![], filler.clone()))).collect();
-    let e = place(&mut s, &Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() }).unwrap_err();
-    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
-    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    place(&mut s, &Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() }).unwrap();
 }
 
 #[test]
