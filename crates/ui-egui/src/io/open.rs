@@ -1,3 +1,4 @@
+use vectorcraft_engine::cmd::mojikumi_sets;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
 pub(crate) use vectorcraft_ui_dialogs::io::open::EXPORT_PRESETS;
@@ -22,7 +23,7 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 
 /// Open bytes of any readable format as a new document (templates open untitled); swatch and
 /// graphic style library files open in the library panel, Libraries panel files are added to it,
-/// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
+/// flattener, PDF, print, perspective grid and export presets, composite fonts and Mojikumi sets are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
@@ -61,6 +62,9 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import, what }) = opens {
+        if import == mojikumi_sets::IMPORT && bytes.len() > mojikumi_sets::MAX_FILE_BYTES {
+            return Err(tl!("the file is larger than 4 MB").into());
+        }
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
     }
@@ -111,8 +115,8 @@ pub enum OpensAs {
     ShortcutSet,
     /// A script written for the reference app: checked without running it (Check Script…).
     Script,
-    /// Flattener, PDF, print, perspective grid or export presets: imported with command `import`, and
-    /// `what` names them in the status bar.
+    /// Flattener, PDF, print, perspective grid or export presets, composite fonts or Mojikumi sets:
+    /// imported with command `import`, and `what` names them in the status bar.
     Presets { import: &'static str, what: &'static str },
     /// A Libraries panel file: added to the Libraries panel as a new library.
     Library,
@@ -125,11 +129,13 @@ pub enum OpensAs {
 }
 
 /// Run presets command `import` with `p` (the file) and say in the status bar which presets
-/// (`what`) it added → its result.
+/// (`what`) it added, then its `warnings` → its result.
 pub(crate) fn import_presets(app: &mut VectorcraftApp, import: &str, what: &str, p: Value) -> Result<Value, String> {
     let r = app.run(import, p)?;
-    let names: Vec<&str> = r["imported"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    app.status(format!("Imported {what}: {}", names.join(", ")));
+    let texts = |key: &str| r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let names = texts("imported").join(", ");
+    let imported = if names.is_empty() { format!("No new {what}") } else { format!("Imported {what}: {names}") };
+    app.status([vec![imported.as_str()], texts("warnings")].concat().join("; "));
     Ok(r)
 }
 
@@ -147,6 +153,7 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         (vectorcraft_engine::cmd::TRACE_PRESET_EXTS, "imageTrace.presets.import", "tracing presets"),
         (fileio::SCREEN_EXPORT_PRESET_EXTS, "document.exportPresets.import", EXPORT_PRESETS),
         (vectorcraft_engine::cmd::compositefonts::EXTS, "type.compositeFonts.import", "composite fonts"),
+        (mojikumi_sets::EXTS, mojikumi_sets::IMPORT, "Mojikumi sets"),
     ];
     if vectorcraft_engine::cmd::plugin::EXTS.contains(&ext.as_str()) {
         Some(OpensAs::Plugin)
@@ -1208,6 +1215,12 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // A tracing presets file is read up to its size limit, as Import… reads it.
     if let Some(OpensAs::Presets { import: "imageTrace.presets.import", .. }) = opens_as(path) {
         dialogs::tracing_presets::open_path(app, path)?;
+        note_recent(app, path);
+        return Ok(Value::Null);
+    }
+    // An `.mjk` file is read by its import command, up to its size limit.
+    if let Some(OpensAs::Presets { import: mojikumi_sets::IMPORT, what }) = opens_as(path) {
+        import_presets(app, mojikumi_sets::IMPORT, what, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }

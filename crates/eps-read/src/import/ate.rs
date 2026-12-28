@@ -41,6 +41,7 @@ use vectorcraft_doc::{
 
 use super::ai::{MAX_AI_ART_COORD, TypePaint};
 
+pub mod mojikumi;
 mod names;
 mod open_type;
 
