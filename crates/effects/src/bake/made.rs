@@ -78,10 +78,11 @@ pub(super) fn take_for_instance(count: impl FnOnce() -> usize) -> bool {
     if IN_REPEATER.get() {
         return true;
     }
-    let used = instance_count();
-    let total = used.get().saturating_add(count());
+    let (used, count) = (instance_count(), count());
+    let total = used.get().saturating_add(count);
     used.set(total);
-    total <= limit()
+    // Art without added objects fits also after the limit.
+    count == 0 || total <= limit()
 }
 
 /// Has the art of instances made more than its limit already? The instance being baked is then refused

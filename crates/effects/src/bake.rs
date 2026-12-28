@@ -3774,7 +3774,8 @@ pub(crate) fn leaf_base_in<'a>(doc: Option<&'a Document>, n: &'a Node) -> Option
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
-    if made::spent() {
+    // An instance left as it is comes here too, and does not refuse the art around it.
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || made::spent() {
         return None;
     }
     let (base, object_fallback) = capture_baked_lobes(|| leaf_base(n));
