@@ -77,7 +77,7 @@ impl GlyphNeeds {
         }
         // A part of a ligature is only drawn as such where the ligature does not form. The type in other
         // fonts stays in, so that each paragraph keeps its own attributes: its composer can turn ligatures off.
-        texts.iter().all(|text| {
+        texts.iter().filter(|text| text.runs.iter().any(matches)).all(|text| {
             let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
             probe.para = text.para.clone();
             probe.paras = text.paras.clone();
