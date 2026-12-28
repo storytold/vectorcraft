@@ -176,6 +176,8 @@ const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
 /// A plain style's paint, as the object comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ArtStyle {
+    /// Work charged for each reference, computed once after collecting all item looks.
+    pub reference_cost: usize,
     /// Full ink definitions supplied by its paint operators.
     pub named: Vec<paint::Named>,
     /// The style reads as [`Self::items`] and [`Self::effects`].
@@ -513,6 +515,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.one_paint = Some(one.items());
             }
+            st.reference_cost =
+                st.looks.iter().fold(st.items.len().saturating_add(st.effects.len()), |n, look| n.saturating_add(look.effects.len())).max(1);
             styles.insert(name, st);
         }
         filters.clear();
