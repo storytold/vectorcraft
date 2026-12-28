@@ -14699,7 +14699,7 @@ it and the objects in it have, and so are the later objects whose copies count t
 paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The steps of a
 blend can differ from the canvas. The reply has a warning for each of these. The images that Transform effects place of
 rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that
-holds its copies. A distorted Repeater that does not fit is written without the distortion and without
+holds its copies, or one for each ink when it has spot inks. A distorted Repeater that does not fit is written without the distortion and without
 geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live

@@ -529,26 +529,19 @@ fn effect_image_with_cache(
     {
         return Some(effect_node(out, blob, size, region, scale));
     }
-    let placed_copies = matches!(holds, Holds::PlacedCopies);
     let mut look = out.raster_effects.clone();
-    if placed_copies {
+    if matches!(holds, Holds::PlacedCopies) {
+        // Each copy already has the background and color model of its Rasterize effect.
         look.background = Background::Transparent;
+        look.color_model = RasterColorModel::Document;
     }
-    let finish_pixels = |pixels: &mut [u8]| {
-        if placed_copies {
-            // Preserve white pixels inside copies in Bitmap mode.
-            look.color_model.convert_pixels(pixels, true);
-        } else {
-            look.finish_pixels(pixels);
-        }
-    };
     // Anti-alias off: hard edges (the effects themselves stay smooth).
     let anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
     let ink_amounts = stored.inks && inks::holds_inks(out);
     let whole_object = matches!(holds, Holds::Everything | Holds::PlacedCopies);
     if whole_object
         && let Some(found) = spots::Spots::for_plates(out, whole, spot_plates)
-        && let Some(images) = effect_images_in_spots(out, whole, &found, (region, scale, anti_alias), &look, finish_pixels, ink_amounts)
+        && let Some(images) = effect_images_in_spots(out, whole, &found, (region, scale, anti_alias), &look, ink_amounts)
     {
         return Some(images);
     }
@@ -592,7 +585,7 @@ fn effect_image_with_cache(
         return None;
     }
     // Document Raster Effects Settings: colour model, background.
-    finish_pixels(&mut img.pixels);
+    look.finish_pixels(&mut img.pixels);
     let compression = png_compression(stored.png, img.pixels.len());
     // Can't encode: keep the object as it is (vector, effects ignored) rather than fail the export.
     let blob = ImageBlob::png(img.to_png_with(compression).ok()?);
@@ -651,7 +644,6 @@ fn effect_images_in_spots(
     found: &spots::Spots,
     (region, scale, anti_alias): (Rect, f64, AntiAlias),
     look: &vectorcraft_doc::RasterEffectsSettings,
-    finish_pixels: impl FnOnce(&mut [u8]),
     ink_amounts: bool,
 ) -> Option<Node> {
     // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
@@ -679,7 +671,7 @@ fn effect_images_in_spots(
         (spots::Process::Inks(px), size)
     } else {
         let mut px = raster((doc, art))?;
-        finish_pixels(&mut px.pixels);
+        look.finish_pixels(&mut px.pixels);
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
@@ -2867,10 +2859,13 @@ mod tests {
             d.raster_effects_ppi = 72.0;
             d.raster_effects.background = Background::White;
             d.raster_effects.clipping_mask = false;
+            d.raster_effects.color_model = super::RasterColorModel::Grayscale;
             let square = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
-            let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+            let params =
+                json!({"colorModel": super::RasterColorModel::Document.id(), "background": background, "clippingMask": false, "addAround": 4});
             n.appearance.effects = vec![
-                Effect { id: "rasterize".into(), params: json!({"background": background, "clippingMask": false, "addAround": 4}), visible: true },
+                Effect { id: "rasterize".into(), params, visible: true },
                 Effect { id: "distort.transform".into(), params: json!({"moveH": 30, "copies": 2}), visible: true },
             ];
             let id = n.id;
@@ -2887,7 +2882,7 @@ mod tests {
                 pixels.get_pixel(p.x.floor() as u32, p.y.floor() as u32).0
             };
             assert_eq!(pixel_at(40.0)[3], 0, "gap with a {background} Rasterize background");
-            assert_eq!(pixel_at(55.0)[3], 255, "copy with a {background} Rasterize background");
+            assert_eq!(pixel_at(55.0), [255, 0, 0, 255], "copy with a {background} Rasterize background");
             if background == "white" {
                 assert_eq!(pixel_at(18.0), [255; 4], "white padding inside the Rasterize image");
             } else {
