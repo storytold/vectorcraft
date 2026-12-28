@@ -64,6 +64,7 @@ fn assigned_icc_is_embedded_without_changing_art() {
         let (text, bytes, _) = with_profile(&doc);
         assert_eq!(bytes.as_deref(), Some(&*cms::icc_bytes(name).unwrap()), "{name}");
         assert!(text.contains(&format!("%_{which} /Int (kAIParametersWhichProfileKey) ,\n")), "{name}");
+        assert_eq!(text.contains("VectorCraftImagesInProfile"), mode == ColorMode::Rgb, "{name}");
         let without = program(&doc);
         assert!(!without.contains("AI12 Document Profile") && !without.contains("ProfileKey)"), "{name}");
         assert_eq!(text.split("%%EndSetup").nth(1), without.split("%%EndSetup").nth(1), "{name}");
@@ -118,7 +119,7 @@ fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
 
 /// RGB samples in another space than the assigned profile's are written in sRGB: beside a profile
 /// that isn't sRGB they are warned about, and samples in its space, gray samples and data without a
-/// profile aren't.
+/// profile aren't. The data says when all of them are in its space.
 #[test]
 fn rgb_images_beside_another_rgb_profile_are_warned_about() {
     use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
@@ -147,11 +148,31 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
         doc.insert(Some(layer), usize::MAX, im).unwrap();
         doc.color_profiles.rgb = Some(profile.into());
         cms::with_active(cms::for_document(Some(profile), None), || {
-            let (_, bytes, warnings) = with_profile(&doc);
+            let (text, bytes, warnings) = with_profile(&doc);
             assert!(bytes.is_some());
             assert_eq!(warned(&warnings), want, "{profile}: {warnings:?}");
+            assert_eq!(text.contains("%_1 /Int (VectorCraftImagesInProfile) ,\n"), !want, "{profile}: said when they all are in it");
             assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
         });
+    }
+}
+
+/// Whether the images are said to be in the document's profile goes by that profile, whichever ones
+/// are active: an sRGB image is in it for a document of sRGB, and not for one of another space.
+#[test]
+fn images_are_checked_against_the_documents_own_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    for (own, said) in [(SRGB, true), (DISPLAY_P3, false)] {
+        doc.color_profiles.rgb = Some(own.into());
+        for active in [SRGB, DISPLAY_P3] {
+            let (program, ..) = cms::with_active(cms::for_document(Some(active), None), || with_profile(&doc));
+            assert_eq!(program.contains("VectorCraftImagesInProfile"), said, "{own}, with {active} active");
+        }
     }
 }
 
@@ -9275,6 +9296,58 @@ fn linked_images_in_masks_and_tiles_are_embedded() {
     assert_eq!(out.warnings, [writer::LINKS_EMBEDDED]);
     let text = program_shown(&doc);
     assert!(!text.contains("BeginPlace") && text.contains("%_%AI5_BeginRaster"), "{text}");
+}
+
+/// The preview of a linked image in the document's own RGB profile has no profile, so it opens in the
+/// sRGB colors the image shows, whichever profiles are active and whether the data has the document's
+/// or not. An envelope of the image opens live: what it draws keeps the numbers its contents have.
+#[test]
+fn a_linked_image_in_the_documents_rgb_profile_has_an_srgb_preview() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, IccProfile, Intent, SRGB};
+    use vectorcraft_doc::live::EnvelopeOptions;
+
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let shown = IccProfile::from_bytes(None, &icc).unwrap().to_srgb(&PIXEL.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+    let shown = shown.map(|v| (v * 255.0).round() as u8);
+    assert!(shown[0].abs_diff(PIXEL[0]) > 8, "{shown:?}");
+    let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, PIXEL.repeat(6)).unwrap().with_icc(Some(icc));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap();
+    let photo = |doc: &mut Document| {
+        let at = Affine::translate((40.0, 20.0)) * Affine::scale_non_uniform(40.0, 30.0);
+        image_node(doc, ImageBlob::png(png.clone()), (3, 2), at, Some(vectorcraft_doc::LinkInfo::new("/Users/someone/Job/red.png")))
+    };
+    let mut plain = Document::new(200.0, 100.0);
+    let mut enveloped = plain.clone();
+    let linked = photo(&mut plain);
+    let (_, arc) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut enveloped, arc, 50.0, false, EnvelopeOptions::NEW);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    *content = vec![Arc::new(photo(&mut enveloped))];
+    for (doc, n) in [(&mut plain, linked), (&mut enveloped, envelope)] {
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc.color_profiles.rgb = Some(DISPLAY_P3.into());
+    }
+    for (active, embed_profiles) in [(SRGB, false), (SRGB, true), (DISPLAY_P3, false), (DISPLAY_P3, true)] {
+        let open = |doc: &Document| {
+            let write = || private_data(doc, &AiEditingOptions { embed_profiles, ..opts() }).unwrap().0;
+            let p = cms::with_active(cms::for_document(Some(active), None), write);
+            crate::ai_alone(&p.data).unwrap()
+        };
+        let (back, notes) = open(&plain);
+        let art = back.layers[0].children().unwrap();
+        let NodeKind::Image(im) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+        let file = craft_image_codecs::decode(&back.images[&im.key].bytes).unwrap();
+        let what = format!("{active} active, embedded {embed_profiles}");
+        assert_eq!((im.link.is_some(), file.icc.is_none()), (true, true), "{what}");
+        let off = [0, 1, 2].map(|i| file.data()[i].abs_diff(shown[i]) <= 2);
+        assert_eq!(off, [true; 3], "{what}: {:?} for {shown:?}", &file.data()[..3]);
+        let (back, notes) = open(&enveloped);
+        let art = back.layers[0].children().unwrap();
+        assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Envelope { .. }), "{what}: {art:#?} {notes:?}");
+    }
 }
 
 /// A linked black-and-white image in a symbol's art is embedded as an image mask, still colorized.

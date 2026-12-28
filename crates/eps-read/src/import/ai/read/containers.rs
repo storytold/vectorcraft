@@ -4,6 +4,7 @@ use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_lega
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, PluginEnded,
     SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
@@ -1302,6 +1303,7 @@ impl<'a> Reader<'a> {
         // dropped opacity masks leave the symbol incomplete immediately.
         let mut slots = self.symbol_look_slots(&kids);
         // A group in a compound path (`*u u … U *U`) only holds its paths, and so does a compound path in one.
+        self.note_ungrouped(&kids);
         let mut nested_paths = NestedPathEffects::new();
         let (mut kids, mut nested_slots) = self.without_nested_compounds(ungrouped(kids), hidden, &mut nested_paths);
         slots.append(&mut nested_slots);
@@ -1394,6 +1396,7 @@ impl<'a> Reader<'a> {
                         c.extras_mut().perspective = Some(plane.clone());
                     }
                 }
+                self.note_nested_paint(&k, &c);
                 give_look(&mut c, look_of(&k));
                 c.visible &= k.visible;
                 c.locked |= k.locked;
@@ -2009,8 +2012,7 @@ impl<'a> Reader<'a> {
         for (part, to) in [(parts.background, &mut paint.behind), (parts.fill, &mut paint.under), (parts.stroke, &mut paint.over)] {
             let Some(read) = part else { continue };
             self.count_copies(self.copy_weight(&read, 1))?;
-            let mut part = self.doc.reid(&read);
-            self.reid_masks(&mut part, 0);
+            let mut part = self.copy_of(&read);
             self.copy_slots(&read, &mut part, false, inside);
             part.set_clipping_path(false);
             // The name, the attributes and the text wrap stay with the clipping path.
@@ -2119,8 +2121,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         self.count_copies(self.copy_weight(&mask.art, 1).saturating_add(1))?;
-        let mut art = self.doc.reid(&mask.art);
-        self.reid_masks(&mut art, 0);
+        let mut art = self.copy_of(&mask.art);
         // Under the object and the groups that it and the art can go in here and in the clipped art.
         self.copy_slots(&mask.art, &mut art, true, self.nesting() + 6);
         // With a mask of its own, the object shows where both do. A mask that shows what is outside its art, or that is
@@ -2208,6 +2209,47 @@ impl<'a> Reader<'a> {
         slots
     }
 
+    /// Note each object that [`ungrouped`] takes out of a group of non-native art in `kids` as such art
+    /// itself, since the group it is known by goes.
+    fn note_ungrouped(&mut self, kids: &[Node]) {
+        fn note(n: &Node, held: Option<&ForeignColors>, known: &mut HashMap<NodeId, Foreign>) {
+            let own = match known.get(&n.id) {
+                Some(Foreign::Members(colors)) => Some(colors.clone()),
+                _ => None,
+            };
+            let held = own.as_ref().or(held);
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                children.iter().for_each(|c| note(c, held, known));
+            } else if let Some(colors) = held {
+                known.insert(n.id, Foreign::Whole(colors.clone()));
+            }
+        }
+        if !self.foreign_groups.is_empty() {
+            kids.iter().for_each(|n| note(n, None, &mut self.foreign_groups));
+        }
+    }
+
+    /// Note whether `member`, taken out of the compound path `compound` ([`Self::without_nested_compounds`]), is
+    /// non-native art: all of it when all of the compound path is, and the paint a path gets from it when that is.
+    fn note_nested_paint(&mut self, compound: &Node, member: &Node) {
+        let is_path = matches!(member.kind, NodeKind::Path { .. });
+        let whole = matches!(self.foreign_groups.get(&member.id), Some(Foreign::Whole(_)));
+        match self.foreign_groups.get(&compound.id) {
+            Some(Foreign::Whole(colors)) => {
+                let art = Foreign::Whole(colors.clone());
+                self.foreign_groups.insert(member.id, art);
+            }
+            Some(Foreign::Paint(colors)) if is_path => {
+                let colors = colors.clone();
+                self.foreign_groups.insert(member.id, if whole { Foreign::Whole(colors) } else { Foreign::Paint(colors) });
+            }
+            None if is_path => {
+                self.foreign_groups.remove(&member.id);
+            }
+            _ => {}
+        }
+    }
+
     /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
     /// is itself on `%_` lines. It paints its subpaths, so [`Self::take_parts_look`] takes the drawn looks
     /// kept for them first.
@@ -2221,6 +2263,10 @@ impl<'a> Reader<'a> {
         let shown = drawn.or_else(|| kids.iter().rev().find(painted)).or(kids.last())?;
         let (appearance, opacity, blend, shape, rule) =
             (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
+        let foreign = match self.foreign_groups.get(&shown.id) {
+            Some(Foreign::Whole(colors) | Foreign::Paint(colors)) => Some(Foreign::Paint(colors.clone())),
+            Some(Foreign::Members(_)) | None => None,
+        };
         for k in &mut kids {
             k.opacity = 1.0;
             k.blend = BlendMode::Normal;
@@ -2233,6 +2279,7 @@ impl<'a> Reader<'a> {
         n.opacity = opacity;
         n.blend = blend;
         n.knockout_shape = shape;
+        self.foreign_groups.extend(foreign.map(|art| (n.id, art)));
         Some(n)
     }
 
@@ -2731,6 +2778,10 @@ impl<'a> Reader<'a> {
             *clipping = false;
         }
         let mut fill = Node::new(self.doc.alloc_id(), kind);
+        // Its paint is that of non-native art when `n`'s is.
+        if let Some(art) = self.foreign_groups.get(&n.id).cloned() {
+            self.foreign_groups.insert(fill.id, art);
+        }
         // The copies of a path read on `%_` lines are on those lines too, as `add` records them.
         let hidden = self.hidden_ids.contains(&n.id);
         if hidden {
@@ -2741,8 +2792,7 @@ impl<'a> Reader<'a> {
         let inside = self.nesting() + 4;
         // A compound clipping path's subpaths: copies with ids of their own, linked to the same swatches, that don't clip.
         for c in fill.children_mut().into_iter().flatten() {
-            let mut copy = self.doc.reid(c);
-            self.reid_masks(&mut copy, 0);
+            let mut copy = self.copy_of(c);
             self.copy_slots(c, &mut copy, false, inside);
             if let NodeKind::Path { clipping, .. } = &mut copy.kind {
                 *clipping = false;
@@ -2759,8 +2809,7 @@ impl<'a> Reader<'a> {
         }
         // The opacity mask's art is a copy with ids of its own, linked to the same swatches.
         if let Some(mut mask) = n.extras().mask.clone() {
-            let mut art = self.doc.reid(&mask.art);
-            self.reid_masks(&mut art, 0);
+            let mut art = self.copy_of(&mask.art);
             self.copy_slots(&mask.art, &mut art, true, inside);
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
@@ -2860,8 +2909,7 @@ impl<'a> Reader<'a> {
         let slot_level = if warped.is_empty() { level } else { level + depth(copy) - 1 };
         for (at, slot) in warped {
             let Some(read) = self.warped_type.get(at).map(|w| w.look.clone()).filter(|_| self.warped_type.len() < MAX_NODES) else { continue };
-            let mut look = self.doc.reid(&read);
-            self.reid_masks(&mut look, 0);
+            let mut look = self.copy_of(&read);
             let mut drawn = self.copy_masked_looks(&read, &look);
             self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, slot_level);
             self.warped_slots.insert(slot, self.warped_type.len());
@@ -2903,10 +2951,9 @@ impl<'a> Reader<'a> {
         // A kept look holds no object that has one.
         let none = std::collections::BTreeMap::new();
         for (from, to) in kept {
-            let Some(look) = self.masked_looks.get(&from) else { continue };
-            let fits = takes_room(look, &none, &mut self.looks_room);
-            let mut look = self.doc.reid(look);
-            self.reid_masks(&mut look, 0);
+            let Some(look) = self.masked_looks.get(&from).cloned() else { continue };
+            let fits = takes_room(&look, &none, &mut self.looks_room);
+            let look = self.copy_of(&look);
             if fits {
                 self.masked_looks.insert(to, look);
             } else {
@@ -3324,7 +3371,10 @@ impl<'a> Reader<'a> {
     /// Give `n` and its descendants ids of this document, and unlink their swatches other than the
     /// spot inks of placed PDFs.
     pub(super) fn reid(&mut self, n: &mut Node) {
-        n.id = self.doc.alloc_id();
+        let was = std::mem::replace(&mut n.id, self.doc.alloc_id());
+        if let Some(colors) = self.foreign_groups.get(&was).cloned() {
+            self.foreign_groups.insert(n.id, colors);
+        }
         let parts = self.placed_parts.as_ref();
         for p in vectorcraft_doc::swatches::node_paints_mut(n) {
             if let Paint::Gradient(g) = p {
@@ -3525,8 +3575,7 @@ impl<'a> Reader<'a> {
         }
         let art = Arc::clone(&def.art);
         self.count_copies(self.copy_weight(&art, 1))?;
-        let mut art = self.doc.reid(&art);
-        self.reid_masks(&mut art, 0);
+        let mut art = self.copy_of(&art);
         vectorcraft_doc::pattern::place_art(&mut art, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
         Ok(Some(art))
     }
@@ -6774,6 +6823,51 @@ mod tests {
         assert!(matches!(art(&fill).kind, NodeKind::Group { .. }), "{fill:#?}");
         assert_eq!((art(&clip).id, matches!(art(&clip).kind, NodeKind::Path { .. })), (leaf_id, true));
         assert_eq!((reader.masked_looks.len(), reader.drawn_looks), (1, 1));
+    }
+
+    /// The fill read apart from a clipping compound path painted as non-native art is known as painted
+    /// so too, and the copies of the paths in it as such art.
+    #[test]
+    fn a_fill_apart_of_non_native_art_is_known_as_such_art() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut look = vectorcraft_doc::Appearance::default();
+        look.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(vectorcraft_color::Color::BLACK))));
+        let path = Node::path(reader.doc.alloc_id(), square, look);
+        let group = Node::group(reader.doc.alloc_id(), vec![Arc::new(path)]);
+        reader.foreign_groups.insert(group.id, Foreign::Members(None));
+        reader.note_ungrouped(std::slice::from_ref(&group));
+        let mut clip = reader.compound(ungrouped(vec![group]), &GState::default(), false).unwrap();
+        let fill = reader.fill_apart(&mut clip).unwrap().unwrap();
+        for n in [&clip, &fill] {
+            assert!(matches!(reader.foreign_groups.get(&n.id), Some(Foreign::Paint(None))), "{n:?}");
+            let [path] = n.children().unwrap().as_slice() else { panic!("{n:?}") };
+            assert!(matches!(reader.foreign_groups.get(&path.id), Some(Foreign::Whole(None))), "{n:?}");
+        }
+        assert_ne!(clip.id, fill.id);
+    }
+
+    /// A path taken out of a nested compound path is painted as that is, so its paint is non-native art's
+    /// when the compound path's is, and not when it isn't.
+    #[test]
+    fn a_path_of_a_nested_compound_is_non_native_art_as_its_paint_is() {
+        let mut reader = Reader::new(&[]);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut nested = |of_compound: Option<Foreign>, of_path: Option<Foreign>| {
+            let path = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+            let id = path.id;
+            let compound =
+                Node::new(reader.doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: FillRule::NonZero });
+            reader.foreign_groups.extend(of_compound.map(|art| (compound.id, art)));
+            reader.foreign_groups.extend(of_path.map(|art| (id, art)));
+            let (paths, _) = reader.without_nested_compounds(vec![compound], false, &mut NestedPathEffects::new());
+            assert_eq!(paths.iter().map(|n| n.id).collect::<Vec<_>>(), [id]);
+            reader.foreign_groups.get(&id).cloned()
+        };
+        assert!(matches!(nested(Some(Foreign::Whole(None)), None), Some(Foreign::Whole(None))));
+        assert!(matches!(nested(Some(Foreign::Paint(None)), None), Some(Foreign::Paint(None))));
+        assert!(matches!(nested(Some(Foreign::Paint(None)), Some(Foreign::Whole(None))), Some(Foreign::Whole(None))));
+        assert!(nested(None, Some(Foreign::Whole(None))).is_none());
     }
 
     /// What was found out about a container is looked up again once a style takes objects out of it, at

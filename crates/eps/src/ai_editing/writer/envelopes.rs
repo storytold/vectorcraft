@@ -473,7 +473,10 @@ impl Writer<'_> {
         // opacity mask. The reader opens the envelope live, wrapping type by its bounds, so its text
         // wrap options stay in the art's dictionary.
         self.state(n.locked, !n.visible);
+        // The reader compares the images it draws with those in the contents.
+        let was = std::mem::replace(&mut self.envelope_look, true);
         self.drawn_art(n, xy, None, false);
+        self.envelope_look = was;
         self.flat_gradients = flat;
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
             let lines = self.body.split_off(start);

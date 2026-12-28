@@ -499,6 +499,7 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
         let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        r.finishes = true;
         r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
         r
     }
@@ -968,6 +969,14 @@ struct Reader<'a> {
     assets: assets::Assets,
     /// The ICC profile of the `/Document` dictionary.
     profile: profile::ProfileRead<'a>,
+    /// The keys of the images whose samples are RGB, which have no profile of their own.
+    rgb_rasters: HashSet<String>,
+    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids, and what a compound path
+    /// has of such art without its group.
+    foreign_groups: HashMap<NodeId, profile::Foreign>,
+    /// The objects in the tiles of placed PDFs' patterns that the document takes, by their ids
+    /// ([`Self::finish`]).
+    foreign_tiles: HashMap<NodeId, profile::ForeignColors>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -1154,6 +1163,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// Whether what this reader reads goes through [`Self::finish`], which settles the colors of
+    /// non-native art ([`profile::IntoProfile`]).
+    finishes: bool,
     /// The color mode is that of another document, until the header gives one: reading stops at a
     /// header that gives the other mode ([`document::read_definitions`]).
     mode_assumed: bool,
@@ -1623,6 +1635,9 @@ impl<'a> Reader<'a> {
             perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),
             profile: profile::ProfileRead::default(),
+            rgb_rasters: HashSet::new(),
+            foreign_groups: HashMap::new(),
+            foreign_tiles: HashMap::new(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -1705,6 +1720,7 @@ impl<'a> Reader<'a> {
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,
             defs_only: false,
+            finishes: false,
             mode_assumed: false,
             typed_tile_left_out: false,
             warped_type: Vec::new(),

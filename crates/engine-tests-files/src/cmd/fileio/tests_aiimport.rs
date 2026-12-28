@@ -170,6 +170,12 @@ fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part(
 /// The sample's editing data in `mode`, its document data holding the profile `icc` as a save writes
 /// it.
 fn tagged_sample(mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
+    tagged_data(ai::sample_data(), mode, icc)
+}
+
+/// The editing data `data` in `mode`, its document data holding the profile `icc` as a save writes
+/// it.
+fn tagged_data(mut data: Vec<u8>, mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = mode;
     vectorcraft_pdf::tag_icc(&mut doc, icc, mode).unwrap();
@@ -181,7 +187,6 @@ fn tagged_sample(mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
     let record =
         format!("%%EndSetup\n%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n{profile}%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
     let model = if mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
-    let mut data = ai::sample_data();
     for (line, with) in [("%%EndComments\n", format!("%AI9_ColorModel: {model}\n%%EndComments\n")), ("%%EndSetup\n", record)] {
         let at = data.windows(line.len()).position(|w| w == line.as_bytes()).unwrap();
         data.splice(at..at + line.len(), with.into_bytes());
@@ -607,6 +612,76 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
         "{result}"
     );
     assert!(result["warnings"].to_string().contains("`ZZ` (1)"), "{result}");
+}
+
+/// The page art that stands for an object the editing data of a PDF can't give comes in as numbers
+/// in the document's RGB profile, as the art read from the editing data is: the page's colors in
+/// that profile keep their numbers, beside one in DeviceRGB that comes in as the same sRGB numbers too.
+#[test]
+fn a_pdfs_page_art_comes_in_the_rgb_profile_of_its_editing_data() {
+    use vectorcraft_color::{Color, Paint, cms};
+    let live = format!("0 1 1 0 0.8 0.3 0.3 Xa\n{}f", ai::rect(10.0, 10.0, 14.0, 14.0));
+    let unread = format!("u\n0 0 1 0 k\n{}f\nZZ\nU\n{}", ai::rect(50.0, 10.0, 54.0, 14.0), ai::named("Unread"));
+    let data = ai::editing_data(200.0, 100.0, &(ai::layer("Live", &live) + &ai::layer("Mixed", &unread)));
+    let icc = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let data = tagged_data(data.into_bytes(), vectorcraft_doc::ColorMode::Rgb, &icc);
+    let page = "/CS0 cs 0.8 0.3 0.3 scn 10 10 4 4 re f 50 10 4 4 re f";
+    let profile = vectorcraft_testkit::pdf::rgb_profile_object(&icc);
+    let file = |page: &str| ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let read = vectorcraft_pdf::import_with_report(&file(page), &Default::default()).unwrap().document;
+    let mut same = vec![];
+    read.layers.iter().for_each(|l| l.walk(&mut |n| same.extend(n.appearance.fill().and_then(|f| f.paint.color()))));
+    // Under the first square, which hides it.
+    let [r, g, b] = same[0].to_rgb();
+    let beside = format!("{r} {g} {b} rg 10 10 4 4 re f {page}");
+    for page in [page, &beside] {
+        let mut session = Session::new();
+        let result = open(&mut session, "tagged.pdf", &file(page), json!({})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        assert_eq!(names(&doc.layers), ["Live", "Mixed"], "{result}");
+        assert_eq!(doc.color_profiles.rgb.as_deref(), Some(cms::DISPLAY_P3), "{result}");
+        let stand_in = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
+        for (what, node) in [("read", &doc.layers[0].children().unwrap()[0]), ("from the page", stand_in)] {
+            let Some(Paint::Solid { color: Color::Rgb { r, g, b }, .. }) = node.appearance.fill().map(|f| &f.paint) else {
+                panic!("{what}: {:?}, {result}", node.appearance)
+            };
+            let near = [(*r, 0.8), (*g, 0.3), (*b, 0.3)].iter().all(|(got, want): &(f32, f32)| (got - want).abs() < 0.015);
+            assert!(near, "{page}, {what}: {r} {g} {b}, {result}");
+        }
+    }
+}
+
+/// The page is compared with the layers through the profile that both have their numbers in: a vector
+/// square on the page and an image in its place in the layers, of the same numbers in a profile far
+/// from sRGB, look the same.
+#[test]
+fn a_page_is_compared_with_the_layers_in_the_profile_of_the_editing_data() {
+    // Opening it registers profiles, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::a_page_is_compared_with_the_layers_in_the_profile_of_the_editing_data") {
+        return;
+    }
+    // Its curves are straight, so a middle color shows much lighter than the same numbers in sRGB.
+    let mut icc = made_up_rgb_profile();
+    for tag in [b"rTRC", b"gTRC", b"bTRC"] {
+        let at = icc.windows(4).position(|w| w == tag).unwrap() + 4;
+        let curve = icc[at..at + 4].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        icc[curve..curve + 12].copy_from_slice(b"curv\0\0\0\0\0\0\0\0");
+    }
+    // One pixel, (115, 110, 115), as hex samples.
+    let raster = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 120 0 0 60 10 90 ] 1 1 0 Xh\n\
+         [ 120 0 0 60 10 90 ] 0 0 1 1 1 1 8 3 0 1 0 0 4 4 0 0\n%%BeginData: 8\rXI\n736e73\n%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\r\n";
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Photo", raster));
+    let data = tagged_data(data.into_bytes(), vectorcraft_doc::ColorMode::Rgb, &icc);
+    let profile = vectorcraft_testkit::pdf::rgb_profile_object(&icc);
+    let page = "/CS0 cs 0.451 0.431 0.451 scn 10 30 120 60 re f";
+    let file = ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut session = Session::new();
+    let result = open(&mut session, "photo.pdf", &file, json!({})).unwrap();
+    let doc = &session.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Photo"], "{result}");
+    let art = doc.layers[0].children().unwrap();
+    assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Image(_)), "{art:#?} {result}");
+    assert_eq!(result["warnings"], json!([]), "{result}");
 }
 
 #[test]

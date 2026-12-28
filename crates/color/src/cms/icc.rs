@@ -438,8 +438,9 @@ impl IccProfile {
         super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.bytes().is_ok_and(|own| own[..] == file[..]))
     }
 
+    /// A digest of its file at the size its header gives ([`sized`]).
     pub(super) fn identity(&self) -> &str {
-        self.identity.get_or_init(|| self.source.as_ref().map_or_else(|| digest(&encode(&self.profile)), |file| digest(file)))
+        self.identity.get_or_init(|| self.source.as_ref().map_or_else(|| digest(&encode(&self.profile)), |file| digest(&sized(file))))
     }
 
     /// The built-in CMYK space whose generated profile this is: the one it is named after, when it

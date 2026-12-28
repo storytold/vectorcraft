@@ -368,7 +368,7 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
 use program::Program;
@@ -900,7 +900,7 @@ fn export_held_inner(
     if doc.raster_ppi().fract() != 0.0 {
         w.warnings.push(RASTER_WHOLE_PPI.into());
     }
-    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
+    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref().map(|icc| (icc, !w.other_rgb)));
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
     }
@@ -2009,8 +2009,17 @@ fn raster_settings(s: &mut String, doc: &Document) {
 /// (`CropAreaActive`, [`active_artboard`]), the canvas's size
 /// and the `library` of variables, with the entries of the Asset Export collection and the Objects on
 /// Path groups after it. They are written in the `/Recorded` part of the dictionary, followed by the
-/// `/NotRecorded` part, which holds the document's ICC `profile`, if any ([`assigned_profile`]).
-fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
+/// `/NotRecorded` part, which holds the document's ICC `profile`, if any ([`assigned_profile`]), with
+/// whether the samples of all its RGB images are numbers in it ([`IMAGES_IN_PROFILE`]).
+fn document_data(
+    s: &mut String,
+    doc: &Document,
+    to_art: Affine,
+    origin: (f64, f64),
+    library: &str,
+    version: AiVersion,
+    profile: Option<(&[u8], bool)>,
+) {
     let active = active_artboard(doc);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n");
     raster_settings(s, doc);
@@ -2029,10 +2038,13 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     }
     s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n");
     // The profile's bytes as a `/Binary` entry in comment lines, then their count.
-    if let Some(bytes) = profile {
+    if let Some((bytes, images)) = profile {
         s.push_str("%_/Binary : /ASCII85Decode ,\n");
         ps::push_ascii85_comments(s, bytes);
         let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+        if images && doc.color_mode == vectorcraft_doc::ColorMode::Rgb {
+            let _ = writeln!(s, "%_1 /Int ({IMAGES_IN_PROFILE}) ,");
+        }
     }
     s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }

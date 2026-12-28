@@ -4,6 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
+use super::profile::IntoProfile;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
@@ -777,6 +778,7 @@ fn read_definitions(data: &[u8], mode: ColorMode, encoding: NameEncoding, large_
     let read = |mode: ColorMode, assumed: bool| {
         let mut r = Reader::boxed(data, encoding, &[], Some(mode));
         r.defs_only = true;
+        r.finishes = false;
         r.mode_assumed = assumed;
         r.large_canvas = large_canvas.then_some(1.0);
         if !for_symbols {
@@ -1954,6 +1956,8 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.step_copies = room.into_copies();
+        let foreign = for_copies(&self.step_copies, &self.foreign_groups);
+        self.foreign_groups.extend(foreign);
         for step in self.drawn_steps.objects_mut() {
             crate::import::place_instances_by(step, Affine::scale(1.0 / k));
         }
@@ -2411,8 +2415,41 @@ impl<'a> Reader<'a> {
         self.art_apart(brushes).for_each(|n| used.art(n));
         self.drawn_steps.objects().for_each(|n| used.art(n));
         let patterns = parts.take_patterns(&mut used, doc);
+        for p in &patterns {
+            let colors = parts.colors_of(&p.name);
+            self.foreign_tiles.extend(p.art.iter().map(|n| (n.id, colors.clone())));
+        }
         doc.patterns.extend(patterns);
         used
+    }
+
+    /// Tag `doc` with the profile in the data, and put its art into that profile ([`IntoProfile`]), with
+    /// the art of `brushes`, of the patterns of graph designs (`designs`) and the art kept beside the
+    /// layers (drawn looks and envelopes, blends' drawn steps). Returns a note when the profile isn't
+    /// used, or not for the images.
+    fn put_in_profile(
+        &mut self,
+        doc: &mut Document,
+        brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+        designs: &mut [(String, PatternDef)],
+    ) -> Option<String> {
+        let untagged = self.profile.tag(doc);
+        // Without the entry that says they are in the profile, the samples of the images in data
+        // VectorCraft wrote may be sRGB numbers: those images stay untagged.
+        let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
+        let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
+        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let mut into = into.with_tiles(&tiles);
+        doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
+        if let Some(lib) = brushes {
+            into.brushes(lib, &self.brush_art);
+        }
+        self.art_apart(None).for_each(|n| into.node(n));
+        let steps = self.drawn_steps.objects_mut();
+        designs.iter_mut().flat_map(|(_, p)| &mut p.art).chain(steps).for_each(|n| into.node(Arc::make_mut(n)));
+        let note = into.note.map(str::to_string);
+        into.finish(doc);
+        untagged.or(note)
     }
 
     /// Links the colors of `doc`, of the art of `brushes`, of the patterns of graph designs (`designs`)
@@ -2725,12 +2762,13 @@ impl<'a> Reader<'a> {
         // with such an ink. The plates of inks that aren't kept take no other color's name.
         let keys = parts.name_plates(&new_names.renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&new_names, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
+        let untagged = self.put_in_profile(&mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
             warnings.extend(notes);
         }
-        warnings.extend(self.profile.tag(&mut doc));
+        warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
             warnings.push(format!(

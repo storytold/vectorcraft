@@ -400,6 +400,9 @@ pub(super) struct Writer<'a> {
     /// Which `.ai` files' form the data takes.
     pub(super) version: super::AiVersion,
     cms: Arc<Cms>,
+    /// The profiles the samples of images are read through: those the document is assigned, whichever
+    /// ones are active, and the active ones when it has none ([`images::image_profiles`]).
+    image_cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
     /// Expanded pattern tiles already reach layer units through to_art.
@@ -640,6 +643,9 @@ pub(super) struct Writer<'a> {
     /// RGB samples were written as numbers of another space than the working RGB space
     /// ([`Self::raster`]).
     pub(super) other_rgb: bool,
+    /// The art being written is what an envelope draws: the previews of its linked images keep the
+    /// numbers its contents have, which the reader compares them with ([`Self::envelope`]).
+    envelope_look: bool,
     /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the copy of a styled
     /// object on the layers is being written after its drawn look: an image that is that object or in
     /// that group is written there as a placed file when it is linked ([`Self::styled_object`]).
@@ -1054,6 +1060,7 @@ impl<'a> Writer<'a> {
             outlined: 0,
             placed: false,
             other_rgb: false,
+            envelope_look: false,
             styled_copy: None,
             images_fit: false,
             in_piece: false,
@@ -1077,6 +1084,7 @@ impl<'a> Writer<'a> {
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
+            image_cms: images::image_profiles(doc),
             body: String::new(),
             warnings: vec![],
             state: None,

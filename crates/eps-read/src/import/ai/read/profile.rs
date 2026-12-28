@@ -4,11 +4,22 @@
 //! profile of the document's color mode, whose colors are numbers in it: the document is tagged
 //! with it and keeps its bytes. One that is damaged, isn't as long as its size says, holds colors
 //! of the other mode or can't be used leaves the document untagged, with a note.
+//!
+//! The samples of the RGB images are numbers in that profile too, and carry none of their own, so
+//! the images are tagged with it ([`IntoProfile`]). Data VectorCraft wrote says when its images'
+//! are ([`crate::ai_editing::IMAGES_IN_PROFILE`]): without that entry they can be sRGB numbers,
+//! and stay untagged, which reads as sRGB. Non-native art comes in from its PDF, whose calibrated
+//! RGB colors are read as sRGB numbers: those are converted to the profile.
 
+use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::cms::icc::MAX_PROFILE;
+use vectorcraft_doc::swatches::walk_with_masks;
 
+use super::super::brush::tile_object;
 use super::document::{find_holder, find_keyed, typed};
-use super::{Document, Lexer, Obj, V};
+use super::{Arc, Document, HashMap, HashSet, Lexer, Node, NodeId, NodeKind, Obj, V};
+use crate::import::rgb_profile::{self, RgbProfile};
+use vectorcraft_pdf::RgbNumbers;
 
 /// The key of the profile's bytes.
 const DATA: &str = "AI12 Document Profile Data";
@@ -22,6 +33,8 @@ const MAX_ENCODED: usize = MAX_ICC / 4 * 5 + 5;
 /// The profile as far as it is read, its data left in the editing data until [`Self::tag`].
 #[derive(Default)]
 pub(super) struct ProfileRead<'a> {
+    /// The `/Document` dictionary has [`crate::ai_editing::IMAGES_IN_PROFILE`].
+    pub images: bool,
     record: Option<Record<'a>>,
 }
 
@@ -40,6 +53,7 @@ impl<'a> ProfileRead<'a> {
         if self.record.is_none()
             && let Some(holder) = find_holder(o, DATA, 0).or_else(|| find_keyed(o, DATA, 0))
         {
+            self.images = typed(holder, crate::ai_editing::IMAGES_IN_PROFILE, "Int") == Some(1.0);
             let data = match holder.get(DATA) {
                 Some([V::Obj(binary)]) => binary.data.as_ref().map(|at| lex.slice(at.start, at.end)),
                 _ => None,
@@ -61,6 +75,173 @@ impl<'a> ProfileRead<'a> {
             vectorcraft_pdf::tag_icc(doc, &icc, mode).map_err(|e| e.to_string())
         });
         tagged.err().map(|why| format!("the color profile in the file's editing data can't be used: {why}"))
+    }
+}
+
+/// The colors of a group of non-native art, as its PDF was read
+/// ([`vectorcraft_pdf::ImportReport::srgb_but`]).
+pub(super) type ForeignColors = Option<Arc<RgbNumbers>>;
+
+/// What of an object of the art read is non-native art, with that art's colors.
+#[derive(Clone)]
+pub(super) enum Foreign {
+    /// The objects in it: it is the group they came in as.
+    Members(ForeignColors),
+    /// All of it: an object taken out of its group ([`super::Reader::note_ungrouped`]).
+    Whole(ForeignColors),
+    /// Its paint only: a compound path painted as an object of such art in it is.
+    Paint(ForeignColors),
+}
+
+impl Foreign {
+    /// The colors of the art.
+    pub(super) fn colors(&self) -> &ForeignColors {
+        match self {
+            Self::Members(colors) | Self::Whole(colors) | Self::Paint(colors) => colors,
+        }
+    }
+}
+
+/// The most bytes that the profile takes in the images of a document, each of which holds a copy.
+const MAX_TAGS: usize = 256 << 20;
+/// The images would take more than that.
+const TOO_MANY: &str = "the RGB images don't carry the document's color profile, which is too large for their number: they show as sRGB";
+
+/// Puts the art read into the RGB profile the document is tagged with: its RGB images take the
+/// profile, and the sRGB colors of non-native art are converted to it. Each object holding the art
+/// goes through [`Self::node`], then [`Self::finish`] drops the images no longer used.
+pub(super) struct IntoProfile<'a> {
+    /// A note when the images don't take the profile.
+    pub note: Option<&'static str>,
+    /// `None` for a document whose art needs no conversion: the colors of non-native art go back to
+    /// the numbers they came in with ([`RgbNumbers::move_back`]).
+    profile: Option<RgbProfile>,
+    /// The objects that hold non-native art or are some, by their ids.
+    foreign: &'a HashMap<NodeId, Foreign>,
+    /// The objects that are non-native art themselves, by their ids: those in the tiles of its
+    /// patterns.
+    tiles: Option<&'a HashMap<NodeId, ForeignColors>>,
+    /// The keys of the tagged images, by the keys of the images without the profile.
+    keys: HashMap<String, String>,
+    /// The images non-native art shows, which stay as they are.
+    kept: HashSet<String>,
+}
+
+impl<'a> IntoProfile<'a> {
+    /// For `doc`, tagged, whose images of keys `images` have samples in its profile and whose
+    /// objects `foreign` hold non-native art or are some: `None` when nothing in it changes. The
+    /// images with the profile are added to `doc`'s.
+    pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>) -> Option<Self> {
+        Self::within(doc, images, foreign, MAX_TAGS)
+    }
+
+    /// [`Self::new`], with at most `limit` bytes of the profile in the images: when they would take
+    /// more, none takes it.
+    fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, Foreign>, limit: usize) -> Option<Self> {
+        if images.is_empty() && foreign.values().all(|art| art.colors().is_none()) {
+            return None;
+        }
+        let profile = RgbProfile::of(doc);
+        if profile.is_none() && !foreign.values().filter_map(|art| art.colors().as_ref()).any(|numbers| numbers.any_moved()) {
+            return None;
+        }
+        let mut keys = HashMap::new();
+        let chunk = profile.as_ref().filter(|_| !images.is_empty()).and_then(RgbProfile::png_chunk);
+        let fits = chunk.as_ref().is_none_or(|chunk| chunk.len().saturating_mul(images.len()) <= limit);
+        if let Some(chunk) = chunk.filter(|_| fits) {
+            for key in images {
+                let Some(blob) = doc.images.get(key).and_then(|blob| rgb_profile::tagged(blob, &chunk)) else { continue };
+                let tagged = blob.content_key();
+                doc.images.insert(tagged.clone(), blob);
+                keys.insert(key.clone(), tagged);
+            }
+        }
+        Some(Self { note: (!fits).then_some(TOO_MANY), profile, foreign, tiles: None, keys, kept: HashSet::new() })
+    }
+
+    /// `self` for art whose patterns come from non-native art too: `tiles` are the objects in their
+    /// tiles.
+    pub(super) fn with_tiles(self, tiles: &'a HashMap<NodeId, ForeignColors>) -> Self {
+        Self { tiles: Some(tiles), ..self }
+    }
+
+    /// Put `node` and its subtree, the art of opacity masks included, into the profile.
+    pub(super) fn node(&mut self, node: &mut Node) {
+        if let Some(colors) = self.tiles.and_then(|tiles| tiles.get(&node.id)) {
+            return self.foreign(node, colors);
+        }
+        let foreign = self.foreign.get(&node.id);
+        match foreign {
+            Some(Foreign::Whole(colors)) => return self.foreign(node, colors),
+            Some(Foreign::Paint(colors)) => self.foreign_paint(node, colors),
+            Some(Foreign::Members(_)) | None => {}
+        }
+        if let NodeKind::Image(image) = &mut node.kind
+            && let Some(key) = self.keys.get(&image.key)
+        {
+            image.key.clone_from(key);
+        }
+        if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            self.node(Arc::make_mut(&mut mask.art));
+        }
+        for child in node.children_mut().into_iter().flatten() {
+            let child = Arc::make_mut(child);
+            match foreign {
+                Some(Foreign::Members(colors)) => self.foreign(child, colors),
+                _ => self.node(child),
+            }
+        }
+    }
+
+    /// Put the paint of `node` into the profile as that of non-native art of the colors `colors`, not the
+    /// objects in it nor its opacity mask's art.
+    fn foreign_paint(&mut self, node: &mut Node, colors: &ForeignColors) {
+        let children = node.children_mut().map(std::mem::take);
+        let mask = node.extras_if_any().and_then(|e| e.mask.take());
+        self.foreign(node, colors);
+        if let Some((held, children)) = node.children_mut().zip(children) {
+            *held = children;
+        }
+        if mask.is_some() {
+            node.extras_mut().mask = mask;
+        }
+    }
+
+    /// Put the art of the brushes `lib`, read from the sections `art`, into the profile.
+    pub(super) fn brushes(&mut self, lib: &mut [Brush], art: &HashMap<String, Node>) {
+        // The only object of a Pattern brush's framed tile has the tile's id there. It gets its own
+        // back meanwhile: non-native art is known by it.
+        let tiles: HashMap<NodeId, NodeId> = art.values().filter_map(|tile| Some((tile.id, tile_object(tile)?))).collect();
+        for brush in lib {
+            let pattern = matches!(brush.kind, BrushKind::Pattern(_));
+            for n in brush.art_mut() {
+                let id = n.id;
+                n.id = tiles.get(&id).filter(|_| pattern).copied().unwrap_or(id);
+                self.node(n);
+                n.id = id;
+            }
+        }
+    }
+
+    /// Put an object of a group of non-native art, its colors as `colors` says, into the profile.
+    fn foreign(&mut self, node: &mut Node, colors: &ForeignColors) {
+        match (&self.profile, colors) {
+            (Some(profile), Some(own)) => profile.convert(node, own),
+            (None, Some(own)) => own.move_back(node),
+            (_, None) => {}
+        }
+        walk_with_masks(node, &mut |n| {
+            if let NodeKind::Image(image) = &n.kind {
+                self.kept.insert(image.key.clone());
+            }
+        });
+    }
+
+    /// Drop from `doc` the images that only objects now showing the tagged ones used.
+    pub(super) fn finish(self, doc: &mut Document) {
+        for key in self.keys.keys().filter(|key| !self.kept.contains(*key)) {
+            doc.images.remove(key);
+        }
     }
 }
 
@@ -89,8 +270,10 @@ fn decode(text: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::cms::{self, DISPLAY_P3, GENERIC_CMYK};
-    use vectorcraft_doc::ColorMode;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode};
     use vectorcraft_testkit::ai;
 
     const START: &str = "%_/Binary : /ASCII85Decode ,\r\n";
@@ -262,6 +445,103 @@ mod tests {
         assert_eq!(doc.color_mode, ColorMode::Cmyk);
         assert!(doc.color_profiles.is_empty(), "{:?}", doc.color_profiles);
         assert!(notes.len() == 1 && notes[0].contains("is not a CMYK profile"), "{notes:?}");
+    }
+
+    /// A document in Display P3 with an RGB image without a profile, and the image's key.
+    fn with_image() -> (Document, String) {
+        let samples = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![200, 60, 40]).unwrap();
+        let png = craft_image_codecs::encode(&samples, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.color_profiles.rgb = Some(DISPLAY_P3.into());
+        let blob = vectorcraft_doc::ImageBlob::new("image/png", png);
+        let key = blob.content_key();
+        doc.images.insert(key.clone(), blob);
+        (doc, key)
+    }
+
+    /// The images take the profile while its copies in them are within the limit; past it, none does
+    /// and a note says so.
+    #[test]
+    fn images_take_the_profile_within_a_limit() {
+        let (doc, key) = with_image();
+        let images = HashSet::from([key]);
+        let chunk = RgbProfile::of(&doc).unwrap().png_chunk().unwrap().len();
+        for (limit, taken) in [(chunk, true), (chunk - 1, false)] {
+            let (mut doc, foreign) = (doc.clone(), HashMap::new());
+            let into = IntoProfile::within(&mut doc, &images, &foreign, limit).unwrap();
+            assert_eq!((into.keys.len(), into.note.is_none()), (usize::from(taken), taken), "{limit}");
+            assert_eq!(doc.images.len(), 1 + usize::from(taken), "{limit}");
+        }
+    }
+
+    /// An image that both the art read and non-native art show takes the profile in the art read
+    /// only: the document keeps it both ways.
+    #[test]
+    fn an_image_that_non_native_art_shows_too_stays_as_it_is_there() {
+        let (mut doc, key) = with_image();
+        let image = |doc: &mut Document| {
+            let im = vectorcraft_doc::ImageObject {
+                key: key.clone(),
+                width: 1,
+                height: 1,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)))
+        };
+        let (mut own, shown) = (image(&mut doc), image(&mut doc));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+        let foreign = HashMap::from([(group.id, Foreign::Members(None))]);
+        let mut into = IntoProfile::new(&mut doc, &HashSet::from([key.clone()]), &foreign).unwrap();
+        into.node(&mut own);
+        into.node(&mut group);
+        into.finish(&mut doc);
+        let key_of = |n: &Node| match &n.kind {
+            NodeKind::Image(im) => im.key.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (own, shown) = (key_of(&own), key_of(&group.children().unwrap()[0]));
+        assert_eq!(shown, key);
+        let icc = |key: &str| craft_image_codecs::decode(&doc.images[key].bytes).unwrap().icc;
+        assert_eq!(icc(&shown), None);
+        assert!(icc(&own) == profile_bytes(doc.color_profiles.rgb.as_ref()));
+    }
+
+    /// The only object of a framed tile is non-native art in a Pattern brush, where it has the tile's
+    /// id, and in another brush, where it is in the tile: the art goes into the profile, and its
+    /// opacity mask, which is in it already, stays.
+    #[test]
+    fn a_framed_tiles_non_native_art_goes_into_the_profile_without_its_mask() {
+        let (mut doc, _) = with_image();
+        let red = Color::rgb(0.8, 0.2, 0.1);
+        let square = |doc: &mut Document, side: f64, paint: Paint| {
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look)
+        };
+        let frame = square(&mut doc, 9.0, Paint::None);
+        let [art, mask] = [0, 1].map(|_| square(&mut doc, 4.0, Paint::solid(red)));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let tile = Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(group.clone())]);
+        assert_eq!(tile_object(&tile), Some(group.id));
+        let foreign = HashMap::from([(group.id, Foreign::Members(Some(Arc::new(RgbNumbers::default()))))]);
+        group.id = tile.id;
+        let brush = |kind| Brush { name: "Post".into(), kind };
+        let mut lib = [
+            brush(BrushKind::Pattern(vectorcraft_brush::PatternBrush { side: group, ..Default::default() })),
+            brush(BrushKind::Scatter(vectorcraft_brush::Scatter { art: tile.clone(), ..Default::default() })),
+        ];
+        let mut into = IntoProfile::new(&mut doc, &HashSet::new(), &foreign).unwrap();
+        into.brushes(&mut lib, &HashMap::from([("Post art".to_string(), tile.clone())]));
+        let fill = |n: &Node| n.appearance.fill().and_then(|f| f.paint.color());
+        for (b, group) in lib.iter().zip([lib[0].art()[0], &*lib[1].art()[0].children().unwrap()[1]]) {
+            assert_eq!(b.art()[0].id, tile.id, "{b:?}");
+            let art = fill(&group.children().unwrap()[0]);
+            assert!(art.is_some_and(|c| c != red), "{art:?}");
+            assert_eq!(fill(&group.extras().mask.as_ref().unwrap().art), Some(red));
+        }
     }
 
     /// Data of as many bytes as a profile can't have isn't decoded, in its short form for zeros too.
