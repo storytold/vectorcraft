@@ -1459,7 +1459,8 @@ pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Re
                 keeps_outline: pc.keeps_outline,
                 image: pc.image,
                 other: pc.other,
-                sampled: None,
+                // A joined part supplies one sampled ink before the matcher finds its letters.
+                sampled: pc.sampled.clone(),
             });
             out.from.push(i);
             out.matches.push(Some(letter.matches));

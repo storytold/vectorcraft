@@ -339,7 +339,18 @@ pub(super) fn letters(
     };
     let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
     let paint = |ink: Ink| InkPaint { ink, colorize: colorize.cloned(), space };
-    let appearance = paint(ink).appearance(&samples(ink, &letters)?);
+    // Keep the pooled paint for matching, and retain each letter's sampled color for the editable line.
+    let primary = Arc::new(paint(ink));
+    let (appearance, primary_samples) = if colorize.is_none() {
+        let samples = letters
+            .iter()
+            .map(|letter| Ok(Sampled { sum: samples(ink, std::slice::from_ref(letter))?, paint: primary.clone() }))
+            .collect::<Result<Vec<_>>>()?;
+        (Sampled::appearance(&samples).unwrap_or_default(), Some(samples.into_iter()))
+    } else {
+        (primary.appearance(&samples(ink, &letters)?), None)
+    };
+    let mut primary_samples = primary_samples.into_iter().flatten();
     let parent = d.parent_of(n.id);
     let mut other = vec![];
     // The letters of a group share its color. Each keeps its own samples, since the shapes after the image
@@ -371,7 +382,7 @@ pub(super) fn letters(
             keeps_outline: false,
             image: Some(n.id),
             other: None,
-            sampled: None,
+            sampled: primary_samples.next(),
         });
         *next = next.saturating_add(1);
     }
@@ -1027,7 +1038,7 @@ impl InkPaint {
     }
 }
 
-/// What a letter in the other ink of an image adds to the color of its group.
+/// What a letter in an image adds to the color of its group.
 #[derive(Clone)]
 pub(super) struct Sampled {
     sum: InkSum,
@@ -1035,6 +1046,11 @@ pub(super) struct Sampled {
 }
 
 impl Sampled {
+    /// The fill of an uncolorized letter with opaque ink to sample.
+    pub(super) fn fill(&self) -> Option<Paint> {
+        (self.paint.colorize.is_none() && self.sum.all[3] > 0).then(|| Paint::solid(self.sum.color(self.paint.ink, self.paint.space)))
+    }
+
     /// The paint `letters`, those of one group, share. `None` for no letter.
     pub(super) fn appearance<'a>(letters: impl IntoIterator<Item = &'a Self>) -> Option<Appearance> {
         let mut letters = letters.into_iter();
