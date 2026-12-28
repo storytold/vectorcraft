@@ -120,6 +120,21 @@ pub fn is_named_hpgl(bytes: &[u8]) -> bool {
     start(&mut Lexer::new(bytes), false) != Start::Other
 }
 
+/// Does `file` start like an HP-GL file, as [`is_named_hpgl`] checks when `named` is set and as
+/// [`is_hpgl`] does otherwise? A file on disk is read in steps that may go past the instructions
+/// checked. The prolog and each comment are held in memory as single parts. Read errors and
+/// cancellation are reported. The caller ends with [`Source::finish`].
+pub fn file_is_hpgl(file: Source<'_>, named: bool) -> Result<bool, SourceError> {
+    starts_plot(Lexer::of(file), !named)
+}
+
+/// [`start`] of what `lex` gives, for a whole file. An error when the file can't be read that far.
+fn starts_plot(mut lex: Lexer<'_>, strict: bool) -> Result<bool, SourceError> {
+    let holds = start(&mut lex, strict);
+    cancel::check()?;
+    lex.take_error().map_or(Ok(holds != Start::Other), Err)
+}
+
 /// What the start of a file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Start {
@@ -274,15 +289,8 @@ enum Keep {
 /// limited to [`MAX_PAGES`] when `cap` is set (see [`build`]).
 fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, chunks: Chunks, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
     // The first bytes nearly always tell, without a read of a long first instruction to its end.
-    if !head_tells_hpgl(head) {
-        let mut lex = open();
-        let holds = start(&mut lex, false);
-        if let Some(e) = lex.take_error() {
-            return Err(e.into());
-        }
-        if holds == Start::Other {
-            return Err("not an HP-GL file".into());
-        }
+    if !head_tells_hpgl(head) && !starts_plot(open(), false)? {
+        return Err("not an HP-GL file".into());
     }
     let mut lex = open();
     let mut plot = Plot::new(chunks);

@@ -228,10 +228,11 @@ pub(super) fn input_to_open(path: &str, p: &serde_json::Value, whole: impl FnOnc
     input(path, p, whole)
 }
 
-/// [`opens_in_parts`] for `file`, which also finds a drawing that only bytes past the first ones tell: a
-/// zipped `.cdr` drawing by the directory at its end. `false` for such a drawing when its
-/// first bytes and its name alone would pick an importer plug-in: it is read whole. The error of a file
-/// that changed, or whose read was canceled.
+/// [`opens_in_parts`] for `file`, which also finds a file that only bytes past the first ones tell: a
+/// zipped `.cdr` drawing by the directory at its end, and an HP-GL plot by the instructions after a long
+/// prolog. `false` for such a file when its first bytes and its name alone would pick an importer
+/// plug-in, which is asked first ([`imports_in_parts`]). Returns an error for cancellation, a changed
+/// file, or a plot check that runs out of memory.
 pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -> Result<bool> {
     if opens_in_parts(name, file.head(), p) {
         return Ok(true);
@@ -239,8 +240,9 @@ pub fn file_opens_in_parts(name: &str, file: &OpenFile, p: &serde_json::Value) -
     if needs_whole(p) || crate::cmd::place::opens_as_text(name, file.head()) {
         return Ok(false);
     }
-    // The first bytes alone would hand a drawing with an importer's extension to the importer.
-    Ok(load::cdr_past_head(name, file)?.is_some() && super::importer::pick(name, file.head(), p)?.is_none())
+    // The first bytes alone would hand a file with an importer's extension to the importer, whose size
+    // limit is checked before more of the file is read.
+    Ok(super::importer::pick(name, file.head(), p)?.is_none() && load::past_head(name, file)?.is_some())
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader accepts
@@ -259,7 +261,7 @@ pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> R
 /// The file at `path` on disk, when a read with `document.open`'s params `p` takes parts of it
 /// ([`file_opens_in_parts`]). `None` also for one that can't be opened, which a read of the whole file
 /// reports.
-pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
+fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenFile>> {
     match super::access::open_document_file(path)? {
         Some(file) if file_opens_in_parts(path, &file, p)? => Ok(Some(file)),
         _ => Ok(None),
@@ -269,9 +271,9 @@ pub(super) fn in_parts(path: &str, p: &serde_json::Value) -> Result<Option<OpenF
 /// Runs `read` on the library file at `path`: on disk when it is a document whose reader takes parts of
 /// it, whatever its name, else all of it. A file of more than `max` bytes is an error.
 pub(crate) fn read_library_file<T>(path: &str, max: Option<usize>, read: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    let open = || match super::access::open_document_file(path)?.filter(|file| load::read_in_parts(path, file.head()).is_some()) {
-        Some(file) => Ok(FileInput::from(file)),
-        None => super::read_document_file(path).map(FileInput::from),
+    let open = || match super::access::open_document_file(path)? {
+        Some(file) if load::format_in_parts(path, &file)?.is_some() => Ok(FileInput::from(file)),
+        _ => super::read_document_file(path).map(FileInput::from),
     };
     let file = match max {
         Some(max) => super::with_read_limit(max, open),
