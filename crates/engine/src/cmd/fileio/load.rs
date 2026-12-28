@@ -2691,7 +2691,7 @@ impl InkFile {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let stays_on_disk = loaded.format.raster || file.len() > super::MAX_HELD_DRAWING;
         let file = match file {
-            FileSource::File(on_disk) if stays_on_disk && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            FileSource::File(on_disk) if stays_on_disk && !on_disk.is_held_whole() => Some(FileInput::File(on_disk.again())),
             _ if !has_room_to_keep(file) => None,
             _ => match file.whole() {
                 Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),

@@ -100,6 +100,10 @@ impl GlyphNeeds {
                 let typed = plain.get(byte..).and_then(|tail| tail.chars().next());
                 typed.is_some_and(|c| shows_nothing(c.encode_utf8(&mut [0; 4])))
             };
+            // Type that its file sets letter by letter forms no ligatures. The spacing is kept for the runs as
+            // they are now, so it comes after the changes to them.
+            let separate = text.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
+            probe.keep_source_spacing(None, separate);
             let laid = crate::layout(FontDb::global(), &probe);
             !laid.glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid) && !hidden(glyph.byte))
         })
@@ -268,6 +272,21 @@ mod tests {
             let mut all = needs(&first.runs);
             all.extend(needs(&second.runs));
             assert_eq!(all.drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&first, &second]), drawn, "éf and {other:?}");
+        }
+    }
+
+    /// Type that its file sets letter by letter forms no ligature, so a font that has é and f only for one
+    /// doesn't draw it.
+    #[test]
+    fn a_ligature_is_not_looked_for_in_type_set_letter_by_letter() {
+        let (_blob, face, set_in) = ligature_font("Glyph Needs Separate", "éf");
+        for typed in ["éf", "e\u{301}f"] {
+            for (separate, drawn) in [(false, true), (true, false)] {
+                let mut t = TextObject::point(kurbo::Point::ORIGIN, typed, set_in.clone());
+                t.keep_source_spacing(None, separate);
+                let needs = needs(&t.runs);
+                assert_eq!(needs.drawn_by(&face, &set_in.font_family, &set_in.font_style, &[&t]), drawn, "{typed:?}, separate: {separate}");
+            }
         }
     }
 
