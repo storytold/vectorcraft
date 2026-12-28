@@ -442,6 +442,12 @@ impl ColorOut {
         self.device_icc.is_some()
     }
 
+    /// Images of RGB colors stay RGB where every pixel is grey: beside DeviceCMYK colors, grey ones print
+    /// with black ink alone ([`crate::gray_images`]), and an RGB black beside them does not.
+    pub(crate) fn keeps_neutral_rgb(&self) -> bool {
+        self.device_cmyk()
+    }
+
     /// Transparency blends in CMYK: converting to CMYK, or (without conversion) in a CMYK
     /// document (`cmyk`).
     pub(crate) fn blends_cmyk(&self, cmyk: bool) -> bool {

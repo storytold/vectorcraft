@@ -1719,6 +1719,55 @@ fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
     }
 }
 
+/// Only gray sources are DeviceGray beside DeviceCMYK colors. Pixels with equal red, green and blue from RGB
+/// colors stay RGB, as a solid RGB black does: in the image of a gradient, and in an image that is resampled.
+#[test]
+fn neutral_rgb_images_stay_rgb_beside_device_cmyk_colors() {
+    // Whether all the images are DeviceGray. A soft mask, which is an image too, always is.
+    let all_gray = |r: &ExportReport| {
+        let t = String::from_utf8_lossy(&r.bytes).into_owned();
+        assert!(t.contains("/Subtype/Image"));
+        t.split("/Subtype/Image").skip(1).all(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray"))
+    };
+    let grays = [Color::gray(1.0), Color::gray(0.0)];
+    let rgb = [Color::BLACK, Color::WHITE];
+    for (kind, perceptual) in [(GradientKind::Contour, false), (GradientKind::Linear, true), (GradientKind::Freeform, false)] {
+        for (stops, gray) in [(grays, true), (rgb, false)] {
+            let mut d = ramp(ColorMode::Rgb, stops[0], stops[1]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            {
+                let n = d.node_mut(id).unwrap();
+                let Paint::Gradient(g) = n.appearance.items[0].paint_mut() else { panic!("a gradient") };
+                g.gradient.kind = kind;
+                if perceptual {
+                    g.gradient.method = GradientMethod::Perceptual;
+                }
+            }
+            let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+            assert_eq!(all_gray(&r), gray, "{kind:?}, {stops:?}");
+        }
+    }
+    // 200 x 200 pixels at 10 points a side are over the resolution the images are resampled from.
+    let gray = image::GrayImage::from_fn(200, 200, |x, y| image::Luma([((x + y) / 2) as u8]));
+    let color = image::RgbImage::from_fn(200, 200, |x, y| image::Rgb([((x + y) / 2) as u8; 3]));
+    for codec in ["zip", "jpeg"] {
+        for (img, is_gray) in [(image::DynamicImage::from(gray.clone()), true), (image::DynamicImage::from(color.clone()), false)] {
+            let mut png = vec![];
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let mut d = image_doc(png);
+            let id = d.layers[0].children().unwrap()[0].id;
+            if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                (im.width, im.height, im.xf) = (200, 200, Affine::scale(0.05));
+            }
+            let rule = json!({"downsample": "bicubic", "ppi": 72.0, "abovePpi": 100.0, "compression": codec});
+            let r = standard_pdf(&d, json!({"standard": "pdfX4", "compression": {"color": rule, "gray": rule}}));
+            let t = String::from_utf8_lossy(&r.bytes).into_owned();
+            assert!(!t.contains("/Width 200"), "{codec}: resampled");
+            assert_eq!(all_gray(&r), is_gray, "{codec}, gray: {is_gray}");
+        }
+    }
+}
+
 /// Text that looks like an opacity mask in the comment of a JPEG image is no mask: the image's data stays as
 /// it is, and the image gets no copy.
 #[test]

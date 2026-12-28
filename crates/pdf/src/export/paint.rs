@@ -623,6 +623,9 @@ impl Exporter<'_> {
         match link.and_then(|n| self.separation(n)) {
             Some(space) => SepColor::new_f32(tint, space).into(),
             None => {
+                if self.knocks_out_white(c) {
+                    return color(&self.page_color(c));
+                }
                 if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) != Some(false) {
                     self.warn(PDFA_KNOCKS_OUT);
                 }
@@ -663,6 +666,16 @@ impl Exporter<'_> {
     /// art, which has no inks to overprint, or a plain RGB file ([`Exporter::plain_rgb`]), which has no plates.
     pub(super) fn keeps_inks_below(&self) -> bool {
         self.overprint && self.tiles_overprint && !self.overprint_blends && !self.plain_rgb
+    }
+
+    /// Is `c` a gray without ink that knocks out where the art around it overprints, such as a brush on an
+    /// overprinting stroke? With Discard White Overprint, paper white does. As DeviceCMYK it would keep the
+    /// inks below it. In PDF/A every color knocks out.
+    fn knocks_out_white(&self, c: &Color) -> bool {
+        matches!(*c, Color::Gray { k } if k <= 0.0)
+            && self.doc.setup.discard_white_overprint
+            && self.keeps_inks_below()
+            && self.out.standard != Standard::PdfA2b
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -2225,7 +2238,8 @@ impl Exporter<'_> {
             None
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
-        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels)?;
+        let keeps_rgb = self.out.keeps_neutral_rgb() && !only_grays(&g.gradient);
+        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
         if clip.is_some() {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
@@ -2416,14 +2430,14 @@ impl Exporter<'_> {
                 };
                 // Dither's noise differs in each channel, which would make an image of grays that are written as
                 // black ink an RGB one: it gets the noise of one.
-                let mut drawn = shown.gradient.stops.iter().zip(shown.gradient.drawn_stops()).filter(|(_, draws)| *draws);
-                if !freeform && self.grays_are_ink() && drawn.all(|(s, _)| matches!(s.color, Color::Gray { .. })) {
+                let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
+                if !freeform && grays && self.grays_are_ink() {
                     for px in rgba.as_chunks_mut::<4>().0 {
                         (px[1], px[2]) = (px[0], px[0]);
                     }
                 }
                 let pixels = if self.convert { self.out.pixels() } else { None };
-                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
+                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.out.keeps_neutral_rgb() && !grays)
             }
         }
     }
@@ -2480,6 +2494,11 @@ impl Exporter<'_> {
         }
         g
     }
+}
+
+/// Are all the stops of `g` that draw something colors of the Gray model?
+fn only_grays(g: &vectorcraft_color::Gradient) -> bool {
+    g.stops.iter().zip(g.drawn_stops()).all(|(s, draws)| !draws || matches!(s.color, Color::Gray { .. }))
 }
 
 /// The quantized inks of a raster gradient's CMYK or gray colors, with a byte for each plate.

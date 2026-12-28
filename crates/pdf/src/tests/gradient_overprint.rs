@@ -1276,3 +1276,20 @@ fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
 }
+
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out in PDF/X-4 too with Discard White
+/// Overprint on: it is not written as black ink, which would keep the inks below it.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
+    for discard in [true, false] {
+        let mut d = brushed(square(0.0, 10.0, Paint::solid(Color::gray(0.0))), |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let mut opts = PdfOptions { created: Some(0), ..options() };
+        opts.settings.standard = Standard::PdfX4;
+        opts.settings.compatibility = Standard::PdfX4.version();
+        let pdf = text(&export_with_report(&d, &opts).unwrap());
+        assert!(pdf.contains("/OP true"), "{pdf}");
+        let written = |op: &str| pdf.lines().any(|l| l.trim() == op);
+        assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}
