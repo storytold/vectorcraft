@@ -1442,6 +1442,7 @@ impl Exporter<'_> {
             Paint::None => None,
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
+                s.count_resources(1);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
@@ -1658,12 +1659,14 @@ impl Exporter<'_> {
         if !writes_tiling(def, at) {
             return None;
         }
+        s.count_resources(1);
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
         let space = ctm(s);
         let transform = self.near_tiling(space, at, (pw, ph));
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut cs = Surface::stream(sb.surface());
+        let mut cs = Surface::separate_stream(sb.surface(), split);
         match overprint {
             CellOverprint::Inherit => {}
             CellOverprint::KnockOut => crate::forms::mark_cell(&mut cs, false),
