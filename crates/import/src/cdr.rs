@@ -38,6 +38,7 @@ const BLENDS_APPROXIMATED: &str =
     "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, and their uneven steps were approximated";
 const BLENDS_SPLIT: &str =
     "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
+const BLEND_STEP_LOCKS_LOST: &str = "locks on CDR blend steps were dropped where a key object was unlocked";
 const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
@@ -218,6 +219,7 @@ fn blend_warnings(b: &shapes::Builder, doc: &mut Document) -> Vec<String> {
     [
         (b.blends_approximated, BLENDS_APPROXIMATED),
         (b.blends_split, BLENDS_SPLIT),
+        (b.blend_step_locks_lost, BLEND_STEP_LOCKS_LOST),
         (b.blend_steps_lost, BLEND_STEPS_LOST),
         (unblend_deep(&mut doc.layers, 1), UNBLENDED),
     ]

@@ -13,9 +13,8 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use super::shapes::{Builder, affine, in_range, outline_of, with_flags};
 
-/// The most that blends copy: what one copy of each object two blends share takes
-/// ([`super::copy_cost`]), and the points of the paths that blends follow, read once for each object
-/// of the blend.
+/// The budget for copies of mapped keys ([`vectorcraft_doc::pattern::art_size`]) and for finding
+/// each key on its blend path.
 pub(super) const MAX_COPIES: usize = 1 << 23;
 
 /// The steps of each chain of blends, front to back, by the address of the chain's front object in
@@ -83,7 +82,7 @@ impl Builder {
                 let shared = Arc::clone(&node);
                 run.push(Key { node, start, copy: false });
                 out.extend(self.finish_run(std::mem::take(&mut run), Some(below), to_doc));
-                match self.shared_copy(o, &shared) {
+                match self.shared_copy(&shared) {
                     Some(node) => run.push(Key { node, start, copy: true }),
                     None => self.blend_steps_lost = true,
                 }
@@ -98,8 +97,8 @@ impl Builder {
     }
 
     /// A hidden copy of the mapped key, charged to the blend copy budget.
-    fn shared_copy(&mut self, o: &Object, node: &Node) -> Option<Arc<Node>> {
-        self.blend_copies_left = self.blend_copies_left.checked_sub(super::copy_cost(std::slice::from_ref(o)))?;
+    fn shared_copy(&mut self, node: &Node) -> Option<Arc<Node>> {
+        self.blend_copies_left = self.blend_copies_left.checked_sub(vectorcraft_doc::pattern::art_size(node))?;
         let mut copy = self.doc.reid(node);
         copy.visible = false;
         Some(Arc::new(copy))
@@ -116,9 +115,8 @@ impl Builder {
                 return keys.into_iter().filter(|key| !key.copy).map(|key| key.node).collect();
             }
         };
-        // Locked steps lock the blend when they do not lock an object that the drawing leaves
-        // unlocked.
         let flags = cd::Flags { locked: steps.flags.locked && keys.iter().all(|key| key.node.locked), ..steps.flags };
+        self.blend_step_locks_lost |= steps.flags.locked && !flags.locked;
         if flags.hidden {
             // The blend hides its objects with its steps, and showing it shows them all.
             for key in keys.iter_mut().filter(|key| !key.copy) {
@@ -277,7 +275,9 @@ mod tests {
     use vectorcraft_doc::Document;
     use vectorcraft_doc::blend::{MAX_BLEND_STEPS, blend_expand};
 
-    use super::super::{BLEND_STEPS_LOST, BLENDS_APPROXIMATED, BLENDS_SPLIT, UNBLENDED, import};
+    use super::super::{
+        BLEND_STEP_LOCKS_LOST, BLEND_STEPS_LOST, BLENDS_APPROXIMATED, BLENDS_SPLIT, UNBLENDED, UNSUPPORTED_OBJECTS, blend_warnings, import,
+    };
     use super::*;
 
     /// A square of `w` points numbered `number`, with its bottom left corner `w` points right of the
@@ -286,10 +286,12 @@ mod tests {
         synth::numbered(synth::object(v, 1, &[(30, v.rect(w, w, 0.0))], Some([scale, 0.0, 0.0, scale, w, 0.0])), number)
     }
 
+    /// A square with no scaling.
     fn square(v: V, number: u32, w: f64) -> synth::Node {
         square_scaled(v, number, w, 1.0)
     }
 
+    /// The numbered steps of a blend with the given settings.
     fn blend(v: V, number: u32, settings: BlendSettings) -> synth::Node {
         synth::blend(v, number, &[(3000, settings.record())])
     }
@@ -311,22 +313,23 @@ mod tests {
         layer.children().unwrap()
     }
 
+    /// The keys and options of a live blend.
     fn parts(n: &Node) -> (&[Arc<Node>], &BlendSpec) {
         let NodeKind::Blend { children, spec } = &n.kind else { panic!("not a blend: {:?}", n.kind) };
         (children, spec)
     }
 
+    /// The width of an object rounded to the nearest point.
     fn width(n: &Node) -> i64 {
         n.geometric_bounds().unwrap().width().round() as i64
     }
 
+    /// The rounded widths of the objects in order.
     fn widths(nodes: &[Arc<Node>]) -> Vec<i64> {
         nodes.iter().map(|n| width(n)).collect()
     }
 
-    /// Two blends of a chain with equal settings open as one live blend with the chain's objects as
-    /// its key objects, the back one first, paired from the corners at their origins. An object
-    /// beside the chain stays outside it.
+    /// Equal settings keep the chain in one blend, with keys paired from their origin corners and the object beside it left alone.
     #[test]
     fn a_chain_with_equal_settings_opens_as_one_live_blend() {
         let v = V(1600);
@@ -394,6 +397,38 @@ mod tests {
         assert_eq!((widths(parts(below).0), width(above)), (vec![50, 30], 10));
     }
 
+    /// An outer split charges for the inner blends and their hidden key and keeps all shown objects when it runs out of room.
+    #[test]
+    fn nested_split_chains_charge_for_mapped_keys() {
+        /// The widths of the visible leaves under the given nodes, in order.
+        fn shown_widths(nodes: &[Arc<Node>]) -> Vec<i64> {
+            nodes.iter().filter(|n| n.visible).flat_map(|n| n.children().map_or_else(|| vec![width(n)], |kids| shown_widths(kids))).collect()
+        }
+
+        let v = V(1600);
+        let (few, many) = (BlendSettings::even(4), BlendSettings::even(9));
+        let shared =
+            synth::numbered(list(b"grp ", vec![square(v, 1, 10.0), blend(v, 7, many), square(v, 2, 30.0), blend(v, 8, few), square(v, 3, 50.0)]), 4);
+        let objects = vec![square(v, 5, 20.0), blend(v, 9, many), shared, blend(v, 10, few), square(v, 6, 60.0)];
+        let read = craft_cdr::read_with_blends(&file(1600, &[], objects), Limits::default()).unwrap();
+        let mut b = Builder::new();
+        // The inner copy costs 5, leaving 22 for a group that costs 23 with its hidden key.
+        b.blend_copies_left = 27;
+        b.blends = chains(&read.drawing, &read.blends);
+        let mut doc = b.document(&read.drawing);
+        assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_SPLIT, BLEND_STEPS_LOST]);
+        let [below, above] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let (keys, spec) = parts(below);
+        let [_, group] = keys else { panic!("{keys:?}") };
+        let [inner_back, inner_front] = group.children().unwrap().as_slice() else { panic!("{group:?}") };
+        assert_eq!(
+            [spec.spacing, parts(inner_back).1.spacing, parts(inner_front).1.spacing],
+            [BlendSpacing::Steps(4), BlendSpacing::Steps(4), BlendSpacing::Steps(9)]
+        );
+        assert!(above.path_data().is_some());
+        assert_eq!(shown_widths(art(&doc)), [60, 50, 30, 10, 20]);
+    }
+
     /// An object acceleration places the middle step where the drawing does, and the settings that a
     /// live blend only comes near to or does not have are named.
     #[test]
@@ -417,23 +452,29 @@ mod tests {
         assert_eq!(parts(&art(&doc)[0]).1.spine, None);
     }
 
-    /// A drawing with a blend along the outline of a square whose left side is at 200 points. The
-    /// center of the blend's back object is on that side, and that of its front object is at
-    /// `front_x` points.
-    fn path_blend_file(front_x: f64) -> Vec<u8> {
+    /// A square centered at `x` and `y` in the drawing.
+    fn square_centered(v: V, number: u32, w: f64, x: f64, y: f64) -> synth::Node {
+        synth::numbered(synth::object(v, 1, &[(30, v.rect(w, w, 0.0))], Some([1.0, 0.0, 0.0, 1.0, x - w / 2.0, y - w / 2.0])), number)
+    }
+
+    /// A blend along a square's outline with its back key at (200, 15) and its front key at `front`.
+    fn path_blend_file(front: (f64, f64)) -> Vec<u8> {
         let v = V(1600);
-        let key =
-            |number, w, x| synth::numbered(synth::object(v, 1, &[(30, v.rect(w, w, 0.0))], Some([1.0, 0.0, 0.0, 1.0, x - w / 2.0, 0.0])), number);
-        let objects = vec![key(1, 10.0, front_x), blend(v, 7, BlendSettings::even(4)), key(2, 30.0, 200.0), square(v, 5, 200.0)];
+        let objects = vec![
+            square_centered(v, 1, 10.0, front.0, front.1),
+            blend(v, 7, BlendSettings::even(4)),
+            square_centered(v, 2, 30.0, 200.0, 15.0),
+            square(v, 5, 200.0),
+        ];
         file(1600, &[[0x20, 7, 1, 2, 5]], objects)
     }
 
     /// The steps follow the path when the key centers lie on it.
     #[test]
     fn a_blend_follows_its_path_from_the_points_nearest_its_objects() {
-        let (doc, warnings) = import(&path_blend_file(200.0)).unwrap();
+        let (doc, warnings) = import(&path_blend_file((200.0, 5.0))).unwrap();
         // The reader names the spread along the path, which it does not read.
-        assert_eq!(warnings, [super::super::UNSUPPORTED_OBJECTS]);
+        assert_eq!(warnings, [UNSUPPORTED_OBJECTS]);
         let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let (keys, spec) = parts(blended);
         let anchors = &spec.spine.as_ref().unwrap().subpaths.first().unwrap().anchors;
@@ -447,17 +488,55 @@ mod tests {
     /// An object off the path keeps the blend live on it, and the warnings name the difference.
     #[test]
     fn a_key_off_the_path_warns_and_keeps_the_live_spine() {
-        let (doc, warnings) = import(&path_blend_file(190.0)).unwrap();
-        assert_eq!(warnings, [super::super::UNSUPPORTED_OBJECTS, BLENDS_APPROXIMATED]);
+        let (doc, warnings) = import(&path_blend_file((190.0, 5.0))).unwrap();
+        assert_eq!(warnings, [UNSUPPORTED_OBJECTS, BLENDS_APPROXIMATED]);
         let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let (_, spec) = parts(blended);
         assert!(spec.spine.is_some());
         assert_eq!(spec.key_anchors.len(), 2);
     }
 
-    /// A chain that asks for more steps than a live blend draws keeps its step count, and the
-    /// warnings say that steps were left out. An object that is not one shape leaves the starts of
-    /// the others.
+    /// A blend keeps its keys and steps without a spine when its keys meet the same path point or its budget is spent.
+    #[test]
+    fn an_unusable_path_leaves_a_live_straight_blend() {
+        for (front, budget) in [((190.0, 15.0), MAX_COPIES), ((200.0, 5.0), 0)] {
+            let read = craft_cdr::read_with_blends(&path_blend_file(front), Limits::default()).unwrap();
+            let mut b = Builder::new();
+            b.blend_copies_left = budget;
+            b.blends = chains(&read.drawing, &read.blends);
+            let mut doc = b.document(&read.drawing);
+            assert_eq!(blend_warnings(&b, &mut doc), [BLENDS_APPROXIMATED]);
+            let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let (keys, spec) = parts(blended);
+            assert_eq!((widths(keys), spec.spacing, blend_steps(keys, spec)), (vec![30, 10], BlendSpacing::Steps(4), vec![4]));
+            assert_eq!((&spec.spine, spec.key_anchors.as_slice()), (&None, &[] as &[u32]));
+        }
+    }
+
+    /// A path on one pair splits a chain with equal step counts and the shared key shows in only one blend.
+    #[test]
+    fn a_chain_with_one_path_opens_as_separate_blends() {
+        let v = V(1600);
+        let even = BlendSettings::even(4);
+        let objects = vec![
+            square(v, 1, 10.0),
+            blend(v, 7, even),
+            square_centered(v, 2, 30.0, 200.0, 15.0),
+            blend(v, 8, even),
+            square_centered(v, 3, 50.0, 200.0, 25.0),
+            square(v, 5, 200.0),
+        ];
+        let (doc, warnings) = import(&file(1600, &[[0x10, 7, 1, 2, 0], [0x20, 8, 2, 3, 5]], objects)).unwrap();
+        assert_eq!(warnings, [UNSUPPORTED_OBJECTS, BLENDS_SPLIT]);
+        let [_, below, above] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let ((back, back_spec), (front, front_spec)) = (parts(below), parts(above));
+        let keys = |nodes: &[Arc<Node>]| nodes.iter().map(|n| (width(n), n.visible)).collect::<Vec<_>>();
+        assert_eq!((keys(back), keys(front)), (vec![(50, true), (30, true)], vec![(30, false), (10, true)]));
+        assert_eq!((blend_steps(back, back_spec), blend_steps(front, front_spec)), (vec![4], vec![4]));
+        assert_eq!((back_spec.spine.is_some(), front_spec.spine.as_ref()), (true, None));
+    }
+
+    /// A chain past the step limit keeps its count and warns, and a group leaves its fellow keys' starts intact.
     #[test]
     fn steps_past_the_limit_of_a_live_blend_are_named() {
         let v = V(1600);
@@ -468,7 +547,7 @@ mod tests {
                 objects.extend([blend(v, 2000 + i as u32, BlendSettings::even(asked)), square(v, 3000 + i as u32, 30.0)]);
             }
             let (doc, warnings) = import(&file(1600, &[], objects)).unwrap();
-            assert_eq!(warnings.iter().any(|w| w == BLEND_STEPS_LOST), cut, "{warnings:?}");
+            assert_eq!(warnings.contains(&BLEND_STEPS_LOST.to_string()), cut, "{warnings:?}");
             let [blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
             let (keys, spec) = parts(blended);
             assert_eq!((keys.len(), spec.spacing), (pairs + 1, BlendSpacing::Steps(u32::from(asked))));
@@ -477,8 +556,7 @@ mod tests {
         }
     }
 
-    /// Hidden steps between shown objects, and a blend with an object left out, leave the objects
-    /// alone. A blend hidden with its objects opens as a hidden live blend.
+    /// A blend stays live and hidden when all its parts are hidden, and leaves the surviving objects when its steps cannot show.
     #[test]
     fn blends_whose_steps_cannot_show_leave_their_objects() {
         let v = V(1600);
@@ -491,7 +569,7 @@ mod tests {
 
         let (doc, warnings) = open(square_scaled(v, 1, 10.0, 1e9), even(), square(v, 2, 30.0));
         assert_eq!(widths(art(&doc)), [30]);
-        assert!(warnings.iter().any(|w| w == BLEND_STEPS_LOST), "{warnings:?}");
+        assert!(warnings.contains(&BLEND_STEPS_LOST.to_string()), "{warnings:?}");
 
         let (doc, warnings) = open(hide(square(v, 1, 10.0)), hide(even()), hide(square(v, 2, 30.0)));
         assert_eq!(warnings, Vec::<String>::new());
@@ -519,13 +597,13 @@ mod tests {
         };
         for (far, expected) in [(0, vec![vec![50, 40, 30, 20]]), (2, vec![vec![50, 40], vec![20, 10]]), (4, vec![vec![40, 30, 20, 10]])] {
             let (doc, warnings) = open(far);
-            assert!(warnings.iter().any(|w| w == BLEND_STEPS_LOST), "{far}: {warnings:?}");
+            assert!(warnings.contains(&BLEND_STEPS_LOST.to_string()), "{far}: {warnings:?}");
             let chains: Vec<Vec<i64>> = art(&doc).iter().map(|n| widths(parts(n).0)).collect();
             assert_eq!(chains, expected, "{far}");
         }
     }
 
-    /// Locked steps lock the blend only when its objects are locked too.
+    /// Locked steps lock the blend when its objects are locked and warn when a key stays editable.
     #[test]
     fn locked_steps_leave_unlocked_objects_editable() {
         let v = V(1600);
@@ -533,7 +611,9 @@ mod tests {
         let steps = || lock(blend(v, 7, BlendSettings::even(4)));
         let (front, back) = (square(v, 1, 10.0), square(v, 2, 30.0));
         for (front, back, locked) in [(front.clone(), lock(back.clone()), false), (lock(front), lock(back), true)] {
-            let (doc, _) = import(&file(1600, &[], vec![front, steps(), back])).unwrap();
+            let (doc, warnings) = import(&file(1600, &[], vec![front, steps(), back])).unwrap();
+            let expected = if locked { vec![] } else { vec![BLEND_STEP_LOCKS_LOST] };
+            assert_eq!(warnings, expected);
             let [blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
             let keys: Vec<bool> = parts(blended).0.iter().map(|n| n.locked).collect();
             assert_eq!((blended.locked, keys), (locked, vec![true, locked]));
@@ -544,6 +624,7 @@ mod tests {
     /// its place one group deeper.
     #[test]
     fn a_blend_nested_too_deep_leaves_its_objects() {
+        /// The counts of blend and path nodes under these nodes.
         fn count(nodes: &[Arc<Node>]) -> [usize; 2] {
             nodes.iter().fold([0, 0], |[blends, paths], n| {
                 let [b, p] = n.children().map_or([0, 0], |kids| count(kids));
@@ -558,7 +639,7 @@ mod tests {
             let grouped = (0..groups).fold(inner, |kids, _| vec![list(b"grp ", kids)]);
             let (doc, warnings) = import(&file(1600, &[], grouped)).unwrap();
             assert_eq!(count(art(&doc)), [blends, 2], "{groups}");
-            assert_eq!(warnings.iter().any(|w| w == UNBLENDED), blends == 0, "{groups}: {warnings:?}");
+            assert_eq!(warnings.contains(&UNBLENDED.to_string()), blends == 0, "{groups}: {warnings:?}");
         }
     }
 

@@ -24641,16 +24641,19 @@ text whose paths together pass 262,144 subpaths and segments, a path counted for
 A blend of version 9 and later opens as a live blend, as `object.blend.make` makes, with its step count. The objects
 it runs between are its key objects and stay editable, and the steps pair their outlines from the points where the
 drawing starts them. Hidden steps between hidden objects open as one hidden blend, and locked steps between locked
-objects lock the blend. A blend along a path follows a copy of that path, between the points nearest the centers of its
-objects. An object whose center is more than 0.5 points off the path bends the copy to that center, with a warning. From
-version 23 the accelerations become the easing and the color shift whose middle step lies nearest the drawing's. The turns of the
-steps and their colors around the hue circle are not kept. A warning names these changes, and an object acceleration
+objects lock the blend. A lock on the steps alone is dropped with a warning. A blend along a path follows a copy of that
+path, between the points nearest the centers of its objects. An object whose center is more than 0.5 points off the path
+bends the copy to that center, with a warning. If the path cannot be used, the blend stays live with its steps in a
+straight line and a warning. From version 23 the accelerations become the easing and the color shift whose middle
+step lies nearest the drawing's. The turns of the steps and their colors around the hue circle are not kept.
+A warning names these changes, and an object acceleration
 always eases the sizes with the places. When the blends between three or more objects have different step counts, paths,
 accelerations or flags, each run of equal ones opens as a blend of its own, with a warning; of the object two blends share, the
-upper one has a hidden copy. The steps are left out, with a warning, when they are hidden and one of their objects is not, when one
-of their objects is left out, when the copies pass the import limits, or when the blend is nested deeper than the 32
-levels a document holds; the objects stay in their place. A chain that asks for more than the 100,000 steps a live
-blend draws keeps its step count and draws fewer, with a warning.
+upper one has a hidden copy. If the shared object cannot be copied, the steps above it are left out with a warning.
+The steps are also left out, with a warning, when they are hidden and one of their objects shows, when one of their
+objects is left out, or when the blend is nested deeper than the 32 levels a document holds. The objects stay in
+their place. A chain that asks for more than the 100,000 steps a live blend draws keeps its step count and draws
+fewer, with a warning.
 
 Text of versions before 7, blends of versions before 9, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
 without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or

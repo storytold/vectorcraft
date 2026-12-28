@@ -107,13 +107,15 @@ pub(super) struct Builder {
     pub(super) fountain_approximated: bool,
     /// The chains of blends between objects of the drawing.
     pub(super) blends: super::blends::Chains,
-    /// What the copies of objects that two blends share, and the search for the places of objects on
-    /// the paths of blends, may still take ([`super::blends::MAX_COPIES`] at the start).
+    /// Work left for copying mapped keys, including mask art and anchors, and finding keys on blend
+    /// paths ([`super::blends::MAX_COPIES`] at the start).
     pub(super) blend_copies_left: usize,
     /// A blend has settings that a live blend does not have or only comes near to.
     pub(super) blends_approximated: bool,
     /// A chain of blends with different settings became more than one live blend.
     pub(super) blends_split: bool,
+    /// A lock on blend steps was dropped to keep a key editable.
+    pub(super) blend_step_locks_lost: bool,
     /// The steps of a blend were left out.
     pub(super) blend_steps_lost: bool,
     /// Placed copies of a shared CDR paint each take their own editable stops.
@@ -159,6 +161,7 @@ impl Builder {
             blend_copies_left: super::blends::MAX_COPIES,
             blends_approximated: false,
             blends_split: false,
+            blend_step_locks_lost: false,
             blend_steps_lost: false,
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
         }
