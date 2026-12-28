@@ -2,8 +2,8 @@
 //!
 //! A stroke with `brush: Some(name)` is painted as the filled art `vectorcraft_brush::stroke_pieces`
 //! generates. Pieces are cached per (node id, stroke item, path) and validated by the path, the
-//! stroke layer and the brush definition (an `Arc` from the per-frame parsed library), so edits to
-//! any of them regenerate the art and nothing else does. The copies of an object that share its id
+//! stroke layer, the brush definition (an `Arc` from the per-frame parsed library) and, in the previews of
+//! overprints and separations, the inks they show, so edits to any of them regenerate the art and nothing else does. The copies of an object that share its id
 //! (symbol instances, inline graphics, repeat copies) have their own paths, so each keeps its own
 //! pieces. The pieces keep their `Arc`s while they are cached, so their stroke outlines, live-effect
 //! geometry and the evaluations of live objects come from the renderer's caches too. Brush art
@@ -587,7 +587,7 @@ impl Renderer {
         }
         // While the paints have their own inks: a color with none on the visible plates looks white too.
         if let Some(white) = &overprints {
-            vectorcraft_brush::darken_overprinting_art(&mut made, &|paint| white.discards(paint));
+            made.iter_mut().for_each(|piece| vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint)));
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());

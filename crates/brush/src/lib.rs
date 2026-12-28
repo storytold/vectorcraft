@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Knockout, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -2365,7 +2365,9 @@ fn stroke_pieces_at(
             // separated, a color with no ink on this plate also looks like paper white.
             let discards_white = |paint: &Paint| plate.discards_white(paint);
             if out.iter().any(|piece| brush_has_knockout(piece, &discards_white)) {
-                darken_overprinting_art(&mut out, &discards_white);
+                for piece in &mut out {
+                    darken_brush_paints(piece, &discards_white);
+                }
             } else {
                 blend = BlendMode::Darken;
             }
@@ -2545,13 +2547,25 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
     }
 }
 
-/// Give the paints of `pieces`, the art of a brush on an overprinting stroke, the Darken blend mode that shows
-/// them overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
-/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below, as on the
-/// printed plates.
-pub fn darken_overprinting_art(pieces: &mut [Node], discards_white: &dyn Fn(&Paint) -> bool) {
-    for piece in pieces {
-        darken_brush_paints(piece, discards_white);
+/// Give the paints of `n`, art of a brush on an overprinting stroke, the Darken blend mode that shows them
+/// overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
+/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. An
+/// isolated or knockout group without such a white darkens as one picture, as in the separations to PDF:
+/// what its members darken is not the art below the group.
+pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    if (n.isolate || n.knockout == Knockout::On) && !brush_has_knockout(n, discards_white) {
+        if n.blend == BlendMode::Normal {
+            n.blend = BlendMode::Darken;
+        }
+        return;
+    }
+    match &mut n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for child in children {
+                darken_overprinting_art(Arc::make_mut(child), discards_white);
+            }
+        }
+        _ => darken_brush_paints(n, discards_white),
     }
 }
 

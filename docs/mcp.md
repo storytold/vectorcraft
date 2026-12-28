@@ -12245,7 +12245,8 @@ without `item`, `fill` on a grayscale or 1-bit image colorized by
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
 it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). On an
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
-too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The faces
+too, and a paper white in it knocks out while `discardWhiteOverprint` is on; both previews darken a symbol, an image or a
+mesh in that art, and an isolated or knockout group in it without such a white, as one picture. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

@@ -129,6 +129,17 @@ fn half_opaque_overprinting_brush_art_knocks_out_half() {
     assert_eq!((beside, on_magenta, on_spot), ([100.0, 0.0, 25.0, 0.0], [50.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 50.0]));
 }
 
+/// An isolated group starts from nothing, so its members can't darken the art below it. Its picture does.
+#[test]
+fn an_isolated_group_in_overprinting_brush_art_darkens_as_one_picture() {
+    let isolated = |mut n: Node| {
+        n.isolate = true;
+        art(n)
+    };
+    let d = under_brush(isolated, cmyk(0.0, 0.0, 1.0, 0.0));
+    assert_eq!(inks(&mut Renderer::new(), &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 0.0, 0.0], [0.0, 100.0, 0.0, 100.0]]);
+}
+
 /// A stroke with a blend mode of its own blends its art as a whole.
 #[test]
 fn brush_art_of_a_stroke_in_multiply_blends_as_a_whole() {
