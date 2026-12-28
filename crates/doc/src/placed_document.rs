@@ -1244,7 +1244,11 @@ impl ReadDocument {
             add_resources(&mut d, &self.doc, key, &prefix(key));
             Arc::new(d)
         };
-        if key == self.key { self.caches.named[usize::from(names_brush_owners())].get_or_init(make).clone() } else { make() }
+        if key == self.key && !keeps_placed_composite_fonts(&self.doc) {
+            self.caches.named[usize::from(names_brush_owners())].get_or_init(make).clone()
+        } else {
+            make()
+        }
     }
 
     /// Whether the art, or that of a symbol it shows, holds objects that can place images of their own.
@@ -1275,11 +1279,15 @@ impl ReadDocument {
     /// A copy of the art, its resources renamed with `prefix` and its brushed strokes naming their
     /// brushes by `brushes`. Art that [`Document::set_placed_art`] gave has these names already.
     fn named_art(&self, prefix: &str, brushes: BrushNames<'_>) -> Node {
-        if let Some(art) = self.replaced_art() {
-            return art.as_ref().clone();
-        }
-        let mut art = self.expanded_art().clone();
-        rename_resources(&mut art, prefix, brushes);
+        let mut art = self.replaced_art().map_or_else(
+            || {
+                let mut art = self.expanded_art().clone();
+                rename_resources(&mut art, prefix, brushes);
+                art
+            },
+            |art| art.as_ref().clone(),
+        );
+        keep_placed_composite_fonts(&mut art, &self.doc);
         art
     }
 
@@ -2633,6 +2641,42 @@ pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
     }
     for c in n.children_mut().into_iter().flatten() {
         each_mut(Arc::make_mut(c), f);
+    }
+}
+
+thread_local! {
+    static PLACED_COMPOSITE_FONTS: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Keep each file's composite fonts in temporary placed art, including after an effect replaces the
+/// placement. `host_has_fonts` also preserves the font lookup of files without composite fonts.
+#[must_use]
+pub struct PlacedCompositeFonts(Option<bool>, PhantomData<std::rc::Rc<()>>);
+
+impl PlacedCompositeFonts {
+    pub fn enter(host_has_fonts: bool) -> Self {
+        let previous = PLACED_COMPOSITE_FONTS.replace(Some(host_has_fonts));
+        Self(previous, PhantomData)
+    }
+}
+
+impl Drop for PlacedCompositeFonts {
+    fn drop(&mut self) {
+        PLACED_COMPOSITE_FONTS.set(self.0);
+    }
+}
+
+fn keeps_placed_composite_fonts(source: &Document) -> bool {
+    PLACED_COMPOSITE_FONTS.get().is_some_and(|host_has_fonts| host_has_fonts || !source.composite_fonts.is_empty())
+}
+
+fn keep_placed_composite_fonts(n: &mut Node, source: &Document) {
+    if keeps_placed_composite_fonts(source) {
+        each_mut(n, &mut |n| {
+            if let NodeKind::Text(text) = &mut n.kind {
+                text.placed_composite_fonts.get_or_insert_with(|| source.composite_fonts.clone());
+            }
+        });
     }
 }
 
@@ -4491,7 +4535,9 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
     };
     let rename = |n: &mut Arc<Node>| {
         if !prefix.is_empty() {
-            rename_resources(Arc::make_mut(n), prefix, brushes);
+            let n = Arc::make_mut(n);
+            rename_resources(n, prefix, brushes);
+            keep_placed_composite_fonts(n, src);
         }
     };
     // Every name added starts with [`RESOURCE_PREFIX`].

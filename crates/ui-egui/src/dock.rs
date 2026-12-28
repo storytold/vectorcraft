@@ -777,6 +777,7 @@ impl ObjectStyle {
             whole_width: t.whole_width,
             list_count: t.list_count,
             file_fonts: t.file_fonts.clone(),
+            placed_composite_fonts: t.placed_composite_fonts.clone(),
             source_lines: t.source_lines.clone(),
             cap_height_lines: t.cap_height_lines,
             source_spacing: t.source_spacing.clone(),
