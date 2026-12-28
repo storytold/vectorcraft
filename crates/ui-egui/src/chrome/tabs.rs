@@ -488,11 +488,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
         });
     });
     if let Some((val, save)) = dim_update {
-        if (app.session.prefs.isolation_dim_opacity - val).abs() > 1e-6 {
-            app.session.prefs.isolation_dim_opacity = val;
-        }
         if save {
+            app.run("prefs.set", json!({ "key": "isolationDimOpacity", "value": val })).ok();
             app.prefs_changed = true;
+        } else if (app.session.prefs.isolation_dim_opacity - val).abs() > 1e-6 {
+            app.session.prefs.isolation_dim_opacity = val;
         }
     }
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
