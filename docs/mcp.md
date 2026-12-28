@@ -17311,7 +17311,8 @@ CMYK output intent are written as DeviceCMYK, and the profile is embedded once, 
 colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
 Grays and gray images in an opacity mask are written as before. So are the gray points of a mesh with RGB ones, and in an
-RGB document the gray stops of a gradient with other colors: the whole gradient is written in RGB. A CMYK image that keeps its numbers carries the CMYK profile it embeds
+RGB document the gray stops of a gradient with other colors, which is written in RGB unless colors are converted to a
+CMYK `destination`. A CMYK image that keeps its numbers carries the CMYK profile it embeds
 with `all` and `taggedSource`, and in PDF/A, PDF/X-3 and PDF/X-4 unless `profiles` is `destination`, but not when
 CMYK colors are DeviceCMYK and either its profile is the output intent's or `profiles` is `none` (a CMYK JPEG
 then loses its `ICC_PROFILE` segments); PDF/X-1a

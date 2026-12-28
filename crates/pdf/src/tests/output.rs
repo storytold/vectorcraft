@@ -1667,12 +1667,27 @@ fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
     // So does a gray image in the mask.
     let image = image_doc(grey_png(90));
     let art = Node::clone(&image.layers[0].children().unwrap()[0]);
-    d.images = image.images;
+    d.images = image.images.clone();
     d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
     let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
     let t = String::from_utf8_lossy(&r.bytes).into_owned();
-    let image = t.split("/Subtype/Image").nth(1).unwrap().split("stream").next().unwrap();
-    assert!(!image.contains("/DeviceGray"), "{image}");
+    let spaces = |t: &str| -> Vec<bool> {
+        t.split("/Subtype/Image").skip(1).map(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray")).collect()
+    };
+    assert_eq!(spaces(&t), [false], "{t}");
+    // An image that the page draws too is DeviceGray there alone.
+    let n = Node::clone(&image.layers[0].children().unwrap()[0]);
+    let l = d.layers[0].id;
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = d.clone();
+        d.color_mode = mode;
+        d.insert(Some(l), 1, Node { id: vectorcraft_doc::NodeId(900), ..n.clone() }).unwrap();
+        let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
+        let mut spaces = spaces(&String::from_utf8_lossy(&r.bytes));
+        spaces.sort_unstable();
+        assert_eq!(spaces, [false, true], "{mode:?}: the mask's image and the page's");
+        import(&r.bytes).unwrap();
+    }
 }
 
 /// The profiles assigned to a document (Edit › Assign Profile) are its colour spaces whatever the
