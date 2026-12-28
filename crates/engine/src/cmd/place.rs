@@ -1693,8 +1693,10 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
     Ok(node)
 }
 
-/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`.
+/// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`. An error, with `d` as
+/// it was, when a long story needs more memory than is free.
 fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
+    story.check_memory()?;
     pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
     Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
 }

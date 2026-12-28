@@ -288,7 +288,8 @@ pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
 
 /// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold
 /// in memory (64 MiB), and of an HP-GL plot or a metafile that Place holds: a larger one stays on disk,
-/// where its reader takes it in parts.
+/// where its reader takes it in parts. A larger text file stays there too until the options that Open asks
+/// for are confirmed.
 pub const MAX_HELD_DRAWING: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 
 /// Whether `format` is the id of a DXF or DWG drawing's format.

@@ -3056,6 +3056,11 @@ pub fn gives_import_options(p: &Value) -> bool {
     gives_any(p, &IMPORT_OPTIONS)
 }
 
+/// Whether the `document.open` params `p` give an import option that isn't how a text file is read (`text`).
+pub(super) fn gives_options_besides_text(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| *key != "text" && gives_any(p, &[key]))
+}
+
 /// Whether `p` has a value for one of `keys`: `null` and `{}` are none.
 fn gives_any(p: &Value, keys: &[&str]) -> bool {
     keys.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))

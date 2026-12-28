@@ -327,7 +327,8 @@ fn a_file_for_an_importer_or_linked_pages_is_read_whole() {
     assert!(opens_in_parts("art.vectorcraft", &head, &Value::Null));
     assert!(opens_in_parts("renamed.svg", &head, &Value::Null), "the content tells the format");
     assert!(opens_in_parts("art.txt", &head, &Value::Null), "a text file");
-    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}, "params": {"a": 1}})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"importer": "plugin.any"})));
     assert!(opens_in_parts("art.vectorcraft", &head, &json!({"importer": null, "colorMode": "cmyk"})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"linkPages": true})));

@@ -117,8 +117,9 @@ struct XrefRow {
     found: Option<String>,
 }
 
-/// The most bytes of a drawing that the dialog holds in memory: a larger one stays on disk.
-const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
+/// The most bytes of a drawing that the dialog holds in memory, and of a text file that Text Import Options
+/// does: a larger one stays on disk.
+pub(super) const MAX_HELD: u64 = if cfg!(test) { 64 << 10 } else { fileio::MAX_HELD_DRAWING };
 
 /// The drawing the dialog asks about.
 struct Drawing {
