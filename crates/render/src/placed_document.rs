@@ -2096,29 +2096,36 @@ impl Renderer {
 
         let mut file = (*read.doc).clone();
         file.drop_editable_read();
-        file.layers.push(read.art.clone());
+        file.layers = vec![read.art.clone()];
         let doc = match crate::proof::prepare(&file, opts, &mut None) {
             std::borrow::Cow::Owned(prepared) => Some(Arc::new(prepared)),
             std::borrow::Cow::Borrowed(_) => None,
         };
         // A weak reference keeps the read's allocation, even after its contents have been dropped.
         let overhead = size_of::<ReadDocument>() + size_of::<CompositeProof>() + size_of::<usize>();
-        let bytes = doc.as_ref().map_or(overhead, |doc| {
+        let bytes = doc.as_ref().map_or(Some(overhead), |doc| {
+            // The document size estimate does not follow prepared or mounted reads. Retain a
+            // proof that carries them only for this frame, as with any proof above the budget.
+            if doc.retains_placed_art() {
+                return None;
+            }
             let mut empty = Document::new(1.0, 1.0);
             empty.layers.clear();
             // retained_bytes counts the image records. Count each shared pixel or source buffer once.
             let mut seen = HashSet::new();
             let buffers = doc.images.values().flat_map(|blob| blob.proxy.iter().chain([&blob.bytes]));
-            buffers
-                .filter(|buffer| seen.insert(Arc::as_ptr(buffer)))
-                .map(|buffer| buffer.capacity())
-                .fold(overhead.saturating_add(doc.retained_bytes(&empty)), usize::saturating_add)
+            Some(
+                buffers
+                    .filter(|buffer| seen.insert(Arc::as_ptr(buffer)))
+                    .map(|buffer| buffer.capacity())
+                    .fold(overhead.saturating_add(doc.retained_bytes(&empty)), usize::saturating_add),
+            )
         });
         let kept = CompositeProof { read: weak, doc: doc.clone() };
-        if bytes > crate::lru::PLACED_COMPOSITE_PROOF_BUDGET {
-            self.oversized_placed_composite_proof = Some(kept);
-        } else {
+        if let Some(bytes) = bytes.filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET) {
             self.placed_composite_proof.insert(key, kept, bytes, self.stamp);
+        } else {
+            self.oversized_placed_composite_proof = Some(kept);
         }
         doc
     }

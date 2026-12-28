@@ -398,20 +398,27 @@ fn composite_overprint_preview_includes_placed_art() {
         let knockout = render(&direct).pixel(50, 50);
         assert_ne!(expected, knockout, "the direct fill overprints the backdrop");
 
-        for nested in [false, true] {
+        for (nested, prepared) in [(false, false), (true, false), (false, true)] {
             let with_file = doc(|d| {
                 let mut file = Document::new(100.0, 100.0);
                 let mut art = top(&mut file);
-                let key = format!("overprint preview: nested {nested}, grouped {grouped}");
+                let key = format!("overprint preview: nested {nested}, grouped {grouped}, prepared {prepared}");
                 if nested {
                     let mut outer = Document::new(100.0, 100.0);
                     art = placed_as(&mut outer, &format!("inner {key}"), file, art);
                     file = outer;
                 }
+                let prepared_read = prepared.then(|| (file.clone(), art.clone()));
                 let n = placed_as(d, &key, file, art);
+                if let Some((file, art)) = prepared_read {
+                    let NodeKind::PlacedDocument(placed) = &n.kind else { panic!("expected a placed file") };
+                    let bytes = d.images[&key].bytes.clone();
+                    // A prepared read can still have the document's default layer alongside its art.
+                    d.keep_placed_read(placed, bytes, (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+                }
                 wrap(d, n)
             });
-            let case = format!("nested {nested}, grouped {grouped}");
+            let case = format!("nested {nested}, grouped {grouped}, prepared {prepared}");
             assert_eq!(render(&with_file).pixel(50, 50), knockout, "{case}: ordinary preview");
             let overprinted = render_with(&mut renderer, &with_file, &preview).pixel(50, 50);
             assert_eq!(overprinted, expected, "{case}: Overprint Preview");
