@@ -1,6 +1,5 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 use crate::node_checks::HeldThreeD;
@@ -18,10 +17,10 @@ use super::entries::{
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline};
 use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, linear_key,
-    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, shows_pixels,
-    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, band_work_fallbacks, content_changing, doc_raster_ppi,
+    draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, linear_key, margin_view,
+    note_band_work_fallback, pan_margin, reads_whole_color, shade_filter, shadow_filter, shows_pixels, silhouette, split_window, tile_raster_side,
+    tile_scale, transparent_bitmap,
 };
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
@@ -31,7 +30,7 @@ use super::{
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static SHADOW_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
+    pub(crate) static SHADOW_PIXEL_BUDGET: std::cell::Cell<f64> = const { std::cell::Cell::new(PIXEL_BUDGET) };
 }
 
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
@@ -101,21 +100,21 @@ fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
 
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
-        let before = uncut_strokes();
+        let before = crate::paint::DrawMark::now();
         let ((art, lobes), nesting) = with_nesting(|| with_lobe_fallback(make));
-        (art, Self { lobes, uncut: uncut_strokes().wrapping_sub(before), nesting })
+        (art, Self { lobes, export: before.warnings(), nesting })
     }
 
-    fn replay(self) {
+    fn replay(&self) {
         if self.lobes {
             note_lobe_fallback();
         }
-        add_uncut_strokes(self.uncut);
+        self.export.replay();
         self.nesting.note();
     }
 
     fn combine(self, other: Self) -> Self {
-        Self { lobes: self.lobes || other.lobes, uncut: self.uncut.wrapping_add(other.uncut), nesting: self.nesting.union(other.nesting) }
+        Self { lobes: self.lobes || other.lobes, export: self.export.combine(other.export), nesting: self.nesting.union(other.nesting) }
     }
 }
 
@@ -287,7 +286,7 @@ impl Renderer {
                 && e.short == short
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| e.tile_side == tile_side && v.serves(f.view, screen, f.exact_pans))
-                && !e.failed.has_more_room()
+                && !e.warnings.has_more_room()
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, content, key, fx, reach + Vec2::new(dx, dy), owner, (&inputs, &short), paint);
@@ -299,11 +298,10 @@ impl Renderer {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
                 self.stats.add_contours(e.contours);
-                e.failed.count_again();
+                e.warnings.replay();
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
-                add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
@@ -400,8 +398,7 @@ impl Renderer {
                 let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
                 let before = self.stats.moved;
                 let contours = self.stats.contours();
-                let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
-                let band_fallbacks = rasterize_band_fallbacks();
+                let (warnings, raster_room) = (crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
                 let work_fallbacks = band_work_fallbacks();
@@ -410,21 +407,19 @@ impl Renderer {
                 let work = self.start_raster_work(content);
                 let side = tile_raster_side(self.tile_side, cropped.map(|_| spread + around / f.own_px()), whole, 1.0 / scale);
                 let tile = std::mem::replace(&mut self.tile_side, side);
-                let (((), lobe_fallback), nesting) =
-                    with_nesting(|| with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)))));
+                let ((mut pm, lobe_fallback), nesting) = with_nesting(|| {
+                    with_lobe_fallback(|| self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &shifted(&crop, dx, dy))))
+                });
                 self.tile_side = tile;
                 let charge = self.end_raster_work(content, work);
                 left_out_at = charge.left_out_at();
-                let failed = crate::paint::DecodeFailures::since(decoded);
+                let warnings = warnings.warnings();
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
                 // A silhouette drawn over moved rasters makes a moved shadow.
                 let moved = self.stats.moved > before;
-                off.flush();
-                let mut pm = vello_cpu::Pixmap::new(w, h);
-                off.render(&mut pm, &mut self.resources);
                 drop(off);
-                let failed = failed.in_raster(raster_room);
+                let warnings = warnings.in_raster(raster_room);
                 // What the raster is made from, for its object once it moves (`move_shadow`).
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
@@ -480,10 +475,9 @@ impl Renderer {
                     made,
                     inputs,
                     moved,
-                    failed,
+                    warnings,
                     lobe_fallback,
                     nesting,
-                    rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_request,
                     charge,
                     short,
@@ -566,7 +560,7 @@ impl Renderer {
             c.push_layer(None, comp.map(|m| blend_mode(m.0)), comp.map(|m| m.1), None, Some(filter));
             let ink = darkness.map_or(fr.ink, |d| fr.ink.darkened(d));
             let source = Frame { ink, ..*fr };
-            paint(r, c, &shifted(&source, dx, dy));
+            r.in_filter_layer(|r| paint(r, c, &shifted(&source, dx, dy)));
             c.pop_layer();
         });
     }
@@ -624,27 +618,24 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
-        let (before, decoded, raster_room) = (self.stats.contours(), crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
+        let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
-        self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
-        // The frame charges the silhouette, and counts the images that failed to decode in it,
-        // once: when it draws the moved raster, or draws the silhouette.
+        let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &shifted(&crop, dx, dy)));
+        // The frame charges the silhouette and counts its warnings once, when it draws the moved
+        // raster or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
-        let failed = decoded.take();
+        let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
-        off.flush();
-        let mut pm = vello_cpu::Pixmap::new(w, h);
-        off.render(&mut pm, &mut self.resources);
         drop(off);
-        let failed = failed.in_raster(raster_room);
+        let warnings = warnings.in_raster(raster_room);
         if effects::render_allowance::refused() || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contours, e.charge, e.short, e.failed) = (contours, charge, short.to_vec(), failed);
+            (e.contours, e.charge, e.short, e.warnings) = (contours, charge, short.to_vec(), warnings);
             self.shadows.insert(key, e);
         }
     }
@@ -1610,7 +1601,7 @@ impl Renderer {
                     warnings.replay();
                     return art.clone();
                 }
-                Some(was) => kept = Some((art.clone(), was.0, *warnings)),
+                Some(was) => kept = Some((art.clone(), was.0, warnings.clone())),
             }
         }
         let found = (kept.is_some() || (cache && (evaluates_live(a) || reads_outside(a)))).then(|| self.fx_art_found(symbols, a));
@@ -1660,7 +1651,7 @@ impl Renderer {
             && Arc::ptr_eq(node, a)
         {
             let (art, was) = (art.clone(), found.as_ref().map(|f| f.0));
-            let warnings = *warnings;
+            let warnings = warnings.clone();
             if was.is_none_or(|was| self.fx_art_found(symbols, a).0 == was) {
                 warnings.replay();
                 return art;
@@ -2438,7 +2429,8 @@ impl Renderer {
                     }
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
                     let outer_casting = std::mem::replace(&mut r.fx_casting, true);
-                    r.drawing_again(made_start, |r| paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr }));
+                    let source = Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr };
+                    r.drawing_again(made_start, |r| r.in_filter_layer(|r| paint(r, c, &source)));
                     r.fx_casting = outer_casting;
                     if !*center {
                         c.pop_layer();
@@ -2479,9 +2471,11 @@ impl Renderer {
                     // to the same area, so it holds the same symbols.
                     Some(before) => {
                         let mask = Frame { opts, visible, ..*f };
-                        self.charge_with_last_draw(content, opts, (made_start, before), |r| r.inside_layer(|r| paint(r, ctx, &mask)));
+                        self.charge_with_last_draw(content, opts, (made_start, before), |r| {
+                            r.inside_layer(|r| r.layer_content(ctx, &mask, paint));
+                        });
                     }
-                    None => self.drawing_again(made_start, |r| r.inside_layer(|r| paint(r, ctx, &Frame { opts, ..*f }))),
+                    None => self.drawing_again(made_start, |r| r.inside_layer(|r| r.layer_content(ctx, &Frame { opts, ..*f }, paint))),
                 }
                 ctx.pop_layer();
             }

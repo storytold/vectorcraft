@@ -988,7 +988,7 @@ impl Renderer {
         if self.adds_nothing_strictly(f, a) {
             return;
         }
-        if f.patch_rejected() || self.skipped(f, a) || self.past_made_art(f, a) {
+        if f.patch_rejected() || self.layer_is_full() || self.skipped(f, a) || self.past_made_art(f, a) {
             return;
         }
         self.render_queued(ctx);
@@ -1115,6 +1115,7 @@ impl Renderer {
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
             std::mem::take(&mut self.queued),
+            std::mem::take(&mut self.held),
         );
         let image_left_out = self.image_left_out.replace(false);
         let failures = crate::paint::decode_failures();
@@ -1161,7 +1162,7 @@ impl Renderer {
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
-        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued) = outer;
+        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
@@ -2193,28 +2194,32 @@ impl Renderer {
         let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
         elements(f, children, &mut |c| {
             let place = if c.extras().warp_piece { places.next() } else { None };
-            if c.extras().warp_piece && painted_straight(c) {
-                if effects::collapsed_warp_piece(c) {
-                    return;
+            let straight = c.extras().warp_piece && painted_straight(c);
+            if self.layer_is_full() || straight && effects::collapsed_warp_piece(c) {
+                return;
+            }
+            if straight
+                && let Some((&Some(image), sides)) = place
+                && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
+            {
+                if image != run.0 {
+                    self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                    run.0 = image;
                 }
-                if let Some((&Some(image), sides)) = place
-                    && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
-                {
-                    if image != run.0 {
-                        self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
-                        run.0 = image;
-                    }
+                if !self.layer_is_full() {
                     run.1.push(drawn);
-                    return;
                 }
+                return;
             }
             self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
             // A piece over a backdrop, or given another look, reaches past its triangle too.
             let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
-            if self.skipped(f, c) {
+            if self.layer_is_full() || self.skipped(f, c) {
                 return;
             }
+            // The passes of an element open layers, so what the context holds is rendered before them.
+            self.render_queued(ctx);
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
@@ -2247,10 +2252,14 @@ impl Renderer {
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
     /// the area that they knock out, which reaches past an image that covers less than its pieces.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
-        pieces.retain(|c| !self.skipped(f, c));
-        if pieces.is_empty() || f.patch_rejected() {
+        if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
+        pieces.retain(|c| !self.skipped(f, c));
+        if pieces.is_empty() {
+            return;
+        }
+        self.render_queued(ctx);
         let layer = |ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));

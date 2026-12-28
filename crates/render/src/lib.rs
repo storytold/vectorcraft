@@ -331,6 +331,12 @@ pub struct Renderer {
     /// rendered, and the most it holds ([`Self::render_queued`]).
     queued: u64,
     queue_limit: u64,
+    /// How the art in the current context can be rendered in parts.
+    held: made_art::Held,
+    /// The pixels that the layers being drawn again keep alive, and the most that those inside
+    /// another one may ([`Self::layer_content`]).
+    apart_pixels: u64,
+    apart_limit: u64,
     /// The node `draw_shape_fx` may cache the live-effect geometry of (the one `draw_arc` is drawing).
     /// In Outline view its path comes from `geom` too ([`Self::outline_path`]), and
     /// [`Self::draw_outline_member`] sets it to each member of a clip group or shape of an Image
@@ -513,7 +519,7 @@ pub struct Renderer {
     blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
     /// again from a picture of it pushes them again (see [`Self::group`]).
-    clip_paths: Vec<(BezPath, FillRule, Affine)>,
+    clip_paths: Vec<group::ClipPath>,
     /// The picture [`Self::flatten`] started the current context again from, with 8-bit
     /// compositing: [`Self::finish`] renders the context over it.
     picture: Option<Arc<Pixmap>>,

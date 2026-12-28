@@ -47,9 +47,13 @@ pub(crate) enum Mask {
     Alpha { alpha: Vec<Option<u8>>, raise: bool },
 }
 
-/// Group content drawn into a context (called once, or twice for a non-isolated group with a blend
-/// mode: over the backdrop copy, then alone for its shape).
+/// Group content drawn into a context. A non-isolated blending group draws over a copy of the
+/// backdrop, then draws alone for its shape. An open layer can draw again after a partial draw.
+/// The callback must leave its captures usable for the next call.
 pub(crate) type Content<'d> = dyn FnMut(&mut Renderer, &mut RenderContext, &Frame) + 'd;
+
+/// A clip path pushed on a context: path, rule and transform.
+pub(crate) type ClipPath = (BezPath, FillRule, Affine);
 
 /// A pixel region of a context: origin and size.
 #[derive(Clone, Copy)]
@@ -136,7 +140,7 @@ impl Renderer {
         self.nested += 1;
         // The layer starts from transparency: no backdrop for the content.
         let backdrop = self.backdrop.take();
-        draw(self, ctx, f);
+        self.layer_content(ctx, f, draw);
         self.backdrop = backdrop;
         self.nested -= 1;
         ctx.pop_layer();
@@ -423,7 +427,8 @@ impl Renderer {
     pub(crate) fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
         #[cfg(test)]
         BACKDROPS_COPIED.with(|n| n.set(n.get() + 1));
-        let all = self.finish(ctx, self.raster);
+        let settings = self.context_raster();
+        let all = self.finish(ctx, settings);
         ctx.reset();
         self.queued = 0;
         let crop = if (r.x, r.y, r.w, r.h) == (0, 0, all.width(), all.height()) { None } else { Some(Arc::new(cropped(&all, r))) };
@@ -431,17 +436,22 @@ impl Renderer {
         // With 8-bit compositing, rendering over the picture gives the pixels that drawing it back
         // as an image gives: the context starts again empty, and `finish` renders what it draws
         // next over the picture. With floating-point compositing the picture is drawn back.
-        if self.raster.render_mode == vello_cpu::RenderMode::OptimizeSpeed {
+        if settings.render_mode == vello_cpu::RenderMode::OptimizeSpeed {
             self.picture = Some(all.clone());
         } else {
             draw_pixmap(ctx, all.clone(), (0.0, 0.0));
         }
+        self.push_clip_paths(ctx);
+        crop.unwrap_or(all)
+    }
+
+    /// Push the clip paths of the drawing point on `ctx`, which has none.
+    pub(crate) fn push_clip_paths(&self, ctx: &mut RenderContext) {
         for (path, rule, xf) in &self.clip_paths {
             ctx.set_transform(*xf);
             ctx.set_fill_rule(fill_rule(*rule));
             ctx.push_clip_path(path);
         }
-        crop.unwrap_or(all)
     }
 
     /// Render what `ctx` holds into a pixmap of its size: over the picture [`Self::flatten`]
@@ -475,10 +485,11 @@ impl Renderer {
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
             std::mem::take(&mut self.queued),
+            std::mem::take(&mut self.held),
         );
         draw(self, &mut ctx, sub);
         let pm = self.finish(&mut ctx, self.raster);
-        (self.nested, self.backdrop, self.clip_paths, self.picture, self.queued) = outer;
+        (self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         pm
     }
 
@@ -608,9 +619,11 @@ impl Renderer {
                 ctx.fill_path(&region.0);
             }
         } else {
-            self.shape_of = if shape { Arc::as_ptr(c) as usize } else { 0 };
-            self.draw_arc(ctx, f, c);
-            self.shape_of = 0;
+            self.layer_content(ctx, f, &mut |s, cx, fr| {
+                s.shape_of = if shape { Arc::as_ptr(c) as usize } else { 0 };
+                s.draw_arc(cx, fr, c);
+                s.shape_of = 0;
+            });
         }
         self.nested -= 1;
         ctx.pop_layer();
