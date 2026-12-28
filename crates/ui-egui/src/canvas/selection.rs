@@ -1529,13 +1529,29 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     if kind == BodyKind::Live
         && current
         && app.ui.find_replace_art_panel.highlight_active
+        && app.ui.find_replace_art_panel.highlighted_doc == Some(st.uid)
+        && app.ui.find_replace_art_panel.highlighted_revision == st.revision
         && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
     {
         let hides = ViewHides::of(app);
         let symbols = st.doc.symbol_boxes();
+        let resolved: Vec<_> = app
+            .ui
+            .find_replace_art_panel
+            .highlighted_ids
+            .iter()
+            .take(crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
+            .filter_map(|&raw| drawn_object(&st.doc, NodeId(raw)))
+            .collect();
         let mut combined = craft_geom::BezPath::new();
-        for &raw in app.ui.find_replace_art_panel.highlighted_ids.iter().take(500) {
-            if let Some(node) = st.doc.node(NodeId(raw)) {
+        if too_many_anchors(resolved.iter().map(|n| &**n), hides) {
+            for node in &resolved {
+                if let Some(b) = node.geometric_bounds_with(&symbols) {
+                    combined.extend(bounds_path(b));
+                }
+            }
+        } else {
+            for node in &resolved {
                 combined.extend(node_outline(node, &symbols, hides));
             }
         }

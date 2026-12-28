@@ -181,6 +181,11 @@ struct Query {
 
 impl Query {
     fn matches(&self, doc: &Document, n: &Node, color_mode: ColorMode) -> bool {
+        if let Some(kind) = self.object_type
+            && !object_type_matches(n, kind)
+        {
+            return false;
+        }
         let mut checks = Vec::new();
         self.check_paint(n, color_mode, &mut checks);
         self.check_stroke_and_opacity(n, &mut checks);
@@ -277,9 +282,6 @@ impl Query {
     }
 
     fn check_meta(&self, doc: &Document, n: &Node, checks: &mut Vec<bool>) {
-        if let Some(kind) = self.object_type {
-            checks.push(object_type_matches(n, kind));
-        }
         if self.min_points.is_some() || self.max_points.is_some() {
             let ok = n
                 .path_data()
@@ -410,14 +412,46 @@ fn overprint_flags(n: &Node) -> (bool, bool) {
     }
 }
 
+fn node_has_visible_paint_or_effects(n: &Node) -> bool {
+    let any_visible_stroke = n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none()));
+    n.appearance.has_visible_fill() || any_visible_stroke || !n.appearance.effects.is_empty()
+}
+
 fn is_active_clip_geometry(doc: &Document, n: &Node) -> bool {
-    if n.is_clipping_path() {
-        return true;
+    let mut cur = n.id;
+    let mut cur_node = n;
+    loop {
+        if cur_node.is_clipping_path() {
+            return true;
+        }
+        let Some(parent_id) = doc.parent_of(cur) else { return false };
+        let Some(parent) = doc.node(parent_id) else { return false };
+        if let Some(idx) = parent.clipping_path_index()
+            && parent.children().and_then(|c| c.get(idx)).is_some_and(|clip| clip.id == cur)
+        {
+            return true;
+        }
+        if matches!(parent.kind, NodeKind::Compound { .. }) {
+            cur = parent_id;
+            cur_node = parent;
+        } else {
+            return false;
+        }
     }
-    let Some(parent_id) = doc.parent_of(n.id) else { return false };
-    let Some(parent) = doc.node(parent_id) else { return false };
-    let Some(idx) = parent.clipping_path_index() else { return false };
-    parent.children().and_then(|c| c.get(idx)).is_some_and(|clip| clip.id == n.id)
+}
+
+fn has_painted_ancestor(doc: &Document, n: &Node) -> bool {
+    let mut cur = n.id;
+    while let Some(parent_id) = doc.parent_of(cur) {
+        let Some(parent) = doc.node(parent_id) else { break };
+        if matches!(parent.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. })
+            && node_has_visible_paint_or_effects(parent)
+        {
+            return true;
+        }
+        cur = parent_id;
+    }
+    false
 }
 
 fn is_effectively_invisible(doc: &Document, n: &Node) -> bool {
@@ -428,11 +462,7 @@ fn is_effectively_invisible(doc: &Document, n: &Node) -> bool {
         return true;
     }
     match &n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
-            let any_visible_stroke =
-                n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none()));
-            !n.appearance.has_visible_fill() && !any_visible_stroke && n.appearance.effects.is_empty()
-        }
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => !node_has_visible_paint_or_effects(n) && !has_painted_ancestor(doc, n),
         _ => false,
     }
 }
@@ -718,23 +748,25 @@ fn paint_matches(actual: &Paint, filter: &PaintFilter, tolerance: f64, include_t
         PaintFilter::None => actual.is_none(),
         PaintFilter::Color(target) => {
             let target_paint = Paint::solid(*target);
-            if tolerance > 0.0 {
-                return similar_paint(actual, &target_paint, tolerance, mode);
-            }
             if same_paint(actual, &target_paint, !include_tints) {
                 return true;
             }
-            let Some(actual_color) = actual.color() else { return false };
-            if actual_color.to_hex() != target.to_hex() {
-                return false;
+            if let Some(actual_color) = actual.color()
+                && actual_color.to_hex() == target.to_hex()
+            {
+                let tint_ok = include_tints
+                    || match actual {
+                        Paint::Solid { tint, .. } => (*tint - 1.0).abs() < 1e-4,
+                        _ => true,
+                    };
+                if tint_ok {
+                    return true;
+                }
             }
-            if include_tints {
-                return true;
+            if tolerance > 0.0 {
+                return similar_paint(actual, &target_paint, tolerance, mode);
             }
-            match actual {
-                Paint::Solid { tint, .. } => (*tint - 1.0).abs() < 1e-4,
-                _ => true,
-            }
+            false
         }
     }
 }
@@ -1148,9 +1180,12 @@ fn apply_meta_and_removals(n: &mut Node, spec: &ReplaceSpec) {
         n.name = (!name.is_empty()).then(|| name.clone());
     }
     if let Some(note) = &spec.note {
-        let mut attrs = n.extras().attrs.as_deref().cloned().unwrap_or_default();
-        attrs.note = note.clone();
-        n.extras_mut().attrs = Some(Box::new(attrs));
+        let cur_note = n.extras().attrs.as_deref().map_or("", |a| a.note.as_str());
+        if cur_note != note {
+            let mut attrs = n.extras().attrs.as_deref().cloned().unwrap_or_default();
+            attrs.note = note.clone();
+            n.extras_mut().attrs = Some(Box::new(attrs));
+        }
     }
     match spec.remove {
         RemoveAction::Fill => clear_all_fills(n),
@@ -1219,10 +1254,19 @@ fn set_node_fill(n: &mut Node, paint: Paint) {
     match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
-                r.style.fill = paint.clone();
+                if r.style.fill != paint {
+                    r.style.fill = paint.clone();
+                }
             }
         }
-        _ => n.appearance.set_fill(paint),
+        _ => {
+            if paint.is_none() && n.appearance.fill_paint().is_none() {
+                return;
+            }
+            if n.appearance.fill_paint() != paint {
+                n.appearance.set_fill(paint);
+            }
+        }
     }
 }
 
@@ -1230,10 +1274,19 @@ fn set_node_stroke(n: &mut Node, paint: Paint) {
     match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
-                r.style.stroke = paint.clone();
+                if r.style.stroke != paint {
+                    r.style.stroke = paint.clone();
+                }
             }
         }
-        _ => n.appearance.set_stroke(paint),
+        _ => {
+            if paint.is_none() && n.appearance.stroke_paint().is_none() {
+                return;
+            }
+            if n.appearance.stroke_paint() != paint {
+                n.appearance.set_stroke(paint);
+            }
+        }
     }
 }
 
@@ -1323,7 +1376,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            let allow_transform = spec.has_transform() && !has_matched_ancestor(orig, id, &matched_eligible);
+            let allow_transform =
+                spec.has_transform() && !has_matched_ancestor(orig, id, &matched_eligible) && !has_protected_descendant(orig_node, &locks);
             if let Some(node) = doc.node_mut(id) {
                 apply_node_changes(node, &query, &spec, color_mode, allow_transform, C)?;
                 if node != orig_node {
@@ -1582,5 +1636,60 @@ mod tests {
         assert_eq!(rem["changed"], json!(1));
         assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(invis)).is_none());
         assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(a)).is_some());
+    }
+
+    #[test]
+    fn object_type_gates_before_any_combinator() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [rect], "color": "#ff0000"})).unwrap();
+        let text = s.execute("text.add", &json!({"x": 80, "y": 40, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [text], "color": "#ff0000"})).unwrap();
+
+        let res = s
+            .execute(
+                "art.find",
+                &json!({
+                    "objectType": "path",
+                    "match": "any",
+                    "fillType": "solid",
+                    "strokeMin": 9.0,
+                    "mode": "preview"
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["ids"], json!([rect]), "text must not match when objectType is path even under match: any");
+    }
+
+    #[test]
+    fn invisible_removal_preserves_member_painted_by_ancestor_group() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let p = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [p], "none": true})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [p], "none": true})).unwrap();
+        let grp = s.execute("object.group", &json!({"ids": [p]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [grp], "color": "#ff0000"})).unwrap();
+
+        let rem = s.execute("art.replace", &json!({"remove": "invisible"})).unwrap();
+        assert_eq!(rem["changed"], json!(0));
+        assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(p)).is_some());
+    }
+
+    #[test]
+    fn noop_replace_note_and_none_paint_record_no_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let p = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [p], "none": true})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [p], "none": true})).unwrap();
+        let undo_before = s.doc().unwrap().history.undo.len();
+
+        let r1 = s.execute("art.replace", &json!({"replaceNote": ""})).unwrap();
+        let r2 = s.execute("art.replace", &json!({"replaceFillColor": "none", "replaceStrokeColor": "none"})).unwrap();
+        assert_eq!(r1["changed"], json!(0));
+        assert_eq!(r2["changed"], json!(0));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
     }
 }

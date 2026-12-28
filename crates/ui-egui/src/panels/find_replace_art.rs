@@ -32,6 +32,9 @@ use crate::canvas::stroke_lengths;
 /// The panel's id (`window.panel {panel: "findReplaceArt"}`).
 pub const ID: &str = "findReplaceArt";
 
+/// Maximum number of matched objects highlighted on the canvas at once.
+pub const HIGHLIGHT_LIMIT: usize = 500;
+
 /// Search scope for `art.find` / `art.replace`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScopeChoice {
@@ -227,8 +230,6 @@ pub struct ConditionRow {
     pub match_strokes: bool,
     pub find_color: String,
     pub replace_color: String,
-    pub include_tints: bool,
-    pub tolerance: f64,
     // Fill / Stroke type
     pub fill_type: &'static str,
     pub stroke_type: &'static str,
@@ -270,8 +271,6 @@ pub struct ConditionRow {
     // Name / Note
     pub text: String,
     pub replace_text: String,
-    pub case_sensitive: bool,
-    pub whole_word: bool,
 }
 
 impl ConditionRow {
@@ -283,8 +282,6 @@ impl ConditionRow {
             match_strokes: true,
             find_color: String::new(),
             replace_color: String::new(),
-            include_tints: true,
-            tolerance: 0.0,
             fill_type: "any",
             stroke_type: "any",
             stroke_min: None,
@@ -314,8 +311,6 @@ impl ConditionRow {
             replace_blend_steps: None,
             text: String::new(),
             replace_text: String::new(),
-            case_sensitive: false,
-            whole_word: false,
         }
     }
 
@@ -340,10 +335,6 @@ impl ConditionRow {
     fn apply_filter(&self, map: &mut Map<String, Value>) {
         match self.kind {
             ConditionKind::Color => {
-                map.insert("includeTints".into(), json!(self.include_tints));
-                if self.tolerance > 0.0 {
-                    map.insert("tolerance".into(), json!(self.tolerance));
-                }
                 let color = self.find_color.trim();
                 if !color.is_empty() {
                     match (self.match_fills, self.match_strokes) {
@@ -430,22 +421,10 @@ impl ConditionRow {
                 if !self.text.trim().is_empty() {
                     map.insert("name".into(), json!(self.text.trim()));
                 }
-                if self.case_sensitive {
-                    map.insert("caseSensitive".into(), json!(true));
-                }
-                if self.whole_word {
-                    map.insert("wholeWord".into(), json!(true));
-                }
             }
             ConditionKind::Note => {
                 if !self.text.trim().is_empty() {
                     map.insert("note".into(), json!(self.text.trim()));
-                }
-                if self.case_sensitive {
-                    map.insert("caseSensitive".into(), json!(true));
-                }
-                if self.whole_word {
-                    map.insert("wholeWord".into(), json!(true));
                 }
             }
             _ => {}
@@ -527,9 +506,15 @@ pub struct FindReplaceArtUi {
     pub object_type: &'static str,
     pub path_open: bool,
     pub path_closed: bool,
+    pub include_tints: bool,
+    pub tolerance: f64,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
     pub conditions: Vec<ConditionRow>,
     next_id: u64,
     pub highlight_active: bool,
+    pub highlighted_doc: Option<u64>,
+    pub highlighted_revision: u64,
     pub highlighted_ids: Vec<u64>,
     pub status: Option<(Tone, String)>,
 }
@@ -544,9 +529,15 @@ impl Default for FindReplaceArtUi {
             object_type: "any",
             path_open: true,
             path_closed: true,
+            include_tints: true,
+            tolerance: 0.0,
+            case_sensitive: false,
+            whole_word: false,
             conditions: vec![ConditionRow::new(1, ConditionKind::Color)],
             next_id: 2,
             highlight_active: false,
+            highlighted_doc: None,
+            highlighted_revision: 0,
             highlighted_ids: Vec::new(),
             status: None,
         }
@@ -581,10 +572,14 @@ impl FindReplaceArtUi {
     /// Adds the first unused condition allowed for the selected `object_type`.
     pub fn add_condition(&mut self) {
         let allowed = ConditionKind::allowed_for(self.object_type);
-        let next_kind = allowed.iter().copied().find(|k| !self.conditions.iter().any(|c| c.kind == *k)).or_else(|| allowed.first().copied());
-        if let Some(kind) = next_kind {
+        if let Some(kind) = allowed.iter().copied().find(|k| !self.conditions.iter().any(|c| c.kind == *k)) {
             self.push_condition(kind);
         }
+    }
+
+    /// Whether another unused condition kind is available for `object_type`.
+    pub fn can_add_condition(&self) -> bool {
+        ConditionKind::allowed_for(self.object_type).iter().any(|k| !self.conditions.iter().any(|c| c.kind == *k))
     }
 
     /// Returns `true` when `Object Type` is `Path` and neither `Open` nor `Closed` is checked.
@@ -613,6 +608,20 @@ impl FindReplaceArtUi {
         };
         if obj_param != "any" {
             map.insert("objectType".into(), json!(obj_param));
+        }
+        if self.conditions.iter().any(|r| r.kind == ConditionKind::Color) {
+            map.insert("includeTints".into(), json!(self.include_tints));
+            if self.tolerance > 0.0 {
+                map.insert("tolerance".into(), json!(self.tolerance));
+            }
+        }
+        if self.conditions.iter().any(|r| matches!(r.kind, ConditionKind::Name | ConditionKind::Note)) {
+            if self.case_sensitive {
+                map.insert("caseSensitive".into(), json!(true));
+            }
+            if self.whole_word {
+                map.insert("wholeWord".into(), json!(true));
+            }
         }
         for row in &self.conditions {
             row.apply_filter(&mut map);
@@ -702,7 +711,7 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     panel.status = None;
 }
 
-fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionKind], color_max: f64, lengths: LengthUnits) -> bool {
+fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionKind], lengths: LengthUnits) -> bool {
     let mut remove = false;
     let kind_entries: Vec<Entry<ConditionKind>> = allowed.iter().copied().map(|k| Entry::new(k, tl!(k.label()))).collect();
     Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
@@ -740,21 +749,6 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
                         .placeholder("#rrggbb or none")
                         .id_salt(format!("fra-rep-color-{}", row.id))
                         .show(ui);
-                });
-            });
-            Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
-                Checkbox::new(Bind::bound(&mut row.include_tints)).label(tl!("Include Tints")).id_salt(format!("fra-tints-{}", row.id)).show(ui);
-                Field::new(tl!("Tolerance:")).id_salt(format!("fra-tol-{}", row.id)).show(ui, |ui, _| {
-                    if let Some(v) = NumberField::new(tl!("Tolerance:"), Bind::given(Some(row.tolerance)))
-                        .id_salt(format!("fra-tol-num-{}", row.id))
-                        .range(0.0..=color_max)
-                        .show(ui)
-                        .value()
-                        .copied()
-                        .flatten()
-                    {
-                        row.tolerance = v;
-                    }
                 });
             });
         }
@@ -998,10 +992,6 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
                     .id_salt(format!("fra-txt-r-{}", row.id))
                     .show(ui);
             });
-            Row::new().wrap(true).show(ui, |ui, _| {
-                Checkbox::new(Bind::bound(&mut row.case_sensitive)).label(tl!("Case Sensitive")).id_salt(format!("fra-case-{}", row.id)).show(ui);
-                Checkbox::new(Bind::bound(&mut row.whole_word)).label(tl!("Whole Word")).id_salt(format!("fra-word-{}", row.id)).show(ui);
-            });
         }
     }
     Divider::horizontal().show(ui);
@@ -1009,10 +999,11 @@ fn show_condition_row(ui: &mut Ui, row: &mut ConditionRow, allowed: &[ConditionK
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.active().is_none() {
+    let active_doc = app.session.active().map(|st| (st.uid, st.revision));
+    let Some((doc_uid, doc_revision)) = active_doc else {
         super::empty_state(ui, "search", tl!("No document"), tl!("Open a document to search and replace art attributes."));
         return;
-    }
+    };
     let active_artboard = app.view().map_or(0, |v| v.artboard);
     let has_selection = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let color_max = color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default());
@@ -1084,13 +1075,43 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Divider::horizontal().show(ui);
 
         let allowed = ConditionKind::allowed_for(state.object_type);
+        let used_kinds: Vec<ConditionKind> = state.conditions.iter().map(|r| r.kind).collect();
+        let has_color = used_kinds.contains(&ConditionKind::Color);
+        let has_text_meta = used_kinds.iter().any(|k| matches!(k, ConditionKind::Name | ConditionKind::Note));
         for row in &mut state.conditions {
-            if show_condition_row(ui, row, allowed, color_max, lengths) {
+            let row_allowed: Vec<ConditionKind> = allowed.iter().copied().filter(|k| *k == row.kind || !used_kinds.contains(k)).collect();
+            if show_condition_row(ui, row, &row_allowed, lengths) {
                 remove_id = Some(row.id);
             }
         }
 
-        if Button::new(tl!("Add Condition")).text_role(TypeRole::Caption).id_salt("fra-add-condition").show(ui).clicked() {
+        if has_color {
+            Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
+                Checkbox::new(Bind::bound(&mut state.include_tints)).label(tl!("Include Tints")).id_salt("fra-tints").show(ui);
+                Field::new(tl!("Tolerance:")).id_salt("fra-tol").show(ui, |ui, _| {
+                    if let Some(v) = NumberField::new(tl!("Tolerance:"), Bind::given(Some(state.tolerance)))
+                        .size(ControlSize::Sm)
+                        .id_salt("fra-tol-num")
+                        .range(0.0..=color_max)
+                        .show(ui)
+                        .value()
+                        .copied()
+                        .flatten()
+                    {
+                        state.tolerance = v;
+                    }
+                });
+            });
+        }
+        if has_text_meta {
+            Row::new().wrap(true).show(ui, |ui, _| {
+                Checkbox::new(Bind::bound(&mut state.case_sensitive)).label(tl!("Case Sensitive")).id_salt("fra-case").show(ui);
+                Checkbox::new(Bind::bound(&mut state.whole_word)).label(tl!("Whole Word")).id_salt("fra-word").show(ui);
+            });
+        }
+
+        let can_add = state.can_add_condition();
+        if Button::new(tl!("Add Condition")).text_role(TypeRole::Caption).enabled(can_add).id_salt("fra-add-condition").show(ui).clicked() {
             do_add_condition = true;
         }
     }
@@ -1122,6 +1143,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         preview.as_ref().ok().and_then(|v| v["ids"].as_array()).map(|arr| arr.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
 
     if app.ui.find_replace_art_panel.highlight_active {
+        app.ui.find_replace_art_panel.highlighted_doc = Some(doc_uid);
+        app.ui.find_replace_art_panel.highlighted_revision = doc_revision;
         app.ui.find_replace_art_panel.highlighted_ids = matched_ids.clone();
     }
 
@@ -1164,13 +1187,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let panel = &mut app.ui.find_replace_art_panel;
         if panel.highlight_active {
             panel.highlight_active = false;
+            panel.highlighted_doc = None;
+            panel.highlighted_revision = 0;
             panel.highlighted_ids.clear();
             panel.status = Some((Tone::Neutral, tl!("Highlight cleared.").to_string()));
         } else {
             let n = matched_ids.len();
             panel.highlight_active = true;
+            panel.highlighted_doc = Some(doc_uid);
+            panel.highlighted_revision = doc_revision;
             panel.highlighted_ids = matched_ids;
-            panel.status = Some((Tone::Neutral, format!("Highlighted {n} object(s).")));
+            let msg = if n > HIGHLIGHT_LIMIT {
+                format!("Highlighted first {HIGHLIGHT_LIMIT} of {n} object(s).")
+            } else {
+                format!("Highlighted {n} object(s).")
+            };
+            panel.status = Some((Tone::Neutral, msg));
         }
     }
 
