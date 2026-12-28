@@ -997,7 +997,15 @@ mod tests {
     /// The geometry that effects make in one frame stays within the budget of its cache.
     #[test]
     fn effect_geometry_is_kept_within_a_budget() {
-        let d = page(|d| vec![blend(d, 5.0, 30, 10)]);
+        // Filled only: the copies of an object with a stroke too are drawn as objects of their own.
+        let d = page(|d| {
+            let mut live = blend(d, 5.0, 30, 10);
+            let NodeKind::Blend { children, .. } = &mut live.kind else { panic!("a blend") };
+            for key in children {
+                Arc::make_mut(key).appearance.items.retain(|item| matches!(item, AppearanceItem::Fill(_)));
+            }
+            vec![live]
+        });
         let mut r = Renderer::new();
         let expected = draw(&mut r, &d, None);
         assert_eq!(r.fx_geom.len(), 32);

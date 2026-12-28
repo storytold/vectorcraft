@@ -473,8 +473,9 @@ fn decoding_to_find_what_a_group_mask_hides_is_limited() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn visibility_scans_check_memory_before_decoding_more_planes() {
-    let layers = in_masked_groups(1, (0..5).map(|_| layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255])));
-    let f = file(3, 1, &layers, 8, false, false);
+    // Clear where the mask shows, so that the mask hides each and the scan goes on to the next.
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]) };
+    let f = file(3, 1, &in_masked_groups(1, [holed(), holed(), holed(), holed(), holed()]), 8, false, false);
     let scan = |free| {
         let old = psdlayers::LOOK_ALLOWANCE.replace(3);
         psdlayers::LOOK_DECODES.set(0);

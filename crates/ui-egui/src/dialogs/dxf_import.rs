@@ -2084,11 +2084,11 @@ pub(super) mod tests {
             io::open_bytes(&mut app, "plan.dxf", &drawing(), None).unwrap();
             pump(&mut app, &ctx);
             let first = token(&app);
-            set(&app, "mergeLayers", json!(false));
+            set(&app, "mergeLayers", json!(true));
             pump(&mut app, &ctx);
             assert!(first.is_cancelled());
-            jobs.run_all();
-            pump(&mut app, &ctx);
+            // The preview of the choices now waits beside it, and closing the dialog cancels that one.
+            assert_eq!(jobs.waiting(), 2);
             let second = token(&app);
             assert!(!second.is_cancelled());
             host::cancel(&app, KIND);

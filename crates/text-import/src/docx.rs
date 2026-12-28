@@ -1817,8 +1817,18 @@ mod tests {
         let refused = placed(&package(&body, &[]), 1 << 40).unwrap_err();
         assert!(refused.contains("at most 16 MB unpacked"), "{refused}");
         // Bytes that don't pack, which make the package longer than a chunk.
-        let noise: Vec<u8> = (0..80_000_u32).map(|i| (i.wrapping_mul(0x9E37_79B1).rotate_left(13).wrapping_mul(0x85EB_CA77) >> 24) as u8).collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .take(text::MAX_TEXT / 8)
+        .flatten()
+        .collect();
         let long = package(&body, &[("noise.bin", &noise)]);
+        assert_eq!(files::chunks(FileSource::Borrowed(&long)), Chunks::of(2, 1));
         assert_eq!(placed(&long, 1 << 40), Ok(1));
         assert_eq!(placed(&long, 0), Err(SourceError::Memory.to_string()));
         // Its elements need more memory than its text.
