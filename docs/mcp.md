@@ -18786,7 +18786,13 @@ is shown by its name alone. The log is written with `stopOnError` on or off, als
 the 32 MiB limit ends logs the failures so far, the file or data set that passed the limit, the reason and the counts up
 to there. The batch makes the file, replacing one there, in the destination folder too, before it opens a source file or selects a data set, and stops
 when it cannot be written, when a file there cannot be read, or when it is a source file, the file of an open document or
-an existing file that a step names. Canceling the batch once it has made the file does not stop the log from being
+an existing file that a step names. It also stops when the file is there and is the print or cut file of a
+`cut.exportPdfs` step, or a file that a `document.exportForScreens`, `assets.export` or `assets.export3D` step can write in
+its folder. For `document.exportForScreens` these are the files with the extension of one of its format rows, as deep in
+the folder as `folders` sorts them. For `assets.export` every format and every `folders` layout counts, since each source
+document adds the export settings it remembers. With `zip: true` only a `.zip` file in the folder itself counts. The
+folder is the one in the step's params or in its export preset; a step that Override Export points into the destination
+folder is not checked. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
 message shows it. The contents are compared right before the log is written. The error of a batch that ended early
@@ -24372,7 +24378,9 @@ A role counts only when the top stroke is visible and has positive width and opa
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
 A warning names each affected layer. Artwork in separate objects still prints. If a blend, envelope, repeat,
 or Intertwine object on a printing artwork layer contains both role lines and other artwork, the command fails
-and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork.
+and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork, and so
+does paint on the blend, envelope, repeat or Intertwine object itself, such as Crop Marks. A source of a Template
+Repeater that matches no area by name does not count.
 Lines inside a symbol or a placed file are not recognized and print with the rest of its art.
 Both PDFs have every artboard and no editing data, and both are made before either is written.
 The suffixes must differ after case and Unicode normalization. If either destination name is taken, including by
@@ -33222,7 +33230,8 @@ with the most total length along it; the lowest line id wins a tie.
 The Fold Preview window (Object › Plug-ins › Packaging Tools › Fold Preview, or the Fold Lines panel's Fold Preview
 button) shows the blank that the document's shown fold lines make, folded, with the document's printed art on the
 outside of each panel and the board's inside color on the back. The print leaves out the fold lines, unless Show Fold
-Lines is on, and the layers that do not print. Under the view, the Fold slider sets the amount and the Zoom slider the
+Lines is on, and the layers that do not print. It also leaves out a blend, envelope, repeat or Intertwine object that
+draws nothing but objects with a role, their fills included; one that mixes them with other artwork prints whole. Under the view, the Fold slider sets the amount and the Zoom slider the
 zoom; a status line gives the panels and hinges and says when a joint does not close, when two panels pass through each
 other, when other blanks are not shown and when the fold lines have an error. Dragging in the view turns it, a
 Shift-drag keeps to one axis, a middle-drag or a Space-drag moves it, the wheel zooms, a double-click on a panel makes it
