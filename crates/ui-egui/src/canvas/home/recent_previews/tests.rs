@@ -181,12 +181,21 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     // No renderer applies texture updates in this test.
     before.textures_delta.clear();
     let icon = row_images(&before, plain_row).next().expect("Home paints the file icon before the previews are read");
-    let has_icon = |paint: &egui::FullOutput, row| {
+    let has_icon = |paint: &egui::FullOutput, row, icon: &egui::Mesh| {
         row_images(paint, row)
             .any(|mesh| mesh.texture_id == icon.texture_id && mesh.vertices.iter().map(|v| v.uv).eq(icon.vertices.iter().map(|v| v.uv)))
     };
     let preview_row = panel.rect_role(&preview_row_name, Role::LIST_ITEM);
-    assert!(has_icon(&before, preview_row), "the file with a preview shows its icon until the preview is read");
+    assert!(has_icon(&before, preview_row, &icon), "the file with a preview shows its icon until the preview is read");
+
+    // An icon keeps to whole pixels inside its place, so the one of a card can be a pixel smaller than a row's.
+    panel.click_role("Grid", Role::RADIO_BUTTON);
+    let plain_card = panel.rect_role(plain_name, Role::LIST_ITEM);
+    let mut before = panel.take_paint();
+    before.textures_delta.clear();
+    let card_icon = row_images(&before, plain_card).next().expect("a card paints the file icon before the previews are read");
+    panel.click_role("List", Role::RADIO_BUTTON);
+    assert_eq!(panel.app().ui.home_view, RecentView::List);
 
     assert!(jobs.waiting() > 0, "the previews are read on the worker");
     jobs.run_all();
@@ -197,7 +206,7 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
     let paints_preview = paints_red(&after, preview_row);
     after.textures_delta.clear();
     assert!(paints_preview, "the recent-file row paints the embedded document color");
-    assert!(has_icon(&after, plain_row), "the document without an embedded preview still paints the same file icon");
+    assert!(has_icon(&after, plain_row, &icon), "the document without an embedded preview still paints the same file icon");
 
     panel.click_role("Grid", Role::RADIO_BUTTON);
     assert_eq!(panel.app().ui.home_view, RecentView::Grid);
@@ -214,7 +223,7 @@ fn home_paints_recent_preview_pixels_and_keeps_the_file_icon_without_a_preview()
         let (preview_painted, plain_painted) = (paints_red(&grid, preview_card), paints_red(&grid, plain_card));
         grid.textures_delta.clear();
         assert!(preview_painted && !plain_painted, "only the card with an embedded preview paints it, read again: {read_again}");
-        assert!(has_icon(&grid, plain_card), "the card without a preview paints the file icon");
+        assert!(has_icon(&grid, plain_card, &card_icon), "the card without a preview paints the file icon");
     }
 }
 
