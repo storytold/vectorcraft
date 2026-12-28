@@ -4950,7 +4950,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
   warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
-  converted to RGB when it was read is decoded again the same way, and the linked files of a document are read again
+  converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
+  was read from disk in parts is not kept in memory for that. If it was changed or removed by then, it keeps the
+  colors it was last read with, with the same warning. The linked files of a document are read again
   when the settings their inks went through changed. When one of them is gone by then, the document keeps the image
   or placed document it first read, with the same warning. Another file of the same name beside the document does
   not replace a file that is gone. A copy with the same bytes can be read from its new location. A linked file that
