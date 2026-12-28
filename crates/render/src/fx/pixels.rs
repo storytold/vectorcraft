@@ -2297,15 +2297,15 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                self.count_painted(ctx, f, ig, true);
                 self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || ig.bounding_box(), &mut |r, ctx, f| {
                     ctx.set_transform(f.view);
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                         && g.contour().is_some()
                     {
-                        r.draw_contour(ctx, f, g, ig, rule, true);
+                        r.draw_contour(ctx, f, g, ig, rule, (true, true));
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
                         ctx.set_fill_rule(fill_rule(rule));
+                        r.count_painted(ctx, f.view, ig, true);
                         Self::fill_effect_path(ctx, f, ig);
                     }
                 });
@@ -2318,7 +2318,6 @@ impl Renderer {
                 if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st, source) {
                     return;
                 }
-                self.count_painted(ctx, f, ig, true);
                 self.draw_effect_stroke(ctx, f, ig, rule, st, ib, kept_geometry);
             }
         }

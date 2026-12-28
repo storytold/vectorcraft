@@ -379,9 +379,17 @@ impl FrameStats {
 }
 
 impl Renderer {
-    pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
+    pub(crate) fn draw_contour(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        g: &GradientPaint,
+        path: &BezPath,
+        rule: FillRule,
+        (fill, made): (bool, bool),
+    ) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
-        if draw(ctx, f, g, path, sampling, &mut self.stats) {
+        if draw(ctx, f, g, path, sampling, (self, made)) {
             self.stats.add_contours(ContourCounts::FALLBACK);
         }
     }
@@ -389,8 +397,15 @@ impl Renderer {
 
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
 /// draft (including one that falls back when sampling exceeds its work limit), a picture whose cells
-/// depend on the frame's size, and a reduction to fit the cell or work limit are counted in `stats`.
-fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
+/// depend on the frame's size, and a reduction to fit the cell or work limit are counted in the renderer's stats.
+fn draw(
+    ctx: &mut RenderContext,
+    f: &Frame,
+    g: &GradientPaint,
+    path: &BezPath,
+    mut sampling: Sampling,
+    (renderer, made): (&mut Renderer, bool),
+) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
@@ -408,7 +423,7 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     }
     let g = adjusted.as_ref().unwrap_or(g);
     if !contour.valid() || !ContourField::can_sample(path) || !crate::node_checks::device_bounds(screen) {
-        return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+        return fallback(ctx, g, path, sampling.ink, sampling.even_odd, (renderer, made));
     }
     // The cells start at the paint's own corner: a shape that only moved keeps its picture, and its
     // noise moves with it.
@@ -440,14 +455,14 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
             Ok(Some(art)) => break art,
             Ok(None) => return false,
             Err(NoPicture::TooMuchWork { fewer }) => fewer.min(count(grid.cells) / 4),
-            Err(NoPicture::Failed) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
+            Err(NoPicture::Failed) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd, (renderer, made)),
         };
         let Some(coarser) = (fewer >= LEAST_CELLS).then(|| grid_of(fewer)).flatten() else {
             if draft {
-                stats.drafted += 1;
-                stats.moved += 1;
+                renderer.stats.drafted += 1;
+                renderer.stats.moved += 1;
             }
-            return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+            return fallback(ctx, g, path, sampling.ink, sampling.even_odd, (renderer, made));
         };
         (grid, limit, drafted) = (coarser, Some(fewer), draft);
         work /= 2;
@@ -462,26 +477,26 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     // A draft is drawn again once the drag ends, and that frame counts the gradient if it is still
     // drawn at a lower resolution.
     if !draft && (grid.lowered || known || limit.is_some()) {
-        stats.add_contours(ContourCounts::REDUCED);
+        renderer.stats.add_contours(ContourCounts::REDUCED);
     }
     if drafted {
-        stats.drafted += 1;
-        stats.moved += 1;
+        renderer.stats.drafted += 1;
+        renderer.stats.moved += 1;
     } else if grid.lowered {
-        stats.view_sized += 1;
+        renderer.stats.view_sized += 1;
     }
     let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Medium, alpha: 1.0 };
     ctx.set_paint(Image { image: ImageSource::Pixmap(art.pixels), sampler });
     ctx.set_paint_transform(place * grid.to_cells.inverse() * Affine::translate((art.cells.x0 as f64, art.cells.y0 as f64)));
     if let Some(edge) = &art.outer_edge {
         ctx.set_fill_rule(Fill::NonZero);
-        fill_near(ctx, &(place * edge.as_ref()));
+        fill_near(ctx, &(place * edge.as_ref()), (renderer, made));
     } else if art.field.is_outward() {
         ctx.set_fill_rule(Fill::NonZero);
-        fill_near(ctx, &bounds.to_path(0.0));
+        fill_near(ctx, &bounds.to_path(0.0), (renderer, made));
     } else {
         ctx.set_fill_rule(if sampling.even_odd { Fill::EvenOdd } else { Fill::NonZero });
-        fill_near(ctx, path);
+        fill_near(ctx, path, (renderer, made));
     }
     ctx.reset_paint_transform();
     false
@@ -489,7 +504,7 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
 
 /// Fill `path` in the space that `ctx` draws in, with the paint and the fill rule it has. A path
 /// that reaches far past the target is cut to the band around it first ([`guard`]).
-fn fill_near(ctx: &mut RenderContext, path: &BezPath) {
+fn fill_near(ctx: &mut RenderContext, path: &BezPath, (renderer, made): (&mut Renderer, bool)) {
     let view = *ctx.transform();
     let control = path.control_box();
     let target = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
@@ -499,9 +514,9 @@ fn fill_near(ctx: &mut RenderContext, path: &BezPath) {
         && visible.is_finite()
         && let Some(tolerance) = view_cut_tolerance(view)
     {
-        ctx.fill_path(&guard::clip_fill(path, guard::band(visible, 0.0), tolerance));
+        renderer.fill_counted(ctx, &guard::clip_fill(path, guard::band(visible, 0.0), tolerance), made);
     } else {
-        ctx.fill_path(path);
+        renderer.fill_counted(ctx, path, made);
     }
 }
 
@@ -684,7 +699,7 @@ fn sample(field: &ContourField, to_cells: Affine, (cells, soft): (Cells, bool), 
     Ok(Pixmap::from_parts(data, cells.width() as u16, cells.height() as u16))
 }
 
-fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink, even_odd: bool) -> bool {
+fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink, even_odd: bool, count: (&mut Renderer, bool)) -> bool {
     let Some(stop) = g.gradient.stops.first() else { return false };
     if !crate::node_checks::device_bounds(ctx.transform().transform_rect_bbox(path.control_box())) {
         return false;
@@ -693,7 +708,7 @@ fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink
     WARNING.call_once(|| log::warn!("A contour gradient could not be rasterized. The canvas uses its first stop."));
     ctx.set_paint(ink.color(&stop.color, stop.opacity));
     ctx.set_fill_rule(if even_odd { Fill::EvenOdd } else { Fill::NonZero });
-    fill_near(ctx, path);
+    fill_near(ctx, path, count);
     true
 }
 

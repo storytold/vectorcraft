@@ -675,6 +675,7 @@ impl Renderer {
         self.let_go_of_measured();
     }
 
+    /// Clear cached shadows, raster effects and type edge rasters. The source geometry stays.
     pub(crate) fn clear_drawn_pixels(&mut self) {
         self.shadows.clear();
         self.pixel_fx.clear();

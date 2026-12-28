@@ -89,8 +89,8 @@ impl Renderer {
     }
 
     /// Count `path`, painted once by the object being drawn into `ctx`. `made`: an effect made it.
-    pub(crate) fn count_painted(&mut self, ctx: &RenderContext, f: &Frame, path: &BezPath, made: bool) {
-        self.queued = self.queued.saturating_add(tiles_crossed(path, f.view, (ctx.width(), ctx.height())));
+    pub(crate) fn count_painted(&mut self, ctx: &RenderContext, view: Affine, path: &BezPath, made: bool) {
+        self.queued = self.queued.saturating_add(tiles_crossed(path, view, (ctx.width(), ctx.height())));
         if made || self.in_made_art {
             self.made_drawn = self.made_drawn.saturating_add(path.elements().len() as u64);
         }
@@ -126,7 +126,7 @@ impl Renderer {
             }
             return false;
         }
-        let past = self.in_made_art || fx::has_fx(a) || fx::has_object_fx(a) || vectorcraft_doc::live::is_drawn_live(a);
+        let past = self.in_made_art || fx::has_drawn_fx(a) || vectorcraft_doc::live::is_drawn_live(a);
         if past {
             self.made_art_omitted = true;
             LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
@@ -178,7 +178,7 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{BlendMode, Color, Paint};
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec, GradientMesh, MeshAppearance};
-    use vectorcraft_doc::{Appearance, Document, Effect, Knockout, NodeKind, OpacityMask, PatternDef};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Effect, Knockout, NodeKind, OpacityMask, PatternDef};
 
     use super::*;
     use crate::lru::FrameCache;
@@ -274,6 +274,58 @@ mod tests {
         let painted = |r: &Rendered| r.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(painted(&some) < painted(&all) && painted(&some) > painted(&draw(&mut Renderer::new(), &plain, None)));
         assert!(draw(&mut r, &d, None).pixels == all.pixels);
+    }
+
+    /// Past the limit, a path whose effects draw nothing still shows its fill.
+    #[test]
+    fn a_hidden_stroke_effect_does_not_leave_out_the_fill() {
+        for (hidden, visible, radius) in [(true, true, 4), (false, false, 4), (false, true, 0)] {
+            let d = page(|d| {
+                let mut square = square(d, (60.0, 60.0), 20.0, Color::rgb8(0, 160, 0));
+                let stroke = square
+                    .appearance
+                    .items
+                    .iter_mut()
+                    .find_map(|item| match item {
+                        AppearanceItem::Stroke(stroke) => Some(stroke),
+                        _ => None,
+                    })
+                    .unwrap();
+                stroke.visible = !hidden;
+                stroke.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": radius}), visible });
+                vec![blend(d, 5.0, 20, 5), square]
+            });
+            let mut r = Renderer::new();
+            let before = made_art_left_out();
+            let image = draw(&mut r, &d, Some(200));
+            assert!(made_art_left_out() > before);
+            assert_eq!(image.pixel(70, 70), [0, 160, 0, 255]);
+        }
+    }
+
+    /// A stroke counts the outlines that the context holds for it.
+    #[test]
+    fn a_dashed_stroke_queues_more_than_a_solid_stroke() {
+        let queued = |dash: Option<Dash>| {
+            let d = page(|d| {
+                let mut path = BezPath::new();
+                path.move_to((5.0, 50.0));
+                path.line_to((95.0, 50.0));
+                let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+                for item in &mut appearance.items {
+                    if let AppearanceItem::Stroke(stroke) = item {
+                        stroke.dash = dash.clone();
+                    }
+                }
+                vec![Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&path), appearance)]
+            });
+            let mut r = Renderer::new();
+            draw(&mut r, &d, None);
+            r.queued
+        };
+        let solid = queued(None);
+        assert!(solid > 0);
+        assert!(queued(Some(Dash { pattern: vec![2.0, 2.0], ..Default::default() })) > solid);
     }
 
     /// In a CMYK document, the picture is drawn once for each set of inks, and both leave out the same
@@ -426,19 +478,29 @@ mod tests {
     /// The caches keep a bounded number of the steps of a blend that is evaluated again each frame.
     #[test]
     fn steps_made_for_one_frame_are_let_go() {
-        let d = page(|d| {
-            let keys = (0..6).map(|i| Arc::new(square(d, (f64::from(i) * 15.0, f64::from(i % 2) * 80.0), 2.0, Color::rgb8(200, 0, 0)))).collect();
-            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
-            let inner = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec }));
-            vec![Node::group(d.alloc_id(), vec![inner])]
-        });
-        let expected = draw(&mut Renderer::new(), &d, None);
-        let mut r = Renderer::new();
-        r.live = crate::live::LiveCache::with_budget(0);
-        assert!(draw(&mut r, &d, None).pixels == expected.pixels);
-        assert!(r.stats.drawn > 5000, "{} drawn", r.stats.drawn);
-        assert!(r.geom.len() <= MADE_KEPT + 8, "{} paths", r.geom.len());
-        assert!(r.strokes.len() <= MADE_KEPT + 8, "{} strokes", r.strokes.len());
+        for knockout in [Knockout::Off, Knockout::On] {
+            let d = page(|d| {
+                let keys = (0..6)
+                    .map(|i| {
+                        let mut key = square(d, (f64::from(i) * 15.0, f64::from(i % 2) * 80.0), 2.0, Color::rgb8(200, 0, 0));
+                        if knockout == Knockout::On {
+                            key.opacity = 0.5;
+                        }
+                        Arc::new(key)
+                    })
+                    .collect();
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+                let inner = Arc::new(Node { knockout, ..Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec }) });
+                vec![Node::group(d.alloc_id(), vec![inner])]
+            });
+            let expected = draw(&mut Renderer::new(), &d, None);
+            let mut r = Renderer::new();
+            r.live = crate::live::LiveCache::with_budget(0);
+            assert!(draw(&mut r, &d, None).pixels == expected.pixels);
+            assert!(r.stats.drawn > 5000, "{} drawn", r.stats.drawn);
+            assert!(r.geom.len() <= MADE_KEPT + 8, "{} paths", r.geom.len());
+            assert!(r.strokes.len() <= MADE_KEPT + 8, "{} strokes", r.strokes.len());
+        }
     }
 
     /// The geometry that effects make in one frame stays within the budget of its cache.
@@ -475,6 +537,10 @@ mod tests {
         curve.move_to((0.0, 0.0));
         curve.curve_to((40.0, 0.0), (40.0, 80.0), (0.0, 0.0));
         assert_eq!(tiles(&curve, Affine::IDENTITY), 2 + 10 + 20 + 10 + 20);
+        let mut quad = BezPath::new();
+        quad.move_to((0.0, 0.0));
+        quad.quad_to((200.0, 0.0), (4.0, 0.0));
+        assert_eq!(tiles(&quad, Affine::IDENTITY), 2 + 50 + 49);
         // No more than the context holds.
         assert_eq!(tiles(&line((1e9, 1e9)), Affine::IDENTITY), 2 + 100 + 50);
     }

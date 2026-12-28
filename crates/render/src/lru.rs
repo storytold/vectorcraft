@@ -260,6 +260,7 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.crowded = None;
     }
 
+    /// The number of entries in the cache.
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
