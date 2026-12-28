@@ -379,6 +379,23 @@ fn releasing_a_mockup_keeps_hidden_artwork_hidden() {
     assert!(!d.node(square).unwrap().visible);
 }
 
+/// A Mockup between the other objects of a blend is released as one group, so the blend steps between
+/// as many objects as before.
+#[test]
+fn releasing_a_mockup_in_a_blend_keeps_one_key() {
+    let (mut s, photo, square, id) = mockup();
+    let other = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [id.0, other.0], "steps": 1})).unwrap());
+    let keys = |s: &Session, id: NodeId| -> Vec<NodeId> { s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
+    assert_eq!(keys(&s, blend), [id, other]);
+
+    let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    let ids = keys(&s, blend);
+    let [group, last] = ids[..] else { panic!("{ids:?}") };
+    assert_eq!((released["ids"].clone(), last), (json!([group.0]), other));
+    assert_eq!(keys(&s, group), [photo, square]);
+}
+
 /// Artwork whose envelope is locked stays locked, also in the group that keeps the envelope's
 /// opacity, and artwork whose envelope is not locked stays editable.
 #[test]
