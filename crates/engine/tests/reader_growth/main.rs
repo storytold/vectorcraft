@@ -134,16 +134,16 @@ fn read_few(case: &Case) -> Result<[usize; 2], String> {
 
 /// Reports read errors and outputs below half the size estimated from `few`.
 /// A measured read error takes priority over a baseline error.
-/// The estimate applies to files with more parts than either baseline file. It says nothing about a
-/// command that returns only a count: the baseline files then give the same size.
+/// The estimate applies to files with more parts than either baseline file. There is none for a
+/// command that returns only a count: each part then adds less than one byte.
 fn not_read(parts: usize, output: Result<usize, String>, few: Result<[usize; 2], String>) -> Option<String> {
     let (size, few) = match (output, few) {
         (Err(e), _) | (_, Err(e)) => return Some(e),
         (Ok(size), Ok(few)) => (size, few),
     };
-    let added = few[1].saturating_sub(few[0]);
-    let expected = few[0] + parts.saturating_sub(FEW[0]) * added / (FEW[1] - FEW[0]);
-    (parts > FEW[1] && size < expected.div_ceil(2))
+    let (added, added_parts) = (few[1].saturating_sub(few[0]), FEW[1] - FEW[0]);
+    let expected = few[0] + parts.saturating_sub(FEW[0]) * added / added_parts;
+    (parts > FEW[1] && added >= added_parts && size < expected.div_ceil(2))
         .then(|| format!("parts of the file were left out: it gave a size of {size}, not about {expected}"))
 }
 
@@ -156,6 +156,8 @@ fn a_file_that_gives_less_than_its_parts_is_not_read() {
     let left_out = not_read(500, open(200), Ok(few)).unwrap();
     assert!(left_out.starts_with("parts of the file were left out: it gave "), "{left_out}");
     assert_eq!(not_read(500, Err("not a drawing".into()), Ok(few)).as_deref(), Some("not a drawing"));
+    // A count, whose length changes by a digit.
+    assert_eq!(not_read(128_000, Ok(105), Ok([100, 101])), None);
 }
 
 /// A document without a picture, and a picture whose pixels are damaged, give no pixels to measure.
