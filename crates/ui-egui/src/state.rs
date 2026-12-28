@@ -933,6 +933,10 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// The start's notices, drawn before the messages of the files it opens and the scripts it runs
+    /// ([`crate::start_notices`]). Not saved.
+    #[serde(skip)]
+    pub(crate) start_notices: Option<crate::start_notices::Kept>,
     /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
     /// for localization at draw time.
     #[serde(skip)]
@@ -1747,6 +1751,15 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    /// Checks whether the first notice drawn, or the status text when there are no notices, matches `notice`.
+    pub(crate) fn status_starts_with(&self, notices: &[String], notice: &str) -> bool {
+        notices
+            .first()
+            .or_else(|| self.status_command_warnings.as_ref().filter(|(status, _)| *status == self.status).and_then(|(_, warnings)| warnings.first()))
+            .unwrap_or(&self.status)
+            == notice
+    }
+
     pub(crate) fn insert_note_slot(&mut self, index: usize) {
         if index < self.status_startup_note_text.len() {
             self.status_startup_note_text.insert(index, None);
@@ -1933,6 +1946,7 @@ impl Default for UiState {
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            start_notices: None,
             status_print_parts: None,
             status_reveal_error: None,
             status_font_error: None,

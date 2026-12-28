@@ -126,6 +126,7 @@ mod settings;
 pub mod shortcut_editor;
 pub mod shortcut_sheet;
 pub mod shortcuts;
+pub mod start_notices;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;

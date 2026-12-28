@@ -173,16 +173,13 @@ pub(super) fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) 
 /// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
 /// happen in the body, so those passes must run it.
 pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
-    if app.ui.status_bar_show == StatusBarShow::DateTime || app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+    let busy = busy_labels(app);
+    let message = bar_message(app, &busy);
+    if app.ui.status_bar_show == StatusBarShow::DateTime || message.as_ref().is_some_and(|message| message.crash_notice) {
         return None;
     }
     let held = crate::canvas::held_mods(ctx);
     let lang = crate::i18n::current();
-    let busy = busy_labels(app);
-    let message = message_shows(&app.ui, &busy).then(|| {
-        let notes = status_notes(&app.ui);
-        (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
-    });
     let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
         ctx,
@@ -261,7 +258,7 @@ fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
 
 /// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
 /// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
-/// before anything else. While work runs, the message shows only when it was set since.
+/// before anything else. While work runs, the start's notices and any new message show after the progress.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -368,21 +365,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let prog = StatusProgress::new(text, None).show(ui);
             body_end = body_end.union(prog.response.rect);
         }
-        if message_shows(&app.ui, &busy) {
-            let mut message = StatusMessage::new(status_message(app));
-            let notes = status_notes(&app.ui);
-            if !notes.is_empty() {
-                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
-            }
-            if let Some(resp) = message.show(ui) {
-                body_end = body_end.union(resp.rect);
-            }
-            // The desktop app marks the crash log entries reported once this notice was drawn.
-            if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
-                let notice = crate::troubleshooting::earlier_session_error_drawn();
-                ui.ctx().data_mut(|data| data.insert_temp(notice, true));
-            }
-        }
+        body_end = body_end.union(show_bar_message(app, &busy, ui));
         if !ui.is_sizing_pass() {
             let min_x = body_start.x.min(body_end.left());
             let max_x = body_start.x.max(body_end.right());
@@ -749,6 +732,53 @@ fn message_shows(ui: &crate::state::UiState, busy: &[&str]) -> bool {
     busy.is_empty() || (new && !job_line)
 }
 
+/// What the status bar draws as its message ([`bar_message`]).
+#[derive(PartialEq)]
+struct BarMessage {
+    text: String,
+    /// What the hover lists instead of the whole text ([`status_hover`]).
+    hover: Option<String>,
+    /// Whether the crash log notice comes first.
+    crash_notice: bool,
+}
+
+/// The text and hover that follow the progress, or just the start's notices when progress hides the status text.
+fn bar_message(app: &VectorcraftApp, busy: &[&str]) -> Option<BarMessage> {
+    use crate::troubleshooting::EARLIER_SESSION_ERROR;
+
+    if message_shows(&app.ui, busy) {
+        let notices = crate::start_notices::before_message(&app.ui);
+        return Some(BarMessage {
+            text: status_message(app),
+            hover: status_hover(app),
+            crash_notice: app.ui.status_starts_with(notices, EARLIER_SESSION_ERROR),
+        });
+    }
+    let notices = crate::start_notices::beside_progress(&app.ui);
+    (!notices.is_empty()).then(|| BarMessage {
+        text: crate::i18n::msg_list(notices),
+        hover: None,
+        // The progress can leave the notices little room, so the crash log notice counts once the work has ended.
+        crash_notice: false,
+    })
+}
+
+/// Draws the message ([`bar_message`]), when there is one, and returns the space it takes.
+fn show_bar_message(app: &VectorcraftApp, busy: &[&str], ui: &mut Ui) -> egui::Rect {
+    let Some(message) = bar_message(app, busy) else { return egui::Rect::NOTHING };
+    let mut widget = StatusMessage::new(message.text);
+    if let Some(hover) = message.hover {
+        widget = widget.tooltip(hover);
+    }
+    let Some(response) = widget.show(ui) else { return egui::Rect::NOTHING };
+    // The desktop app marks the crash log entries reported once this notice is drawn.
+    if message.crash_notice && !ui.is_sizing_pass() {
+        let notice = crate::troubleshooting::earlier_session_error_drawn();
+        ui.ctx().data_mut(|data| data.insert_temp(notice, true));
+    }
+    response.rect
+}
+
 /// An entry of the Zoom Presets menu beside the status bar's zoom field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ZoomPreset {
@@ -927,8 +957,19 @@ fn date_time_now(dates: &DateFormat) -> (String, u64) {
 /// The status message in the interface language. While it is the error of the last script run
 /// and that error's message is text the script supplied, or a plug-in run's notice
 /// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
-/// it are translated.
+/// it are translated. The start's notices ([`crate::start_notices::before_message`]) go before it,
+/// each translated by itself.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
+    let notices = crate::start_notices::before_message(&app.ui);
+    match (notices.is_empty(), app.ui.status.is_empty()) {
+        (true, _) => own_message(app),
+        (false, true) => crate::i18n::msg_list(notices),
+        (false, false) => format!("{}; {}", crate::i18n::msg_list(notices), own_message(app)),
+    }
+}
+
+/// [`status_message`] without the start's notices before it.
+fn own_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
     if let Some(shown) = reveal_status(&app.ui, status) {
         return shown;
@@ -1004,6 +1045,31 @@ const MAX_LISTED_NOTES: usize = 30;
 fn status_notes(ui: &crate::state::UiState) -> &[String] {
     let notes = ui.status_notes.as_ref().filter(|(status, notes)| *status == ui.status && notes.len() > 1);
     notes.map(|(_, notes)| notes.as_slice()).unwrap_or_default()
+}
+
+/// What the status message's hover lists when it has several notes ([`status_notes`]), else none: the hover then shows
+/// the whole message. The list takes the place of that line, so the start's notices and a message that is not one of
+/// its notes come first. The notices take at most half of the lines.
+pub(crate) fn status_hover(app: &VectorcraftApp) -> Option<String> {
+    let notes = status_notes(&app.ui);
+    if notes.is_empty() {
+        return None;
+    }
+    let notices = crate::start_notices::before_message(&app.ui);
+    if notices.is_empty() {
+        return Some(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
+    }
+    let lang = crate::i18n::current();
+    let shown = notices.len().min(MAX_LISTED_NOTES / 2);
+    let mut lines: Vec<String> = notices.iter().take(shown).map(|notice| format!("• {}", crate::i18n::message(lang, notice))).collect();
+    if notices.len() > shown {
+        lines.push(format!("… (+{})", notices.len() - shown));
+    }
+    if !notes.contains(&app.ui.status) {
+        lines.push(format!("• {}", own_message(app)));
+    }
+    lines.push(listed_notes(&app.ui, notes, MAX_LISTED_NOTES - shown));
+    Some(lines.join("\n"))
 }
 
 /// `notes` in the interface language, one to a line, with a count of any omitted notes.
@@ -1128,6 +1194,72 @@ mod tests {
         crate::troubleshooting::earlier_session_error(&mut panel.app());
         panel.frame();
         assert_eq!(drawn(&panel), Some(true));
+        // A notice before the message of a file the start opened also counts.
+        crate::start_notices::keep(&mut panel.app());
+        panel.app().status("Something else");
+        crate::start_notices::files_asked(&mut panel.app());
+        crate::start_notices::poll(&mut panel.app());
+        assert_eq!(status_message(&panel.app()), format!("{}; Something else", crate::troubleshooting::EARLIER_SESSION_ERROR));
+        panel.frame();
+        assert_eq!(drawn(&panel), Some(true));
+        crate::troubleshooting::earlier_session_error(&mut panel.app());
+        panel.app().status_first("Another notice");
+        panel.frame();
+        assert_eq!(drawn(&panel), None);
+    }
+
+    /// Draws each set of notices once beside progress, including when a script leaves the status text alone.
+    #[test]
+    fn the_start_notices_are_drawn_after_progress() {
+        use crate::troubleshooting::{EARLIER_SESSION_ERROR, earlier_session_error_drawn};
+
+        crate::opening::tests::with_threads(|| {
+            for (opens_file, first, last) in [
+                (true, "Startup notice", EARLIER_SESSION_ERROR),
+                (true, EARLIER_SESSION_ERROR, "Startup notice"),
+                (false, EARLIER_SESSION_ERROR, "Startup notice"),
+            ] {
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                let bytes = vectorcraft_format::save(&vectorcraft_doc::Document::new(120.0, 80.0), false);
+                app.services.read = Some(Box::new(move |_: &str| Ok(bytes.clone())));
+                app.status(last);
+                app.status_first(first);
+                let notices = crate::i18n::msg_list(&app.status_parts());
+                crate::start_notices::keep(&mut app);
+                let mut panel = Panel::new(app, shell_status_bar);
+                panel.room(egui::vec2(1600.0, 300.0));
+                panel.frame();
+                let drawn = |panel: &Panel| panel.ctx().data_mut(|d| d.remove_temp::<bool>(earlier_session_error_drawn()));
+                let expected_drawn = (first == EARLIER_SESSION_ERROR).then_some(true);
+                assert_eq!(drawn(&panel), expected_drawn);
+                assert!(same_status(&panel.app().ui));
+
+                let progress = if opens_file {
+                    crate::io::open_reporting(&mut panel.app(), "/art/first.vectorcraft").unwrap();
+                    "Opening first.vectorcraft…"
+                } else {
+                    panel.app().session.script_frames = true;
+                    panel.app().run("script.run", json!({"source": "1", "name": "startup.js"})).unwrap();
+                    assert!(same_status(&panel.app().ui));
+                    "Running a script…"
+                };
+                crate::start_notices::files_asked(&mut panel.app());
+                panel.frame();
+
+                let work = panel.painted(progress);
+                let shown = panel.painted(&notices);
+                assert_eq!(work.len(), 1, "{:?}", panel.texts());
+                assert_eq!(shown.len(), 1, "{:?}", panel.texts());
+                assert!(work[0].right() <= shown[0].left());
+                assert_eq!(drawn(&panel), None, "beside progress the crash log notice waits");
+
+                panel.app().ui.start_notices = None;
+                panel.frame();
+                assert_eq!(panel.painted(progress).len(), 1);
+                assert!(panel.painted(&notices).is_empty());
+                assert_eq!(drawn(&panel), None);
+            }
+        });
     }
 
     thread_local! {

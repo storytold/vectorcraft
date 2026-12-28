@@ -1539,6 +1539,17 @@ fn a_graphics_notice_keeps_the_notice_about_saved_preferences() {
     assert!(listing.contains("with OpenGL alone"), "{listing}");
 }
 
+/// The files an earlier start could not hand over are named as lost before the start's other notices.
+#[test]
+fn lost_files_are_told_before_the_other_notices() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.status("Another notice");
+    tell_lost_files(&mut app, None);
+    assert_eq!(app.ui.status, "Another notice");
+    tell_lost_files(&mut app, Some("disk full"));
+    assert!(app.ui.status.contains("(disk full)") && app.ui.status.ends_with("; Another notice"), "{}", app.ui.status);
+}
+
 #[test]
 fn paths_that_are_not_unicode_are_reported_as_one_failed_open() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
