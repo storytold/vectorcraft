@@ -58,8 +58,8 @@ use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
 use crate::{VectorcraftApp, io};

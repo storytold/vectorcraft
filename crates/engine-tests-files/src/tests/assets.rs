@@ -383,6 +383,27 @@ fn an_export_preset_sets_the_shared_settings() {
     assert_eq!(run(&mut s, "document.exportSettings", json!({}))["settings"]["prefix"], "p_");
 }
 
+#[test]
+fn an_export_preset_resets_the_dxf_options_its_drawing_preset_sets() {
+    let mut s = session();
+    run(
+        &mut s,
+        "assets.settings.set",
+        json!({"formats": [{"format": "dxf"}], "settings": {"dxf": {"version": "2018", "includeImages": true, "groupBlocks": true}}}),
+    );
+    run(
+        &mut s,
+        "document.exportPresets.save",
+        json!({"name": "Cut", "settings": {"formats": [{"format": "dxf"}], "settings": {"dxf": {"dxfPreset": "cnc", "scale": 2}}}}),
+    );
+    let result = run(&mut s, "assets.settings.set", json!({"exportPreset": "Cut"}));
+    let dxf = &result["settings"]["settings"]["dxf"];
+    assert_eq!(dxf["version"], "2000");
+    assert_eq!(dxf["includeImages"], false);
+    assert_eq!(dxf["scale"], 2);
+    assert_eq!(dxf["groupBlocks"], true);
+}
+
 /// `openLocation` (Open Location after Export) is remembered in the document's export settings,
 /// outside presets; null removes it, and only true or false is taken.
 #[test]

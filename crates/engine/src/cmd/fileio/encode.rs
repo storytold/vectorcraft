@@ -588,6 +588,14 @@ pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     crate::cmd::place::document::measured_full(doc, |full| export_art_bounds(full, format))
 }
 
+/// [`export_art_bounds`] of `doc` as [`encode_all_with_base`] encodes it: the files of its links are
+/// looked for from `base`.
+pub(super) fn full_art_bounds(doc: &Document, format: &str, base: LinkBase<'_>) -> Option<Rect> {
+    let (full, _) = crate::cmd::place::document::full_documents(doc, base);
+    let _reads = full.use_prepared_placed_reads();
+    export_art_bounds(&full, format)
+}
+
 /// The bounds of the art of `doc` as it is held for a `format` file. HP-GL draws a brushed stroke along
 /// its path alone, in live objects and symbols too, so its page has no brush art. DXF and DWG, which use
 /// the region to set the drawing's origin, hold the brush art of the strokes in live objects and on the
@@ -1784,10 +1792,31 @@ pub(crate) fn encode_with_warnings_and_base(doc: &Document, format: &str, p: &Va
 /// [`encode_with_notes`] of a document whose links are looked for from `base`.
 pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    let enc = encode_all_with_base(doc, f.id, p, base)?;
+    single_file(encode_all_with_base(doc, f.id, p, base)?, f, p)
+}
+
+/// The one file of `enc`, made in the format `f` with options `p`, and its notes ([`Encoded::single`]).
+fn single_file(enc: Encoded, f: &Format, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
     // The error for a version 7 .ai of several artboards names the legacy .ai.
     let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
     enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
+}
+
+/// One file with the images it links to by name, which go into the same folder, and its notes.
+pub(super) struct WithImages {
+    pub(super) bytes: Vec<u8>,
+    pub(super) notes: Vec<Note>,
+    pub(super) images: Vec<vectorcraft_svg::LinkedImage>,
+}
+
+/// [`encode_with_notes_and_base`] that gives the images a DXF or DWG drawing links to beside the
+/// drawing. Other formats that link to images are refused, as they are there.
+pub(super) fn encode_with_images(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<WithImages> {
+    let f = super::writable(C, Some(format), None)?;
+    let mut enc = encode_all_with_base(doc, f.id, p, base)?;
+    let images = if matches!(f.id, "dxf" | "dwg") { std::mem::take(&mut enc.linked) } else { Vec::new() };
+    let (bytes, notes) = single_file(enc, f, p)?;
+    Ok(WithImages { bytes, notes, images })
 }
 
 /// [`encode`], with every file the export writes.

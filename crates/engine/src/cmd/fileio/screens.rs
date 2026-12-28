@@ -17,9 +17,11 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
+use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
+
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, single_artboard};
-use super::export::{OutputCrops, export_crop, export_reads, selected_artwork, without_artboards};
+use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, full_art_bounds, single_artboard};
+use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
@@ -200,7 +202,29 @@ pub(super) fn name_without_device(name: &str) -> String {
 pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "height", "suffix", "folder"];
 
 /// The writable formats a format row can't name.
-pub(crate) const UNWRITTEN_FORMATS: [&str; 9] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx", "dwg", "pict"];
+const UNWRITTEN_FORMATS: [&str; 2] = ["template", "txt"];
+
+/// Can a format row name `f`? DWG only in a build that has the DWG converter.
+pub(crate) fn writes(f: &Format) -> bool {
+    f.write && !UNWRITTEN_FORMATS.contains(&f.id) && (f.id != "dwg" || vectorcraft_cad::dwg::DECODES)
+}
+
+/// Does key `key` belong to a row of `formats` alone, so that the settings of format `format` can't set
+/// it? The `scale` of DXF and DWG settings is the drawing's own: the drawing units per unit.
+pub(crate) fn is_row_key(format: &str, key: &str) -> bool {
+    ROW_KEYS.contains(&key) && !(key == "scale" && matches!(format, "dxf" | "dwg"))
+}
+
+/// Refuse the plot or drawing `options` of a row in format `f` that its encoder refuses, before any file
+/// is written.
+fn check_drawing_options(f: &Format, options: &Value) -> Result<()> {
+    match f.id {
+        "hpgl" => super::hpgl::check_options(options),
+        "dxf" | "dwg" => super::dxf::check_options(options, f.id == "dwg"),
+        _ => Ok(()),
+    }
+    .map_err(|e| crate::cmd::assets::of_cmd(C, e))
+}
 
 /// One format row: what to write, at which size, with which suffix, into which sub-folder.
 struct Row {
@@ -223,11 +247,10 @@ impl Row {
             return Err(bad(C, "each format is an object {format, scale?, suffix?}"));
         }
         let format = writable(C, Some(str_param(row, "format").unwrap_or("png")), None)?;
-        if UNWRITTEN_FORMATS.contains(&format.id) {
-            return Err(bad(
-                C,
-                "Export for Screens writes png, png8, jpg, webp, jxl, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft",
-            ));
+        if !writes(format) {
+            let ids = crate::cmd::params::screen_formats();
+            let listed = ids.split_last().map_or_else(String::new, |(last, rest)| format!("{} or {last}", rest.join(", ")));
+            return Err(bad(C, format!("Export for Screens writes {listed}")));
         }
         // Vector formats have no pixel size: it doesn't apply and adds no @2x suffix (not even one
         // left over from a raster row switched to SVG or PDF).
@@ -240,20 +263,24 @@ impl Row {
         let folder = match str_param(row, "folder").and_then(safe_name) {
             Some(f) => f,
             None if format.raster => size.label(),
+            // The name the format list shows.
+            None if format.id == "hpgl" => "PLT".into(),
             None => format.id.to_uppercase(),
         };
         // The format's settings, without anything that picks artboards or sizes (rows do that).
         let mut options = Map::new();
         if let Some(o) = settings.get(format.id).and_then(Value::as_object) {
-            options.extend(
-                o.iter().filter(|(k, _)| !ROW_KEYS.contains(&k.as_str()) && k.as_str() != "useArtboards").map(|(k, v)| (k.clone(), v.clone())),
-            );
+            options.extend(o.iter().filter(|(k, _)| !is_row_key(format.id, k) && k.as_str() != "useArtboards").map(|(k, v)| (k.clone(), v.clone())));
         }
-        if let Some(o) = without_artboards(row).as_object() {
-            options.extend(o.iter().filter(|(k, _)| !ROW_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())));
+        if let Some(o) = without_artboards(row).as_object_mut() {
+            o.retain(|k, _| !ROW_KEYS.contains(&k.as_str()));
+            super::dxf::merge_format_settings(format.id, &mut options, o);
         }
         for k in ARTBOARD_PARAMS {
             options.remove(k);
+        }
+        if matches!(format.id, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx") {
+            options.remove("useArtboards");
         }
         // A file per artboard is for viewing: it doesn't carry the whole document to edit.
         options.entry("preserveEditing").or_insert(json!(false));
@@ -262,6 +289,7 @@ impl Row {
         if format.id == "eps" {
             super::eps::check_scoped_export(&options, C)?;
         }
+        check_drawing_options(format, &options)?;
         // A PDF preset (built-in or saved) becomes its settings.
         let options = if format.id == "pdf" { super::pdf::expand_preset(s, C, &options)?.into_owned() } else { options };
         let mut row = Self { format, size, suffix, folder, options, key: String::new(), bleed_given };
@@ -410,16 +438,102 @@ struct Item {
     name: String,
     /// Its name made safe and unique among the items (the default file name, the item folder).
     stem: String,
-    /// The document written: the whole document with `artboard`, or the item alone.
+    /// The document written: the whole document with `artboard`, or the item alone. Art that is cut
+    /// out has the crop of the first of the rows' [`crop_kinds`].
     doc: Arc<Document>,
     artboard: Option<usize>,
     region: Rect,
+    /// The same art for the rows of the other crops ([`Item::for_row`]).
+    cuts: Vec<Cut>,
+    /// The crops in which the art shows nothing: the rows that have them write no file of it.
+    empty: Vec<CropKind>,
     /// Full Document: what a PDF row writes (every artboard of the document).
     every_artboard: Option<Arc<Document>>,
     /// Does `doc` hold the art of an asset, a layer or the selection alone ([`OutputCrops::isolated`])?
     alone: bool,
     /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
     drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
+}
+
+impl Item {
+    /// The document the file of row `r` is written from and its region.
+    fn for_row(&self, r: &Row) -> (&Arc<Document>, Rect) {
+        let kind = CropKind::of(r.format.id);
+        self.cuts.iter().find(|cut| cut.kind == kind).map_or((&self.doc, self.region), |cut| (&cut.doc, cut.region))
+    }
+
+    /// Does the art show nothing in the crop of row `r`?
+    fn is_empty_in(&self, r: &Row) -> bool {
+        self.empty.contains(&CropKind::of(r.format.id))
+    }
+}
+
+/// The art of an [`Item`] on one artboard, its crop of `kind`.
+struct Cut {
+    kind: CropKind,
+    doc: Arc<Document>,
+    region: Rect,
+}
+
+/// The crops the files of `rows` have, each once: the one of pictures and pages first, which PNG, SVG,
+/// PDF and native rows have, then those of plots, drawings and metafiles.
+fn crop_kinds(rows: &[Row]) -> Vec<CropKind> {
+    let mut kinds: Vec<CropKind> = Vec::new();
+    for kind in rows.iter().map(|r| CropKind::of(r.format.id)) {
+        if kinds.contains(&kind) {
+            continue;
+        }
+        let at = if kind == CropKind::Art { 0 } else { kinds.len() };
+        kinds.insert(at, kind);
+    }
+    kinds
+}
+
+/// The crops among `kinds` in which object `id` of `doc` alone shows nothing.
+fn empty_crops(doc: &Document, id: NodeId, kinds: &[CropKind]) -> Vec<CropKind> {
+    let crop = |kind: CropKind| match kind {
+        CropKind::Art => export_crop(doc, &[id]),
+        kind => crop_by(doc, &[id], kind),
+    };
+    kinds.iter().copied().filter(|kind| crop(*kind).is_none()).collect()
+}
+
+/// Give each HP-GL row without a pen table the first `MAX_PENS` distinct colors its plots use.
+/// Every plot in the row uses the same table. Resolve linked files from `base` and return whether
+/// any row has more colors than pens.
+fn share_pens(rows: &mut [Row], items: &[Item], base: crate::cmd::links::LinkBase<'_>) -> Result<bool> {
+    let mut many_colors = false;
+    if items.len() < 2 {
+        return Ok(many_colors);
+    }
+    for r in rows.iter_mut().filter(|r| r.format.id == "hpgl" && r.options.get("pens").is_none_or(Value::is_null)) {
+        let mut pens: Vec<String> = Vec::new();
+        'items: for item in items.iter().filter(|item| !item.is_empty_in(r)) {
+            vectorcraft_doc::cancel::check()?;
+            let (doc, region) = item.for_row(r);
+            let (full, _) = crate::cmd::place::document::full_documents(doc, base);
+            let _reads = full.use_prepared_placed_reads();
+            let options = r.options_for(region, item.artboard)?;
+            let (used, more) = vectorcraft_doc::cancel::quiet(|| super::hpgl::used_pens(&full, &options))?;
+            many_colors |= more;
+            for pen in used {
+                if !pens.contains(&pen) {
+                    if pens.len() == MAX_PENS {
+                        many_colors = true;
+                        break 'items;
+                    }
+                    pens.push(pen);
+                }
+            }
+            if more && pens.len() == MAX_PENS {
+                break;
+            }
+        }
+        if !pens.is_empty() {
+            r.options["pens"] = json!(pens);
+        }
+    }
+    Ok(many_colors)
 }
 
 impl ScreenParams {
@@ -608,6 +722,7 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
     if let Some(Value::Array(rows)) = asked.get("formats") {
         for (i, row) in rows.iter().enumerate() {
             let (Some((f, options)), Some(given)) = (row_of(row), row.as_object()) else { continue };
+            out.extend(selected_only_note(f, given, &format!("formats[{i}]")));
             out.extend(unread(f, given, &options).into_iter().map(|k| note(format!("formats[{i}].{k}"), f, &options)));
         }
     }
@@ -621,6 +736,7 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
     };
     for (id, given) in asked.get("settings").and_then(Value::as_object).into_iter().flatten() {
         let (Some(given), Ok(f)) = (given.as_object(), writable(C, Some(id), None)) else { continue };
+        out.extend(selected_only_note(f, given, &format!("settings.{id}")));
         let mut rows: Vec<(&Value, Option<&Map<String, Value>>)> =
             written.iter().filter(|(g, ..)| g.id == f.id).map(|(_, o, row)| (o, Some(row))).collect();
         let alone = Value::Object(of_format(f.id));
@@ -632,7 +748,7 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
         // row doesn't read it, naming the first such row's file.
         for (k, v) in given {
             // `Row::parse` leaves these out of every format's settings.
-            if ROW_KEYS.contains(&k.as_str()) {
+            if is_row_key(f.id, k) {
                 if !v.is_null() {
                     out.push(format!("`settings.{id}.{k}` was not used: only a row of `formats` sets it"));
                 }
@@ -648,6 +764,13 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// The note on `selectedOnly: true` among the options `given` at `place` for a drawing in format `f`: the export
+/// picks the art of each file.
+fn selected_only_note(f: &Format, given: &Map<String, Value>, place: &str) -> Option<String> {
+    let set = matches!(f.id, "dxf" | "dwg") && given.get("selectedOnly") == Some(&Value::Bool(true));
+    set.then(|| format!("`{place}.selectedOnly` was not used: `selection` exports the selected objects alone"))
 }
 
 /// Check the export settings in `p` (formats, preset, settings…) as an export would read them.
@@ -694,6 +817,8 @@ pub(crate) fn sharing_names<T>(f: impl FnOnce() -> T) -> T {
 /// The key the names taken by an earlier export are held under in [`Output::taken`]: no file of
 /// this export has it.
 const EARLIER_EXPORT: &str = "\0earlier export";
+/// What wrote an image that a drawing links to, in [`Output::taken`].
+const LINKED_IMAGE: &str = "\0linked image";
 
 /// The file names (and bytes) an export wrote, or the files it returns.
 #[derive(Default)]
@@ -809,6 +934,53 @@ impl Output {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Lists the file put last at `(written, kept)`, the numbers of files there were before some others.
+    fn list_last_at(&mut self, (written, kept): (usize, usize)) {
+        if let Some(files) = self.written.get_mut(written..).filter(|files| !files.is_empty()) {
+            files.rotate_right(1);
+        }
+        if let Some(files) = self.kept.get_mut(kept..).filter(|files| !files.is_empty()) {
+            files.rotate_right(1);
+        }
+    }
+
+    /// An error when another file of the export took the name of the image `name` (relative) that a
+    /// drawing links to: the drawing names the image by it. An image's name is made from its bytes, so
+    /// an earlier export's file of the name is the same image.
+    fn check_image_name(&self, name: &str) -> Result<()> {
+        match self.taken.get(&fold(name)).map(String::as_str) {
+            None | Some(LINKED_IMAGE | EARLIER_EXPORT) => Ok(()),
+            Some(_) => Err(bad(C, format!("the image `{name}` that a drawing links to has the name of another file of the export"))),
+        }
+    }
+
+    /// Write `bytes` as the image `name` (relative) that a drawing in the same folder links to, or
+    /// keep them, once for all the drawings that show it. A file in `folder` that holds the bytes
+    /// already is not written again.
+    fn put_image(
+        &mut self,
+        folder: Option<&str>,
+        keep: bool,
+        name: String,
+        bytes: &[u8],
+        writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if self.taken.insert(fold(&name), LINKED_IMAGE.to_string()).as_deref() == Some(LINKED_IMAGE) {
+            return Ok(());
+        }
+        let Some(dir) = folder.filter(|_| !keep) else {
+            return self.put(folder, keep, name, bytes.to_vec(), writer);
+        };
+        let path = format!("{dir}/{name}");
+        if super::export_names::holds_bytes(&path, bytes) {
+            self.written.push(path);
+            return Ok(());
+        }
+        super::export_names::write_image_again(&path, bytes, || self.put(folder, keep, name, bytes.to_vec(), writer))?;
+        super::export_names::note_image(&path, bytes);
         Ok(())
     }
 }
@@ -1199,7 +1371,7 @@ pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<Stri
         if let Some(all) = all.as_object_mut() {
             for (id, o) in given {
                 match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
-                    (Some(mine), Some(o)) => mine.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                    (Some(mine), Some(o)) => super::dxf::merge_format_settings(id, mine, o),
                     _ => _ = all.insert(id.clone(), o.clone()),
                 }
             }
@@ -1327,11 +1499,12 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = s.prefs.warn_type_over_artboard_edge;
+    let base = crate::cmd::links::LinkBase::of(s.doc()?);
     let (items, crop_lobe_fallback) =
-        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, true)));
+        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base))));
     let items = items?;
     for row in rows.iter().filter(|row| row.format.raster) {
-        for item in &items {
+        for item in items.iter().filter(|item| !item.is_empty_in(row)) {
             row.options_for(item.region, item.artboard)?;
             // The writer checks each file's size too, but only once earlier files are written.
             let scale = match row.size {
@@ -1348,9 +1521,8 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let st = s.doc()?;
     super::check_scripts_of(C, &st.doc, st.path.as_deref(), || rows.iter().any(|r| items.iter().any(|i| names_scripts(i, r, single.as_deref()))))?;
     // The file each item writes for each SVG row, before the folder is made or any row is written.
-    let base = crate::cmd::links::LinkBase::of(s.doc()?);
     for r in rows.iter().filter(|r| matches!(r.format.id, "svg" | "svgz")) {
-        for item in &items {
+        for item in items.iter().filter(|item| !item.is_empty_in(r)) {
             super::check_images_in(C, r.format.id, &item.doc, base, &r.options_for(item.region, item.artboard)?)?;
         }
     }
@@ -1360,7 +1532,8 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         for r in rows.iter().filter(|r| !matches!(r.format.id, "svg" | "svgz")) {
             let (id, copied) = (r.format.id, super::access::copies_art(C, r.format.id, &r.options));
             // A single-file PDF carries the first item's document alone, as the writer writes it.
-            let carried = items.iter().enumerate().filter(|(index, _)| !(single.is_some() && r.format.id == "pdf" && *index > 0));
+            let written = items.iter().enumerate().filter(|(_, item)| !item.is_empty_in(r));
+            let carried = written.filter(|(index, _)| !(single.is_some() && r.format.id == "pdf" && *index > 0));
             for (_, item) in carried.filter(|(_, i)| names_scripts(i, r, single.as_deref())) {
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
@@ -1475,7 +1648,7 @@ impl<'a> FileNamer<'a> {
     /// artboard. `out` holds the names taken before and takes this one.
     fn next(&mut self, out: &mut Output, index: usize, item: &Item, r: &Row) -> Option<String> {
         let single = self.single && r.format.id == "pdf";
-        if single && index > 0 {
+        if single && index > 0 || item.is_empty_in(r) {
             return None;
         }
         let naming = self.naming;
@@ -1485,6 +1658,8 @@ impl<'a> FileNamer<'a> {
             doc: item.doc.clone(),
             artboard: None,
             region: item.region,
+            cuts: Vec::new(),
+            empty: Vec::new(),
             every_artboard: None,
             alone: item.alone,
             drawn: Default::default(),
@@ -1713,8 +1888,9 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
+    let ScreenExport { o, mut rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
+    let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
         create_dir(dir)?;
@@ -1728,19 +1904,22 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     if crop_lobe_fallback {
         add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));
     }
+    if many_colors {
+        add_note(&mut notes, Note::loss(MANY_COLORS));
+    }
     // The document a PDF row writes: with Include Bleed, the artboards as they are.
     let pdf_doc = ungrown.as_deref();
     // A PDF page of an artboard has the artboard as its trim, with or without Include Bleed. A
     // page of its art's bounds has every object at its edge: it doesn't say whether art stops
     // short of the bleed.
     let artboard_page = o.assets.is_none() && o.layers.is_none() && o.selection.is_none();
-    let mut write = |doc: &Document, format: &str, options: &Value| -> Result<Vec<u8>> {
+    let mut write = |doc: &Document, format: &str, options: &Value| -> Result<(Vec<u8>, Vec<vectorcraft_svg::LinkedImage>)> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
-        let (bytes, given) = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_notes_and_base(doc, format, options, base))?;
-        for n in given.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
+        let file = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_images(doc, format, options, base))?;
+        for n in file.notes.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }
-        Ok(bytes)
+        Ok((file.bytes, file.images))
     };
     // A whole-document copy of an artboard of an item's document, for the formats that write
     // documents to edit.
@@ -1757,7 +1936,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
             step += 1;
             let Some(name) = namer.next(&mut out, index, item, r) else { continue };
             let single = artboards.as_ref().filter(|_| r.format.id == "pdf");
-            let bytes = if let Some(boards) = single {
+            let (bytes, images) = if let Some(boards) = single {
                 let mut options = r.options.clone();
                 options["range"] = json!(boards.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join(", "));
                 write(pdf_doc.unwrap_or(&item.doc), "pdf", &options)?
@@ -1780,14 +1959,28 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 }
                 write(&d, r.format.id, &options)?
             } else {
-                let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(&item.doc) } else { &item.doc };
-                let mut options = r.options_for(item.region, item.artboard)?;
+                let (art, region) = item.for_row(r);
+                let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(art) } else { art };
+                let mut options = r.options_for(region, item.artboard)?;
                 if r.format.raster {
                     options[HELD_BYTES] = json!(out.kept_bytes());
                 }
+                // A drawing of an artboard holds the art over that artboard, as its other files do.
+                if matches!(r.format.id, "dxf" | "dwg") && !item.alone && item.every_artboard.is_none() {
+                    options["useArtboards"] = json!(true);
+                }
                 write(doc, r.format.id, &options)?
             };
+            let sub = name.rsplit_once('/').map_or(String::new(), |(sub, _)| format!("{sub}/"));
+            let images: Vec<(String, _)> = images.into_iter().map(|image| (format!("{sub}{}", image.name), image.bytes)).collect();
+            // The images first, so no drawing is written whose images are missing. It is listed before them.
+            images.iter().try_for_each(|(name, _)| out.check_image_name(name))?;
+            let before = (out.written.len(), out.kept.len());
+            for (name, bytes) in images {
+                out.put_image(folder, o.zip, name, &bytes, writer)?;
+            }
             out.put(folder, o.zip, name, bytes, writer)?;
+            out.list_last_at(before);
         }
     }
     if !o.zip {
@@ -1860,11 +2053,13 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
     let mut selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     // A file per object: objects that draw nothing write no file.
     if selection == Some(true) {
-        selected = selected.into_iter().find(|id| export_crop(doc, &[*id]).is_some()).into_iter().collect();
+        let kinds = crop_kinds(&rows);
+        selected = selected.into_iter().find(|id| empty_crops(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
     }
     let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
-    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, false)?;
-    let (Some(item), Some(r)) = (items.first(), rows.first()) else { return Err(bad(C, "nothing to export")) };
+    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
+    let first = items.first().and_then(|item| Some((item, rows.iter().find(|r| !item.is_empty_in(r))?)));
+    let Some((item, r)) = first else { return Err(bad(C, "nothing to export")) };
     // Export PDFs As › Single file: a PDF row with several artboards writes one file named as the
     // document, as the export names it.
     let single = naming.single_pdf && r.format.id == "pdf" && items.len() > 1 && items.iter().all(|i| i.artboard.is_some());
@@ -1874,6 +2069,8 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         doc: item.doc.clone(),
         artboard: None,
         region: item.region,
+        cuts: Vec::new(),
+        empty: Vec::new(),
         every_artboard: None,
         alone: item.alone,
         drawn: Default::default(),
@@ -1901,13 +2098,9 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
     let selection = o.selection_mode()?;
     let st = s.doc()?;
     let doc = &st.doc;
-    let mut selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
-    // A file per object: objects that draw nothing write no file.
-    if selection == Some(true) {
-        selected.retain(|id| export_crop(doc, &[*id]).is_some());
-    }
+    let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
-    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, false)?;
+    let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
         rows.iter_mut().for_each(use_document_bleed);
     }
@@ -1921,9 +2114,10 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
 
 /// What `o` exports a file of per row ([`Item`]): the whole document, the assets, the layers, the
 /// selection (one item, or one per object), else the chosen artboards.
-/// `rows`: the formats, which decide whether the Full Document's art is measured. `art`:
-/// each asset, layer and selected object is cut out of the document; without it, only the items'
-/// names are made, every item holds the whole document, and none is left out for drawing nothing.
+/// `rows`: the formats, which decide whether the Full Document's art is measured. `art`: each asset,
+/// layer and selected object is cut out of the document, whose links are looked for from there;
+/// without it, only the items' names are made, every item holds the whole document, and only one of
+/// the objects of a file each is left out for drawing nothing.
 fn items(
     doc: &Arc<Document>,
     o: &ScreenParams,
@@ -1931,7 +2125,7 @@ fn items(
     selected: &[NodeId],
     filename: &str,
     rows: &[Row],
-    art: bool,
+    art: Option<crate::cmd::links::LinkBase<'_>>,
 ) -> Result<Vec<Item>> {
     // The objects of a layer that are cut out for its file.
     let layer_art = |id: u64| {
@@ -1941,49 +2135,57 @@ fn items(
     };
     // Without the Full Document or artboards, the crops of the objects cut out.
     let cut_out: Option<Vec<NodeId>> = match (&o.assets, &o.layers) {
-        _ if !art || o.full_document => None,
+        _ if art.is_none() || o.full_document => None,
         (Some(ids), _) => Some(ids.iter().filter_map(|id| doc.asset(*id)).flat_map(|a| a.nodes.iter().copied()).collect()),
         (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
         (None, None) => selection.map(|_| selected.to_vec()),
     };
     let crops = cut_out.map(|ids| OutputCrops::of(doc, &ids));
-    // The art of `ids` alone, as an item named `name`.
-    let alone = |ids: &[NodeId], name: &str| -> Option<(Arc<Document>, Rect)> {
+    // The art of `ids` alone, as an item named `name`, cut once for each crop the rows need in
+    // which it shows something.
+    let kinds = crop_kinds(rows);
+    let cuts_of = |ids: &[NodeId], name: &str| -> Vec<Cut> {
         let Some(crops) = &crops else {
-            return Some((doc.clone(), Rect::ZERO));
+            return vec![Cut { kind: CropKind::Art, doc: doc.clone(), region: Rect::ZERO }];
         };
-        crops.isolated(&doc.paint_order(ids.iter().copied()), name).map(|(d, r)| (Arc::new(d), r))
+        let ids = doc.paint_order(ids.iter().copied());
+        let cut = |kind: &CropKind| crops.isolated_as(&ids, name, *kind).map(|(d, region)| Cut { kind: *kind, doc: Arc::new(d), region });
+        kinds.iter().filter_map(cut).collect()
     };
+    // The same for a file of every row: `None` when one of the crops shows nothing.
+    let alone = |ids: &[NodeId], name: &str| Some(cuts_of(ids, name)).filter(|cuts| crops.is_none() || cuts.len() == kinds.len());
     // Each item's stem follows Windows' file-naming rules, and no two items share one, compared as
     // the item folders are (`fold`).
     let safe = |stems: Vec<String>| distinct_names_by(stems.iter().map(|s| safe_file_name(s)), fold);
-    let named = |pieces: Vec<(String, Arc<Document>, Option<usize>, Rect)>, fallback: &str| -> Vec<Item> {
+    let named = |pieces: Vec<(String, Vec<Cut>, Vec<CropKind>)>, fallback: &str| -> Vec<Item> {
         let stems = safe(unique_file_names_keeping_dots(pieces.iter().map(|(n, ..)| (n.as_str(), fallback.to_string()))));
-        pieces
-            .into_iter()
-            .zip(stems)
-            .map(|((name, doc, artboard, region), stem)| {
-                let drawn = Default::default();
-                Item { name, stem, doc, artboard, region, every_artboard: None, alone: true, drawn }
-            })
-            .collect()
+        pieces.into_iter().zip(stems).filter_map(|((name, cuts, empty), stem)| item_of(name, stem, cuts, empty)).collect()
     };
     if o.full_document {
         // The bounds of all visible art, as the one artboard of the files that aren't PDFs (a PDF
         // row writes every artboard of the document itself). It is named after the document: an
         // SVG of one artboard takes the artboard's name as its title (#3544), and this one stands
         // for the whole document.
-        let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
-            let bounds = crate::cmd::place::document::measured_full(doc, vectorcraft_render::encode::read_output_bounds)
-                .ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
-            (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
-        } else {
-            (doc.clone(), Rect::ZERO)
+        // Plots and drawings are measured by what they draw, as `useArtboards: false` measures them.
+        let measured = |kind: CropKind, base| match kind {
+            CropKind::Plot => full_art_bounds(doc, "hpgl", base),
+            CropKind::Drawing => full_art_bounds(doc, "dxf", base),
+            CropKind::Art | CropKind::Whole => crate::cmd::place::document::measured_full(doc, vectorcraft_render::encode::read_output_bounds),
         };
+        let mut cuts = vec![];
+        for kind in crop_kinds(rows) {
+            let only_pdf = || kind == CropKind::Art && rows.iter().all(|r| r.format.id == "pdf" || CropKind::of(r.format.id) != kind);
+            let Some(base) = art.filter(|_| !only_pdf()) else {
+                cuts.push(Cut { kind, doc: doc.clone(), region: Rect::ZERO });
+                continue;
+            };
+            let region = measured(kind, base).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+            cuts.push(Cut { kind, doc: Arc::new(single_artboard(doc, region, &doc.title)), region });
+        }
         let name = filename.to_string();
         let stem = safe_file_name(&name);
-        let drawn = Default::default();
-        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false, drawn }]);
+        let item = item_of(name, stem, cuts, Vec::new());
+        return Ok(item.map(|item| Item { every_artboard: Some(doc.clone()), alone: false, ..item }).into_iter().collect());
     }
     if let Some(ids) = &o.assets {
         let mut pieces = vec![];
@@ -1992,8 +2194,8 @@ fn items(
             if a.format_3d.is_some() {
                 return Err(bad(C, format!("asset {id} is a 3D asset: assets.export3D writes it")));
             }
-            let (d, r) = alone(&a.nodes, &a.name).ok_or_else(|| bad(C, format!("asset `{}` has no art to export", a.name)))?;
-            pieces.push((a.name.clone(), d, Some(0), r));
+            let cuts = alone(&a.nodes, &a.name).ok_or_else(|| bad(C, format!("asset `{}` has no art to export", a.name)))?;
+            pieces.push((a.name.clone(), cuts, Vec::new()));
         }
         if pieces.is_empty() {
             return Err(bad(C, "no assets to export"));
@@ -2005,8 +2207,8 @@ fn items(
         for id in ids {
             let layer = doc.node(NodeId(*id)).filter(|n| n.is_layer()).ok_or_else(|| bad(C, format!("no layer {id} (see layer.list)")))?;
             let name = layer.display_name();
-            let (d, r) = alone(&layer_art(*id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
-            pieces.push((name, d, Some(0), r));
+            let cuts = alone(&layer_art(*id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
+            pieces.push((name, cuts, Vec::new()));
         }
         if pieces.is_empty() {
             return Err(bad(C, "no layers to export"));
@@ -2021,12 +2223,18 @@ fn items(
         if each {
             for id in selected {
                 let name = doc.node(*id).map(|n| n.display_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Selection".into());
-                if let Some((d, r)) = alone(&[*id], &name) {
-                    pieces.push((name, d, Some(0), r));
+                let cuts = cuts_of(&[*id], &name);
+                // The rows in whose crop the object shows nothing write no file of it.
+                let empty = match art {
+                    Some(_) => kinds.iter().copied().filter(|kind| cuts.iter().all(|cut| cut.kind != *kind)).collect(),
+                    None => empty_crops(doc, *id, &kinds),
+                };
+                if empty.len() < kinds.len() {
+                    pieces.push((name, cuts, empty));
                 }
             }
-        } else if let Some((d, r)) = alone(selected, "Selection") {
-            pieces.push(("Selection".to_string(), d, Some(0), r));
+        } else if let Some(cuts) = alone(selected, "Selection") {
+            pieces.push(("Selection".to_string(), cuts, Vec::new()));
         }
         if pieces.is_empty() {
             return Err(bad(C, "the selection has no art to export"));
@@ -2047,9 +2255,20 @@ fn items(
             let a = doc.artboards.get(b);
             let name = a.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| stem.clone());
             let (region, drawn) = (a.map_or(Rect::ZERO, |a| a.rect), drawn.clone());
-            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, every_artboard: None, alone: false, drawn }
+            let (cuts, empty) = (Vec::new(), Vec::new());
+            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, cuts, empty, every_artboard: None, alone: false, drawn }
         })
         .collect())
+}
+
+/// The item of art that is cut out, each of `cuts` a document of that art on one artboard, and the
+/// crops in which it shows nothing, `empty`; `None` without a cut.
+fn item_of(name: String, stem: String, mut cuts: Vec<Cut>, empty: Vec<CropKind>) -> Option<Item> {
+    if cuts.is_empty() {
+        return None;
+    }
+    let Cut { doc, region, .. } = cuts.remove(0);
+    Some(Item { name, stem, doc, artboard: Some(0), region, cuts, empty, every_artboard: None, alone: true, drawn: Default::default() })
 }
 
 /// Keep the params of a successful export in the document (without `zip`, a delivery detail,

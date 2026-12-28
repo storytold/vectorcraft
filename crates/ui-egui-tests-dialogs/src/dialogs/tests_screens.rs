@@ -44,6 +44,31 @@ fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() 
     assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
 }
 
+/// The browser downloads a drawing and the images it links to as one ZIP, and a drawing without images as itself.
+#[test]
+fn a_web_download_keeps_a_drawing_with_its_images() {
+    let (mut app, log) = app(1, true);
+    let export = |app: &mut VectorcraftApp| {
+        open(app);
+        set(app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+        set(app, "subfolders", json!(false));
+        try_confirm(app).unwrap();
+    };
+    export(&mut app);
+    let pixels = vec![200; 8 * 8 * 4];
+    let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let image = craft_image_codecs::Image::from_raw(8, 8, layout, sample, pixels).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    export(&mut app);
+    let log = log.borrow();
+    let [(alone, _), (zipped, bytes)] = log.as_slice() else { panic!("a download for each export") };
+    assert_eq!((alone.as_str(), zipped.as_str()), ("Artboard-1.dxf", "Artboard-1.zip"));
+    let names = zip_names(bytes);
+    assert_eq!((names.len(), names[0].as_str()), (2, "Artboard-1.dxf"));
+    assert!(names[1].ends_with(".png"), "{names:?}");
+}
+
 #[test]
 fn filename_pattern_reuses_the_documents_saved_date() {
     let (mut app, log) = app(1, true);
@@ -617,9 +642,9 @@ fn a_refused_export_keeps_the_dialog_open_with_background_export_on() {
     let (mut app, _, files) = app_with_worker(2, &Gate::default());
     open(&mut app);
     set(&mut app, "folder", json!(temp_folder("refused").to_string_lossy().replace('\\', "/")));
-    set(&mut app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+    set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
     let e = try_confirm(&mut app).unwrap_err();
-    assert!(e.contains("Export for Screens writes png"), "{e}");
+    assert!(e.contains("Export for Screens writes "), "{e}");
     assert_eq!((kind(&app).as_deref(), app.ui.status.as_str()), (Some(export_for_screens::KIND), e.as_str()));
     assert!(app.background.jobs.is_empty() && written(&files).is_empty());
 }

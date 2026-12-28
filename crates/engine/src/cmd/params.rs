@@ -933,12 +933,12 @@ const NO_FORMAT: &str = "no format takes it (see document.formats)";
 /// Why a save option that no save format reads is refused.
 const NO_SAVE_FORMAT: &str = "no save format takes it (see file.formatOptions)";
 
-/// The format ids Export for Screens writes: the writable formats, those exporter plug-ins add
-/// included, but those it doesn't write.
+/// The format ids Export for Screens writes in this build: the writable formats, those exporter
+/// plug-ins add included, but those it doesn't write.
 pub fn screen_formats() -> Vec<&'static str> {
-    use super::fileio::{FORMATS, SCREEN_UNWRITTEN_FORMATS, plugin_formats};
+    use super::fileio::{FORMATS, plugin_formats, writes_for_screens};
     let added = plugin_formats();
-    FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write && !SCREEN_UNWRITTEN_FORMATS.contains(&f.id)).map(|f| f.id).collect()
+    FORMATS.iter().chain(added.iter().copied()).filter(|f| writes_for_screens(f)).map(|f| f.id).collect()
 }
 
 /// The keys a format row of Export for Screens, and the settings of a format, take: the row's own
@@ -976,11 +976,11 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The settings of a format in Export for Screens without the keys the export refuses in them
+/// The settings of format `format` in Export for Screens without the keys the export refuses in them
 /// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
-/// only a row of `formats` sets.
-pub fn drop_unread_format_settings(settings: &mut serde_json::Map<String, Value>) {
-    settings.retain(|k, _| !super::fileio::SCREEN_ROW_KEYS.contains(&k.as_str()));
+/// only a row of `formats` sets. DXF and DWG settings keep `scale`, an option of the drawing.
+pub fn drop_unread_format_settings(format: &str, settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::is_screen_row_key(format, k));
     drop_unread_row_options(settings);
 }
 
