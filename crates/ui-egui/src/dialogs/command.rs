@@ -9,6 +9,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::centerline_preview::CenterlinePreview;
 use super::form;
@@ -69,6 +70,9 @@ struct Open {
     opening: Map<String, Value>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
     fixed: Map<String, Value>,
+    /// The file access of the caller that sent the fixed parameters, which can name a file: the command keeps to it
+    /// whoever answers the dialog. `None` without fixed parameters.
+    fixed_scope: Option<ScopeHandle>,
     /// Area Type Options: the Row Gutter as it opened on rows without a gutter of their own, while it is still that.
     linked: Option<f64>,
     previews: bool,
@@ -198,13 +202,18 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let ok_token = token.clone();
     let cancel_token = token.clone();
     let options = HeldOptions { cancel: Some(Box::new(move |app: &mut VectorcraftApp| cancel(app, &cancel_token))), ..Default::default() };
-    let id = open_held_with(app, dialog, move |app, answer| confirm(app, &ok_token, &answer.fields).map(|_| ()), options).ok_or("no window")?;
+    let fixed_scope = (!fixed.is_empty()).then(ScopeHandle::capture_roots);
+    let ok_scope = fixed_scope.clone();
+    let id =
+        open_held_with(app, dialog, move |app, answer| within(ok_scope.clone(), || confirm(app, &ok_token, &answer.fields).map(|_| ())), options)
+            .ok_or("no window")?;
     app.command_dialog.open = Some(Open {
         id,
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
         fixed,
+        fixed_scope,
         linked,
         previews,
         preview: LivePreview::default(),
@@ -270,10 +279,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(mut open) = app.command_dialog.open.take() else {
         return;
     };
-    step(app, &mut open);
+    within(open.fixed_scope.clone(), || step(app, &mut open));
     // Nothing the step runs opens a dialog; a holder set meanwhile is the newer one.
     if app.command_dialog.open.is_none() {
         app.command_dialog.open = Some(open);
+    }
+}
+
+/// Runs `f` with the file access of `scope` as well as the caller's own; with none, as the caller.
+fn within<T>(scope: Option<ScopeHandle>, f: impl FnOnce() -> T) -> T {
+    match scope {
+        Some(scope) => scope.within_current().run(f),
+        None => f(),
     }
 }
 

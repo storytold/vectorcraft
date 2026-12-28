@@ -68,9 +68,42 @@ pub(crate) struct DialogWork {
     closed_given: Vec<String>,
     /// A dialog without a path from automation closed since the last completed pump.
     closed_person: bool,
+    /// Text that injected input typed and a field may still commit.
+    typed: TypedText,
     /// The person's own access, while the pump that runs is confined for a path that automation gave.
     #[cfg(not(target_arch = "wasm32"))]
     person_access: Option<file_access::ScopeHandle>,
+}
+
+/// The field that holds text injected input typed, while it may still commit it: a field commits when it loses the focus.
+#[derive(Default)]
+pub(crate) struct TypedText {
+    field: Option<egui::Id>,
+    /// The field had lost the focus by the end of the last pass; it can still commit in this one.
+    left: bool,
+}
+
+impl TypedText {
+    /// Whether a path that a field commits in this pass can be automation's.
+    pub(crate) fn pending(&self) -> bool {
+        self.field.is_some()
+    }
+
+    /// Looks at the focus and the input at the end of a pass of `ctx`, once its fields are drawn.
+    pub(crate) fn end_pass(&mut self, ctx: &egui::Context, automated: bool) {
+        use egui::{Event, Key};
+        let focused = ctx.memory(|memory| memory.focused());
+        let edits = |event: &Event| match event {
+            Event::Text(_) | Event::Paste(_) | Event::Ime(_) | Event::Cut => true,
+            Event::Key { key, pressed, .. } => *pressed && matches!(key, Key::Backspace | Key::Delete | Key::Y | Key::Z),
+            _ => false,
+        };
+        if automated && focused.is_some() && ctx.input(|input| input.events.iter().any(edits)) {
+            *self = Self { field: focused, left: false };
+        } else if self.field.is_some() && self.field != focused {
+            *self = Self { field: self.field.filter(|_| !self.left), left: !self.left };
+        }
+    }
 }
 
 /// A dialog's opening: the tag of its egui context, whose host numbers its own openings, the dialog and its serial.
@@ -349,7 +382,12 @@ impl VectorcraftApp {
         // The OKs of the requests are filed already: one first seen here came from the pass.
         let automated = self.automation_is_acting();
         self.note_held_oks(automated);
-        self.note_dialog_paths(automated, &Value::Null, false);
+        // A field can commit in the person's pass what injected input typed in it before.
+        let typed = self.dialog_work.typed.pending();
+        if let Some(ctx) = &self.ui_ctx {
+            self.dialog_work.typed.end_pass(ctx, automated);
+        }
+        self.note_dialog_paths(automated || typed, &Value::Null, false);
         let request_pump = self.dialog_work.is_automated();
         let confined = request_pump || self.dialog_work.confines_answers();
         let roots = self.automation_roots.clone().filter(|_| confined);
@@ -559,6 +597,41 @@ mod tests {
         let both = ["folder", "destinationFolder"].map(|field| (field.to_owned(), "/mine".to_owned()));
         work.note_paths(vec![(opening, both.to_vec())], true, &Value::Null, false);
         assert!(work.confines_answers(), "automation wrote the person's path in another field");
+    }
+
+    /// Text that injected input typed stays automation's until its field has lost the focus, and one pass more. A click or a
+    /// caret move in the field does not end it.
+    #[test]
+    fn typed_text_is_automations_until_its_field_loses_the_focus() {
+        use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let mut typed = TypedText::default();
+        let (field, next) = (Id::unique("field"), Id::unique("next"));
+        // Whether text is pending after a pass that ends with the focus on `focus`.
+        let mut pass = |event: Option<Event>, automated: bool, focus: Id| {
+            let input = egui::RawInput { events: event.into_iter().collect(), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.memory_mut(|memory| memory.request_focus(focus));
+                typed.end_pass(ui.ctx(), automated);
+            })
+            .textures_delta
+            .clear();
+            typed.pending()
+        };
+        let text = |text: &str| Some(Event::Text(text.into()));
+        let arrow = Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let click = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        for (step, event, automated, focus, pending) in [
+            ("the person types", text("/mine"), false, field, false),
+            ("automation moves the caret", Some(arrow), true, field, false),
+            ("automation types", text("/theirs"), true, field, true),
+            ("the person clicks in the field", Some(click), false, field, true),
+            ("and waits", None, false, field, true),
+            ("the focus moves on", None, false, next, true),
+            ("the field had a pass to commit", None, false, next, false),
+        ] {
+            assert_eq!(pass(event, automated, focus), pending, "{step}");
+        }
     }
 
     #[test]

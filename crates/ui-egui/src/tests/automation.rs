@@ -1358,6 +1358,58 @@ fn a_pump_that_panics_after_closing_a_requests_held_dialog_confines_the_next_one
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A person's pump that stops with a panic after it closed a dialog with a request's path leaves the next pump confined,
+/// and none after that.
+#[test]
+fn a_persons_pump_that_panics_keeps_the_given_path_for_the_next_one() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+    const KEY: &str = "testGivenPathPanic";
+    let (mut app, _tx, base) = confined("given-path-panic");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let mut fields = DialogFields::new();
+    fields.set("folder", String::new());
+    let rows = || vec![Param::new("folder", "Folder", ParamKind::text(""))];
+    let id = host.with(|h| h.open(HostedParamDialog::new(&ctx, KEY, fields, move |_| ParamDialog::new(KEY, "Test dialog", rows()))));
+    answer_dialog(&mut app, id, &[], false);
+    app.ui.answering_control = true;
+    answer_dialog(&mut app, id, &[("folder", json!(s(base.join("outside"))))], false);
+    app.ui.answering_control = false;
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.with_dialog_origin(|_| {
+            assert!(host.with(|h| h.cancel_by_id(&ctx, id)));
+            panic!("the rest of the pump does not run");
+        });
+    }));
+    assert!(stopped.is_err(), "the pump stopped with a panic");
+    assert!(!app.answered_access().0.is_confined(), "the person's own access is back");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A parameter dialog that a request opened with a file in its fixed parameters writes that file only inside the roots,
+/// also when the person answers it. The person's own dialog writes where the person wants.
+#[test]
+fn a_file_in_a_requests_fixed_parameters_stays_inside_the_write_root() {
+    for by_request in [true, false] {
+        let (mut app, tx, base) = confined("fixed-params");
+        app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+        let copy = base.join("outside/copy.vectorcraft");
+        let params = json!({"command": "file.saveCopy", "label": "Save a Copy", "params": {"__params": {"path": s(copy.clone())}}});
+        if by_request {
+            let r = request(&mut app, &tx, "engine.execute", json!({"command": "ui.paramDialog", "params": params}));
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            app.run("ui.paramDialog", params).unwrap();
+        }
+        person_confirms(&mut app, &[]);
+        assert_eq!(copy.is_file(), !by_request, "opened by a request: {by_request}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A dialog request that is refused leaves nothing for a pump, so what the person answers next keeps the person's access,
 /// also when the window drew no frame in between.
 #[test]

@@ -275,13 +275,14 @@ impl AutomationRoots {
     }
 
     /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
-    /// these roots of the same kind.
+    /// these roots of the same kind and, on Windows, these roots allow lookup on each network share
+    /// that `other` does.
     pub fn contains(&self, other: &Self) -> bool {
         self.read.contains(&other.read) && self.write.contains(&other.write)
     }
 
     /// Whether these roots and `other` let the same files be read: each read root of either lies
-    /// inside a read root of the other.
+    /// inside a read root of the other and, on Windows, both allow lookup on the same network shares.
     pub fn same_reads(&self, other: &Self) -> bool {
         self.read.contains(&other.read) && other.read.contains(&self.read)
     }
@@ -2052,6 +2053,9 @@ mod tests {
         let b = scope(r"\\second\share\art", r"\\COMMON\SHARE\two");
         let ab = a.intersect(&b);
         let ba = b.intersect(&a);
+        // The folders are the same; on Windows each scope also has a share the other lacks.
+        assert_eq!((a.contains(&b), a.same_reads(&b)), (!cfg!(windows), !cfg!(windows)));
+        assert_eq!((a.contains(&ab), ab.same_reads(&ba)), (true, true));
         for (path, first, second, both) in [
             (r"\\first\share\x.svg", true, false, false),
             (r"\\second\share\x.svg", false, true, false),

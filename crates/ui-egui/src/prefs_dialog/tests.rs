@@ -2763,8 +2763,17 @@ fn a_typed_folder_is_saved() {
     }
 }
 
+/// A folder that injected input typed is confined, also when the person's Tab puts it in the row.
 #[test]
 fn apply_confines_a_folder_typed_during_an_automated_pass() {
+    for person_tabs in [false, true] {
+        apply_a_folder_automation_typed(person_tabs);
+    }
+}
+
+/// Apply on a folder outside the roots that injected input typed, left with the person's Tab or an injected one, and then
+/// on the person's folder.
+fn apply_a_folder_automation_typed(person_tabs: bool) {
     use egui::accesskit::{Action, Role};
     use vectorcraft_engine::file_access::AutomationRoots;
 
@@ -2785,10 +2794,16 @@ fn apply_confines_a_folder_typed_during_an_automated_pass() {
     let outside = outside.to_string_lossy().into_owned();
     a.ui.answering_control = true;
     app_tree(&mut a, vec![egui::Event::Text(outside.clone())]);
+    a.ui.answering_control = !person_tabs;
+    // The text waits in the field: frames without input do not commit it.
+    for _ in 0..3 {
+        app_tree(&mut a, vec![]);
+    }
     app_tree(
         &mut a,
         vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
     );
+    settled_tree(&mut a);
     a.ui.answering_control = false;
     assert_eq!(field(&a, key), json!(outside));
 

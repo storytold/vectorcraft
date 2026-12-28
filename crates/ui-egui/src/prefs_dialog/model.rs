@@ -1021,6 +1021,11 @@ impl PreferencesModel for Live<'_> {
                 let hint = self.folder_hint(key);
                 let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
                 let touched = output.changed || output.picked.is_some();
+                // The field commits in a later pass, which can be the person's, what injected input typed in it.
+                if self.w.typed.pending() && output.changed && output.picked.is_none() {
+                    let folder = self.w.draft.get::<Value>(key).unwrap_or_default();
+                    self.w.remember_folder_field(key, &folder);
+                }
                 if touched {
                     // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
                     self.w.touched.insert(key.to_string());

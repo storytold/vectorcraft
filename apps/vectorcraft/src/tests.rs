@@ -1491,6 +1491,11 @@ fn a_control_port_without_a_token_given_still_asks_every_connection_for_one() {
     let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!((&reply["ok"], &reply["error"]), (&serde_json::json!(false), &serde_json::json!("authentication required")));
     assert!(requests.try_recv().is_err(), "the request did not reach the window");
+
+    // A token that is no token is an error, so the window does not open with a port anyone could use.
+    assert_eq!(control.consume("--control-token=short", &mut std::iter::empty()), Ok(true));
+    let refusal = craft::automation::security::validate_token("short").unwrap_err().to_string();
+    assert_eq!(token_of(&control.options()), Err(refusal));
 }
 
 #[cfg(any(unix, windows))]

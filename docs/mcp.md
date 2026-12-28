@@ -45,10 +45,10 @@ the window stops listening and removes the file.
 Every file an agent's request opens or saves in the window stays inside the agent folders: those set in
 *Edit › Preferences › AI Integrations*, or `Documents/ArtCraft/Agents/VectorCraft` when none is set (made when
 first used). A request outside them is refused, as with `--automation-read-root`. The person at the keyboard
-is not confined, with one exception: when the person answers a dialog that holds a path the agent supplied,
-the work stays inside the agent folders. To lift the limit, replace
-the paths the agent supplied or dismiss the dialog and start again. The `agent_folders` tool tells the agent
-which folders it may use. See the [Control protocol](control-protocol.md).
+is not confined, except in some dialogs. When the person answers a dialog that holds a path the agent supplied,
+the work stays inside the agent folders. To lift the limit, replace the paths the agent supplied or dismiss the
+dialog and start again. The [Control protocol](control-protocol.md) lists the other cases in which an answer is
+confined, and those that only dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
 
 While agents may use VectorCraft but it is closed, Preferences › AI Integrations chooses what plain `mcp`
 does: open VectorCraft and wait for it (the default), run the call in a session without a window confined to

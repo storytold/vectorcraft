@@ -217,6 +217,8 @@ pub struct PrefsWindow {
     given_folders: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
     /// The folder values before an automated pass, also used when that pass applies the draft.
     folders_before_pass: Option<FolderValues>,
+    /// Text that injected input typed and a folder row may still commit.
+    typed: crate::app::TypedText,
     /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
     /// opens; `None` where there is no home folder (the web).
     templates_default: Option<String>,
@@ -508,6 +510,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         automated: false,
         given_folders: Default::default(),
         folders_before_pass: None,
+        typed: Default::default(),
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
         searching: false,
@@ -555,6 +558,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             .show(ui, &mut live)
     };
     w.remember_folder_edits();
+    w.typed.end_pass(ui.ctx(), automated);
     w.state = state;
     if let Some(page) = w.go_to.take() {
         w.state.selected = page.to_string();
