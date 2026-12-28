@@ -187,6 +187,8 @@ struct Mapper {
     tile_pixels: usize,
     /// The pixels past those of one chunk, which are read only while memory is free for them.
     more_tile_pixels: usize,
+    /// Most objects that one chunk of the file may make: [`MAX_NODES`], or fewer in a test.
+    chunk_nodes: usize,
     /// Most objects that all the chunks of the file may make.
     most_nodes: usize,
     /// The free memory ran out: nothing more is made, and [`Mapper::finish`] fails.
@@ -258,6 +260,7 @@ impl Mapper {
             patterns: HashMap::new(),
             tile_pixels: MAX_TILE_PIXELS,
             more_tile_pixels: 0,
+            chunk_nodes: MAX_NODES,
             most_nodes: MAX_NODES,
             no_memory: false,
         }
@@ -267,7 +270,7 @@ impl Mapper {
     fn in_chunks(mut self, chunks: Chunks) -> Self {
         self.tile_pixels = chunks.count(MAX_TILE_PIXELS);
         self.more_tile_pixels = self.tile_pixels - MAX_TILE_PIXELS;
-        self.most_nodes = chunks.count(MAX_NODES);
+        self.most_nodes = chunks.count(self.chunk_nodes);
         self
     }
 
@@ -361,7 +364,7 @@ impl Mapper {
         // to a buffer for twice as many.
         let made = self.out.len();
         let grown = if made == self.out.capacity() { 2 * made } else { 0 };
-        if made >= MAX_NODES && (grown > 0 || made.is_multiple_of(MAX_NODES / MEMORY_CHECKS)) {
+        if made >= self.chunk_nodes && (grown > 0 || made.is_multiple_of(self.chunk_nodes / MEMORY_CHECKS)) {
             self.no_memory = need_memory(grown.saturating_mul(OBJECT_BYTES) as u64).is_err();
         }
         if !self.no_memory {
@@ -998,7 +1001,7 @@ impl Mapper {
     /// memory for a second copy of the objects' own parts.
     fn has_room_to_finish(&self) -> bool {
         let size = OBJECT_BYTES.saturating_mul(self.out.len());
-        !self.no_memory && (self.out.len() <= MAX_NODES || need_memory(size as u64).is_ok())
+        !self.no_memory && (self.out.len() <= self.chunk_nodes || need_memory(size as u64).is_ok())
     }
 
     /// The document: what was drawn on one layer, clipped art in clipping groups. An error when there is
@@ -1572,11 +1575,15 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn the_object_limit_holds_for_each_chunk_of_a_file() {
+        // The objects of one chunk here: the limit of the app would take gigabytes.
+        const NODES: usize = 1 << 14;
         // `free` while the objects are made, and `left` when they move into the document.
         let made = |chunks: u64, free: u64, left: u64| {
-            let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0)).in_chunks(Chunks::of(chunks * CHUNK_BYTES, CHUNK_BYTES));
+            let m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+            assert_eq!(m.chunk_nodes, MAX_NODES);
+            let mut m = Mapper { chunk_nodes: NODES, ..m }.in_chunks(Chunks::of(chunks * CHUNK_BYTES, CHUNK_BYTES));
             assert_eq!(m.tile_pixels, chunks as usize * MAX_TILE_PIXELS);
-            let squares = std::iter::repeat_with(|| (square(), BlendMode::Normal)).take(2 * MAX_NODES + 1);
+            let squares = std::iter::repeat_with(|| (square(), BlendMode::Normal)).take(2 * NODES + 1);
             with_free(Some(free), None, || m.items(squares)).unwrap();
             let made = m.out.len();
             let lost = Lost { skipped: 0, images: 0, clips: 0, rops: 0 };
@@ -1586,14 +1593,14 @@ mod tests {
         let all = u64::MAX;
         let too_many = vec![TOO_MANY.to_string()];
         // The first chunk's objects need no look at the free memory.
-        assert_eq!(made(1, 0, 0), Ok((MAX_NODES, too_many.clone())));
-        assert_eq!(made(2, all, all), Ok((2 * MAX_NODES, too_many)));
-        assert_eq!(made(3, all, all), Ok((2 * MAX_NODES + 1, vec![])));
+        assert_eq!(made(1, 0, 0), Ok((NODES, too_many.clone())));
+        assert_eq!(made(2, all, all), Ok((2 * NODES, too_many)));
+        assert_eq!(made(3, all, all), Ok((2 * NODES + 1, vec![])));
         // Without the memory for more, the import stops after the first chunk's objects.
         let memory = SourceError::Memory.to_string();
-        assert_eq!(made(3, 0, all), Err((MAX_NODES, memory.clone())));
+        assert_eq!(made(3, 0, all), Err((NODES, memory.clone())));
         // Enough to make the objects, and not enough to move them into the document.
-        assert_eq!(made(3, all, SPARE_MEMORY), Err((2 * MAX_NODES + 1, memory)));
+        assert_eq!(made(3, all, SPARE_MEMORY), Err((2 * NODES + 1, memory)));
     }
 
     #[test]

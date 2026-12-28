@@ -20,7 +20,7 @@ use crate::ReadError;
 const CHUNK_BYTES: u64 = 4 << 20;
 /// Most objects an import makes for each chunk of the file (a hostile file can't exhaust memory with
 /// them). Past the first chunk's, the free memory is checked too.
-const MAX_NODES: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
+const MAX_NODES: usize = 1 << 20;
 /// Objects reaching further than this from the origin (points, well inside the canvas) are left
 /// out: they come from damaged or hostile coordinates. Clips reaching further are cut to what they
 /// clip.
