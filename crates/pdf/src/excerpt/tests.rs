@@ -18,8 +18,13 @@ const DATA: usize = SIDE * SIDE * 3;
 
 /// An RGB image XObject of [`DATA`] bytes, all of them the letter `fill`, whose dictionary gives `length`.
 fn image(fill: &str, length: &str) -> String {
-    let dict =
-        format!("<< /Type /XObject /Subtype /Image /Width {SIDE} /Height {SIDE} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {length} >>");
+    rgb_image(fill, length, "")
+}
+
+fn rgb_image(fill: &str, length: &str, entries: &str) -> String {
+    let dict = format!(
+        "<< /Type /XObject /Subtype /Image /Width {SIDE} /Height {SIDE} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {length} {entries}>>"
+    );
     format!("{dict}\nstream\n{}\nendstream", fill.repeat(DATA))
 }
 
@@ -70,6 +75,7 @@ fn a_page_opens_from_the_part_of_the_file_that_it_needs() {
     let file = two_pages();
     for (page, (own, other)) in [("aaaa", "bbbb"), ("bbbb", "aaaa")].into_iter().enumerate() {
         let part = excerpt_of(&file, &[page]).unwrap();
+        assert_eq!(&part[..8], b"%PDF-1.5");
         assert!(part.len() < file.len() * 2 / 3, "{} of {} bytes", part.len(), file.len());
         assert!(holds(&part, own) && !holds(&part, other));
         assert_eq!(crate::info(&part, None).unwrap().pages.len(), 2);
@@ -98,47 +104,100 @@ fn the_data_of_small_images_is_left_unread() {
     assert!(read.get() < bytes.len() as u64 / 2, "{} of {} bytes", read.get(), bytes.len());
 }
 
-/// `file` with an update that writes its page `number` again to draw image `image`.
-fn updated(mut file: Vec<u8>, number: usize, image: usize) -> Vec<u8> {
-    let previous = rfind(&file, b"startxref").and_then(|at| Lexer::at(&file, at + 9).next()).map(|t| t.1).unwrap();
-    let previous = String::from_utf8(file[previous..].iter().copied().take_while(u8::is_ascii_digit).collect()).unwrap();
-    let at = file.len();
-    write!(
-        file,
-        "{number} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents {} 0 R /Resources << /XObject << /Im {image} 0 R >> >> >>\nendobj\n",
-        number + 1
-    )
-    .unwrap();
+/// Appends a revision with the given objects.
+fn updated(mut file: Vec<u8>, objects: &[(usize, String)]) -> Vec<u8> {
+    let previous = last_section(Source::Borrowed(&file)).unwrap();
+    let mut rows = String::new();
+    for (number, object) in objects {
+        let at = file.len();
+        rows += &format!("{number} 1\n{at:010} 00000 n \n");
+        write!(file, "{number} 0 obj\n{object}\nendobj\n").unwrap();
+    }
     let xref = file.len();
-    write!(file, "xref\n{number} 1\n{at:010} 00000 n \ntrailer\n<< /Size 20 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n").unwrap();
+    let size = objects.iter().map(|(number, _)| number + 1).max().unwrap().max(20);
+    write!(file, "xref\n{rows}trailer\n<< /Size {size} /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n").unwrap();
     file
+}
+
+#[test]
+fn an_inherited_form_keeps_its_image_and_soft_mask() {
+    let first = first_extra(2);
+    let content = "q 50 0 0 50 10 10 cm /Im Do Q";
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Im {} 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+        first + 1,
+        content.len()
+    );
+    let rgb = rgb_image("a", &DATA.to_string(), &format!("/SMask {} 0 R ", first + 2));
+    let alpha = "m".repeat(SIDE * SIDE);
+    let mask = format!(
+        "<< /Type /XObject /Subtype /Image /Width {SIDE} /Height {SIDE} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n{alpha}\nendstream",
+        alpha.len()
+    );
+    let small = format!(
+        "<< /Type /XObject /Subtype /Image /Width 101 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1010 >>\nstream\n{}\nendstream",
+        "s".repeat(1010)
+    );
+    let skipped = PdfPage { resources: format!("/XObject << /Im {} 0 R /Small {} 0 R >>", first + 3, first + 4), ..page(first + 3) };
+    let file = pdf_with(&[PdfPage::new(100.0, 100.0, "/Fm Do"), skipped], &[&form, &rgb, &mask, &image("b", &DATA.to_string()), &small], None);
+    let file = updated(
+        file,
+        &[
+            (2, format!("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /Resources << /XObject << /Fm {first} 0 R >> >> >>")),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".into()),
+        ],
+    );
+    let part = excerpt_of(&file, &[0]).unwrap();
+    assert_eq!([holds(&part, "aaaa"), holds(&part, "mmmm"), holds(&part, "bbbb"), holds(&part, "ssss")], [true, true, false, true]);
+    assert_eq!(imported(&part, 0), imported(&file, 0));
 }
 
 /// The newest revision of an object counts, and an image that only an older one drew is left out also
 /// when all the pages are asked for.
 #[test]
 fn the_newest_revision_of_a_page_is_read() {
-    let first = first_extra(2);
-    let file = updated(two_pages(), 3, first + 1);
+    let image = first_extra(2) + 1;
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /Im {image} 0 R >> >> >>");
+    let file = updated(two_pages(), &[(3, page)]);
     let part = excerpt_of(&file, &[0, 1]).unwrap();
     assert!(holds(&part, "bbbb") && !holds(&part, "aaaa"));
     assert_eq!(imported(&part, 0), imported(&file, 0));
 }
 
+#[test]
+fn a_page_tree_must_have_unique_kids_and_a_bounded_depth() {
+    let file = two_pages();
+    let tree = |kids: &str| format!("<< /Type /Pages /Kids [{kids}] /Count 2 >>");
+    for (why, kids) in [("repeated kid", "3 0 R 3 0 R"), ("cycle", "2 0 R 3 0 R")] {
+        assert_eq!(excerpt_of(&updated(file.clone(), &[(2, tree(kids))]), &[0]), None, "{why}");
+    }
+
+    let first = 20;
+    let mut chain = vec![(2, tree(&format!("{first} 0 R")))];
+    chain.extend((first..first + MAX_TREE_DEPTH).map(|node| {
+        let kid = if node + 1 == first + MAX_TREE_DEPTH { 3 } else { node + 1 };
+        (node, tree(&format!("{kid} 0 R")))
+    }));
+    assert_eq!(excerpt_of(&updated(file, &chain), &[0]), None, "too deep");
+}
+
+fn deflated(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+const PNG_XREF: &str = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 >>";
+
 /// A PDF whose dictionaries are in an object stream, and whose cross-reference stream has the predictor
 /// that writers use. Its two pages draw an image each.
-fn compressed() -> Vec<u8> {
+fn compressed(parms: &str, encode_xref: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let packed = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << /XObject << /Im 7 0 R >> >> >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << /XObject << /Im 8 0 R >> >> >>",
     ];
-    let deflated = |data: &[u8]| {
-        let mut encoder = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
-        encoder.write_all(data).unwrap();
-        encoder.finish().unwrap()
-    };
     let (mut index, mut objects) = (String::new(), String::new());
     for (i, object) in packed.iter().enumerate() {
         index += &format!("{} {} ", i + 1, objects.len());
@@ -174,8 +233,7 @@ fn compressed() -> Vec<u8> {
         predicted.extend(row.iter().zip(above).map(|(byte, up)| byte.wrapping_sub(up)));
         above = *row;
     }
-    let data = deflated(&predicted);
-    let parms = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 6 >>";
+    let data = encode_xref(&predicted);
     write!(file, "9 0 obj\n<< /Type /XRef /Size 10 /W [1 4 1] /Root 1 0 R {parms} /Length {} >>\nstream\n", data.len()).unwrap();
     file.extend_from_slice(&data);
     write!(file, "\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").unwrap();
@@ -184,10 +242,64 @@ fn compressed() -> Vec<u8> {
 
 #[test]
 fn pages_in_an_object_stream_are_read() {
-    let file = compressed();
+    let mut file = compressed(PNG_XREF, deflated);
+    file[..8].copy_from_slice(b"%PDF-1.7");
     let part = excerpt_of(&file, &[1]).unwrap();
+    assert_eq!(&part[..8], b"%PDF-1.7");
     assert!(holds(&part, "bbbb") && !holds(&part, "aaaa"));
     assert_eq!(imported(&part, 1), imported(&file, 1));
+}
+
+#[test]
+fn an_unreadable_structural_stream_has_no_excerpt() {
+    let cases = [
+        ("another filter", compressed("/Filter /ASCIIHexDecode", deflated)),
+        ("another predictor", compressed("/Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 6 >>", deflated)),
+        (
+            "damaged Flate data",
+            compressed(PNG_XREF, |rows| {
+                let mut data = deflated(rows);
+                data.pop();
+                data
+            }),
+        ),
+        ("incomplete predictor row", compressed(PNG_XREF, |rows| deflated(&rows[..rows.len() - 1]))),
+    ];
+    for (why, file) in cases {
+        assert_eq!(excerpt_of(&file, &[0]), None, "{why}");
+    }
+}
+
+#[test]
+fn png_filters_restore_each_row() {
+    let data = [0, 10, 21, 32, 1, 40, 216, 55, 2, 230, 21, 200, 3, 31, 252, 23, 4, 241, 27, 241];
+    assert_eq!(without_predictor(&data, 3).unwrap(), [10, 21, 32, 40, 0, 55, 14, 21, 255, 38, 25, 163, 23, 50, 148]);
+}
+
+#[test]
+fn free_rows_count_toward_the_limit_across_sections() {
+    for (older_stream, newer_stream) in [(false, false), (true, true), (false, true), (true, false)] {
+        let mut file = b"%PDF-1.5\n".to_vec();
+        let older = file.len();
+        append_free_section(&mut file, older_stream, "");
+        let newer = file.len();
+        append_free_section(&mut file, newer_stream, &format!("/Prev {older}"));
+        write!(file, "startxref\n{newer}\n%%EOF\n").unwrap();
+        let read = |limit| Table::read(Source::Borrowed(&file), limit).ok().map(|table| table.places.len());
+        assert_eq!((read(1), read(3), read(4)), (None, None, Some(0)), "{older_stream}, {newer_stream}");
+    }
+}
+
+fn append_free_section(file: &mut Vec<u8>, stream: bool, prev: &str) {
+    if stream {
+        write!(
+            file,
+            "3 0 obj\n<< /Type /XRef /Size 4 /Index [0 1 2 1] /W [1 0 0] /Root 1 0 R /Length 2 {prev} >>\nstream\n\0\0\nendstream\nendobj\n"
+        )
+        .unwrap();
+    } else {
+        write!(file, "xref\n0 1\n0000000000 65535 f \n2 1\n0000000000 00000 f \ntrailer\n<< /Size 4 /Root 1 0 R {prev} >>\n").unwrap();
+    }
 }
 
 /// Files that are read whole: the reader repairs them or tells what is wrong with them.

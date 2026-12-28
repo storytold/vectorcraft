@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Source, SourceError};
 
 use crate::encrypt::{Lexer, Obj, Tok, int};
@@ -41,8 +42,11 @@ const MAX_HEAD: u64 = 32 << 20;
 /// The most cross-reference sections followed.
 const MAX_SECTIONS: usize = 256;
 
-/// The most objects in use that the sections may list, all of them together.
+/// The most rows all cross-reference sections may declare, including free entries.
 const MAX_ENTRIES: usize = 1 << 20;
+
+/// The rows read between two looks at whether the read is canceled.
+const ROW_CHECK_INTERVAL: usize = 4096;
 
 /// The deepest page tree read.
 const MAX_TREE_DEPTH: usize = 64;
@@ -55,6 +59,7 @@ const MAX_TREE: usize = 50_000;
 const ROW: usize = 20;
 
 /// Why there is no excerpt.
+#[derive(Debug)]
 enum Stop {
     /// The file has to be read whole.
     Whole,
@@ -68,25 +73,34 @@ impl From<SourceError> for Stop {
     }
 }
 
+impl From<cancel::Cancelled> for Stop {
+    fn from(e: cancel::Cancelled) -> Self {
+        Self::Source(e.into())
+    }
+}
+
 type Step<T> = Result<T, Stop>;
 
 /// The part of the PDF `file` that an import of the pages `pick` gives reads, as a PDF of its own with
-/// all the pages. `pick` takes the number of pages and gives the indexes of those to import.
+/// all the pages. `pick` takes the page count and gives the zero-based indexes to import.
 ///
-/// `None` when the whole file has to be read instead: `pick` gives `None`, the file is encrypted,
-/// damaged or short, or the excerpt would leave out less than an eighth of it.
+/// `Ok(None)` requests a whole-file read when `pick` returns `None` or an index past the last page,
+/// the file is encrypted, damaged or short, or the excerpt would leave out less than an eighth.
+/// `Err` reports a source error and should be returned to the caller.
 pub fn excerpt(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Result<Option<Vec<u8>>, SourceError> {
-    match read(file, pick) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(Stop::Whole) => Ok(None),
-        Err(Stop::Source(e)) => Err(e),
-    }
+    let excerpt = match read(file, pick) {
+        Ok(bytes) => Some(bytes),
+        Err(Stop::Whole) => None,
+        Err(Stop::Source(e)) => return Err(e),
+    };
+    cancel::check()?;
+    Ok(excerpt)
 }
 
 fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Step<Vec<u8>> {
     let len = file.len();
     let version = file.head().get(..8).filter(|head| head.starts_with(b"%PDF-") && len >= MIN_FILE).ok_or(Stop::Whole)?;
-    let table = Table::read(file)?;
+    let table = Table::read(file, MAX_ENTRIES)?;
     let (mut objects, mut bodies) = (HashMap::new(), vec![]);
     for (&number, &place) in &table.places {
         let Place::At { offset, generation } = place else { continue };
@@ -103,8 +117,10 @@ fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Ste
     let images = images_drawn(&table, &objects, pick)?;
     for (body, limit) in bodies {
         let end = body.end(file, limit, &objects)?;
-        let unused = !images.contains(&body.number);
-        let left_out = body.stream.filter(|s| s.image && unused && end.saturating_sub(s.data) >= MIN_LEFT_OUT);
+        let left_out = match body.stream {
+            Some(stream) if stream.image && !images.contains(&body.number) && stream.length(&objects)? >= MIN_LEFT_OUT => Some(stream),
+            _ => None,
+        };
         kept.push(Kept { number: body.number, start: body.start, end, left_out });
     }
     kept.sort_by_key(|k| k.start);
@@ -118,6 +134,14 @@ fn read(file: Source<'_>, pick: impl FnOnce(usize) -> Option<Vec<usize>>) -> Ste
 /// `len` bytes at `at`.
 fn bytes_at(file: Source<'_>, at: u64, len: u64) -> Step<Vec<u8>> {
     file.read_at(at, len)?.ok_or(Stop::Whole)
+}
+
+/// Stops a canceled read, at every [`ROW_CHECK_INTERVAL`]th row.
+fn check_row(row: usize) -> Step<()> {
+    if row.is_multiple_of(ROW_CHECK_INTERVAL) {
+        cancel::check()?;
+    }
+    Ok(())
 }
 
 /// What `parse` makes of the bytes from `at` on, given more of them, up to `limit`, until it is `Some`.
@@ -197,6 +221,8 @@ fn repeats(dict: &Obj<'_>, keys: &[&[u8]]) -> bool {
 struct Section {
     places: Vec<(u32, Place)>,
     trailer: Trailer,
+    /// The rows that the older sections may still have.
+    rows_left: usize,
 }
 
 /// The cross-reference sections of a file as one.
@@ -209,22 +235,20 @@ struct Table {
 }
 
 impl Table {
-    fn read(file: Source<'_>) -> Step<Self> {
+    fn read(file: Source<'_>, mut rows_left: usize) -> Step<Self> {
         let len = file.len();
         let mut at = last_section(file)?;
         let (mut places, mut bounds) = (BTreeMap::new(), BTreeSet::from([len]));
-        let (mut newest, mut entries): (Option<Trailer>, usize) = (None, 0);
+        let mut newest = None;
         for _ in 0..MAX_SECTIONS {
             if at >= len || !bounds.insert(at) {
                 return Err(Stop::Whole);
             }
-            let Section { places: own, trailer } = section(file, at)?;
-            entries += own.len();
-            if entries > MAX_ENTRIES {
-                return Err(Stop::Whole);
-            }
+            let Section { places: own, trailer, rows_left: remaining } = section(file, at, rows_left)?;
+            rows_left = remaining;
             let mut listed = HashSet::new();
-            for (number, place) in own {
+            for (row, (number, place)) in own.into_iter().enumerate() {
+                check_row(row)?;
                 // Readers differ on which entry of a number counts.
                 if !listed.insert(number) {
                     return Err(Stop::Whole);
@@ -280,10 +304,10 @@ fn last_section(file: Source<'_>) -> Step<u64> {
 }
 
 /// The section at `at`: a table, or a stream.
-fn section(file: Source<'_>, at: u64) -> Step<Section> {
+fn section(file: Source<'_>, at: u64, rows_left: usize) -> Step<Section> {
     let len = file.len();
     if bytes_at(file, at, 4.min(len - at))? == b"xref" {
-        return grown(file, at, len, table_section);
+        return grown(file, at, len, |bytes| table_section(bytes, rows_left));
     }
     let (layout, data, length, coding) = grown(file, at, len, |bytes| {
         let mut lx = Lexer::at(bytes, 0);
@@ -297,12 +321,12 @@ fn section(file: Source<'_>, at: u64) -> Step<Section> {
         };
         Some(parts().ok_or(Stop::Whole))
     })?;
-    layout.section(&coding.decoded(file, data, length)?).ok_or(Stop::Whole)
+    layout.section(&coding.decoded(file, data, length)?, rows_left)
 }
 
 /// The cross-reference table that starts `bytes`, whose entries take [`ROW`] bytes each.
 /// `None` when more bytes are needed.
-fn table_section(bytes: &[u8]) -> Option<Step<Section>> {
+fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
     let mut lx = Lexer::at(bytes, 4);
     let number = |lx: &mut Lexer<'_>| match lx.next()? {
         (Tok::Word(w), start, end) => Some((u64::try_from(int(w)?).ok()?, start, end - start)),
@@ -313,11 +337,18 @@ fn table_section(bytes: &[u8]) -> Option<Step<Section>> {
         let mut look = lx.clone();
         if let (Tok::Word(b"trailer"), ..) = look.next()? {
             let trailer = Trailer::of(&look.object(0)?).ok_or(Stop::Whole);
-            return Some(trailer.map(|trailer| Section { places, trailer }));
+            return Some(trailer.map(|trailer| Section { places, trailer, rows_left }));
         }
         let (first, count) = (number(&mut lx)?.0, number(&mut lx)?.0);
+        let Some(remaining) = usize::try_from(count).ok().and_then(|count| rows_left.checked_sub(count)) else {
+            return Some(Err(Stop::Whole));
+        };
+        rows_left = remaining;
         let mut row = None;
-        for i in 0..count {
+        for (index, i) in (0..count).enumerate() {
+            if let Err(e) = check_row(index) {
+                return Some(Err(e));
+            }
             let (offset, start, digits) = number(&mut lx)?;
             let (own, _, own_digits) = number(&mut lx)?;
             if (digits, own_digits) != (10, 5) || row.is_some_and(|row| row != start) {
@@ -370,33 +401,33 @@ impl Layout {
     }
 
     /// The section that `data` holds, decoded.
-    fn section(self, mut data: &[u8]) -> Option<Section> {
-        let Self { widths, runs, trailer } = self;
-        if widths.iter().all(|width| *width == 0) {
-            return None;
+    fn section(self, mut data: &[u8], mut rows_left: usize) -> Step<Section> {
+        let Self { widths: [kind_width, second_width, third_width], runs, trailer } = self;
+        if kind_width + second_width + third_width == 0 {
+            return Err(Stop::Whole);
         }
         let mut places = vec![];
         for (first, count) in runs {
-            for i in 0..count {
-                if places.len() > MAX_ENTRIES {
-                    return None;
-                }
-                let mut field = |width: usize| {
-                    let (own, rest) = data.split_at_checked(width)?;
+            let count_usize = usize::try_from(count).map_err(|_| Stop::Whole)?;
+            rows_left = rows_left.checked_sub(count_usize).ok_or(Stop::Whole)?;
+            for (row, i) in (0..count).enumerate() {
+                check_row(row)?;
+                let mut field = |width: usize| -> Step<u32> {
+                    let (own, rest) = data.split_at_checked(width).ok_or(Stop::Whole)?;
                     data = rest;
-                    Some(own.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
+                    Ok(own.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
                 };
-                let [kind, second, third] = [field(widths[0])?, field(widths[1])?, field(widths[2])?];
-                let number = first.checked_add(i)?;
-                match if widths[0] == 0 { 1 } else { kind } {
+                let [kind, second, third] = [field(kind_width)?, field(second_width)?, field(third_width)?];
+                let number = first.checked_add(i).ok_or(Stop::Whole)?;
+                match if kind_width == 0 { 1 } else { kind } {
                     0 => {}
-                    1 => places.push((number, Place::At { offset: second.into(), generation: u16::try_from(third).ok()? })),
+                    1 => places.push((number, Place::At { offset: second.into(), generation: u16::try_from(third).map_err(|_| Stop::Whole)? })),
                     2 => places.push((number, Place::In { stream: second, index: third })),
-                    _ => return None,
+                    _ => return Err(Stop::Whole),
                 }
             }
         }
-        Some(Section { places, trailer })
+        Ok(Section { places, trailer, rows_left })
     }
 }
 
@@ -452,33 +483,56 @@ impl Coding {
             return Err(Stop::Whole);
         }
         let data = bytes_at(file, at, len)?;
+        cancel::check()?;
         if !self.flate {
             return Ok(data);
         }
-        let mut out = vec![];
-        let read = flate2::read::ZlibDecoder::new(data.as_slice()).take(MAX_DECODED as u64 + 1).read_to_end(&mut out);
-        if read.is_err() || out.len() > MAX_DECODED {
-            return Err(Stop::Whole);
-        }
+        let out = inflate(&data)?;
         match self.row {
-            Some(row) => without_predictor(&out, row).ok_or(Stop::Whole),
+            Some(row) => without_predictor(&out, row),
             None => Ok(out),
         }
     }
 }
 
+/// Inflates a complete zlib stream in bounded chunks.
+fn inflate(data: &[u8]) -> Step<Vec<u8>> {
+    let mut decoder = flate2::Decompress::new(true);
+    let mut chunk = [0; 32 << 10];
+    let mut out = vec![];
+    loop {
+        let used = decoder.total_in() as usize;
+        let input = data.get(used..used.saturating_add(chunk.len()).min(data.len())).ok_or(Stop::Whole)?;
+        let status = decoder.decompress(input, &mut chunk, flate2::FlushDecompress::None);
+        cancel::check()?;
+        let status = status.map_err(|_| Stop::Whole)?;
+        let end = decoder.total_out() as usize;
+        if end > MAX_DECODED {
+            return Err(Stop::Whole);
+        }
+        let written = chunk.get(..end.saturating_sub(out.len())).ok_or(Stop::Whole)?;
+        out.extend_from_slice(written);
+        if status == flate2::Status::StreamEnd {
+            return Ok(out);
+        }
+        if written.is_empty() && used == decoder.total_in() as usize {
+            return Err(Stop::Whole);
+        }
+    }
+}
+
 /// `data` without the PNG predictor of its rows of `row` bytes, each after a byte that names its filter.
-fn without_predictor(data: &[u8], row: usize) -> Option<Vec<u8>> {
-    // Before the memory for a row is taken.
+fn without_predictor(data: &[u8], row: usize) -> Step<Vec<u8>> {
     if data.len() <= row {
-        return None;
+        return Err(Stop::Whole);
     }
     let mut above = vec![0u8; row];
     let mut out = Vec::with_capacity(data.len());
-    for line in data.chunks(row.checked_add(1)?) {
-        let (filter, line) = line.split_first()?;
+    for (index, line) in data.chunks(row + 1).enumerate() {
+        check_row(index)?;
+        let (filter, line) = line.split_first().ok_or(Stop::Whole)?;
         if line.len() != row {
-            return None;
+            return Err(Stop::Whole);
         }
         let (mut left, mut corner) = (0u8, 0u8);
         for (byte, up) in line.iter().zip(&mut above) {
@@ -488,7 +542,7 @@ fn without_predictor(data: &[u8], row: usize) -> Option<Vec<u8>> {
                 2 => *up,
                 3 => left.midpoint(*up),
                 4 => paeth(left, *up, corner),
-                _ => return None,
+                _ => return Err(Stop::Whole),
             };
             corner = *up;
             left = byte.wrapping_add(guess);
@@ -496,7 +550,7 @@ fn without_predictor(data: &[u8], row: usize) -> Option<Vec<u8>> {
         }
         out.extend_from_slice(&above);
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The Paeth predictor of PNG: whichever of the three is nearest to `left + up - corner`.
@@ -794,13 +848,14 @@ impl Kept {
     }
 }
 
-/// The excerpt with the objects `kept`, which take `size` bytes.
+/// The excerpt with the objects `kept`, using at least PDF 1.5 for its cross-reference stream.
 fn write(file: Source<'_>, version: &[u8], table: &Table, kept: &[Kept], size: u64) -> Step<Vec<u8>> {
     // The reader takes 32-bit offsets from a cross-reference stream.
     let room = size.saturating_add(table.places.len() as u64 * 32).saturating_add(1 << 10);
     let room = u32::try_from(room).ok().and_then(|room| usize::try_from(room).ok()).ok_or(Stop::Whole)?;
     let mut out = Vec::new();
     out.try_reserve_exact(room).map_err(|_| SourceError::Memory)?;
+    let version = if matches!(version, [b'%', b'P', b'D', b'F', b'-', b'1', b'.', b'0'..=b'4']) { &b"%PDF-1.5"[..] } else { version };
     out.extend_from_slice(version);
     out.extend_from_slice(b"\n%\xE2\xE3\xCF\xD3\n");
     let mut offsets = HashMap::new();

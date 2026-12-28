@@ -3995,9 +3995,11 @@ empty `boxes`, and `thumbnail: 1` shows what that page prints. A page whose `Use
 opens at its size in points, the file's numbers times the `UserUnit` (one above 75,000 counts as 75,000), and
 `document.pdfInfo` gives its size and boxes in points too. A `.ai` whose editing data has its artboards in the units of
 such a page opens from that data at the page's size.
-With `path` and `pages`, `document.open` leaves the image data of the other pages in a `.pdf`, `.ai` or `.ait` file of 1 MB
-or more unread. It reads the whole file when that is encrypted or damaged, or when the images left out take less than an eighth of it.
-An image left out is not checked either, so one that is too large to decode does not keep the other pages from opening.
+When the built-in reader opens picked pages as editable art, `document.open` with `path` and `pages` (or `page`) skips unrelated
+image data in `.pdf`, `.ai` or `.ait` files of 1 MB or more. It still reads images shared with a picked page
+and images under 1 KB. It reads the whole file with `linkPages: true` or an importer plug-in, when the file is encrypted or damaged,
+or when the skipped image data takes less than an eighth of the file. A skipped image is not checked, so one that is too large
+to decode does not keep the picked pages from opening.
 `linkPages: true` (File › Open's Import PDF dialog: Import PDF pages as links) opens each page `pages` picks as a
 placed document linked to that page of the file, as `file.place` with `link` places one, instead of as editable art.
 Each page gets an artboard of its `cropTo` box (`bounding`: its art's bounds; a blank page gets its crop box), in a row from the left 36 pt apart, and

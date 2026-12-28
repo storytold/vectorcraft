@@ -136,7 +136,14 @@ fn a_pdf_whose_parts_do_not_do_is_read_whole() {
     std::fs::write(&path, pdf_with_images()).unwrap();
     let head = b"%PDF-1.4\n";
     assert!(opens_in_parts("art.pdf", head, &json!({"page": 1, "cropTo": "media", "linkPages": false})));
-    for p in [json!({}), json!({"cropTo": "media"}), json!({"pages": "1", "linkPages": true}), json!({"pages": "1", "importer": "plugin.any"})] {
+    assert!(opens_in_parts("art.pdf", head, &json!({"pages": "1", "params": {}})));
+    for p in [
+        json!({}),
+        json!({"cropTo": "media"}),
+        json!({"pages": "1", "linkPages": true}),
+        json!({"pages": "1", "importer": "plugin.any"}),
+        json!({"pages": "1", "params": {"a": 1}}),
+    ] {
         assert!(!opens_in_parts("art.pdf", head, &p), "{p}");
     }
     let open = |pages: &str| {
@@ -190,6 +197,46 @@ fn a_file_that_changes_while_it_opens_opens_no_document() {
         assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
         assert_eq!(s.documents().len(), 0);
     }
+}
+
+#[test]
+fn a_pdf_that_changes_during_a_picked_page_read_opens_no_document() {
+    let dir = TempDir::new("reader-pdf-changed");
+    let path = dir.join("art.pdf");
+    let bytes = pdf_with_images();
+    std::fs::write(&path, &bytes).unwrap();
+    let changed = std::cell::Cell::new(false);
+    let at = path.clone();
+    let len = bytes.len() as u64;
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total && !changed.replace(true) {
+            std::fs::File::options().write(true).open(&at).unwrap().set_len(len + 1).unwrap();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy(), "pages": "1"})));
+    assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.documents().len(), 0);
+}
+
+#[test]
+fn a_canceled_picked_page_read_opens_no_document() {
+    let dir = TempDir::new("reader-pdf-canceled");
+    let path = dir.join("art.pdf");
+    std::fs::write(&path, pdf_with_images()).unwrap();
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total {
+            cancel.cancel();
+        }
+    });
+    let mut s = Session::new();
+    FILES_READ.with(|r| r.borrow_mut().clear());
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy(), "pages": "1"})));
+    assert!(matches!(opened, Err(EngineError::Cancelled)), "{opened:?}");
+    assert_eq!(s.documents().len(), 0);
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
 }
 
 #[test]
