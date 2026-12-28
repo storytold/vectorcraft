@@ -12,8 +12,10 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
 use super::fountain;
+use super::portion::MemoryCheck;
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::swatches::FreeSwatchNames;
 use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
 
@@ -24,7 +26,7 @@ const MAX_DEPTH: usize = 256;
 const HAIRLINE: f64 = 0.25;
 /// The widest outline the CDR importer draws, in points.
 pub(super) const MAX_OUTLINE_WIDTH: f64 = 1000.0;
-/// Stops of editable gradients placed during a CDR import, master copies included.
+/// Stops of editable gradients placed for each chunk of a drawing, master copies included.
 const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
 #[cfg(test)]
@@ -39,7 +41,18 @@ fn count_name() {
     NAMES.with(|n| n.set(n.get() + 1));
 }
 
+/// Maps the objects of a drawing. The totals it allows hold for each of the drawing's chunks.
 pub(super) struct Builder {
+    /// How many chunks the drawing has.
+    pub(super) chunks: Chunks,
+    /// Whether mapping the drawing checks the free memory.
+    pub(super) checks_memory: bool,
+    /// How often the free memory was checked ([`Self::take_room`]).
+    pub(super) memory_checks: usize,
+    /// Checks the free memory for the bitmaps stored ([`Self::has_memory_for_pixels`]).
+    pub(super) pixel_memory: MemoryCheck,
+    /// The memory ran out, so what follows is left out and the import fails.
+    pub(super) no_memory: bool,
     pub(super) doc: Document,
     /// What mapping left out, as the reader's warning kinds.
     pub(super) notes: Vec<Warning>,
@@ -48,8 +61,8 @@ pub(super) struct Builder {
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
-    /// How many anchors and objects the document may still get ([`super::room::Room::FULL`] at the
-    /// start).
+    /// How many anchors and objects the document may still get ([`super::room::Room::of`] the chunks at
+    /// the start).
     pub(super) room: super::room::Room,
     /// Horizontal and vertical guidelines, as guides of the pages' artboards.
     pub(super) guide_list: Vec<Guide>,
@@ -130,15 +143,27 @@ pub(super) struct Builder {
 }
 
 impl Builder {
+    /// A builder with the limits of one chunk.
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::in_chunks(Chunks::default())
+    }
+
+    /// A builder with the import limits for each of a drawing's `chunks`.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
         let doc = Document::new(1.0, 1.0);
         Builder {
+            chunks,
+            checks_memory: chunks != Chunks::default(),
+            memory_checks: 0,
+            pixel_memory: MemoryCheck::default(),
+            no_memory: false,
             names: doc.free_swatch_names(),
             doc,
             notes: Vec::new(),
             pages_cut: false,
-            copies_left: super::MAX_MASTER_COPIES,
-            room: super::room::Room::FULL,
+            copies_left: chunks.count(super::MAX_MASTER_COPIES),
+            room: super::room::Room::of(chunks),
             guide_list: Vec::new(),
             guide_paths: Vec::new(),
             hidden_guides: Vec::new(),
@@ -150,13 +175,13 @@ impl Builder {
             spots_cut: false,
             bitmaps: HashMap::new(),
             bitmaps_seen: HashSet::new(),
-            recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
+            recolored_left: chunks.most(super::bitmaps::MAX_RECOLORED_PIXELS),
             patterns: HashMap::new(),
             vector_patterns: HashMap::new(),
             pattern_drawings: HashMap::new(),
-            pattern_art_left: super::vector_tiles::MAX_PATTERN_ART,
+            pattern_art_left: chunks.count(super::vector_tiles::MAX_PATTERN_ART),
             pattern_scale: 1.0,
-            cells_left: super::tiles::MAX_ALL_CELLS,
+            cells_left: chunks.count(super::tiles::MAX_ALL_CELLS),
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
@@ -165,13 +190,13 @@ impl Builder {
             text_strokes_approximated: false,
             text_repaired: false,
             text_straightened: false,
-            text_paths_left: super::text::MAX_TEXT_PATHS,
+            text_paths_left: chunks.count(super::text::MAX_TEXT_PATHS),
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
-            arrows: super::arrows::Made::new(),
+            arrows: super::arrows::Made::in_chunks(chunks),
             thin_heads: false,
-            fountain_stops_left: MAX_FOUNTAIN_STOPS,
+            fountain_stops_left: chunks.count(MAX_FOUNTAIN_STOPS),
         }
     }
 
@@ -259,6 +284,10 @@ impl Builder {
         }
         let mut out = Vec::with_capacity(objects.len());
         for o in objects.iter().rev() {
+            // The import fails, so what is made from here on is not used.
+            if self.no_memory {
+                break;
+            }
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
                 cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),

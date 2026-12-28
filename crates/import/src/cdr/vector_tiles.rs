@@ -16,8 +16,8 @@ use super::shapes::{Builder, MAX_OUTLINE_WIDTH, affine, in_range, outline_of, ou
 use super::tiles::{MAX_PATTERNS, MIN_TILE, lays_tiles, size_class};
 
 /// The total objects, subpaths, path segments and dashes allowed across copies of vector pattern
-/// drawings, excluding the clipping groups added around tiles. Fills needing more copies are
-/// left out.
+/// drawings for each chunk of the file, excluding the clipping groups added around tiles. Fills
+/// needing more copies are left out.
 pub(super) const MAX_PATTERN_ART: usize = 1 << 18;
 /// How far, in points, art may reach past its tile without being clipped to it.
 const EDGE: f64 = 1e-6;
@@ -91,7 +91,7 @@ impl Builder {
             self.cmyk = self.cmyk.saturating_add(*cmyk);
             return Some(Paint::Pattern { pattern: pattern.clone(), xf });
         }
-        if self.doc.patterns.len() >= MAX_PATTERNS {
+        if self.doc.patterns.len() >= self.chunks.count(MAX_PATTERNS) {
             return None;
         }
         let made = self.vector_swatch(&t.objects, (from_part * to_part).inverse(), Rect::new(0.0, 0.0, w, h), scale)?;

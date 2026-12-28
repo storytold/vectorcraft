@@ -19,8 +19,8 @@ use super::shapes::{self, Builder, affine, blend};
 /// A line break inside a paragraph, as type stores it.
 const LINE_BREAK: char = '\u{2028}';
 
-/// The most subpaths and segments of the paths that text is set along, each path counted for every
-/// text on it, since each text measures the path and holds a copy of it: VectorCraft's own limit.
+/// The most subpaths and segments of the paths that text is set along for each chunk of the drawing,
+/// each path counted for every text on it, since each text measures the path and holds a copy of it: VectorCraft's own limit.
 /// Text past it opens straight.
 pub(super) const MAX_TEXT_PATHS: usize = 1 << 18;
 
