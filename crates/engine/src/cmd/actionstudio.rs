@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pause Recording a Command Type",
             [],
             None,
-            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. An unknown id is an error → {id, paused}",
+            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entry. An unknown id is an error → {id, paused}",
             has_doc,
             set_pause_type
         ),
@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resume Recording All Command Types",
             [],
             None,
-            "{} untick every entry's pause-recording field, so every command type is recorded again → {cleared: true}",
+            "{} untick every entry's pause-recording field, so no command type is paused. Unticking applies the history limit, which can remove those entries → {cleared: true}",
             has_doc,
             clear_pause_types
         ),
@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio History Limit",
             [],
             None,
-            "{limit: a count of entries (0..=100000; 0 keeps none)} set the history limit: at most this many entries are kept, the oldest removable ones going first; locked entries stay. A negative, out-of-range or non-numeric limit is an error → {limit}",
+            "{limit: a count of entries (0..=100000)} set the history limit, removing the oldest removable entries first. Entries protected by locks or ticked pause fields are exempt, even at a limit of 0. A negative, out-of-range or non-numeric limit is an error → {limit}",
             has_doc,
             set_limit
         ),
