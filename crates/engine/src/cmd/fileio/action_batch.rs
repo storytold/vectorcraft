@@ -1348,6 +1348,7 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, na
         && let Some(folder) = run.dest_folder
         && let Some((path, id)) = web_folders.pending
         && file_identity(&path) == Some(id)
+        && super::may_write(&path.to_string_lossy()).is_ok()
         && std::fs::remove_dir(&path).is_ok()
     {
         for name in names_in_destination(&path, Path::new(folder)) {
