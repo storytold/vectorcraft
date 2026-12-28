@@ -9355,7 +9355,7 @@ impl Step<'_> {
         // art only when something else took it.
         let uncut = warp.is_some()
             && !images_before.is_empty()
-            && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::MAX_COPY_OBJECTS));
+            && warped.as_deref().is_some_and(|w| !w.images.is_empty() && !w.fits(art, crate::distort::max_copy_objects()));
         let mut kept = !kept_leaves.is_empty() || stayed > 0;
         if uncut || kept {
             let placed = put_back_kept_images(art, images_before, uncut, &mut kept_leaves, used);
@@ -10232,10 +10232,10 @@ fn copy_object(
 }
 
 /// How many nodes a Transform effect's copies can add to `art`, the art of opacity masks counted,
-/// before it holds [`crate::distort::MAX_COPY_OBJECTS`]. Below 0 for art that holds more already, so the
+/// before it holds [`crate::distort::max_copy_objects`]. Below 0 for art that holds more already, so the
 /// nodes that a copied object leaves out make room for copies only past that many.
 fn copy_room(art: &Node) -> Cell<isize> {
-    Cell::new(room_for(crate::distort::MAX_COPY_OBJECTS) - room_for(art.count_with_masks()))
+    Cell::new(room_for(crate::distort::max_copy_objects()) - room_for(art.count_with_masks()))
 }
 
 /// The room that `nodes` nodes take in [`copy_room`].
@@ -12405,14 +12405,14 @@ impl WarpedImages {
     /// Can `art` be measured by the pieces of the images under it that this table lists: does it have
     /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])?
     fn measures(&self, art: &Node) -> bool {
-        !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
+        !self.images.is_empty() && self.fits(art, crate::distort::max_copy_objects()) && vectorcraft_doc::live::has_work_room(self.pieces(art))
     }
 
     /// Before an effect takes `art`: a limit on the work without room to measure the images under it
     /// bent ([`Self::measures`]) refuses it. The effect would be placed by the bounds of the images
     /// unbent, also when it leaves an image without pieces ([`image_cut`]).
     fn refuse_unmeasured(&self, art: &Node) {
-        if !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
+        if !self.images.is_empty() && self.fits(art, crate::distort::max_copy_objects()) {
             let pieces = self.pieces(art);
             if !vectorcraft_doc::live::has_work_room(pieces) {
                 vectorcraft_doc::live::reserve_copy_work(pieces);
@@ -12521,7 +12521,7 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
 /// ([`vectorcraft_doc::live::reserve_copy_work`]). An image that a placement without an inverse keeps
 /// from being cut ([`image_cut`]) stays whole and takes no room.
 fn cut_warped_images(n: &mut Node, warped: &WarpedImages) -> bool {
-    cut_warped_images_within(n, warped, crate::distort::MAX_COPY_OBJECTS)
+    cut_warped_images_within(n, warped, crate::distort::max_copy_objects())
 }
 
 /// [`cut_warped_images`] with the art keeping to `max` nodes.

@@ -202,6 +202,35 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     }
 }
 
+/// A command run in the app, and a saved step that plays there, ask for no file when the one given is of the wrong type.
+#[test]
+fn a_file_of_the_wrong_type_asks_for_no_file() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    for command in ["file.open", "file.place"] {
+        for run in [VectorcraftApp::run, VectorcraftApp::replay] {
+            let error = run(&mut app, command, json!({"path": ["a.svg"]})).unwrap_err();
+            assert!(error.contains("`path` must be a string"), "{command}: {error}");
+            assert!(picker.requests().is_empty(), "{command}");
+        }
+    }
+}
+
+/// Place's own handler refuses a `paths` that is not a list, and reads the list beside a null `path`.
+#[test]
+fn direct_place_refuses_paths_that_are_not_a_list() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let empty = crate::place::run(&mut app, &json!({"path": null, "paths": []})).unwrap_err();
+    assert_eq!(empty, "paths: give at least one file");
+    let error = crate::place::run(&mut app, &json!({"paths": "a.svg"})).unwrap_err();
+    assert_eq!(error, "`paths` must be a list");
+    assert!(picker.requests().is_empty());
+    assert!(open_dialogs(&app).is_empty());
+}
+
 /// Save as PDF with View PDF after Saving, asked for by automation without a path: the save panel
 /// it opened answers as automation's, so the PDF is written but not opened in the viewer, even
 /// when a person picked the file. The person's own Save as PDF opens it.

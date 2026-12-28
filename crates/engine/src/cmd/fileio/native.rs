@@ -276,9 +276,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let native = match full {
         Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
             // Include available bytes without replacing missing, relinkable placed objects.
-            let mut original = doc.clone();
-            original.images = full.images;
-            Cow::Owned(original)
+            Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full))
         }
         other => other,
     };
@@ -378,9 +376,7 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
             (Cow::Owned(full), warnings) => {
                 // Include available files, retaining placed objects even when their files
                 // are missing. Only drawn output substitutes unlinked preview images.
-                let mut original = doc.clone();
-                original.images = full.images;
-                (Cow::Owned(original), warnings)
+                (Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)), warnings)
             }
         }
     } else {

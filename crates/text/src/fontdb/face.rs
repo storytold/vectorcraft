@@ -296,6 +296,9 @@ pub struct FontFace {
     /// carries ([`FontDb::keep_file_font`]) or uses from a file of its own ([`FontDb::use_document_fonts`]) has none and
     /// draws its stored points: the instructions of a hostile font can take seconds for each glyph.
     pub(super) programs: std::sync::OnceLock<craft::font_instructions::FontPrograms>,
+    /// Has only some glyphs of the font it is named after: a font kept with a document
+    /// ([`FontDb::keep_file_font`]), built from the glyphs its file shows.
+    pub(crate) partial: bool,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -769,6 +772,11 @@ impl FontFace {
             let gid = ['国', 'あ', '一'].into_iter().map(|c| self.glyph_for(c)).find(|g| *g != 0);
             gid.and_then(|g| self.vertical_glyph(g)).map_or(0.38, |(advance, origin)| (origin - advance * 0.5) / self.upem)
         })
+    }
+    /// Give the face `centre` as its [`Self::ideographic_centre`], which nothing has read yet.
+    #[cfg(test)]
+    pub(crate) fn set_ideographic_centre(&self, centre: f64) {
+        assert_eq!(self.ideographic_centre.set(centre), Ok(()), "the face's own centre was read before");
     }
     /// The ideographic character face as margins inside the em box ([`IcfMargins`]): from the
     /// font's BASE table as the OpenType baseline tags define it (`icfb`, `icft` against `ideo`,

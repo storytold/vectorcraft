@@ -107,7 +107,9 @@ pub(crate) const SIGN_IN_CANCELED: &str = "the call was canceled before it was s
 pub struct Window {
     addr: SocketAddr,
     token: String,
-    conn: Option<(BufReader<TcpStream>, TcpStream)>,
+    /// Requests are written through the reader's own socket: on Windows, child processes inherit a
+    /// `try_clone` of it (rust-lang/rust#70719) and would hold the connection open after it is closed.
+    conn: Option<BufReader<TcpStream>>,
     next_id: u64,
     sign_in_timeout: Duration,
 }
@@ -139,7 +141,7 @@ impl Window {
         let stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
         stream.set_nodelay(true).ok();
         let deadline = Some(Instant::now() + timeout);
-        let mut conn = (BufReader::new(stream.try_clone().map_err(|e| e.to_string())?), stream);
+        let mut conn = BufReader::new(stream);
         let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
         let unanswered = |e| match e {
             NoAnswer::Canceled => SIGN_IN_CANCELED.to_owned(),
@@ -170,7 +172,8 @@ impl Window {
     /// Whether a request can be sent now: false before the first connection, once the app closed it
     /// (one left idle, a restart), and while it holds bytes no request asked for.
     pub(crate) fn is_usable(&self) -> bool {
-        let Some((reader, stream)) = &self.conn else { return false };
+        let Some(reader) = &self.conn else { return false };
+        let stream = reader.get_ref();
         if !reader.buffer().is_empty() || stream.set_nonblocking(true).is_err() {
             return false;
         }
@@ -213,16 +216,15 @@ fn error_text(reply: &Value) -> String {
 /// connection failed, the call was canceled while it waited or the app refused it without an `id`,
 /// `Ok(Err)` when the app answered with an error.
 fn round_trip(
-    conn: &mut (BufReader<TcpStream>, TcpStream),
+    reader: &mut BufReader<TcpStream>,
     id: u64,
     method: &str,
     params: Value,
     deadline: Option<Instant>,
 ) -> Result<Result<Value, String>, NoAnswer> {
-    let (reader, writer) = conn;
     let by = || deadline.unwrap_or_else(|| Instant::now() + CALL_TIMEOUT);
     let line = format!("{}\n", json!({"id": id, "method": method, "params": params}));
-    write_line(writer, line.as_bytes(), by()).map_err(|e| match e {
+    write_line(reader.get_ref(), line.as_bytes(), by()).map_err(|e| match e {
         // An app that refuses a request it has not read to the end says why, then closes the connection.
         NoAnswer::Lost(why) => refusal_waiting(reader).map_or(NoAnswer::Lost(why), NoAnswer::Refused),
         other => other,
@@ -247,7 +249,7 @@ fn round_trip(
 }
 
 /// Writes `line` by `deadline`. A canceled MCP call stops when the app doesn't take the rest of it.
-fn write_line(writer: &mut TcpStream, line: &[u8], deadline: Instant) -> Result<(), NoAnswer> {
+fn write_line(mut writer: &TcpStream, line: &[u8], deadline: Instant) -> Result<(), NoAnswer> {
     writer.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut left = line;
     let written = loop {

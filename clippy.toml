@@ -8,5 +8,6 @@ disallowed-types = [
 ]
 disallowed-methods = [
     { path = "std::env::args", reason = "it panics on an argument that is not Unicode, such as the path of a file: use std::env::args_os" },
+    { path = "std::net::TcpStream::try_clone", reason = "on Windows child processes inherit the copy (rust-lang/rust#70719) and hold the connection open after it is closed: read and write through one handle (`&TcpStream`, or an `Arc` of it)" },
 ]
 cognitive-complexity-threshold = 30

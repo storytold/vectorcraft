@@ -651,10 +651,21 @@ pub(super) fn bakes_members(n: &Node) -> bool {
 /// Lab color in a CMYK document ([`ai_ops::linked_in_mode`]), or a Lab color that names no spot or global
 /// swatch in an RGB one, which is written as RGB?
 fn changes_model(doc: &Document, item: &AppearanceItem) -> bool {
-    let AppearanceItem::Fill(FillLayer { paint: Paint::Solid { color, swatch, tint }, .. }) = item else { return false };
-    let link = swatch.as_deref().map(|name| (name, *tint));
+    let Some((color, link)) = solid_fill(item) else { return false };
     let unlinked_lab = matches!(color, Color::Lab { .. }) && !link.is_some_and(|(name, _)| ai_ops::full_color(doc, name).is_some());
-    unlinked_lab || std::mem::discriminant(color) != std::mem::discriminant(&ai_ops::linked_in_mode(doc, *color, link))
+    unlinked_lab || std::mem::discriminant(&color) != std::mem::discriminant(&ai_ops::linked_in_mode(doc, color, link))
+}
+
+/// Is `item` a fill in a gray of a spot or global swatch, which `doc`'s editing data holds as CMYK
+/// ([`Writer::named`])? Such a gray mixes with RGB fills in another color model than it does here.
+fn gray_written_as_cmyk(doc: &Document, item: &AppearanceItem) -> bool {
+    matches!(solid_fill(item), Some((Color::Gray { .. }, Some((name, _)))) if ai_ops::full_color(doc, name).is_some())
+}
+
+/// The color of `item`, a fill with a solid color, and the name and tint of the swatch it links to.
+fn solid_fill(item: &AppearanceItem) -> Option<(Color, Option<(&str, f32)>)> {
+    let AppearanceItem::Fill(FillLayer { paint: Paint::Solid { color, swatch, tint }, .. }) = item else { return None };
+    Some((*color, swatch.as_deref().map(|name| (name, *tint))))
 }
 
 /// Would the first shown Pathfinder effect of group `n` take other paint from the group's `members` as
@@ -668,8 +679,8 @@ fn changes_model(doc: &Document, item: &AppearanceItem) -> bool {
 /// other members give only their outlines, which stay the same. Every other effect takes the paint of
 /// each path, and Hard Mix and Soft Mix leave out the opacity and blending mode of a fill but take
 /// the object's, which hold a single fill's in the data. The two mix in the color model of the fills, so a
-/// fill that `doc`'s data holds in another model changes the mix ([`changes_model`]). Any other later
-/// effect takes what the first one leaves.
+/// fill that `doc`'s data holds in another model changes the mix ([`changes_model`],
+/// [`gray_written_as_cmyk`]). Any other later effect takes what the first one leaves.
 fn pathfinder_changes(doc: &Document, n: &Node, members: &[Arc<Node>]) -> bool {
     /// The shown paths and compound paths in `m`, bottom first, each with whether it clips a group
     /// (`clips`: `m` does).
@@ -716,8 +727,13 @@ fn pathfinder_changes(doc: &Document, n: &Node, members: &[Arc<Node>]) -> bool {
     }
     // After another effect too, which gives its results the members' fills with their transparency.
     let mixes = n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "pathfinder.hardMix" | "pathfinder.softMix"));
-    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i) || changes_model(doc, i))) {
-        return true;
+    if mixes {
+        let any = |test: &dyn Fn(&AppearanceItem) -> bool| paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| test(i)));
+        // Gray mixes with CMYK as CMYK does.
+        let rgb = any(&|i| matches!(solid_fill(i), Some((Color::Rgb { .. }, _))));
+        if any(&|i| super::translucent(i) || changes_model(doc, i) || (rgb && gray_written_as_cmyk(doc, i))) {
+            return true;
+        }
     }
     // After the group's paint, Subtract and Minus Back leave each path its own.
     if vectorcraft_effects::applies_after_paint(effect) {

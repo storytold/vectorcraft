@@ -1281,6 +1281,86 @@ impl Document {
         self.layers.iter().map(|l| l.count()).sum()
     }
 
+    /// The object and anchor counts used when reading this document's saved form.
+    pub fn native_read_size(&self) -> (usize, usize) {
+        use crate::geom::path::PathData;
+        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
+
+        fn appearance_anchors(appearance: &Appearance) -> usize {
+            appearance
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                    _ => None,
+                })
+                .flatten()
+                .map(|arrow| match arrow {
+                    Some(Arrowhead::Custom(head)) => head.path.anchor_count(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        fn repeater_anchors(grid: &crate::repeater::RepeaterGrid) -> usize {
+            grid.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
+        }
+
+        let mut objects = self.saved_guides.len() + self.materials.len();
+        let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
+            + self.repeater_styles.values().map(repeater_anchors).sum::<usize>();
+        let mut count = |node: &Node| {
+            let extras = node.extras();
+            objects += 1
+                + extras.intertwine_tiers.len()
+                + extras.symbol_overrides.len()
+                + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
+            points += appearance_anchors(&node.appearance)
+                + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>();
+            points += match &node.kind {
+                NodeKind::Path { path, live, .. } => {
+                    let base = match live.as_deref() {
+                        Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                        _ => 0,
+                    };
+                    path.anchor_count() + base
+                }
+                NodeKind::Text(text) => {
+                    let frame = match &text.kind {
+                        TextKind::Area { frame } => frame.anchor_count(),
+                        TextKind::OnPath { path, .. } => path.anchor_count(),
+                        TextKind::Point => 0,
+                    };
+                    frame
+                        + text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>()
+                        + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+                }
+                NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, PathData::anchor_count),
+                NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                    EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                    _ => 0,
+                },
+                NodeKind::Repeat(repeat) => match &repeat.kind {
+                    RepeatKind::Repeater(grid) => repeater_anchors(grid),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+        };
+        self.visit_stored(|node, place| {
+            if !matches!(place.root, StoredRoot::Mounted(_)) {
+                count(node);
+            }
+        });
+        if let Some(original) = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
+            for root in &original.art {
+                crate::swatches::walk_with_masks(root, &mut count);
+            }
+        }
+        (objects, points)
+    }
+
     /// Is the node (and every ancestor) visible and unlocked, and not on a locked artboard
     /// ([`Document::on_locked_artboard`])?
     pub fn is_editable(&self, id: NodeId) -> bool {

@@ -6,7 +6,7 @@ use craft::behavior::canvas::{CanvasView, ZoomFloor, ZoomScheme};
 use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
-use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
+use craft::ui::shell::{RecentView, ScreenMode};
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +22,12 @@ fn deserialize_float_rects<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
     };
     let usable = |record| serde_json::from_value(record).ok().filter(|saved: &FloatRect| saved.rect().is_some());
     Ok(records.into_iter().filter_map(|(panel, record)| usable(record).map(|saved| (panel, saved))).collect())
+}
+
+/// Read the saved Home view, using the list for unknown values.
+fn deserialize_home_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RecentView, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(RecentView::List))
 }
 
 /// A one-shot Image Trace Ignore Color sampler, bound to the unchanged selected source.
@@ -965,6 +971,10 @@ pub struct UiState {
     /// The status text and its individual command warnings, kept for localization at draw time.
     #[serde(skip)]
     pub(crate) status_command_warnings: Option<(String, Vec<String>)>,
+    /// The start's notices, drawn before the messages of the files it opens and the scripts it runs
+    /// ([`crate::start_notices`]). Not saved.
+    #[serde(skip)]
+    pub(crate) start_notices: Option<crate::start_notices::Kept>,
     /// A print receipt's status text and its parts (the receipt, then the warnings it shows), kept
     /// for localization at draw time.
     #[serde(skip)]
@@ -1030,12 +1040,9 @@ pub struct UiState {
     pub tab_document: Option<(u64, u32)>,
     /// Draw Normal / Behind / Inside.
     pub draw_mode: u8,
-    /// The Home screen's recent files as cards or a list. Not saved.
-    #[serde(skip)]
+    /// The Home screen's recent files as cards or a list.
+    #[serde(deserialize_with = "deserialize_home_view")]
     pub home_view: RecentView,
-    /// The Home screen's recent files' order. Not saved.
-    #[serde(skip)]
-    pub home_sort: RecentSort,
     /// Recorded actions (Actions panel), persisted with the UI preferences under their old key.
     #[serde(rename = "action_sets", default = "crate::panels::actions::default_list", with = "crate::panels::actions::prefs")]
     pub actions: craft::automation::actions::ActionList,
@@ -1785,6 +1792,15 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    /// Checks whether the first notice drawn, or the status text when there are no notices, matches `notice`.
+    pub(crate) fn status_starts_with(&self, notices: &[String], notice: &str) -> bool {
+        notices
+            .first()
+            .or_else(|| self.status_command_warnings.as_ref().filter(|(status, _)| *status == self.status).and_then(|(_, warnings)| warnings.first()))
+            .unwrap_or(&self.status)
+            == notice
+    }
+
     pub(crate) fn insert_note_slot(&mut self, index: usize) {
         if index < self.status_startup_note_text.len() {
             self.status_startup_note_text.insert(index, None);
@@ -1972,6 +1988,7 @@ impl Default for UiState {
             find_action: None,
             status_notes: None,
             status_command_warnings: None,
+            start_notices: None,
             status_print_parts: None,
             status_reveal_error: None,
             status_font_error: None,
@@ -1990,8 +2007,7 @@ impl Default for UiState {
             floating: Vec::new(),
             tab_document: None,
             draw_mode: 0,
-            home_view: RecentView::default(),
-            home_sort: RecentSort::default(),
+            home_view: RecentView::List,
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),

@@ -30,8 +30,8 @@ pub(super) type StoredImage = (String, u32, u32);
 /// the pixels kept alive, and the stored image, or `None` when it could not be stored.
 pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<StoredImage>)>;
 
-/// The most pixels of 1-bit bitmaps stored again in other colors, all bitmaps together: seven more
-/// copies of an A4 page at 1,200 dpi. The reader limits the pixels of all bitmaps, but not how many
+/// The most pixels of 1-bit bitmaps stored again in other colors for each chunk of the drawing, all
+/// bitmaps together: seven more copies of an A4 page at 1,200 dpi. The reader limits the pixels of all bitmaps, but not how many
 /// colors a drawing shows one of them in. The value is VectorCraft's own.
 pub(super) const MAX_RECOLORED_PIXELS: u64 = 1 << 30;
 
@@ -82,7 +82,7 @@ impl Builder {
     }
 
     /// The document image of bitmap `r` with its 1-bit pixels in `colors`, stored the first time:
-    /// its key and size. `None` when it can't be stored, or when a 1-bit bitmap already stored in
+    /// its key and size. `None` when it can't be stored, when the memory ran out, or when a 1-bit bitmap already stored in
     /// other colors would pass what [`MAX_RECOLORED_PIXELS`] still allows.
     pub(super) fn stored_bitmap(&mut self, r: &Arc<Raster>, colors: MonoColors) -> Option<StoredImage> {
         let at = Arc::as_ptr(r) as usize;
@@ -90,8 +90,16 @@ impl Builder {
             return found.clone();
         }
         let again = !self.bitmaps_seen.insert(at);
+        let pixels = u64::from(r.width) * u64::from(r.height);
         if again {
-            self.recolored_left = self.recolored_left.checked_sub(u64::from(r.width) * u64::from(r.height))?;
+            let Some(left) = self.recolored_left.checked_sub(pixels) else {
+                self.recolored_cut = true;
+                return None;
+            };
+            self.recolored_left = left;
+        }
+        if !self.has_memory_for_pixels(pixels) {
+            return None;
         }
         let found = raster(r, colors).ok().map(|RasterImage { key, blob, width, height, .. }| {
             self.doc.images.insert(key.clone(), blob);

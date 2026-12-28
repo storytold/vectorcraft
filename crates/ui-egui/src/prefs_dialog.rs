@@ -36,6 +36,12 @@ pub use runtime::*;
 
 use model::Live;
 
+/// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
+const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
+
+/// The values of [`FOLDER_ROWS`], in its order.
+type FolderValues = [Option<String>; FOLDER_ROWS.len()];
+
 /// UI-only fields shown in the dialog (backed by `UiState`, not engine prefs).
 pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__smartGuides", "Smart Guides", "Smart Guides (View → Smart Guides)"),
@@ -207,6 +213,12 @@ pub struct PrefsWindow {
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
+    /// Folder values supplied by automation while this window is open.
+    given_folders: std::collections::BTreeMap<&'static str, std::collections::BTreeSet<String>>,
+    /// The folder values before an automated pass, also used when that pass applies the draft.
+    folders_before_pass: Option<FolderValues>,
+    /// Text that injected input typed and a folder row may still commit.
+    typed: crate::app::TypedText,
     /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
     /// opens; `None` where there is no home folder (the web).
     templates_default: Option<String>,
@@ -225,6 +237,39 @@ pub struct PrefsWindow {
 }
 
 impl PrefsWindow {
+    /// The folder rows as the draft holds them.
+    fn folder_values(&self) -> FolderValues {
+        FOLDER_ROWS.map(|key| self.draft.get(key))
+    }
+
+    /// Notes that automation gave the folder row `key` the folder `value`.
+    fn remember_folder(&mut self, key: &'static str, value: &str) {
+        if !value.is_empty() {
+            self.given_folders.entry(key).or_default().insert(value.to_owned());
+        }
+    }
+
+    /// [`PrefsWindow::remember_folder`] for any field `key`; one that is no folder row is left out.
+    fn remember_folder_field(&mut self, key: &str, value: &Value) {
+        if let Some(folder) = FOLDER_ROWS.into_iter().find(|&row| row == key)
+            && let Some(path) = value.as_str()
+        {
+            self.remember_folder(folder, path);
+        }
+    }
+
+    /// Notes the folder rows that changed since the pass that automation drives began.
+    fn remember_folder_edits(&mut self) {
+        let Some(before) = self.folders_before_pass.take() else { return };
+        for ((key, old), new) in FOLDER_ROWS.into_iter().zip(before).zip(self.folder_values()) {
+            if new != old
+                && let Some(value) = new
+            {
+                self.remember_folder(key, &value);
+            }
+        }
+    }
+
     /// The id of the options dialog a row opened, while it is open over the window.
     fn options_id(&self) -> Option<DialogId> {
         let id = self.options_asked.as_ref()?.id;
@@ -463,6 +508,9 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         agent_setup_copied: None,
         automated: false,
+        given_folders: Default::default(),
+        folders_before_pass: None,
+        typed: Default::default(),
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
         searching: false,
@@ -500,7 +548,9 @@ pub(crate) fn go_to(app: &mut VectorcraftApp, page: &'static str) {
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
-    w.automated |= app.automation_is_acting();
+    let automated = app.automation_is_acting();
+    w.automated |= automated;
+    w.folders_before_pass = automated.then(|| w.folder_values());
     // Length fields parse bare numbers using this row. Keep it current unless it was edited here.
     let key = "numbersWithoutUnitsArePoints";
     let points = app.session.prefs.numbers_without_units_are_points;
@@ -524,6 +574,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         })
         .inner
     };
+    w.remember_folder_edits();
+    w.typed.end_pass(ui.ctx(), automated);
     w.state = state;
     if let Some(page) = w.go_to.take() {
         w.state.selected = page.to_string();
@@ -698,12 +750,18 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
         };
         checked.push((text, parsed));
     }
+    let automated = app.automation_is_acting();
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
     for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
         match (key.as_str(), text) {
             ("__category", Some(category)) => w.state.selected = category.to_string(),
             ("__search", Some(search)) => w.state.search = search.to_string(),
-            _ => w.put_validated(key, parsed.as_ref().unwrap_or(value)),
+            _ => {
+                w.put_validated(key, parsed.as_ref().unwrap_or(value));
+                if automated {
+                    w.remember_folder_field(key, value);
+                }
+            }
         }
     }
     Ok(())
