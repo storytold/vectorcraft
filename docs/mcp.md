@@ -24202,9 +24202,12 @@ layer. The marks layer must be separate from the cut layer and free of cut or fo
 
 - The print PDF has the visible layers that print and the marks. It also holds the cut layer, hidden and set not to
   print, so that its paths can be shown again in an editor to adjust the artwork.
-- The cut PDF has the cut layer and the marks, without artwork or the background colors of the artboards.
+- The cut PDF has the cut layer and the marks, without the artwork on other layers or the background colors of the
+  artboards. Artwork on the cut layer itself stays in it.
 
-The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard.
+The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard. What an object draws
+counts, its strokes included, and only inside the clipping paths around it. The fills and strokes of a group or a
+layer itself count as artwork too.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
