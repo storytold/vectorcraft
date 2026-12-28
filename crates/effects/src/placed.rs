@@ -91,7 +91,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
         if nodes.left() > 0 {
             let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(&host, file, true)) };
             live.nodes.restart_with(nodes.left());
-            live.outline_in(&mut art, &mut shown.to_vec(), 0);
+            live.outline_in(&mut art, &mut shown.to_vec(), 0, false);
             nodes.restart_with(live.nodes.left());
         }
         // The art is placed after its geometry effects are applied here, so they take the
@@ -131,8 +131,9 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         // The file's art can itself be an instance.
         let mut root = Node::group(NodeId(0), vec![Arc::new(art)]);
         let host = file.resources(doc);
-        let live = LiveInstances::new(&host, symbols);
-        live.outline_in(&mut root, &mut vec![], 0);
+        let [sx, _, _, sy, _, _] = file.xf.as_coeffs();
+        let live = LiveInstances { grid_sources: resized && sx > 0.0 && sy > 0.0 && keeps_axes(file.xf), ..LiveInstances::new(&host, symbols) };
+        live.outline_in(&mut root, &mut vec![], 0, false);
         root.children_mut()?.pop().map(Arc::unwrap_or_clone)?
     } else {
         art
@@ -228,6 +229,8 @@ struct LiveInstances<'a> {
     /// Whether instances with geometry effects stay, and those in a group or layer with some: the
     /// effects are applied next, and they leave the instances' art as the canvas draws it.
     leave_reshaped: bool,
+    /// Whether directly repeated symbols of a placed Grid may be outlined in the file's frame.
+    grid_sources: bool,
     /// The art is a placed tile of a pattern: its instances are cut before the tile is placed.
     tile: Option<Tile>,
     /// The transform that the patterns and unlinked masks of the art given in a tile move by
@@ -267,6 +270,7 @@ impl<'a> LiveInstances<'a> {
             nodes: SymbolNodes::default(),
             given: Cell::new(0),
             leave_reshaped: false,
+            grid_sources: false,
             tile: None,
             frame: Cell::new(Affine::IDENTITY),
             refused: RefCell::default(),
@@ -303,11 +307,12 @@ impl<'a> LiveInstances<'a> {
     }
 
     /// Replaces the instances in `n`, its opacity masks included, by their art with their look and
-    /// live effects. Live objects keep the instances in them, clip groups those that clip, and an
+    /// live effects. Live objects keep their instances except direct symbols in a Grid source this
+    /// placement expands. Clip groups keep the instances that clip, and an
     /// instance in perspective or with paint or effects on fills and strokes of its own stays too.
     /// The art keeps the instance's attributes and its shape mode in a compound shape. `shown`
     /// names the enclosing symbols.
-    fn outline_in(&self, n: &mut Node, shown: &mut Vec<String>, depth: usize) {
+    fn outline_in(&self, n: &mut Node, shown: &mut Vec<String>, depth: usize, grid_source: bool) {
         if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !holds_instance(n) {
             return;
         }
@@ -333,7 +338,7 @@ impl<'a> LiveInstances<'a> {
             && let Some(mut art) = outlined(n)
         {
             shown.push(symbol.clone());
-            self.outline_in(&mut art, shown, depth + 1);
+            self.outline_in(&mut art, shown, depth + 1, false);
             shown.pop();
             if let Some(tile) = tile {
                 // Patterns and unlinked masks stay in the symbol's coordinates, and move by the frame
@@ -345,17 +350,33 @@ impl<'a> LiveInstances<'a> {
             art.extras_mut().instance_art = true;
             art.appearance.effects = symbol_overrides::art_effects(n);
             art.stand_in_for(n);
+            if grid_source {
+                // The grid arranges the square that stands for the instance, even when its art
+                // reaches farther than that square or the nine-slice guides cut it.
+                art.extras_mut().layout_box = n.geometric_bounds();
+            }
             *n = art;
+        } else if self.grid_sources
+            && !stays
+            && !n.appearance.effects.iter().any(|e| e.visible)
+            && let NodeKind::Repeat(r) = &mut n.kind
+            && matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
+        {
+            for c in &mut r.source {
+                if matches!(&c.kind, NodeKind::SymbolInstance { xf, .. } if keeps_axes(*xf)) {
+                    self.outline_in(Arc::make_mut(c), shown, depth + 1, true);
+                }
+            }
         } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = n.clipping_path_index();
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
                 if Some(i) != clip && holds_instance(c) {
-                    self.outline_in(Arc::make_mut(c), shown, depth + 1);
+                    self.outline_in(Arc::make_mut(c), shown, depth + 1, false);
                 }
             }
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| holds_instance(&m.art)) {
-            self.outline_in(Arc::make_mut(&mut mask.art), shown, depth + 1);
+            self.outline_in(Arc::make_mut(&mut mask.art), shown, depth + 1, false);
         }
     }
 }
@@ -402,7 +423,7 @@ impl<'d> TileSlices<'d> {
         }
         live.nodes.restart_with(crate::SYMBOL_ART_MAX_NODES);
         let mut n = n.clone();
-        live.outline_in(&mut n, &mut vec![], 0);
+        live.outline_in(&mut n, &mut vec![], 0, false);
         (self.objects() > 0).then_some(n)
     }
 
@@ -1354,6 +1375,42 @@ mod mask_tests {
     use craft_geom::{Rect, shapes};
     use serde_json::json;
     use vectorcraft_doc::{Appearance, MAX_SYMBOL_NODES, OpacityMask, Symbol};
+
+    #[test]
+    fn outlining_a_scaled_grid_symbol_keeps_its_layout_square() {
+        let mut doc = Document::new(120.0, 100.0);
+        let mut path = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 6.0)), Appearance::default_art());
+        path.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 5.0})).unwrap());
+        doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(path), dynamic: false });
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let instance = Node::new(
+            NodeId(51),
+            NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::translate((30.0, 12.0)) * Affine::scale_non_uniform(1.5, 1.0) },
+        );
+        let square = instance.geometric_bounds();
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 10.0, 7.0);
+        let transforms = spec.transforms(Some(&doc));
+        let mut grid = Node::new(NodeId(52), NodeKind::Repeat(spec));
+        let live = LiveInstances { grid_sources: true, ..LiveInstances::new(&doc, HashSet::from(["Badge".to_owned()])) };
+        let mut flipped = grid.clone();
+        if let NodeKind::Repeat(spec) = &mut flipped.kind
+            && let vectorcraft_doc::RepeatKind::Grid { flip_cols, .. } = &mut spec.kind
+        {
+            *flip_cols = true;
+        }
+
+        live.outline_in(&mut grid, &mut Vec::new(), 0, false);
+        live.outline_in(&mut flipped, &mut Vec::new(), 0, false);
+        assert!(holds_instance(&flipped), "a flipped grid needs live symbol effects");
+        let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
+        let art = &spec.repeated()[0];
+        assert!(!holds_instance(art));
+        assert_eq!(art.extras().layout_box, square);
+        assert_eq!(spec.transforms(Some(&doc)), transforms);
+        let mut shadow = false;
+        art.walk(&mut |n| shadow |= n.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"));
+        assert!(shadow);
+    }
 
     fn square(id: u64) -> Node {
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
