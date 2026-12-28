@@ -1167,9 +1167,9 @@ fn a_ligatures_glyph_follows_its_characters_to_the_next_frame() {
     assert_eq!(undo_len(&app), undo + 1, "one undo step");
 }
 
-/// Replacing a selection after a Character preview follows that selection into its new frame.
-#[test]
-fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
+/// "a bb bb" in two threaded frames, with bytes `anchor..caret` selected, while a Character panel gesture previews its
+/// fourth character at 48 pt, which moves that character to the second frame.
+fn moved_by_a_size_preview(anchor: usize, caret: usize) -> (VectorcraftApp, u64, u64) {
     use crate::panels::character::{apply_text_event, run_on_text, text_editing};
     use craft::behavior::{EditEvent, GestureId, Mixed};
     let (_, _, face) = typed_ligatures("a", &[]);
@@ -1182,7 +1182,7 @@ fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
         app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();
     }
     assert_eq!(plain_of(&app, a), "a bb ");
-    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 3, "caret": 4}));
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": anchor, "caret": caret}));
     show_category(&mut app, "Entire Font");
 
     let gesture = GestureId::new(81);
@@ -1192,14 +1192,61 @@ fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
     apply_text_event(&mut app, &EditEvent::begin(gesture, Mixed::Same(12.0), "Character".into(), None), apply);
     apply_text_event(&mut app, &EditEvent::update(gesture, 48.0), apply);
     assert!(plain_of(&app, a).len() <= 3, "the selected character moved to the second frame");
-    assert_eq!(text_editing(&app), Some((NodeId(a), 3, 4)), "the gesture still uses the baseline range");
+    assert_eq!(text_editing(&app), Some((NodeId(a), anchor, caret)), "the gesture still uses the baseline range");
+    (app, a, b)
+}
 
+/// Inserting after a Character preview follows the selection or the caret into its new frame. The preview stays as an undo
+/// step of its own.
+#[test]
+fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
+    for (anchor, expected) in [(3, "a bqx bb"), (4, "a bbqx bb")] {
+        let (mut app, a, b) = moved_by_a_size_preview(anchor, 4);
+        let story = |app: &VectorcraftApp| plain_of(app, a) + &plain_of(app, b);
+        let previewed = (plain_of(&app, a), plain_of(&app, b));
+        activate(&mut app, GlyphCell::Glyph(sans('Q')));
+        assert_eq!(story(&app), expected, "{}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &json!(b)).iter().filter(|g| **g == sans('Q')).count(), 1, "from byte {anchor}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((plain_of(&app, a), plain_of(&app, b)), previewed, "Undo keeps the previewed size");
+    }
+}
+
+/// A selection that a preview splits between two frames is not replaced in part, also when tried again, and the preview
+/// stays open.
+#[test]
+fn a_ligature_does_not_replace_a_selection_that_a_preview_splits() {
+    let (mut app, a, b) = moved_by_a_size_preview(0, 4);
+    let previewed = (plain_of(&app, a), plain_of(&app, b));
+    assert_eq!(previewed.0.clone() + &previewed.1, "a bb bb");
+    let undo = undo_len(&app);
+    for _ in 0..2 {
+        app.status("");
+        activate(&mut app, GlyphCell::Glyph(sans('Q')));
+        assert_eq!((plain_of(&app, a), plain_of(&app, b)), previewed);
+        assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        assert_eq!(undo_len(&app), undo);
+        assert!(app.session.in_interaction(), "the preview stays open");
+    }
+}
+
+/// A glyph inserted at the start of a paragraph takes the character attributes of that paragraph's style, not of the
+/// paragraph before it.
+#[test]
+fn a_glyph_at_the_start_of_a_paragraph_takes_its_paragraph_style() {
+    let (mut app, id, _) = typed_ligatures("a\nb", &[]);
+    app.run("paraStyle.new", json!({"name": "Large", "attrs": {}, "charAttrs": {"size": 48.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Large", "id": id, "start": 2, "end": 3})).unwrap();
+    let size_at = |app: &VectorcraftApp, byte: usize| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        style_at(text, byte).expect("a style").size
+    };
+    assert_eq!(size_at(&app, 2), 48.0);
+    assert_ne!(size_at(&app, 0), 48.0);
+    select(&mut app, 2, 2);
     activate(&mut app, GlyphCell::Glyph(sans('Q')));
-    let first = plain_of(&app, a);
-    let second = plain_of(&app, b);
-    let joined = first + &second;
-    assert_eq!(joined, "a bqx bb", "{}", app.ui.status);
-    assert!(glyph_ids(&app, &json!(b)).contains(&sans('Q')));
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "a\nqxb", "status: {}", app.ui.status);
+    assert_eq!(size_at(&app, 2), 48.0, "the inserted characters");
 }
 
 /// At a caret, a glyph that no character stands for goes in as U+FFFD drawn with it, in the font the panel shows, which has no

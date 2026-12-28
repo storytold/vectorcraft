@@ -944,7 +944,7 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            // A character whose chosen glyph the primary font has needs no glyph of its own there.
+            // A U+FFFD with a chosen glyph of the primary font needs no glyph of its own there.
             let face = if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) || drawn_by_choice(own_runs, i, cluster, &primary) {
                 primary.clone()
             } else {
@@ -1772,7 +1772,7 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 
 /// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
-/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A character that starts
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
 /// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
@@ -1845,14 +1845,15 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
-/// Is `cluster`, at byte `at`, one character that starts one of `runs` and is drawn in `face` with
-/// the glyph chosen for it ([`CharStyle::glyph_alternate`])? A choice is drawn for the character as
-/// typed: not in All Caps, Small Caps or another numeral system.
+/// Is `cluster`, at byte `at`, a U+FFFD that starts one of `runs` and is drawn in `face` with the
+/// glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place of a glyph that no
+/// character stands for. Any other character that `face` has no glyph for is drawn in a font that
+/// has one, which a choice of `face` does not fit. A choice is not drawn in All Caps.
 fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
+    const PLACEHOLDER: char = char::REPLACEMENT_CHARACTER;
     let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
-    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at) else { return false };
-    let as_typed = !st.all_caps && !small_capital(cluster, st) && st.digits.map(choice.ch) == choice.ch;
-    as_typed && cluster.strip_prefix(choice.ch) == Some("") && face.draws(choice, choice.ch)
+    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at && !st.all_caps) else { return false };
+    cluster.strip_prefix(PLACEHOLDER) == Some("") && face.draws(choice, PLACEHOLDER)
 }
 
 /// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read

@@ -124,8 +124,9 @@ pub(super) struct GsubIndex {
     /// The first feature, listed ones first, that gives each glyph: by a single, multiple,
     /// alternate or ligature substitution, and the glyph it replaces (not known for a ligature).
     reached: HashMap<u32, (Tag, Option<u32>)>,
-    /// The first substitution of a source glyph that the spelling resolver can use for each glyph.
-    spelling_origins: HashMap<u32, (Tag, u32)>,
+    /// The first substitution of a source glyph that the spelling resolver can use for each glyph,
+    /// and the value its feature takes to give the glyph.
+    spelling_origins: HashMap<u32, (Tag, u32, u16)>,
     /// The ligature substitutions that give each glyph, with directly named lookups first: a
     /// feature that text can have on ([`can_be_on`]) and the glyphs it joins.
     ligatures: HashMap<u32, Vec<(Tag, Vec<u32>)>>,
@@ -555,9 +556,9 @@ impl Spellings<'_> {
                 }
                 return texts;
             }
-            let Some((tag, from)) = self.index.spelling_origins.get(&at) else { break };
-            features.push(self.index.feature_giving(*tag, *from, at));
-            at = *from;
+            let Some(&(tag, from, value)) = self.index.spelling_origins.get(&at) else { break };
+            features.push(self.index.feature_giving((tag, value), from, at));
+            at = from;
         }
         self.forms.get(&gid).map(one).into_iter().collect()
     }
@@ -735,29 +736,28 @@ where
 }
 
 impl GsubIndex {
-    /// Records a substitution's first origin for glyph discovery and its first usable origin for spelling.
-    fn note_origin(&mut self, tag: Tag, spelling_tag: Option<Tag>, input: u32, glyph: u32) {
+    /// Records a substitution's first origin for glyph discovery and its first usable origin, with the
+    /// value `spelling` gives its feature, for spelling.
+    fn note_origin(&mut self, tag: Tag, spelling: Option<(Tag, u16)>, input: u32, glyph: u32) {
         if self.reached.len() < MAX_ENTRIES {
             self.reached.entry(glyph).or_insert((tag, Some(input)));
         }
-        if let Some(tag) = spelling_tag
+        if let Some((tag, value)) = spelling
             && self.spelling_origins.len() < MAX_ENTRIES
         {
-            self.spelling_origins.entry(glyph).or_insert((tag, input));
+            self.spelling_origins.entry(glyph).or_insert((tag, input, value));
         }
     }
 
     /// Returns the feature and value that put glyph `to` in place of `from` (`salt=2`).
     /// Prefers a listed feature other than `aalt` when available and falls back to the usable
-    /// origin's `tag` when none is listed.
-    fn feature_giving(&self, tag: Tag, from: u32, to: u32) -> String {
+    /// `origin`, a feature and its value, when none is listed (`sups=2`).
+    fn feature_giving(&self, origin: (Tag, u16), from: u32, to: u32) -> String {
         let subs = self.by_input.get(&from).map_or(&[][..], Vec::as_slice);
-        let listed = subs.iter().filter(|s| can_be_on(s.feature)).filter_map(|s| Some((s, s.value_for(to)?)));
-        if let Some((sub, value)) = listed.min_by_key(|(s, _)| s.feature == *b"aalt") {
-            let name = String::from_utf8_lossy(&sub.feature);
-            return if value == 1 { name.into_owned() } else { format!("{name}={value}") };
-        }
-        String::from_utf8_lossy(&tag).into_owned()
+        let listed = subs.iter().filter(|s| can_be_on(s.feature)).filter_map(|s| Some((s.feature, s.value_for(to)?)));
+        let (feature, value) = listed.min_by_key(|(feature, _)| feature == b"aalt").unwrap_or(origin);
+        let name = String::from_utf8_lossy(&feature);
+        if value == 1 { name.into_owned() } else { format!("{name}={value}") }
     }
 
     /// Reads ligature rules within the remaining budget and stores the bounded rules usable for
@@ -939,8 +939,8 @@ impl GsubIndex {
                     return;
                 }
                 let sub = Substitution::filtered(tag, kind, out, glyphs);
-                for &g in sub.glyphs.iter().filter(|&&g| g != input) {
-                    index.note_origin(tag, spelling_tag, input, g);
+                for (i, &g) in sub.glyphs.iter().enumerate().filter(|&(_, &g)| g != input) {
+                    index.note_origin(tag, spelling_tag.zip(sub.value_at(i)), input, g);
                 }
                 if listed && !sub.glyphs.is_empty() && entries < MAX_ENTRIES {
                     entries += 1;
@@ -968,9 +968,9 @@ impl GsubIndex {
                         for (input, to) in multiple_pairs(&t, MAX_ENTRIES) {
                             // Not listed as alternates, only reached.
                             if covered.insert(input) {
-                                let spelling_tag = spelling_tag.filter(|_| to.len() == 1);
+                                let spelling = spelling_tag.filter(|_| to.len() == 1).map(|tag| (tag, 1));
                                 for g in to.into_iter().filter(|g| *g < glyphs && *g != input) {
-                                    index.note_origin(tag, spelling_tag, input, g);
+                                    index.note_origin(tag, spelling, input, g);
                                 }
                             }
                         }
@@ -1115,7 +1115,7 @@ impl FontFace {
 
     /// Returns the source character and feature chain usable for spelling this glyph.
     pub fn usable_glyph_origin(&self, gid: u32) -> Option<GlyphOrigin> {
-        self.origin_from(gid, |at| self.gsub_index().spelling_origins.get(&at).map(|&(tag, from)| (tag, Some(from))))
+        self.origin_from(gid, |at| self.gsub_index().spelling_origins.get(&at).map(|&(tag, from, _)| (tag, Some(from))))
             .filter(|origin| !origin.features.is_empty())
     }
 

@@ -28427,7 +28427,9 @@ A glyph that is an alternate of the selected character, or of the character befo
 character instead, unless the character is drawn with it already and nothing is selected. When the characters around the
 caret or their style keep the glyph from being drawn, the status says so and the text stays as it is.
 
-An agent inserts such a glyph with `text.editRange` and the choice in the run's style. `font` is the face's PostScript
+An agent inserts a ligature's glyph with `text.editRange` too, as the ligature's characters with its feature in the
+style's `features` (`"features":["dlig"]`), so that copied text and Find keep the characters. For a glyph that goes in as
+U+FFFD, the run's style has the glyph choice. `font` is the face's PostScript
 name and `version` its version string. `text.getRange` gives the whole style of the text there. The character is drawn in that font also when the font has no glyph for U+FFFD:
 
 ```json

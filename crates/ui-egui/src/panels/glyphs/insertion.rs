@@ -7,6 +7,7 @@
 //! keeps the glyph from being drawn, the status says so and nothing changes.
 
 use vectorcraft_doc::Document;
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_engine::Session;
 use vectorcraft_text::{LigatureText, MAX_STYLE_FEATURES, OtFeatures, edit, glyph_drawn_at, shaped_features};
 
@@ -120,7 +121,7 @@ fn with_features(features: &[String], ligature: &LigatureText) -> Vec<String> {
 /// status says why and nothing changes.
 pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, way: Way) {
     let marked = marked_range(app);
-    let (id, a, b) = match marked.map_or_else(|| character::text_editing_kept(app), |range| Ok(Some(range))) {
+    let (id, a, b) = match marked.map_or_else(|| character::text_editing_kept_in_story(app), |range| Ok(Some(range))) {
         Ok(Some(range)) => range,
         Ok(None) => return app.status("Select text or click into text with the Type tool to insert glyphs"),
         Err(_) => return,
@@ -130,7 +131,7 @@ pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, 
     let (family, style) = inserted_font(app);
     let Some(doc) = app.session.active().map(command_text_doc) else { return };
     let Some(NodeKind::Text(text)) = doc.node(id).map(|n| &n.kind) else { return };
-    let style = edit::with_insert_font(edit::insertion_style(&text.runs, lo, hi), family, style);
+    let style = edit::with_insert_font(edit::typed_style(text, lo, hi, || TypeStyles::of(doc)), family, style);
     // The first character's place in the story: a full frame of threaded text flows it on.
     let at = story_start(doc, id, &clear) + lo;
     let clear: Vec<u64> = clear.iter().map(|f| f.0).collect();

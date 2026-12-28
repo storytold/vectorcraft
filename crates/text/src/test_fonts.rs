@@ -1678,7 +1678,8 @@ pub const TYPED_LIGATURES_FAMILY: &str = "Typed Ligature Sans";
 /// `ff` into F, F and `i` into G, `ll` into L, and L and `i` into I. `smcp` gives B for `b`,
 /// `hist` gives B for `e` and D for `d`. `salt` gives E at slot 2 for W and Y for `r`.
 /// A contextual rule set joins `rt` into U after a cyclic call. `calt` splits `c` into H
-/// and K, and `calt` joins K and `x` into Z and `rs` into X. Nothing gives S or U+FFFD.
+/// and K, and `calt` joins K and `x` into Z and `rs` into X. `sups` gives 1 and, at slot 2, 2 for
+/// `g`, and `dlig` joins 2 and 2 into 3. Nothing gives S or U+FFFD.
 pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
     use write_fonts::tables::gsub::{
@@ -1728,6 +1729,7 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
     let rule_set =
         SequenceContext::from(SequenceContextFormat1::new(CoverageFormat1::new(vec![gid('a')?, gid('r')?]).into(), vec![None, Some(rules)]));
     let split = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('c')?]).into(), vec![Sequence::new(vec![gid('H')?, gid('K')?])]);
+    let superiors = AlternateSubstFormat1::new(CoverageFormat1::new(vec![gid('g')?]).into(), vec![AlternateSet::new(vec![gid('1')?, gid('2')?])]);
     // Lookups 10 and 18 are called by 9 and 17, respectively.
     let lookups = SubstitutionLookupList::new(vec![
         ligature('/', &['m', '5'], 'W')?,
@@ -1752,16 +1754,19 @@ pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
         SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split])),
         ligature('K', &['x'], 'Z')?,
         ligature('r', &['s'], 'X')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![superiors])),
+        ligature('2', &['2'], '3')?,
     ]);
     // Features sorted by tag, as OpenType requires.
-    let features: [(&[u8; 4], Vec<u16>); 7] = [
+    let features: [(&[u8; 4], Vec<u16>); _] = [
         (b"calt", vec![0, 1, 9, 16, 17, 19, 20, 21]),
-        (b"dlig", vec![2, 6, 7]),
+        (b"dlig", vec![2, 6, 7, 23]),
         (b"hist", vec![15]),
         (b"hlig", vec![3, 4]),
         (b"liga", vec![4, 11, 12, 13, 14]),
         (b"salt", vec![8]),
         (b"smcp", vec![5]),
+        (b"sups", vec![22]),
     ];
     let records: Vec<FeatureRecord> =
         features.into_iter().map(|(tag, lookups)| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups))).collect();

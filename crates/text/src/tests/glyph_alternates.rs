@@ -551,6 +551,21 @@ fn alternate_values_keep_their_slots_after_an_invalid_glyph() {
     assert_eq!(spellings[0].features, ["calt", "salt=2"]);
 }
 
+/// A feature that lists no alternates keeps the value that gives the ligature's component, and text
+/// with those features is drawn with the ligature.
+#[test]
+fn a_spelling_keeps_the_value_of_a_feature_without_listed_alternates() {
+    let (db, face) = typed_db();
+    assert!(face.substitutions(g('g')).is_empty(), "sups lists no alternates");
+    let spellings = face.ligature_texts(g('3'));
+    assert_eq!(spellings.len(), 1);
+    assert_eq!((spellings[0].text.as_str(), &spellings[0].features[..]), ("gg", &["dlig".to_string(), "sups=2".to_string()][..]));
+    let family = crate::test_fonts::TYPED_LIGATURES_FAMILY;
+    let drawn = |features: &[&str]| glyph_drawn_at(&db, &TextObject::point(Point::ZERO, "gg", style(family, features)), 0);
+    assert_eq!(drawn(&["dlig", "sups=2"]), Some((face.id(), g('3'), 0..2)));
+    assert_eq!(drawn(&["dlig", "sups"]), Some((face.id(), g('1'), 0..1)));
+}
+
 /// A glyph from a split is discoverable but cannot stand for the entire original character.
 #[test]
 fn a_ligature_of_one_fragment_has_no_spelling_from_the_split() {
@@ -598,8 +613,8 @@ fn a_ligature_component_uses_the_first_usable_origin() {
     assert_eq!(texts[0].features, ["dlig", "smcp"]);
 }
 
-/// A character that the font has no glyph for is drawn in the font with the glyph chosen for it,
-/// not in another font, and does not count as one the font lacks.
+/// A U+FFFD that the font has no glyph for is drawn in the font with the glyph chosen for it, not in
+/// another font, and does not count as one the font lacks.
 #[test]
 fn a_chosen_glyph_needs_no_glyph_of_its_character() {
     let (db, face) = typed_db();
