@@ -1492,6 +1492,42 @@ fn metadata_bytes(bands: &craft_image_codecs::TiffBands<'_>) -> u64 {
     (blocks + text) as u64
 }
 
+/// The most bytes of tag values held for a moment beside [`metadata_bytes`] while the metadata of
+/// `bands`, or of the same image decoded whole, is read from TIFF `bytes`. For the EXIF block the
+/// codec copies the values of the Exif and GPS directories and of the descriptive tags beside them,
+/// copies the descriptive tags again, puts copies of each directory in order and gathers its long
+/// values in a buffer that can grow to twice their size: five times the finished block at most. It
+/// copies the descriptive tags of a file without those directories too, and none for an image after
+/// the file's first directory.
+fn metadata_copies(bytes: &[u8], bands: &craft_image_codecs::TiffBands<'_>) -> u64 {
+    match &bands.meta.exif {
+        Some(exif) => (exif.len() as u64).saturating_mul(5),
+        None if later_shown_page(bytes).is_some() => 0,
+        None => descriptive_bytes(bytes),
+    }
+}
+
+/// The most bytes the codec copies of the descriptive tags (ImageDescription to Copyright) of the
+/// image TIFF `bytes` are shown as. Unlike the text made from them, they count with the zeros at
+/// their end and when they aren't UTF-8. The codec leaves out a value that doesn't fit in what the
+/// ones before it left of its limit.
+fn descriptive_bytes(bytes: &[u8]) -> u64 {
+    /// The most bytes of values the codec copies for an EXIF block.
+    const MAX_EXIF_VALUES: u64 = 4 << 20;
+    let le = bytes.starts_with(b"II");
+    let read_u16 = |b| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let read_u32 = |b| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    let entries = shown_tiff_entries(bytes).map_or(&[][..], |(_, entries)| entries);
+    let declared = entries.iter().filter_map(|&[t0, t1, ty0, ty1, c0, c1, c2, c3, ..]| {
+        let described = matches!(read_u16([t0, t1]), 270 | 271 | 272 | 305 | 306 | 315 | 33432);
+        // Text takes a byte a value, and no other type more than 8.
+        let width = if matches!(read_u16([ty0, ty1]), 1 | 2 | 6 | 7) { 1 } else { 8 };
+        described.then_some(u64::from(read_u32([c0, c1, c2, c3])) * width)
+    });
+    let most = MAX_EXIF_VALUES.min(bytes.len() as u64);
+    declared.fold(0, |copied, len| if len <= most - copied { copied + len } else { copied })
+}
+
 /// How the inks of page `page` of TIFF `bytes`, `size` (width, height) and 16 bits a sample once
 /// decoded, are read. Reads only the file's tags.
 fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
@@ -1502,8 +1538,12 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
         craft_image_codecs::TiffBands::open(bytes, Some(page), &limits).ok()
     };
     // The unlimited read finds the extra samples on 32-bit builds too.
-    let (scratch, extras, metadata) =
-        open(u64::MAX).map_or((0, 0, 0), |bands| (bands.decode_scratch_bytes(), bands.extra_samples() as u64, metadata_bytes(&bands)));
+    // `opening` is held while the metadata is read, before the copies made for it are freed.
+    let (scratch, extras, metadata, opening) = open(u64::MAX).map_or((0, 0, 0, 0), |bands| {
+        let metadata = metadata_bytes(&bands);
+        let opening = metadata.saturating_add(metadata_copies(bytes, &bands));
+        (bands.decode_scratch_bytes(), bands.extra_samples() as u64, metadata, opening)
+    });
     // A group of rows and the decoder's scratch space take no more than the inks. The limit also
     // holds each strip or tile as the file stores it: compressing one can make it larger. A 32-bit
     // build holds the whole image to the limit too.
@@ -1517,9 +1557,10 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
         (beside <= inks).then_some((bands, beside))
     });
     if let Some((bands, beside)) = grouped {
-        // The metadata is held from opening the file until the last group is read.
+        // The metadata is held from opening the file until the last group is read. There is no memory
+        // for the inks or a group yet while the file is opened.
         let reading = inks.saturating_add(beside).saturating_add(metadata);
-        return DeepRead { bands: Some(bands), held: reading.max(inks.saturating_mul(2)) };
+        return DeepRead { bands: Some(bands), held: reading.max(inks.saturating_mul(2)).max(opening) };
     }
     // Decoding holds scratch space and one copy of the extra samples.
     // Splitting the extra samples holds two copies after the scratch space is freed.
@@ -1528,7 +1569,7 @@ fn deep_read(bytes: &[u8], page: usize, size: (u32, u32)) -> DeepRead<'_> {
     let extra = if samples.saturating_add(extra.saturating_mul(2)) <= ink_limits(bytes).max_alloc { extra } else { 0 };
     // The metadata is read once the samples are decoded, and is freed with the extra samples before
     // the inks are made.
-    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2)).max(extra.saturating_add(metadata));
+    let beside = scratch.saturating_add(extra).max(extra.saturating_mul(2)).max(extra.saturating_add(opening));
     DeepRead { bands: None, held: samples.saturating_add(inks.max(beside)) }
 }
 
@@ -2876,6 +2917,75 @@ mod tests {
         // Four strips: the inks, a group of rows and the metadata.
         let (beside, held) = read(&file(4, 1 << 20, 500));
         assert_eq!(held, 400 * 4 + beside.expect("read in groups") + (1 << 20) + 500);
+    }
+
+    /// The copies of tag values made while the metadata of a 16-bit CMYK TIFF is read count beside the
+    /// decoded samples when it is decoded whole, and by themselves when it is read in groups of rows:
+    /// five times the EXIF block, or the descriptive tags of a file without one.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_bit_inks_count_the_copies_made_while_the_metadata_is_read() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, Limits, TiffBands, TiffCompression, encode};
+        // PackBits gives each row a strip.
+        let options = EncodeOptions { tiff_compression: TiffCompression::PackBits, ..Default::default() };
+        // An EXIF block whose IFD0 points to an Exif directory with a maker note alone.
+        const NOTE: u32 = 1 << 20;
+        let mut exif = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend([34665u16.to_le_bytes(), 4u16.to_le_bytes()].concat());
+        exif.extend([1u32, 26, 0].map(u32::to_le_bytes).concat());
+        exif.extend([1u16, 37500, 7].map(u16::to_le_bytes).concat());
+        exif.extend([NOTE, 44, 0].map(u32::to_le_bytes).concat());
+        exif.resize(44 + NOTE as usize, 5);
+        let file = |rows: u32, exif: Option<&[u8]>, description: Option<String>| {
+            let samples = [9_421, 50_387, 31_744, 61_153].repeat(100 * rows as usize);
+            let mut image = Image::from_u16(100, rows, ChannelLayout::Cmyk, &samples).unwrap();
+            image.meta.exif = exif.map(<[u8]>::to_vec);
+            image.meta.text.extend(description.map(|text| ("Description".to_owned(), text)));
+            encode(&image, Format::Tiff, &options).unwrap()
+        };
+        let read = |file: &[u8]| {
+            let kept = TiffBands::open(file, None, &Limits::default()).unwrap().meta;
+            let page = cmyk_page(file).unwrap();
+            let DeepRead { bands, held } = deep_read(file, page.index, page.deep_size().unwrap());
+            assert_eq!(ImageBlob::new("image/tiff", file.to_vec()).inks_memory(), Some(held));
+            (bands.is_some(), kept.exif.map_or(0, |block| block.len() as u64), held)
+        };
+        let block = 44 + u64::from(NOTE);
+        // One strip: 8 bytes a pixel decoded, the block and the copies.
+        assert_eq!(read(&file(1, Some(&exif), None)), (false, block, 100 * 8 + 6 * block));
+        // Four strips: the file is opened before there is memory for the inks and a group of rows.
+        assert_eq!(read(&file(4, Some(&exif), None)), (true, block, 6 * block));
+        // A description, its key and its copy with the zero that ends it.
+        let mut described = file(1, None, Some("a".repeat(5000)));
+        assert_eq!(read(&described), (false, 0, 100 * 8 + 5000 + 11 + 5001));
+        // The copy holds as much when the text is one letter and zeros.
+        let at = described.windows(5000).position(|text| text == [b'a'; 5000]).unwrap();
+        described[at + 1..at + 5000].fill(0);
+        assert_eq!(read(&described), (false, 0, 100 * 8 + 1 + 11 + 5001));
+        // The codec makes no copy of a description past its limit of 4 MiB.
+        assert_eq!(read(&file(1, None, Some("a".repeat(5 << 20)))), (false, 0, 100 * 8 + (5 << 20) + 11));
+    }
+
+    /// The codec copies the descriptive tags of the file's first directory alone, so those of an image
+    /// after a reduced copy count once, as the text they give.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_bit_inks_count_no_copies_for_an_image_after_a_reduced_copy() {
+        use tiff::encoder::colortype::{CMYK8, CMYK16};
+        let file = |after_a_copy: bool| {
+            pages(|enc| {
+                if after_a_copy {
+                    add_page::<CMYK8>(enc, &PageTags { subfile: 1, ..PageTags::default() }, &[0, 200, 0, 0]);
+                }
+                let mut image = enc.new_image::<CMYK16>(1, 1).unwrap();
+                image.encoder().write_tag(tiff::tags::Tag::ImageDescription, "a".repeat(500).as_str()).unwrap();
+                image.write_data(&[9_421, 50_387, 31_744, 61_153]).unwrap();
+            })
+        };
+        // The samples, the text and its key.
+        let text = 8 + 500 + 11;
+        assert_eq!(ImageBlob::new("image/tiff", file(true)).inks_memory(), Some(text));
+        assert_eq!(ImageBlob::new("image/tiff", file(false)).inks_memory(), Some(text + 501));
     }
 
     /// Interleaved samples peak during decoding. Separate planes peak when the extra samples are split.
