@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, BlendSpacing, CharStyle, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextObject,
+    AppearanceItem, BlendSpacing, CharStyle, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling, Selection,
+    TextObject,
 };
 
 use super::colorcmds::{keeping_series_paint, prepare_edit_if_changed};
@@ -41,6 +42,7 @@ use crate::inspect::char_stroke_scale;
 /// Tolerance for comparing stored `f32` opacity values expressed as percentages (`0.6f32 * 100.0`).
 const OPACITY_EPS: f64 = 1e-4;
 
+/// The commands `art.find`, `art.replace` and `art.used`.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -57,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that the color filters name, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that the color filters name, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (0.0001..10000), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\"; \"objects\" and \"invisible\" take no replacement)} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
             has_doc,
             replace
         ),
@@ -438,7 +440,8 @@ struct ReplaceSpec {
 }
 
 impl ReplaceSpec {
-    fn has_any_change(&self) -> bool {
+    /// Whether it changes anything besides what `remove` names.
+    fn replaces(&self) -> bool {
         self.fill_color.is_some()
             || self.stroke_color.is_some()
             || self.color.is_some()
@@ -457,7 +460,11 @@ impl ReplaceSpec {
             || self.scale_y.is_some()
             || self.name.is_some()
             || self.note.is_some()
-            || self.remove != RemoveAction::None
+    }
+
+    /// Whether `remove` removes whole objects.
+    fn removes_objects(&self) -> bool {
+        matches!(self.remove, RemoveAction::Objects | RemoveAction::Invisible)
     }
 
     fn has_transform(&self) -> bool {
@@ -505,6 +512,7 @@ fn node_has_visible_paint_or_effects(n: &Node) -> bool {
     n.appearance.has_visible_fill() || any_visible_stroke || !n.appearance.effects.is_empty()
 }
 
+/// Whether `n` is a clipping path, or a part of the compound path or the group that is one.
 fn is_active_clip_geometry(doc: &Document, n: &Node) -> bool {
     let mut cur = n.id;
     let mut cur_node = n;
@@ -519,7 +527,7 @@ fn is_active_clip_geometry(doc: &Document, n: &Node) -> bool {
         {
             return true;
         }
-        if matches!(parent.kind, NodeKind::Compound { .. }) {
+        if matches!(parent.kind, NodeKind::Compound { .. } | NodeKind::Group { .. }) {
             cur = parent_id;
             cur_node = parent;
         } else {
@@ -557,14 +565,16 @@ fn is_effectively_invisible(doc: &Document, n: &Node) -> bool {
 
 /// What locks art besides a lock on what holds it.
 struct Locks<'a> {
-    boards: LockedArtboards<'a>,
+    /// The locked artboards; `None` in isolation, where the art on them can be edited.
+    boards: Option<LockedArtboards<'a>>,
     /// Lock Guides, which locks the paths made into guides too.
     guides: bool,
 }
 
 impl<'a> Locks<'a> {
-    fn new(doc: &'a Document, guides: bool) -> Self {
-        Locks { boards: doc.locked_artboards(), guides }
+    /// The locks of `doc` with the object `isolation` isolated and Lock Guides `guides`.
+    fn new(doc: &'a Document, isolation: Option<NodeId>, guides: bool) -> Self {
+        Locks { boards: isolation.is_none().then(|| doc.locked_artboards()), guides }
     }
 
     /// Whether `n` is a guide path that Lock Guides locks.
@@ -574,7 +584,7 @@ impl<'a> Locks<'a> {
 
     /// Whether `n` itself is locked, on a locked artboard or a template layer.
     fn holds(&self, n: &Node) -> bool {
-        n.locked || n.is_template() || self.guide(n) || self.boards.holds_id(n.id)
+        n.locked || n.is_template() || self.guide(n) || self.boards.as_ref().is_some_and(|boards| boards.holds_id(n.id))
     }
 }
 
@@ -830,8 +840,8 @@ fn parse_replace(s: &Session, p: &Value, cmd: &str) -> Result<ReplaceSpec> {
         return Err(bad(cmd, "`replaceBlendSteps` must be from 1 to 1000"));
     }
     let simplify_tolerance = parse_opt_f64(p, "simplifyTolerance", cmd)?;
-    if simplify_tolerance.is_some_and(|v| v <= 0.0) {
-        return Err(bad(cmd, "`simplifyTolerance` must be positive"));
+    if simplify_tolerance.is_some_and(|v| !(1e-4..=1e4).contains(&v)) {
+        return Err(bad(cmd, "`simplifyTolerance` must be from 0.0001 to 10000"));
     }
     let scale_x = parse_opt_f64(p, "scaleX", cmd)?;
     let scale_y = parse_opt_f64(p, "scaleY", cmd)?;
@@ -902,7 +912,7 @@ fn object_type_matches(n: &Node, kind: ObjectTypeFilter) -> bool {
         ObjectTypeFilter::StrayPoint => n.path_data().is_some_and(|p| p.anchor_count() == 1),
         ObjectTypeFilter::Compound => matches!(n.kind, NodeKind::Compound { .. }),
         ObjectTypeFilter::Group => matches!(n.kind, NodeKind::Group { .. }),
-        ObjectTypeFilter::ClippingMask => matches!(n.kind, NodeKind::Path { clipping: true, .. }),
+        ObjectTypeFilter::ClippingMask => n.is_clipping_path(),
         ObjectTypeFilter::Text => matches!(n.kind, NodeKind::Text(_)),
         ObjectTypeFilter::Image => matches!(n.kind, NodeKind::Image(_)),
         ObjectTypeFilter::Symbol => matches!(n.kind, NodeKind::SymbolInstance { .. }),
@@ -965,7 +975,7 @@ fn collect_candidates(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<(No
         Scope::Document | Scope::Selection => None,
     };
     let symbols = doc.symbol_boxes();
-    let locks = Locks::new(doc, reach.guides_locked);
+    let locks = Locks::new(doc, iso, reach.guides_locked);
     let in_scope = |n: &Node| -> bool {
         match artboard_rect {
             Some(rect) => on_artboard(n, &symbols, rect),
@@ -976,6 +986,8 @@ fn collect_candidates(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<(No
     match query.scope {
         Scope::Selection => {
             let sel: HashSet<NodeId> = selection.iter().copied().collect();
+            // The parts of a compound path are objects of their own only while it is isolated.
+            let open: HashSet<NodeId> = iso.and_then(|id| doc.ancestry(id)).into_iter().flatten().collect();
             let mut visit = |n: &Node, hidden: bool, locked: bool, under_sel: bool| {
                 let is_sel = under_sel || sel.contains(&n.id);
                 if is_sel && is_art_object(n) && (!hidden || query.hidden_layers) && (!locked || query.locked_layers) {
@@ -987,7 +999,7 @@ fn collect_candidates(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<(No
                 hidden_anc: bool,
                 locked_anc: bool,
                 under_sel: bool,
-                sel: &HashSet<NodeId>,
+                (sel, open): (&HashSet<NodeId>, &HashSet<NodeId>),
                 locks: &Locks,
                 visit: &mut impl FnMut(&Node, bool, bool, bool),
             ) {
@@ -995,14 +1007,14 @@ fn collect_candidates(reach: &Reach, query: &Query, cmd: &str) -> Result<Vec<(No
                 let locked = locked_anc || locks.holds(n);
                 let is_sel = under_sel || sel.contains(&n.id);
                 visit(n, hidden, locked, is_sel);
-                if !matches!(n.kind, NodeKind::Compound { .. }) {
+                if !matches!(n.kind, NodeKind::Compound { .. }) || open.contains(&n.id) {
                     for c in n.children().into_iter().flatten() {
-                        walk_sel(c, hidden, locked, is_sel, sel, locks, visit);
+                        walk_sel(c, hidden, locked, is_sel, (sel, open), locks, visit);
                     }
                 }
             }
             for layer in &doc.layers {
-                walk_sel(layer, false, false, false, &sel, &locks, &mut visit);
+                walk_sel(layer, false, false, false, (&sel, &open), &locks, &mut visit);
             }
         }
         Scope::Document | Scope::Artboard(_) => {
@@ -1161,28 +1173,22 @@ fn used(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, _, _) in candidates {
         let Some(n) = st.doc.node(id) else { continue };
         let raw_id = id.0;
-        match &n.kind {
-            NodeKind::Text(t) => {
-                for r in &t.runs {
-                    if let Some(c) = r.style.fill.color() {
-                        push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
-                    }
-                    if let Some(c) = r.style.stroke.color() {
-                        push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
-                    }
-                    push_unique(fonts.entry((r.style.font_family.clone(), r.style.font_style.clone())).or_default(), raw_id);
+        if let NodeKind::Text(t) = &n.kind {
+            for r in &t.runs {
+                for c in [&r.style.fill, &r.style.stroke].into_iter().filter_map(Paint::color) {
+                    push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
                 }
+                push_unique(fonts.entry((r.style.font_family.clone(), r.style.font_style.clone())).or_default(), raw_id);
             }
-            _ => {
-                for item in &n.appearance.items {
-                    let paint = match item {
-                        AppearanceItem::Fill(f) => &f.paint,
-                        AppearanceItem::Stroke(s) => &s.paint,
-                    };
-                    if let Some(c) = paint.color() {
-                        push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
-                    }
-                }
+        }
+        // Type can have fills and strokes besides those of its characters.
+        for item in &n.appearance.items {
+            let paint = match item {
+                AppearanceItem::Fill(f) => &f.paint,
+                AppearanceItem::Stroke(s) => &s.paint,
+            };
+            if let Some(c) = paint.color() {
+                push_unique(colors.entry(c.to_hex()).or_default(), raw_id);
             }
         }
         if let Some(style_name) = graphic_style_name(&st.doc, n) {
@@ -1266,13 +1272,11 @@ impl Change<'_> {
             (false, false, true) => ColorTarget::Stroke,
             _ => ColorTarget::Both,
         });
-        // `replaceColor` recolors the paints that match the color filter for them, or that are there when none is given.
+        // `replaceColor` recolors the paints that match a color filter for them, or that are there when none is given.
         let recolored = |paint: &Paint, filter: Option<&PaintFilter>, other: ColorTarget| {
             let color = spec.color.as_ref().filter(|_| target != other)?;
-            let matched = match filter.or(query.any_color.as_ref()) {
-                Some(f) => query.paint_is(paint, f, self.mode),
-                None => !paint.is_none(),
-            };
+            let mut filters = filter.into_iter().chain(query.any_color.as_ref()).peekable();
+            let matched = if filters.peek().is_some() { filters.any(|f| query.paint_is(paint, f, self.mode)) } else { !paint.is_none() };
             matched.then(|| filter_to_paint(color))
         };
         let new_fill = spec.fill_color.as_ref().map(filter_to_paint);
@@ -1380,9 +1384,10 @@ fn apply_path_changes(n: &mut Node, spec: &ReplaceSpec) {
     if let Some(tol) = spec.simplify_tolerance
         && let NodeKind::Path { path, live, .. } = &mut n.kind
     {
-        let opts = po::SimplifyOptions { tolerance: tol.clamp(1e-4, 1e4), ..Default::default() };
+        let opts = po::SimplifyOptions { tolerance: tol, ..Default::default() };
         let simplified = po::simplify_with(path, &opts);
-        if simplified != *path {
+        // A path that the refit leaves nothing of stays.
+        if simplified != *path && simplified.anchor_count() > 0 {
             *path = simplified;
             *live = None;
         }
@@ -1434,8 +1439,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let query = parse_query(s, p, st.doc.color_mode, C)?;
     let spec = parse_replace(s, p, C)?;
-    if !spec.has_any_change() {
+    if !spec.replaces() && spec.remove == RemoveAction::None {
         return Err(bad(C, "specify at least one replacement or removal"));
+    }
+    if spec.replaces() && spec.removes_objects() {
+        return Err(bad(C, "`remove` of objects takes no replacement"));
     }
     let Reach { place, isolation, guides_locked, .. } = reach_of(s, st);
     let (path, selection) = (place.path.map(str::to_string), st.selection.objects.clone());
@@ -1446,8 +1454,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let hidden = found.iter().filter(|hit| hit.hidden && !hit.locked).count();
         let mut report = json!({ "count": found.len(), "notChanged": { "locked": locked, "hidden": hidden } });
         let free: Vec<Hit> = found.into_iter().filter(|hit| !hit.locked && !hit.hidden).collect();
-        let locks = Locks::new(orig, guides_locked);
-        if matches!(spec.remove, RemoveAction::Objects | RemoveAction::Invisible) {
+        let locks = Locks::new(orig, isolation, guides_locked);
+        if spec.removes_objects() {
             let (removed, not_removed) = remove_hits(orig, doc, &free, &spec, &locks)?;
             report["changed"] = json!(removed);
             if !not_removed.is_empty() {
@@ -1466,7 +1474,10 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(doc) = doc {
         s.edit_with_unselected_geometry(
             "Replace Art",
-            |d, _| {
+            |d, sel| {
+                if spec.simplify_tolerance.is_some() {
+                    drop_refitted_points(d, &doc, sel, &changed);
+                }
                 *d = doc;
                 Ok(changed)
             },
@@ -1474,6 +1485,17 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         )?;
     }
     Ok(report)
+}
+
+/// Take the points of the objects `ids` whose path differs in `old` and `new` out of the direct selection `sel`: a
+/// simplified path numbers its anchors again.
+fn drop_refitted_points(old: &Document, new: &Document, sel: &mut Selection, ids: &[NodeId]) {
+    let path = |doc, id| Document::node(doc, id).and_then(Node::path_data);
+    for id in ids.iter().copied().filter(|id| path(old, *id) != path(new, *id)) {
+        sel.anchors.remove(&id);
+        sel.segments.remove(&id);
+        sel.renumber_key_anchor(id, |_| None);
+    }
 }
 
 /// Remove the art of `found` that `spec` removes from `doc`, a copy of `orig`. Returns how many objects that was, and a
@@ -2429,6 +2451,194 @@ mod tests {
         replacement["objectType"] = json!("group");
         assert_eq!(run(&mut s, "art.replace", replacement)["changed"], json!(1));
         assert_eq!(node(&s, group).appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
+    }
+
+    /// The clipping path of a mask is found whatever kind of object it is, and removing invisible art leaves the unpainted
+    /// members of a group that clips.
+    #[test]
+    fn a_group_that_clips_is_a_clipping_mask() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let members = [10.0, 50.0].map(|x| rect(&mut s, x, "#0000ff", "none", 0.0));
+        let clip = run(&mut s, "object.group", json!({"ids": members}))["id"].as_u64().unwrap();
+        let outer = run(&mut s, "object.group", json!({"ids": [art, clip]}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"ids": members, "none": true}));
+        s.edit("Clip", |d, _| {
+            d.node_mut(NodeId(clip)).unwrap().set_clipping_path(true);
+            let NodeKind::Group { clip, .. } = &mut d.node_mut(NodeId(outer)).unwrap().kind else { panic!("not a group") };
+            *clip = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(run(&mut s, "art.find", json!({"objectType": "clippingMask"}))["ids"], json!([clip]));
+        assert_eq!(run(&mut s, "art.replace", json!({"remove": "invisible"}))["changed"], json!(0));
+        assert_eq!(node(&s, clip).children().unwrap().len(), 2);
+    }
+
+    /// The selected part of an isolated compound path is found and changed alone.
+    #[test]
+    fn the_selection_holds_a_part_of_an_isolated_compound_path() {
+        let mut s = new_doc();
+        let parts = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        run(&mut s, "select.set", json!({"ids": parts}));
+        let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].clone();
+        run(&mut s, "object.isolate", json!({"id": compound}));
+        run(&mut s, "select.set", json!({"ids": [parts[1]]}));
+        assert_eq!(run(&mut s, "art.find", json!({"scope": "selection"}))["ids"], json!([parts[1]]));
+        assert_eq!(run(&mut s, "art.replace", json!({"scope": "selection", "replaceName": "Part"}))["changed"], json!(1));
+        assert_eq!(parts.map(|id| node(&s, id).name.clone()), [None, Some("Part".to_owned())]);
+    }
+
+    /// In isolation the art on a locked artboard is found and changed, with and without hidden art, as it can be edited there.
+    #[test]
+    fn isolated_art_on_a_locked_artboard_is_found() {
+        let mut s = new_doc();
+        let parts = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        let group = run(&mut s, "object.group", json!({"ids": parts}))["id"].clone();
+        run(&mut s, "object.isolate", json!({"id": group}));
+        s.edit("Lock", |d, _| {
+            d.artboards[0].locked = true;
+            Ok(())
+        })
+        .unwrap();
+        for filter in [json!({}), json!({"hiddenLayers": true}), json!({"lockedLayers": true})] {
+            assert_eq!(run(&mut s, "art.find", filter.clone())["ids"], json!(parts), "{filter}");
+        }
+        let reply = run(&mut s, "art.replace", json!({"hiddenLayers": true, "replaceOpacity": 50}));
+        assert_eq!((&reply["changed"], &reply["notChanged"]), (&json!(2), &json!({"locked": 0, "hidden": 0})));
+    }
+
+    /// With two color filters, `replaceColor` recolors a paint that matches either.
+    #[test]
+    fn a_new_color_goes_to_the_paint_that_any_color_finds() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#0000ff", "none", 0.0);
+        let change = json!({"match": "any", "fillColor": "#ff0000", "anyColor": "#0000ff", "replaceColor": "#00ff00"});
+        assert_eq!(run(&mut s, "art.replace", change)["changed"], json!(1));
+        assert_eq!(node(&s, art).appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
+    }
+
+    /// Simplify leaves no selected points on a path whose anchors it numbers again, and keeps them on one that stays.
+    #[test]
+    fn simplify_drops_the_selected_points_of_the_paths_it_changes() {
+        let mut s = new_doc();
+        let points: String = (1..20).map(|i| format!(" L {} 100", 10 + i * 10)).collect();
+        let line = run(&mut s, "path.create", json!({"d": format!("M 10 100{points}")}))["id"].as_u64().unwrap();
+        let square = rect(&mut s, 250.0, "#ff0000", "none", 0.0);
+        s.edit("Points", |_, sel| {
+            sel.objects = vec![NodeId(line), NodeId(square)];
+            sel.anchors.insert(NodeId(line), [(0, 7)].into());
+            sel.anchors.insert(NodeId(square), [(0, 1)].into());
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "art.replace", json!({"simplifyTolerance": 1}));
+        assert!(node(&s, line).path_data().unwrap().anchor_count() < 20);
+        let anchors = &s.doc().unwrap().selection.anchors;
+        assert_eq!((anchors.get(&NodeId(line)), anchors.contains_key(&NodeId(square))), (None, true));
+    }
+
+    /// The Blend Steps filter and its replacement change the blends with that number of steps only.
+    #[test]
+    fn new_blend_steps_go_to_the_blends_that_match() {
+        let mut s = new_doc();
+        let [three, five] = [3, 5].map(|steps| {
+            let keys = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+            let blend = run(&mut s, "object.blend.make", json!({"ids": keys}))["id"].as_u64().unwrap();
+            run(&mut s, "art.replace", json!({"scope": "selection", "objectType": "blend", "replaceBlendSteps": steps}));
+            blend
+        });
+        let found = |s: &mut Session, steps: u32| run(s, "art.find", json!({"blendSteps": steps}))["ids"].clone();
+        assert_eq!((found(&mut s, 3), found(&mut s, 5)), (json!([three]), json!([five])));
+        assert_eq!(run(&mut s, "art.replace", json!({"blendSteps": 3, "replaceBlendSteps": 8}))["changed"], json!(1));
+        assert_eq!((found(&mut s, 8), found(&mut s, 5)), (json!([three]), json!([five])));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(found(&mut s, 3), json!([three]));
+    }
+
+    /// Removing effects takes those of the object and of its fill and keeps the paints.
+    #[test]
+    fn removing_effects_keeps_the_paints() {
+        let mut s = new_doc();
+        let ids = ["#ff0000", "#0000ff"].map(|color| {
+            let id = rect(&mut s, 10.0, color, "none", 0.0);
+            run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [id]}));
+            id
+        });
+        s.edit("Effect", |d, _| {
+            for id in ids {
+                let look = &mut d.node_mut(NodeId(id)).unwrap().appearance;
+                let effects = look.effects.clone();
+                look.items.iter_mut().for_each(|item| *item.effects_mut() = effects.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "art.replace", json!({"fillColor": "#ff0000", "remove": "effects"}));
+        let left = ids.map(|id| {
+            let look = &node(&s, id).appearance;
+            (look.effects.len(), look.fill().unwrap().effects.len(), look.fill_paint().color().unwrap().to_hex())
+        });
+        assert_eq!(left, [(0, 0, "#ff0000".to_owned()), (1, 1, "#0000ff".to_owned())]);
+    }
+
+    /// The colors of a fill that type has besides those of its characters are listed.
+    #[test]
+    fn the_used_colors_have_those_of_a_fill_added_to_type() {
+        let mut s = new_doc();
+        let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
+        s.edit("Fill", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().appearance.set_fill(Paint::solid(Color::from_hex("#12ab34").unwrap()));
+            Ok(())
+        })
+        .unwrap();
+        let used = run(&mut s, "art.used", json!({}));
+        let ids = used["colors"].as_array().unwrap().iter().find(|color| color["label"] == "#12ab34").map(|color| &color["ids"]);
+        assert_eq!(ids, Some(&json!([id])));
+    }
+
+    /// A number outside its range and a removal of objects with a replacement are errors that change nothing.
+    #[test]
+    fn a_number_out_of_range_is_an_error() {
+        let mut s = new_doc();
+        let art = rect(&mut s, 10.0, "#ff0000", "#000000", 2.0);
+        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        let filters = [
+            json!({"tolerance": 256}),
+            json!({"strokeMin": -1}),
+            json!({"opacityMax": 101}),
+            json!({"fontSizeMin": -1}),
+            json!({"scope": "artboard", "artboard": 9}),
+        ];
+        let changes = [
+            json!({"replaceOpacity": 101}),
+            json!({"replaceBlendSteps": 0}),
+            json!({"simplifyTolerance": 0.00001}),
+            json!({"simplifyTolerance": 10001}),
+            json!({"scaleX": 0}),
+            json!({"remove": "objects", "replaceOpacity": 50}),
+            json!({"remove": "invisible", "replaceName": "Edge"}),
+        ];
+        for (command, params) in filters.iter().map(|p| ("art.find", p)).chain(changes.iter().map(|p| ("art.replace", p))) {
+            let reply = s.execute(command, params);
+            assert!(reply.is_err(), "{command} {params}: {reply:?}");
+        }
+        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+    }
+
+    /// The last path of the compound path that bounds a Repeater stays with its reason, and other matches go.
+    #[test]
+    fn the_last_path_of_a_repeater_boundary_stays() {
+        let mut s = new_doc();
+        let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+        let parts = [60.0, 100.0].map(|x| rect(&mut s, x, "#0000ff", "none", 0.0));
+        run(&mut s, "select.set", json!({"ids": parts}));
+        let frame = run(&mut s, "object.compoundPath.make", json!({}))["id"].clone();
+        run(&mut s, "object.repeater.make", json!({"ids": [shape, frame], "boundary": frame}));
+        run(&mut s, "object.isolate", json!({"id": frame}));
+        let reply = run(&mut s, "art.replace", json!({"objectType": "path", "remove": "objects"}));
+        assert_eq!((&reply["changed"], reply["notRemoved"].as_array().unwrap().len()), (&json!(1), 1));
+        assert_eq!(s.doc().unwrap().doc.node(NodeId(frame.as_u64().unwrap())).unwrap().children().unwrap().len(), 1);
     }
 
     /// Removing the art of a clipping mask releases the mask, as Clear does.

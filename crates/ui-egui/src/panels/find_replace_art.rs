@@ -46,9 +46,12 @@ pub const HIGHLIGHT_LIMIT: usize = 500;
 /// Search scope for `art.find` / `art.replace`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScopeChoice {
+    /// The whole document, or what is isolated.
     #[default]
     Document,
+    /// The active artboard.
     Artboard,
+    /// The selected objects and what they hold.
     Selection,
 }
 
@@ -65,8 +68,10 @@ impl ScopeChoice {
 /// Combinator for multiple condition rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatchChoice {
+    /// An object meets every condition.
     #[default]
     All,
+    /// An object meets one condition or more.
     Any,
 }
 
@@ -228,15 +233,22 @@ impl ConditionKind {
     }
 }
 
-/// One searchable (and optionally replaceable) condition row.
+/// One searchable (and optionally replaceable) condition row. It uses the fields of its kind only. An empty text, `None`,
+/// `"any"` and `"keep"` neither filter nor replace. Lengths are in points and opacities in percent.
 #[derive(Clone, Debug)]
 pub struct ConditionRow {
+    /// The row's own number, which a color field keeps.
     pub id: u64,
+    /// The attribute it compares.
     pub kind: ConditionKind,
     // Color
+    /// Whether the color is one of a fill.
     pub match_fills: bool,
+    /// Whether the color is one of a stroke.
     pub match_strokes: bool,
+    /// The color to find, as text: a color, `none` or the name of a linked swatch.
     pub find_color: String,
+    /// The new color, as `find_color`.
     pub replace_color: String,
     /// The color picked for `find_color`, which counts while the text still shows it.
     find_pick: Option<ColorPick>,
@@ -514,22 +526,40 @@ impl ConditionRow {
 /// UI state kept by the Advanced Find & Replace Art panel.
 #[derive(Clone, Debug)]
 pub struct FindReplaceArtUi {
+    /// Where the panel looks.
     pub scope: ScopeChoice,
+    /// Whether an object has to meet every condition or one.
     pub combinator: MatchChoice,
+    /// Whether hidden art counts.
     pub hidden_layers: bool,
+    /// Whether locked art counts.
     pub locked_layers: bool,
+    /// The kind of object, a value of `OBJECT_TYPES`.
     pub object_type: &'static str,
+    /// Whether the type `path` takes open paths.
     pub path_open: bool,
+    /// Whether the type `path` takes closed paths.
     pub path_closed: bool,
+    /// Whether a linked swatch matches every tint.
     pub include_tints: bool,
+    /// The color tolerance as it was set; a CMYK document uses at most 100 of it.
     pub tolerance: f64,
+    /// The largest tolerance of the active document.
+    color_max: f64,
+    /// Whether names and notes match in the same letter case only.
     pub case_sensitive: bool,
+    /// Whether names and notes match whole words only.
     pub whole_word: bool,
+    /// The conditions, one of each kind at most.
     pub conditions: Vec<ConditionRow>,
     next_id: u64,
+    /// Whether Highlight is on.
     pub highlight_active: bool,
+    /// The document whose art is highlighted.
     pub highlighted_doc: Option<u64>,
+    /// The revision of that document that `highlighted_ids` were found in.
     pub highlighted_revision: u64,
+    /// The objects found for Highlight, of which the canvas outlines [`HIGHLIGHT_LIMIT`].
     pub highlighted_ids: Arc<[u64]>,
     /// The notice under the buttons, in English; [`crate::i18n::msg`] shows it.
     pub status: Option<(Tone, String)>,
@@ -561,6 +591,7 @@ impl Default for FindReplaceArtUi {
             path_closed: true,
             include_tints: true,
             tolerance: 0.0,
+            color_max: color_tolerance_max(Default::default()),
             case_sensitive: false,
             whole_word: false,
             conditions: vec![ConditionRow::new(1, ConditionKind::Color)],
@@ -646,7 +677,7 @@ impl FindReplaceArtUi {
         if self.conditions.iter().any(|r| r.kind == ConditionKind::Color) {
             map.insert("includeTints".into(), json!(self.include_tints));
             if self.tolerance > 0.0 {
-                map.insert("tolerance".into(), json!(self.tolerance));
+                map.insert("tolerance".into(), json!(self.tolerance.min(self.color_max)));
             }
         }
         if self.conditions.iter().any(|r| matches!(r.kind, ConditionKind::Name | ConditionKind::Note)) {
@@ -689,14 +720,14 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     let panel = &mut app.ui.find_replace_art_panel;
     panel.conditions.clear();
     match &node.kind {
-        NodeKind::Path { path, clipping: false, guide: false, .. } => {
+        _ if node.is_clipping_path() => panel.object_type = "clippingMask",
+        NodeKind::Path { path, guide: false, .. } => {
             panel.object_type = "path";
             let has_open = path.subpaths.iter().any(|sp| !sp.closed);
             let has_closed = path.subpaths.iter().any(|sp| sp.closed);
             panel.path_open = has_open || !has_closed;
             panel.path_closed = has_closed || !has_open;
         }
-        NodeKind::Path { clipping: true, .. } => panel.object_type = "clippingMask",
         NodeKind::Compound { .. } => panel.object_type = "compound",
         NodeKind::Group { .. } => panel.object_type = "group",
         NodeKind::Text(_) => panel.object_type = "text",
@@ -963,6 +994,7 @@ fn show_condition_row(
                         .size(ControlSize::Sm)
                         .id_salt(format!("fra-pts-min-n-{}", row.id))
                         .range(0.0..=100_000.0)
+                        .commit_decimals(0)
                         .show(ui);
                 });
                 Field::new(tl!("Max:")).id_salt(format!("fra-pts-max-{}", row.id)).show(ui, |ui, _| {
@@ -970,6 +1002,7 @@ fn show_condition_row(
                         .size(ControlSize::Sm)
                         .id_salt(format!("fra-pts-max-n-{}", row.id))
                         .range(0.0..=100_000.0)
+                        .commit_decimals(0)
                         .show(ui);
                 });
             });
@@ -1056,12 +1089,14 @@ fn show_condition_row(
                     NumberField::new(tl!("Find:"), Bind::bound(&mut row.blend_steps))
                         .id_salt(format!("fra-bs-fn-{}", row.id))
                         .range(1.0..=1000.0)
+                        .commit_decimals(0)
                         .show(ui);
                 });
                 Field::new(tl!("Replace:")).id_salt(format!("fra-bs-r-{}", row.id)).show(ui, |ui, _| {
                     NumberField::new(tl!("Replace:"), Bind::bound(&mut row.replace_blend_steps))
                         .id_salt(format!("fra-bs-rn-{}", row.id))
                         .range(1.0..=1000.0)
+                        .commit_decimals(0)
                         .show(ui);
                 });
             });
@@ -1125,8 +1160,7 @@ fn show_body(
 
     let obj_entries: Vec<Entry<&'static str>> = OBJECT_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
     let prev_type = state.object_type;
-    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-        Text::new(tl!("Object Type:")).role(TypeRole::Caption).tone(Tone::Accent).show(ui);
+    Field::new(tl!("Object Type:")).show(ui, |ui, _| {
         Select::new(tl!("Object Type:"), Bind::bound(&mut state.object_type), &obj_entries).look(SelectLook::Caption).id_salt("fra-object").show(ui);
     });
     if state.object_type != prev_type {
@@ -1138,10 +1172,11 @@ fn show_body(
     }
 
     if state.object_type == "path" {
-        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-            Text::new(tl!("Path type:")).role(TypeRole::Caption).show(ui);
-            Checkbox::new(Bind::bound(&mut state.path_open)).label(tl!("Open")).id_salt("fra-path-open").show(ui);
-            Checkbox::new(Bind::bound(&mut state.path_closed)).label(tl!("Closed")).id_salt("fra-path-closed").show(ui);
+        Field::new(tl!("Path type:")).show(ui, |ui, _| {
+            Row::new().wrap(true).show(ui, |ui, _| {
+                Checkbox::new(Bind::bound(&mut state.path_open)).label(tl!("Open")).id_salt("fra-path-open").show(ui);
+                Checkbox::new(Bind::bound(&mut state.path_closed)).label(tl!("Closed")).id_salt("fra-path-closed").show(ui);
+            });
         });
     }
 
@@ -1178,7 +1213,7 @@ fn show_body(
         Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
             Checkbox::new(Bind::bound(&mut state.include_tints)).label(tl!("Include Tints")).id_salt("fra-tints").show(ui);
             Field::new(tl!("Tolerance:")).id_salt("fra-tol").show(ui, |ui, _| {
-                if let Some(v) = NumberField::new(tl!("Tolerance:"), Bind::given(Some(state.tolerance)))
+                if let Some(v) = NumberField::new(tl!("Tolerance:"), Bind::given(Some(state.tolerance.min(color_max))))
                     .size(ControlSize::Sm)
                     .id_salt("fra-tol-num")
                     .range(0.0..=color_max)
@@ -1264,6 +1299,7 @@ fn search(app: &mut VectorcraftApp, active_artboard: usize) -> Found {
     found
 }
 
+/// Shows the panel for the active document and runs what is clicked in it.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let active_doc = app.session.active().map(|st| (st.uid, st.revision));
     let Some((doc_uid, doc_revision)) = active_doc else {
@@ -1277,6 +1313,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let active_artboard = app.view().map_or(0, |v| v.artboard);
     let has_selection = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let color_max = color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default());
+    app.ui.find_replace_art_panel.color_max = color_max;
     let lengths = stroke_lengths(app);
     let graphic_styles: Vec<String> =
         app.session.active().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).unwrap_or_default();
@@ -1528,7 +1565,8 @@ mod tests {
         app.ui.find_replace_art_panel.path_open = true;
         app.ui.find_replace_art_panel.path_closed = true;
         let panel = Panel::new(app, show);
-        assert_eq!(panel.count_named("Path type:"), 1);
+        // The caption, and the field that it names.
+        assert_eq!(panel.count_named("Path type:"), 2);
         assert!(panel.shows_role("Open", Role::CHECK_BOX));
         assert!(panel.shows_role("Closed", Role::CHECK_BOX));
         assert!(!panel.shows_role("Both", Role::RADIO_BUTTON));

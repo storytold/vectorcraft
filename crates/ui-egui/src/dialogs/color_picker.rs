@@ -706,6 +706,14 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
 }
 
+/// The swatch of the active document at `picked` in `view`, which the picker's view listed when it opened. `None` for a
+/// swatch of a library and for one that is gone.
+fn document_swatch(app: &VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
+    let (_, _, swatches) = view.get(picked.library).filter(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES)?;
+    let st = app.session.active()?;
+    crate::color_fields::ColorPick::swatch(st.uid, &st.doc, &swatches.get(picked.index)?.name, None)
+}
+
 /// Where the first swatch `name` of library `key` with colour `c` (compared as colour keys, as
 /// `recolor.apply` finds it) stands in `view`, for a picker reopened over a Recolor Artwork row
 /// that has it.
@@ -1694,6 +1702,13 @@ fn finish(
             }
         }
         (Some(DialogResult::Ok(r)), _) => {
+            // A field of Find & Replace Art keeps the link to a swatch of the document.
+            if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target
+                && let Some(pick) = r.swatch.and_then(|picked| document_swatch(app, &open.view, picked))
+            {
+                crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
+                return;
+            }
             if let Err(e) = commit(app, open, preview, &r.picked) {
                 app.status(e);
             }

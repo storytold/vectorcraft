@@ -61,7 +61,7 @@ impl ColorPick {
     }
 
     /// Color swatch `name` of `doc`, the document `uid`; `None` for a gradient, a pattern or an unknown name.
-    fn swatch(uid: u64, doc: &Document, name: &str, tint: Option<f32>) -> Option<Self> {
+    pub(crate) fn swatch(uid: u64, doc: &Document, name: &str, tint: Option<f32>) -> Option<Self> {
         let paint = swatch_paint(doc, name, tint)?;
         Some(ColorPick { paint, swatch: Some(PickedSwatch { document: uid, name: name.to_owned(), tint }) })
     }

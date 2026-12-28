@@ -165,6 +165,63 @@ fn ok_gives_an_empty_field_the_color_that_the_picker_opened_on() {
     }
 }
 
+/// A swatch of the document that is picked in the Color Picker stays linked in the field, also when its color is the one
+/// that the picker opened on.
+#[test]
+fn a_swatch_from_the_picker_stays_linked() {
+    use crate::dialogs::color_picker;
+
+    let mut panel = window(app());
+    for _ in 0..2 {
+        panel.app().ui.find_replace_art_panel.conditions[0].replace_color = "cmyk 90 20 0 0".into();
+        panel.frame();
+        while color_picker::open_picker(&panel.app()).is_none() {
+            panel.click("Pick Replace Color");
+        }
+        let id = color_picker::open_picker(&panel.app()).expect("the Color Picker is open");
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(panel.ctx(), id, "swatches", json!(true))).unwrap();
+        (0..2).for_each(|_| panel.frame());
+        // The dialog covers the other parts, so the only swatch by that name is its own.
+        panel.click("Ink");
+        assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+        panel.frame();
+        assert_eq!(texts(&panel).1, "Ink");
+        assert_eq!(params(&panel)["replaceColor"], json!({"swatch": "Ink"}));
+    }
+}
+
+/// A tolerance above 100 that was set in an RGB document applies as 100 in a CMYK document and is kept.
+#[test]
+fn a_tolerance_of_an_rgb_document_applies_as_100_in_cmyk() {
+    let mut app = app();
+    app.ui.find_replace_art_panel.tolerance = 200.0;
+    app.ui.find_replace_art_panel.conditions[0].find_color = "cmyk 0 40 80 0".into();
+    let mut panel = window(app);
+    assert_eq!(params(&panel)["tolerance"], json!(100.0));
+    assert!(panel.names().iter().all(|name| name != "No matching objects"), "{:?}", panel.names());
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.frame();
+    assert_eq!(params(&panel)["tolerance"], json!(200.0));
+}
+
+/// From Selection sets the type Clipping Mask for a compound path that clips.
+#[test]
+fn from_selection_reads_a_compound_path_that_clips() {
+    let mut app = app();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    app.session
+        .edit("Clip", |doc, sel| {
+            doc.node_mut(sel.objects[0]).unwrap().set_clipping_path(true);
+            Ok(())
+        })
+        .unwrap();
+    let mut panel = window(app);
+    panel.click("From Selection");
+    assert_eq!(panel.app().ui.find_replace_art_panel.object_type, "clippingMask");
+}
+
 /// Ink values typed in the Color Picker stay ink values in the field.
 #[test]
 fn a_cmyk_color_from_the_picker_keeps_its_model() {
