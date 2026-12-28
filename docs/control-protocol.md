@@ -1331,9 +1331,14 @@ example `format` takes `jpeg`, and the size is `size` or `width` and `height` in
 (the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
 settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
 page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
-Setting `path` first saves without a panel. On the web, it ignores `path` and downloads the files under the export's
-own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
-settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
+Setting `path` first saves without a panel. In a Flatpak sandbox, when the save panel grants access to one file and the
+export needs to write other files, a folder panel follows if the platform provides one, and otherwise the app refuses
+the save and gives the reason. In the selected folder, the page or image uses the file name chosen in the save panel, and
+slice images go to the images folder (`outputSettings.imagesFolder`, `images` by default; when empty, the selected folder
+itself). They keep their own names there unless `outputSettings.fileName` gives a pattern, and `outputSettings.sliceName`
+gives one for slices without a name of their own. Canceling the folder panel writes nothing. On the web, it
+ignores `path` and downloads the files under the export's own names. After
+`ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar
