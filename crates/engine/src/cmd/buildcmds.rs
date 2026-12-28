@@ -31,7 +31,7 @@ use super::paint::paint_from;
 use super::pathops::{Beside, as_one_key, is_blend_key, shape_node};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_numbers, cmd, color_value, f64_or, finite_numbers, has_doc, named_ids, number_or,
-    object_param, point_param, str_param, switch_or,
+    object_param, point_param, switch_or,
 };
 
 mod live_paint;

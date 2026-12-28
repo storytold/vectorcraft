@@ -6032,7 +6032,7 @@ fn convert_anchor_refuses_a_missing_or_unknown_to() {
         assert!(s.doc().unwrap().doc == before, "{p}");
         assert_eq!(undo_steps(&s), undo, "{p}");
     }
-    let end = |s: &Session| path(s, id).subpaths[0].anchors[1].clone();
+    let end = |s: &Session| path(s, id).subpaths[0].anchors[1];
     assert_ne!(end(&s).h_in, end(&s).p, "the refused calls left the handle");
     let curved = end(&s);
     for p in [p.clone(), with(&p, json!({"to": "round"}))] {
