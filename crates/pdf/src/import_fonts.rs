@@ -22,19 +22,6 @@ use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, M
 /// a CJK document uses a few thousand characters).
 const MAX_GLYPHS: usize = 200_000;
 
-/// The licence flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
-/// that may be embedded whole, which beats one that may be embedded as a subset. A font without
-/// flags reads as print and preview (4), as a font built from it does.
-fn stricter(a: Option<u16>, b: Option<u16>) -> Option<u16> {
-    use vectorcraft_text::embed::Embedding;
-    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
-        Embedding::Subset => 0,
-        Embedding::Whole => 1,
-        Embedding::Forbidden => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
-}
-
 /// The glyphs gathered so far.
 #[derive(Default)]
 pub(crate) struct FileFontGlyphs {
@@ -90,7 +77,7 @@ impl FileFontGlyphs {
             // keeps the name of each.
             if let Some(g) = self.fonts.get_mut(i) {
                 let FileFontInfo { fs_type, postscript, .. } = info();
-                g.info.fs_type = stricter(g.info.fs_type, fs_type);
+                g.info.fs_type = vectorcraft_text::embed::stricter_fs_type(g.info.fs_type, fs_type);
                 if !postscript.is_empty() && postscript != g.info.postscript && g.others.len() < MAX_MERGED_NAMES && !g.others.contains(&postscript) {
                     g.others.push(postscript);
                 }
@@ -233,9 +220,8 @@ impl Gathered {
 /// says of the font's licence (OS/2 `fsType`) and its ascent and descent (thousandths of an em).
 pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f64, f64)>) {
     use skrifa::MetadataProvider;
-    use skrifa::raw::TableProvider;
     let Ok(f) = skrifa::FontRef::from_index(data, index) else { return (None, None) };
-    let fs_type = f.os2().ok().map(|o| o.fs_type());
+    let fs_type = vectorcraft_text::embed::fs_type_of(&f);
     let m = f.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
     let k = 1000.0 / f64::from(m.units_per_em.max(1));
     let (ascent, descent) = (f64::from(m.ascent) * k, f64::from(m.descent) * k);
@@ -246,6 +232,17 @@ pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flags of a 68-byte `OS/2` table, as some old Mac fonts have, are read.
+    #[test]
+    fn a_short_os2_table_gives_the_licence() {
+        // The font's header and one table record, then the table with `fsType` 2 at byte 8.
+        let mut font = [&[0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0][..], b"OS/2", &[0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 68]].concat();
+        let mut os2 = [0; 68];
+        os2[9] = 2;
+        font.extend(os2);
+        assert_eq!(program_facts(&font, 0).0, Some(2));
+    }
 
     /// Two programs of one family and style are one font here, and its flags are the stricter
     /// of theirs whichever came first (CodeRabbit, #4569).

@@ -1202,7 +1202,7 @@ pub(super) fn opaque_cmyk(file: &PsdSource<'_>) -> bool {
 
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
 /// composites with transparency, and images whose inks take more than
-/// [`vectorcraft_doc::max_ink_alloc`] or that need more than `max_alloc` bytes return `None`.
+/// [`vectorcraft_doc::max_raster_alloc`] or that need more than `max_alloc` bytes return `None`.
 pub(super) fn decode_cmyk(file: &PsdSource<'_>, max_alloc: u64) -> Result<Option<InkImage>, String> {
     use craft_image_codecs::{ChannelLayout, Image, SampleType};
     let h = file.header()?;
@@ -1212,7 +1212,7 @@ pub(super) fn decode_cmyk(file: &PsdSource<'_>, max_alloc: u64) -> Result<Option
     let pixels = u64::from(h.width) * u64::from(h.height);
     let sample_bytes = usize::from(h.depth / 8);
     let samples = pixels * 4 * sample_bytes as u64;
-    if samples > vectorcraft_doc::max_ink_alloc() {
+    if samples > vectorcraft_doc::max_raster_alloc() {
         return Ok(None);
     }
     let profile = cmyk_profile(h);

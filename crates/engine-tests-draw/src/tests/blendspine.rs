@@ -566,6 +566,84 @@ fn a_move_of_the_blend_keeps_the_drag_of_its_spine_segment() {
     assert_eq!(s.doc().unwrap().history.undo.len(), depth + 2);
 }
 
+/// A command that moves the whole blend after the press on a spine point or a straight segment moves the dragged
+/// points too, and the drag moves them on from there, also when the button is let go without another movement.
+#[test]
+fn a_move_of_the_blend_carries_the_spine_points_being_dragged() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    // The tool, where it presses, and which of the three points it drags. Anchor Point moves a point with Shift.
+    for (tool, x, held) in
+        [("directSelection", 30.0, [true, true, false]), ("directSelection", 55.0, [false, true, false]), ("anchorPoint", 55.0, [false, true, false])]
+    {
+        // Whether the pointer moves before the command and after it.
+        for (dragged, goes_on) in [(true, true), (true, false), (false, true)] {
+            let what = format!("{tool} at {x}, dragged {dragged}, goes on {goes_on}");
+            let mut s = session();
+            let (_, _, g) = blend(&mut s);
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+            s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            let before = drawn_points(&s, g);
+            let mods = Mods { shift: tool == "anchorPoint", ..Mods::default() };
+            let send = |s: &mut Session, kind, y: f64| s.pointer(&PointerEvent::new(kind, x, 5.0 + y).with_mods(mods), ViewInfo::default()).unwrap();
+            send(&mut s, PointerKind::Down, 0.0);
+            if dragged {
+                send(&mut s, PointerKind::Drag, 10.0);
+                assert!(s.doc().unwrap().interaction.is_some(), "{what}");
+            }
+            s.execute("object.move", &json!({"ids": [g.0], "dx": 0, "dy": 50})).unwrap();
+            let last = if goes_on { 20.0 } else { 10.0 };
+            if goes_on {
+                send(&mut s, PointerKind::Drag, last);
+            }
+            send(&mut s, PointerKind::Up, last);
+            assert!(s.doc().unwrap().interaction.is_none(), "{what}: the release ends the drag");
+            let after = drawn_points(&s, g);
+            assert_eq!((before.len(), after.len()), (3, 3), "{what}");
+            for ((was, now), held) in before.iter().zip(&after).zip(held) {
+                let by = if held { 50.0 + last } else { 50.0 };
+                assert!(now.distance(Point::new(was.x, was.y + by)) < 0.01, "{what}: {before:?} -> {after:?}");
+            }
+        }
+    }
+}
+
+/// An arrow key that gives a key object a point of its own keeps the picked points picked, also through a later move of
+/// the whole blend: the next arrow key moves the same points.
+#[test]
+fn spine_points_stay_picked_when_the_blend_moves_after_a_nudge_that_added_one() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for (x, shift) in [(0.0, false), (150.0, true)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, 0.0).with_mods(Mods { shift, ..Mods::default() }), view).unwrap();
+        }
+    }
+    s.tool_key(ToolKey::Down, Mods::default(), view).unwrap();
+    assert_eq!(spec(&s, g).key_anchors, vec![0, 1, 3], "the middle key has a point of its own");
+    s.execute("object.move", &json!({"ids": [g.0], "dx": 0, "dy": 50})).unwrap();
+    assert!(s.tool_claims_key(ToolKey::Down, view), "the points stay picked");
+    s.tool_key(ToolKey::Down, Mods::default(), view).unwrap();
+    let y = 50.0 + 2.0 * s.prefs.keyboard_increment;
+    let points = drawn_points(&s, g);
+    let want = [(0.0, y), (100.0, y), (150.0, y), (200.0, 50.0)].map(Point::from);
+    assert!(points.len() == 4 && points.iter().zip(want).all(|(p, w)| p.distance(w) < 0.01), "{points:?}");
+    // Undo takes the added point back, and the numbers with it.
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(!s.tool_claims_key(ToolKey::Down, view), "the points are let go");
+}
+
 /// A `document.patch` that moves the whole blend keeps the numbers of its spine too, so the drag beneath which it
 /// applies goes on.
 #[test]
