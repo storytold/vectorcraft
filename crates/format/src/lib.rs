@@ -754,7 +754,8 @@ pub struct NativeFile {
     pub doc: Document,
     /// What was done to bring the document within the nesting caps
     /// ([`Document::limit_depth_noting`]: a file saved before them, or a damaged one) and within
-    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file).
+    /// the canvas ([`Document::drop_beyond_canvas`]: a damaged or hand-made file), and the Mockups
+    /// whose settings could not be used ([`vectorcraft_doc::mockup::unusable_note`]).
     pub depth_notes: Vec<String>,
     pub info: FileInfo,
     /// ICC files by profile name (saved with Embed ICC Profiles; undecodable ones are left out).
@@ -884,13 +885,21 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
     // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
     // fields read before an object's type at `MAX_BUFFERED_VALUES` values, each for every chunk of
-    // the JSON. The preview and the PDF are skipped without being kept.
+    // the JSON. The preview and the PDF are skipped without being kept. `lost_mockups` is set to how
+    // many Mockups the last read left as plain art.
+    let lost_mockups = std::cell::Cell::new(0);
     let within_budgets = |read: &dyn Fn(&[u8]) -> DocumentRead| {
         #[cfg(test)]
         DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-        vectorcraft_doc::geom::path::with_anchor_budget(anchors.most, || {
-            with_node_budget_in_chunks(budget.nodes, chunks, || vectorcraft_doc::node::with_buffered_value_budget(values.most, || read(file.json())))
-        })
+        let (out, lost) = vectorcraft_doc::mockup::counting_unusable(|| {
+            vectorcraft_doc::geom::path::with_anchor_budget(anchors.most, || {
+                with_node_budget_in_chunks(budget.nodes, chunks, || {
+                    vectorcraft_doc::node::with_buffered_value_budget(values.most, || read(file.json()))
+                })
+            })
+        });
+        lost_mockups.set(lost);
+        out
     };
     let read_error = |e| document_read_error(e, chunks, &anchors, &values);
     // The document and the saved PDF preference come from one pass over the JSON.
@@ -989,6 +998,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
         )));
     }
     depth_notes.extend(beyond.note());
+    depth_notes.extend(vectorcraft_doc::mockup::unusable_note(lost_mockups.get()));
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
@@ -1965,6 +1975,29 @@ mod tests {
         DOCUMENT_READS.with(|n| n.set(0));
         assert!(load_info(&first).is_err());
         assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
+    }
+
+    #[test]
+    fn retrying_a_file_counts_each_unusable_mockup_once() {
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(None);
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        file["document"]["layers"][0]["kind"]["children"] = serde_json::json!([
+            {"id": 90, "kind": {"type": "group", "children": []}, "mockup": {}},
+            {"id": 91, "kind": {"type": "group", "children": []}, "mockup": {}}
+        ]);
+        let mut bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(br#","pdfCompatible":"yes"}"#);
+        let Err(ReadError::Json(e)) = Contents::<Document>::read_with_pdf_preference(&bytes) else {
+            panic!("the first read must refuse the preference");
+        };
+        assert!(e.is_data() && refused_preference_at(&bytes, &e));
+
+        DOCUMENT_READS.with(|n| n.set(0));
+        let loaded = load_file(&bytes).unwrap();
+        assert_eq!(DOCUMENT_READS.with(|n| n.get()), 2);
+        assert_eq!(loaded.depth_notes, [vectorcraft_doc::mockup::unusable_note(2).unwrap()]);
     }
 
     /// A document past a read budget is refused after one read, also in a file whose preference

@@ -25,6 +25,7 @@ use super::{
     object_param, switch_or, text_param,
 };
 
+/// The commands of Object › Mockup and the Mockup panel.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -50,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mockup Relief",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture (stretched over the photo; required with depth; it can be deleted afterward), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} let the artwork follow the relief of the photographed surface → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture (stretched over the photo; required with depth; it can be deleted afterward), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} Let the artwork follow the relief of the photographed surface. A linked picture that shows only its preview is an error. → {id}",
             has_doc,
             relief
         ),
@@ -293,6 +294,15 @@ fn set_mesh(d: &mut Document, envelope: NodeId, mesh: EnvelopeKind) -> Result<()
     Ok(())
 }
 
+/// Lay the artwork of the Mockup `id` on its surface, which a patch set without the mesh. An error
+/// when it can't lie there. Nothing for a group that is no longer a photo with artwork on it.
+pub(crate) fn lay(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
+    let Some((image, envelope, spec)) = d.node(id).and_then(parts) else { return Ok(()) };
+    let mesh = spec.envelope_on_canvas(image, d.canvas).map_err(|e| bad(cmd, format!("the settings of a Mockup can't be used: {e}")))?;
+    let envelope = envelope.id;
+    if mesh_of(d.node(envelope)) == Some(&mesh) { Ok(()) } else { set_mesh(d, envelope, mesh) }
+}
+
 fn strength_param(p: &Value, default: f64, cmd: &str) -> Result<f64> {
     let strength = number_or(p, "strength", default, cmd)?;
     if (0.0..=100.0).contains(&strength) { Ok(strength) } else { Err(bad(cmd, "`strength` must be 0 to 100")) }
@@ -382,6 +392,10 @@ fn relief(s: &mut Session, p: &Value) -> Result<Value> {
         Some(node) => {
             let NodeKind::Image(im) = &node.kind else { return Err(bad(C, "`depth` must be an image")) };
             let blob = d.images.get(&im.key).ok_or_else(|| bad(C, "the picture has no pixels in the document"))?;
+            // The preview of a file that wasn't found can be a crossed-out tile, whose lines are no relief.
+            if im.link.is_some() && blob.is_proxy() {
+                return Err(bad(C, "the linked picture shows its preview: embed or relink it first"));
+            }
             let own_profile = node.extras().embedded_profile && d.color_mode != ColorMode::Cmyk;
             let offsets = offsets_of(blob, own_profile, source == Some("photo"), C)?;
             Some(Relief { offsets, strength, uncropped: None })

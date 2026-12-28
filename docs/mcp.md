@@ -1849,7 +1849,7 @@ undo step:
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
   and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
-  pattern are left out, as they are when a file is opened.
+  pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -13585,7 +13585,8 @@ drawing is not added). An item the library already has is reported as
 center?, to?}` uses one: a graphic is placed centred on `center` (pasted with its resources; a swatch name the document
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
 to the document under its name without the white space around it (numbered when that name is taken by other
-attributes) and applied to the selected text, each as one undo step. `library.editGraphic {library?, item}` opens a
+attributes) and applied to the selected text, each as one undo step. A graphic with a Mockup whose settings can't be used
+is placed as a plain group with a `warning`. `library.editGraphic {library?, item}` opens a
 graphic as a document named after it, without a file, or brings the document it is open in already to the front
 (→ `{library, item, index, title, warnings, missingLinks?, modifiedLinks?}`, the links as `document.open` lists them and
 only when it opens the document). `document.save` there without a path, format or option, while the document has no
@@ -30779,9 +30780,11 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
   reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
   the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
   surface smooth. Without `strength`, the command tries lower strengths to avoid folds. If none works, it returns an
-  error without changing the Mockup. Make the artwork or the bend smaller.
+  error without changing the Mockup. Make the artwork or the bend smaller. A linked picture that shows only its
+  preview, because its file is missing or was not read, is an error too: embed or relink it first.
 - `object.mockup.replaceArtwork {id?, ids?}` puts other artwork at the same center and rotation, with its own
-  proportions. Without `ids` it takes the objects selected besides the Mockup.
+  proportions. The greater of its width and height, in percent of the surface, is what the old artwork's was. Without
+  `ids` it takes the objects selected besides the Mockup.
 - `object.mockup.release {id?}` gives the photo and the flat artwork back. When the Mockup itself has
   transparency settings (opacity, blend mode, isolation, knockout or an opacity mask), effects, fills or strokes, they stay
   in its group, which keeps those, and `ids` holds the group's id alone.
@@ -30792,8 +30795,8 @@ artwork itself, select the envelope with `select.set {ids: [artwork]}`, where `a
 `object.mockup.make` and `object.mockup.info` answer, and then run `object.envelope.editContents {editing: true}`. The
 artwork follows the photo when the photo is moved, scaled, stretched or turned.
 When `object.cropImage` crops the photo, the artwork stays where it lies. A crop that would leave the surface more than
-the width or height of the cropped photo away from it is an error. A saved Mockup whose artwork has no place on its
-surface opens as a plain group with the artwork as it was drawn.
+the width or height of the cropped photo away from it is an error. A saved Mockup whose settings can't be used, or whose
+artwork has no place on its surface, opens as a plain group with the artwork as it was drawn, and `document.open` warns.
 Moving a mesh point of that envelope is refused, since the surface shapes it. Corners that do not make a convex shape in
 order, and a surface that the artwork would fold over on or reach past the vanishing line of, are errors that change
 nothing. A group that is no longer a photo with an envelope on it stops being a Mockup. To reuse a Mockup, add it to a
