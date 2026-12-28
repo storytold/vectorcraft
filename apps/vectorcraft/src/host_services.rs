@@ -942,6 +942,7 @@ pub(crate) fn services(window: Parent) -> Services {
             .then(|| Box::new(move || clipboard::system_clipboard(probe_window)) as Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>),
         read: Some(Box::new(read_file)),
         open_reader: Some(Box::new(open_reader)),
+        open_source: Some(Box::new(|p: &str| fileio::OpenFile::open(std::path::Path::new(p)))),
         // Load Actions… refuses a file over its size limit without reading all of it.
         read_head: Some(Box::new(read_file_head)),
         write: Some(Box::new(write_file)),

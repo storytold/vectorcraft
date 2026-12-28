@@ -32,5 +32,6 @@ tempfile = "3"
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
+tempfile = "3"
 proptest = { workspace = true }
 craft-geom = { workspace = true }

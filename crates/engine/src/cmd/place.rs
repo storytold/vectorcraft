@@ -331,23 +331,23 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     // An Affinity file is recognised by its signature, whatever its name says.
     if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
         let text = text::import(bytes, text_options::parse(p, cmd)?, cmd)?;
-        return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
+        return Ok(Some((text::Story::plain(text), &fileio::TEXT_FILE, vec![])));
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
     if rtf::is_rtf(bytes) {
         let (story, warnings) = rtf::import(bytes, cmd)?;
-        return Ok(Some((story, &rtf::FORMAT, warnings)));
+        return Ok(Some((story, &fileio::RTF_FILE, warnings)));
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
         let (story, warnings) = docx::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &docx::FORMAT, warnings)));
+        return Ok(Some((story, &fileio::DOCX_FILE, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
     if doc::is_doc(name, bytes) {
         let (story, warnings) = doc::import(bytes, pictures::READERS, cmd)?;
-        return Ok(Some((story, &doc::FORMAT, warnings)));
+        return Ok(Some((story, &fileio::DOC_FILE, warnings)));
     }
     Ok(None)
 }
