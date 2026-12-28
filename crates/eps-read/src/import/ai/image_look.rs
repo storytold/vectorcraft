@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
+use vectorcraft_effects::EffectWork;
 
 use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
@@ -47,13 +48,19 @@ fn stored_effects(effects: &[Effect]) -> usize {
     stored
 }
 
+/// Do the Transform effects of `appearance` store more than [`MAX_STORED_EFFECTS`]? An image with it is
+/// then compared with no drawn look and takes no check.
+pub fn stores_too_many(appearance: &Appearance) -> bool {
+    stored_effects(&appearance.effects) > MAX_STORED_EFFECTS
+}
+
 /// May the image of drawn look `look` be compared with it under `appearance`? The look holds an image
 /// for each one that the Transform effects make of an image, the image itself and its copies: one that
 /// holds fewer isn't what they draw, which is told here before any copy is made. Without copies, a
 /// look of any art may be what they draw. The Transforms also store no more than
 /// [`MAX_STORED_EFFECTS`] of the effects before them, which is told before any is stored.
 pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
-    if stored_effects(&appearance.effects) > MAX_STORED_EFFECTS {
+    if stores_too_many(appearance) {
         return false;
     }
     let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
@@ -117,14 +124,27 @@ fn images_in(n: &Node) -> u64 {
     n.children().into_iter().flatten().fold(own, |sum, c| sum.saturating_add(images_in(c)))
 }
 
+/// What the comparison of an image with its drawn look finds ([`image_draws_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageLook {
+    /// The image draws as the look.
+    Alike,
+    /// It doesn't.
+    Unlike,
+    /// Its geometry effects need more than is left for the comparisons of the file, so the comparison
+    /// wasn't made or finished. The reader takes its checks for it, as for the others compared.
+    NoWork,
+    /// They can't be compared ([`can_compare`]): the reader keeps the look without taking a check.
+    NotCompared,
+}
+
 /// Does `object`, an image, with the effects of `appearance`, as the reader reads them, draw as `look`,
 /// its art as baking left it? `look` is taken as a file's drawn look holds it: without its opacity
 /// mask and its shadows, glows, feathers and blurs, shown, opaque and in the Normal mode. The
 /// comparison is the reader's (`read::ops`' `look_alike`): with Transform's copies, the last one must
 /// show ([`copied_alike`]). Two things are apart from it: the pages the reader weighs an image without
 /// copies on, and the order the image's blurs draw in ([`blurs_follow`]), which the caller checks
-/// first. `None` when they can't be compared ([`can_compare`]), for which the reader keeps the look
-/// without taking a check.
+/// first. What geometry effects make for the comparison is taken from `work`.
 pub fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
@@ -132,9 +152,10 @@ pub fn image_draws_as(
     patterns: &[PatternDef],
     images: &BTreeMap<String, ImageBlob>,
     ppi: f64,
-) -> Option<bool> {
+    work: &mut EffectWork,
+) -> ImageLook {
     if !can_compare(appearance, look) {
-        return None;
+        return ImageLook::NotCompared;
     }
     let mut live = without_raster_effects(object, appearance);
     let mut drawn = look.clone();
@@ -146,10 +167,17 @@ pub fn image_draws_as(
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
     let shared = Shared { patterns, images, brushes: &[], ppi };
-    Some(match copies(appearance) {
-        0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut Spent::default()),
-        made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared),
-    })
+    let mut spent = Spent::with_work(*work);
+    let alike = match copies(appearance) {
+        0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut spent),
+        made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared, &mut spent),
+    };
+    *work = spent.work;
+    match alike {
+        true => ImageLook::Alike,
+        false if spent.refused => ImageLook::NoWork,
+        false => ImageLook::Unlike,
+    }
 }
 
 /// Take the effects off `n` and everything in it.

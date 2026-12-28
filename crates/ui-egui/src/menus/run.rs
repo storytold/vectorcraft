@@ -18,11 +18,12 @@ use crate::i18n::LangExt as _;
 pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
     let canvas = app.canvas_of(None);
+    let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
     let result = match app.view_mut() {
         Some(v) => {
-            v.zoom = next_zoom(v.zoom, up, print, canvas);
+            v.zoom = next_zoom(v.zoom, up, print, canvas, large);
             v.fit_zoom = None;
             if let Some(c) = focus {
                 v.center = c;
@@ -432,7 +433,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // A saved view: its zoom, centre and rotation, in the current window.
         id if saved_view_slot(id).is_some() => {
             let canvas = app.canvas_of(None);
-            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv, canvas).map(|to| (sv.name.clone(), to)));
+            let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved_for(sv, canvas, large).map(|to| (sv.name.clone(), to)));
             match (saved, app.view_mut()) {
                 (Some((name, to)), Some(v)) => {
                     (v.center, v.zoom, v.rotation) = (to.center, to.zoom, to.rotation);
@@ -571,6 +573,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.zoomIn" | "view.zoomOut" => zoom_view(app, id == "view.zoomIn", false),
         "view.setZoom" => {
             let print = app.print_ppi();
+            let canvas = app.canvas_of(None);
+            let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
             let (zoom, center) = match opt_number(p, "zoom").and_then(|z| Ok((z, opt_point(p, "center")?))) {
                 Ok(given) => given,
                 Err(e) => return Some(Err(e)),
@@ -579,10 +583,9 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("`zoom` must be a percentage above 0".into()));
             }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
-            let canvas = app.canvas_of(None);
             match app.view_mut() {
                 Some(v) => {
-                    v.zoom = canvas.clamp_zoom(z);
+                    v.zoom = canvas.clamp_zoom_for(z, large);
                     // A percentage, not a fit: the first reading of the display keeps it.
                     v.fit_zoom = None;
                     v.fitted = true;
@@ -698,6 +701,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let on = !crate::workspaces::document_bar_on(&app.ui);
             app.ui.document_bar = Some(on);
             Ok(json!(on))
+        }
+        // The preference itself (User Interface › Menus › Show All Panels in One List), as view.preciseCursors does.
+        super::window_menu::ONE_LIST => {
+            let on = !app.session.prefs.window_panels_in_one_list;
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "windowPanelsInOneList", on)).map(|()| json!(on))
         }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
@@ -967,6 +975,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         crate::touch::TOGGLE_MODE => crate::touch::toggle_mode(app),
         crate::addons::pathtools::corner::COMMAND => crate::addons::pathtools::corner::open(app),
         crate::addons::pathtools::shared_edge::COMMAND => crate::addons::pathtools::shared_edge::open(app),
+        crate::addons::pathtools::parallel_offset::TOOL_COMMAND => crate::addons::pathtools::parallel_offset::open(app),
         crate::addons::arrange::ZOOM => crate::addons::arrange::zoom(app),
         crate::addons::select::link_status::COMMAND => crate::addons::select::link_status::run(app, p),
         crate::addons::document::SAVE_COPY => crate::addons::document::save_copy(app, p),
@@ -1204,10 +1213,7 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::dialogs::flattener_presets::open(app, s("selected").as_deref());
             Ok(Value::Null)
         }
-        "ui.tracingPresetsDialog" => {
-            crate::dialogs::tracing_presets::open(app, s("selected").as_deref());
-            Ok(Value::Null)
-        }
+        "ui.tracingPresetsDialog" => crate::dialogs::tracing_presets::open(app, p.get("selected")).map(|()| Value::Null),
         "ui.flattenerPreview" => crate::panels::flattener_preview::command(app, p),
         "ui.foldPreview" => crate::addons::packaging::preview::command(app, p),
         "ui.copyScriptConsole" => crate::panels::script_console::copy(app, p),

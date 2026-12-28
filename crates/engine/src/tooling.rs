@@ -176,6 +176,9 @@ pub struct ViewInfo {
     pub screen: Option<vectorcraft_tools::ScreenFrame>,
     /// The view's active artboard (an index): artboard rulers measure from it.
     pub artboard: usize,
+    /// The ticks of the rulers while they do not count the General unit from the ruler origin (View →
+    /// Rulers → Show Video Rulers): a ruler guide dragged with Shift lands on them.
+    pub ruler_ticks: Option<vectorcraft_tools::RulerTicks>,
     /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
     /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
     pub precise: bool,
@@ -204,6 +207,7 @@ impl Default for ViewInfo {
             shape_widgets: true,
             screen: None,
             artboard: 0,
+            ruler_ticks: None,
             precise: false,
             theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
@@ -1047,6 +1051,7 @@ impl Session {
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
+            ruler_ticks: view.ruler_ticks,
             revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
@@ -3466,9 +3471,13 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
-                                failure = Some(e);
+                                let off_area = e.to_string() == crate::interaction::OFF_DRAWING_AREA_ERR;
                                 self.cancel_interaction()?;
                                 self.tell_plugin_tool_refused(&cmd);
+                                if off_area {
+                                    return Err(e);
+                                }
+                                failure = Some(e);
                                 continue;
                             }
                         }

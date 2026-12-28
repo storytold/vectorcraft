@@ -20,6 +20,7 @@ mod artistic;
 mod blur;
 mod brushstrokes;
 mod canvas;
+mod cutout;
 mod distort;
 mod drawn;
 mod edges;
@@ -121,8 +122,8 @@ pub enum PixelFx {
     /// with `width` (1..24), and its busy areas, hiding as much of the gray paper as `pressure`
     /// (0..15) says; `paper` (0..50) is the paper's brightness.
     ColoredPencil { width: f64, pressure: f64, paper: f64 },
-    /// Artistic › Cutout: flat pieces of colour in `levels` (2..8) steps per channel, their
-    /// edges as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
+    /// Artistic › Cutout: a flat piece for each area of one of `levels` (2..8) tones, with outlines
+    /// as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
     Cutout { levels: f64, simplicity: f64, fidelity: f64 },
     /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
     /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
@@ -348,7 +349,8 @@ pub struct PixelSpace {
     /// where the Pixelate filters' patterns are anchored (so they move with the object).
     pub center: Point,
     /// The width and height of the object's bounds (document units), centred on `center`: Radial
-    /// Blur's Blur Center lies at a share of them, and Stained Glass's lead runs along them.
+    /// Blur's Blur Center lies at a share of them, Stained Glass's lead runs along them, and Dark
+    /// Strokes, Ink Outlines and Sumi-e turn a share of them black and white.
     pub size: Vec2,
     /// What the colour channels hold.
     pub channels: Channels,
@@ -762,7 +764,7 @@ impl PixelFx {
             PixelFx::Photocopy { detail, .. } => 3.0 * sketch_ink::copy_surroundings(detail),
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
-            PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
+            PixelFx::SumiE { width, pressure, .. } => brushstrokes::sumi_carry(width, pressure),
             PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             // Without depth there are neither cracks nor relief.
             PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
@@ -818,7 +820,7 @@ impl PixelFx {
             // The strokes, and the softened tones that choose them.
             PixelFx::AngledStrokes { length, .. } => Some(brushstrokes::diagonal_reach(length, 1)),
             PixelFx::RoughPastels { length, .. } => Some(drawn::rough_pastels_reach(length)),
-            PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::diagonal_reach(length, strength)),
+            PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::crosshatch_reach(length, strength)),
             // Which tones turn black and white depends on how much of the whole object has them.
             PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => None,
             PixelFx::Spatter { radius, .. } => Some(brushstrokes::spatter_reach(radius)),
@@ -842,7 +844,7 @@ impl PixelFx {
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
-            // Cutout's palette and the tones Fresco and Watercolor spread come from the whole object.
+            // Cutout's pieces and the tones Fresco and Watercolor spread come from the whole object.
             // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
             // from every edge a pixel lies.
             PixelFx::Cutout { .. }
@@ -930,7 +932,8 @@ impl PixelFx {
             PixelFx::AccentedEdges { .. } => brushstrokes::ACCENT_CELLS,
             PixelFx::AngledStrokes { .. } => brushstrokes::diagonal_cells(1),
             PixelFx::Crosshatch { strength, .. } => brushstrokes::diagonal_cells(strength),
-            PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::DarkStrokes { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => brushstrokes::INK_CELLS,
             PixelFx::Spatter { .. } | PixelFx::SprayedStrokes { .. } => brushstrokes::SCATTER_CELLS,
             _ => 0.0,
         }
@@ -946,7 +949,7 @@ impl PixelFx {
         let to_px = |len: f64| len / space.px.max(1e-9);
         match *self {
             PixelFx::ColoredPencil { width, pressure, paper } => drawn::colored_pencil(px, w, h, space, width, pressure, paper),
-            PixelFx::Cutout { levels, simplicity, fidelity } => artistic::cutout(px, w, h, space, levels, simplicity, fidelity),
+            PixelFx::Cutout { levels, simplicity, fidelity } => cutout::cutout(px, w, h, space, levels, simplicity, fidelity),
             PixelFx::DryBrush { size, detail, texture } => artistic::dry_brush(px, w, h, space, size, detail, texture),
             PixelFx::FilmGrain { grain, highlight, intensity } => artistic::film_grain(px, w, h, space, grain, highlight, intensity),
             PixelFx::Fresco { brush_size, brush_detail, texture } => artistic::fresco(px, w, h, space, brush_size, brush_detail, texture),
@@ -1662,11 +1665,17 @@ pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
     px[end..].fill([0; 4]);
 }
 
-/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
-/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
-/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
-/// so the fade doesn't. `None` when the grid is too small or too large to measure.
-pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+/// The blur of the silhouette in Feather's wide fade ([`wide_feather_fade`]): its σ in radii.
+pub const WIDE_FEATHER_BLUR: f64 = 1.07;
+/// The blurred silhouette coverage at which its multiplier is zero, before the depth factor.
+pub const WIDE_FEATHER_CLEAR: f64 = 0.29;
+/// The increase above [`WIDE_FEATHER_CLEAR`] at which the blurred silhouette multiplier reaches one.
+pub const WIDE_FEATHER_RANGE: f64 = 0.572;
+
+/// How many pixels inside the shape each pixel of `coverage` lies, a `w` × `h` mask of how much of
+/// each pixel the shape covers; `None` for a pixel outside it. No depths when the grid is too small
+/// or too large to measure.
+fn depths(coverage: &[u8], w: usize, h: usize) -> Option<impl Iterator<Item = Option<f64>>> {
     if coverage.len() != w.checked_mul(h)? {
         return None;
     }
@@ -1674,21 +1683,49 @@ pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<
     // it covers, so a silhouette thinner than a pixel keeps its ink.
     let outside: Vec<bool> = coverage.iter().map(|&a| a == 0).collect();
     let d2 = vectorcraft_trace::squared_distances(&outside, w, h)?;
+    Some(coverage.iter().zip(d2).map(|(&a, d2)| {
+        // The covered part of the pixel ends its coverage past the edge of the nearest clear
+        // pixel, whose centre is a pixel away; it fades as the middle of that part does.
+        let cover = f64::from(a) / 255.0;
+        (a != 0).then(|| f64::from(d2).sqrt() - 1.0 + cover / 2.0)
+    }))
+}
+
+/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
+/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
+/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
+/// so the fade doesn't. `None` when the grid is too small or too large to measure.
+pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
     let radius = radius.max(0.5);
-    Some(
-        coverage
-            .iter()
-            .zip(d2)
-            .map(|(&a, d2)| {
-                // The covered part of the pixel ends its coverage past the edge of the nearest clear
-                // pixel, whose centre is a pixel away; it fades as the middle of that part does.
-                let cover = f64::from(a) / 255.0;
-                let depth = f64::from(d2).sqrt() - 1.0 + cover / 2.0;
-                let t = (depth / radius).clamp(0.0, 1.0);
-                if a == 0 { 0 } else { (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8 }
-            })
-            .collect(),
-    )
+    let fade = |depth: f64| {
+        let t = (depth / radius).clamp(0.0, 1.0);
+        (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8
+    };
+    Some(depths(coverage, w, h)?.map(|depth| depth.map_or(0, fade)).collect())
+}
+
+/// Feather's wide fade over `coverage`, as [`feather_fade`] takes and gives it: none of the art is
+/// kept on the outline, and it rises fastest there. A blur of the silhouette is multiplied in, so
+/// corners and narrow parts keep less than a straight side does at the same depth, and the inside of
+/// a notch keeps more. A straight side keeps all of the art about 1.2 `radius` in. The curve
+/// approximates the soft masks that `.ai` files store for Feather. For a `radius` under half a
+/// pixel, [`feather_fade`] preserves partially covered pixels without the silhouette multiplier.
+pub fn wide_feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+    /// How deep the rise from the outline goes, in radii.
+    const DEPTH: f64 = 0.87;
+
+    if radius < 0.5 {
+        return feather_fade(coverage, w, h, radius);
+    }
+    let depths = depths(coverage, w, h)?;
+    let mut soft: Vec<Px16> = coverage.iter().map(|&a| [0, 0, 0, u16::from(a) * 257]).collect();
+    gaussian(&mut soft, w, WIDE_FEATHER_BLUR * radius);
+    let fade = |depth: f64, soft: u16| {
+        let t = (depth / (DEPTH * radius)).clamp(0.0, 1.0);
+        let around = ((f64::from(soft) / 65535.0 - WIDE_FEATHER_CLEAR) / WIDE_FEATHER_RANGE).max(0.0);
+        (255.0 * (t * (2.0 - t) * around).min(1.0)).round() as u8
+    };
+    Some(depths.zip(&soft).map(|(depth, soft)| depth.map_or(0, |depth| fade(depth, soft[3]))).collect())
 }
 
 /// Gaussian-blur `data`, `w` × `h` premultiplied RGBA8 pixels, in place (σ = `sigma` pixels). Does

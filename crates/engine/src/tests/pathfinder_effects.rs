@@ -4,6 +4,7 @@
 use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
@@ -176,7 +177,7 @@ fn a_compound_shapes_paint_keeps_its_order_around_the_outline() {
         };
         lv[0].appearance.items.iter().map(|i| (i.paint().clone(), weight(i))).collect()
     };
-    let (outline, fill, stroke) = ((red(), Some(1.0)), (red(), None), (blue(), Some(4.0)));
+    let (outline, fill, stroke) = ((red(), Some(HAIRLINE)), (red(), None), (blue(), Some(4.0)));
     assert_eq!(order(&s), [outline.clone(), fill.clone(), stroke.clone()]);
     edit(&mut s, shape, |n| n.appearance.set_contents_at(1));
     assert_eq!(order(&s), [fill, outline, stroke]);

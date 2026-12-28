@@ -261,6 +261,10 @@ fn text_bytes(t: &TextObject) -> usize {
         + t.paras.iter().map(|p| size_of_val(p) + para_bytes(p)).sum::<usize>()
         + size_of_val(t.cached_baselines.as_slice())
         + t.source_lines.as_deref().map_or(0, |l| size_of_val(l) + size_of_val(l.ends.as_slice()) + size_of_val(l.hyphens.as_slice()))
+        + t.source_spacing.as_deref().map_or(0, |s| {
+            let optical = s.optical.as_ref().map_or(0, |o| size_of_val(o.spaces.as_slice()) + size_of_val(o.unknown.as_slice()));
+            size_of_val(s) + optical
+        })
         + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path) + size_of_val(w.member_ends.as_slice())).sum::<usize>()
 }
 

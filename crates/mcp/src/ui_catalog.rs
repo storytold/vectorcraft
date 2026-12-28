@@ -12,6 +12,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} choose the Shared Edge Merge Tool and show the Anchor Inspector panel with its brush, coincidence and Keep Shared Points Together",
     ),
     (
+        "addon.pathtools.parallelOffsetTool",
+        "Parallel Offset Tool",
+        "",
+        "{} choose the Parallel Offset Tool and show the Parallel Offset panel with its distance, copies, corners, miter limit and Delete Original Curve",
+    ),
+    (
         "addon.arrange.zoomSelection",
         "Zoom to Selection",
         "",
@@ -194,7 +200,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportForScreens",
         "Export for Screens…",
         "Cmd+Alt+E",
-        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
+        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager, except for a control or MCP request; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
     ),
     ("file.documentSetup", "Document Setup…", "Cmd+Alt+P", "{}"),
     ("file.newDialog", "New…", "Cmd+N", "{} opens the New Document dialog"),
@@ -1013,6 +1019,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
     ),
     (
+        "window.panelsInOneList",
+        "Show All Panels in One List",
+        "",
+        "{} toggle User Interface › Menus › Show All Panels in One List to move items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars and Fonts and Retype in Type → true when on",
+    ),
+    (
         "window.toolbar",
         "Tools",
         "",
@@ -1174,7 +1186,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.quickPenToolbar",
         "Quick Pen Toolbar",
         "",
-        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Window › Quick Pen Toolbar and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
+        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Quick Pen Toolbar in the Window menu and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
     ),
     (
         "window.quickPenToolbar.pin",
@@ -1952,7 +1964,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.tracingPresetsDialog",
         "Tracing Presets…",
         "",
-        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
+        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
     ),
     (
         "ui.flattenerPreview",
@@ -2274,7 +2286,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("file.openRecent28", "Open Recent File 28", "", "{}"),
     ("file.openRecent29", "Open Recent File 29", "", "{}"),
     ("file.openRecent30", "Open Recent File 30", "", "{}"),
-    ("file.reveal", "Show in Folder", "", "{} show the document's file in the system file manager (desktop) → {path}"),
+    (
+        "file.reveal",
+        "Show in Folder",
+        "",
+        "{} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
+    ),
     (
         "file.cancelExport",
         "Cancel Export",
@@ -2333,7 +2350,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.reveal",
         "Show in Folder",
         "",
-        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path} (where the file was found)",
+        "{id?} show the file of linked image or placed document `id` (default: the selected linked image or placed document) in the system's file manager (not over the control channel or MCP) → {path} (where the file was found)",
     ),
     (
         "links.copyInfo",
@@ -2846,5 +2863,5 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} open the Find and Replace dialog (Edit › Find and Replace…; listed last in ui.inspect's `dialogs`, with key null; fields and buttons as ui.paramDialog with edit.findReplace)",
     ),
-    ("ui.retype", "Retype", "", "{} open the Retype panel (Window › Retype) or start Retype"),
+    ("ui.retype", "Retype", "", "{} open the Retype panel (Retype in the Window menu) or start Retype"),
 ];

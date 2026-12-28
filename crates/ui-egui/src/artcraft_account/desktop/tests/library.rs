@@ -81,6 +81,18 @@ impl Rig {
         rig
     }
 
+    /// Waits until every request the open panel sent by itself is answered: the sign-in, the list, the folders and the
+    /// small pictures in view.
+    #[track_caller]
+    fn library_loads(&mut self) {
+        self.until(Self::library_rests);
+    }
+
+    /// Whether no request of the open panel is on its way.
+    fn library_rests(&self) -> bool {
+        self.app.artcraft_account.read.is_none() && self.app.artcraft_account.library.is_loaded()
+    }
+
     /// Picks `shown` in the Show menu.
     #[track_caller]
     fn list(&mut self, shown: &str) {
@@ -901,7 +913,7 @@ fn sign_in_in_the_panel_starts_it_on_the_page() {
 #[test]
 fn turned_off_the_panel_asks_nothing_and_shows_no_pictures() {
     let mut rig = Rig::library(1);
-    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.library_loads();
     let asked = rig.service.total();
     let ctx = rig.app.ui_ctx.clone().unwrap();
     turn(&mut rig.app, &ctx, false);
@@ -934,11 +946,12 @@ fn automation_neither_opens_the_panel_nor_uses_it() {
 
     rig.open_library();
     rig.see("Lake 1");
-    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.library_loads();
     let (asked, steps) = (rig.service.total(), rig.undo_steps());
     rig.click("Lake 1");
     for control in ["Refresh", "Place", "Open Library on Website"] {
         rig.agent_click(control);
+        assert!(rig.library_rests(), "{control}: a request is on its way");
     }
     assert_eq!((rig.service.total(), rig.undo_steps()), (asked, steps));
     assert!(rig.sites.is_empty());

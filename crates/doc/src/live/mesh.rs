@@ -1400,6 +1400,20 @@ impl GradientMesh {
             .to_point()
     }
 
+    /// How much patch (r, c) spreads its local (u, v) out there, as an area with a sign (the
+    /// determinant of the derivative of [`Self::eval`]). The sign changes where the patch turns over.
+    pub(crate) fn turn_at(&self, (r, c): (usize, usize), u: f64, v: f64) -> f64 {
+        use craft_geom::kurbo::ParamCurveDeriv;
+        let (rows, cols) = ([self.edge_u(r, c), self.edge_u(r + 1, c)], [self.edge_v(r, c), self.edge_v(r, c + 1)]);
+        // The derivative at `t` along the edges `with`, `s` of the way from the first to the second.
+        // The edges `across` join their starts and their ends.
+        let along = |with: [CubicBez; 2], across: [CubicBez; 2], t: f64, s: f64| {
+            let [near, far] = with.map(|edge| edge.deriv().eval(t).to_vec2() - (edge.p3 - edge.p0));
+            (1.0 - s) * near + s * far + (across[1].eval(s) - across[0].eval(s))
+        };
+        along(rows, cols, u, v).cross(along(cols, rows, v, u))
+    }
+
     /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper

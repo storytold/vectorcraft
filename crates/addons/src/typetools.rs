@@ -26,9 +26,14 @@ pub fn release_one(d: &mut Document, id: NodeId, text: Option<TextObject>, want_
     let (parent, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     let original = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::Text(t) = &original.kind else { return Ok((None, None)) };
-    let path =
+    let mut path =
         if want_path { Some(released_path(d.alloc_id(), t).ok_or_else(|| bad(RELEASE, format!("object {} has no path", id.0)))?) } else { None };
     if !keep && text.is_none() {
+        // Only path-only release replaces the source identity. Other modes keep it on the
+        // original or point type, so their added path must remain ordinary artwork.
+        if let Some(path) = &mut path {
+            d.mark_clipping_replacement(&[id], path);
+        }
         d.remove(id)?;
     }
     // Where the next released object goes: above the original when it stays, else in its place.

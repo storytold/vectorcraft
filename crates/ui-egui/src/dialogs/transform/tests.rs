@@ -581,3 +581,19 @@ fn move_keeps_transform_patterns_in_the_preference() {
     assert!(!rig.flag("patterns"), "the preference");
     rig.cancel();
 }
+
+/// OK with a move that takes the art off the drawing area says why over the dialog, which stays open, and the art and
+/// the undo history stay as they were.
+#[test]
+fn a_move_off_the_drawing_area_tells_why_over_the_dialog() {
+    let mut rig = Rig::new();
+    rig.open("object.move");
+    let (id, before, steps) = (rig.id(), rig.bounds(), rig.undo_steps());
+    rig.set("dx", json!(30_000));
+    rig.confirm();
+    let (message, _) = crate::dialogs::confirm::open_message(&rig.app).expect("the message");
+    assert!(message.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR), "{message}");
+    assert_eq!(rig.id(), id, "the dialog stays");
+    assert_eq!(rig.bounds(), before);
+    assert_eq!(rig.undo_steps(), steps);
+}

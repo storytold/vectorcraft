@@ -62,6 +62,7 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
+mod field_grid;
 mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
@@ -109,6 +110,7 @@ mod panel_drag;
 pub mod panels;
 pub mod place;
 pub mod placing;
+mod plugin_icons;
 pub mod plugin_runs;
 pub mod prefs_dialog;
 mod preset_keys {

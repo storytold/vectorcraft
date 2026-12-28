@@ -307,6 +307,11 @@ impl Shelf {
         self.folders.is_none() && matches!(self.view.folders, LibraryFolders::Ready(_))
     }
 
+    /// Whether the whole list, the folders and the small pictures came, and no request of the panel is on its way.
+    pub(super) fn is_loaded(&self) -> bool {
+        self.list.is_none() && self.is_listed() && self.folders_are_named() && self.small.is_empty() && self.placing.is_none()
+    }
+
     pub(super) fn folders_failed(&self) -> bool {
         self.view.folders == LibraryFolders::Failed
     }

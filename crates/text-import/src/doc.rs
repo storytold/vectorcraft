@@ -105,10 +105,12 @@
 use std::borrow::Cow;
 
 use craft_cfb::CompoundFile;
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::pictures::Limits;
+use super::files::{self, Failed};
 use super::pictures::Readers;
 use super::stories::{NOTE_NAMES, story_end};
 use super::text::{self, Story};
@@ -176,19 +178,42 @@ const CLX: usize = 33;
 /// The number of pairs FibRgFcLcb97 holds.
 const FC_LCB_97: u16 = 0x005D;
 
-/// Is the file `name` with `bytes` a Word 97-2003 document: a compound file named `.doc`, or one
-/// that holds a `WordDocument` stream?
-pub fn is_doc(name: &str, bytes: &[u8]) -> bool {
-    craft_cfb::sniff(bytes)
-        && (DOC_EXTS.contains(&extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
+/// Do the bytes `head` show the start of a compound file, as a Word 97-2003 document is?
+pub fn is_compound_file(head: &[u8]) -> bool {
+    craft_cfb::sniff(head)
 }
 
-/// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
+/// Is `file`, named `name`, a Word 97-2003 document: a compound file named `.doc`, or one that holds
+/// a `WordDocument` stream? An error when the list of its streams can't be read from the disk.
+pub fn is_doc(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
+    if !is_compound_file(file.head()) {
+        return Ok(false);
+    }
+    if DOC_EXTS.contains(&extension(name).as_str()) {
+        return Ok(true);
+    }
+    let failed = Failed::default();
+    let found = files::compound_file(file, &failed).is_ok_and(|f| f.has_stream("/WordDocument"));
+    failed.check()?;
+    Ok(found)
+}
+
+/// The main text of the Word 97-2003 document `file` (a compound file), then the text of its text
 /// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
 /// their character and paragraph formatting and pictures, and a warning for each kind of content left
-/// out or changed.
-pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
-    let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
+/// out or changed. Of a file on disk, only the lists of its sectors and streams and the streams that
+/// hold these are read, unless it is damaged.
+pub fn import(file: FileSource<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+    let failed = Failed::default();
+    let read = files::compound_file(file, &failed)
+        .map_err(|_| damaged(cmd, "its compound file structure is damaged"))
+        .and_then(|file| import_streams(file, readers, cmd));
+    failed.check()?;
+    read
+}
+
+/// [`import`] of the compound file `file`.
+fn import_streams(file: CompoundFile<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
     let fib = Fib::read(&wd, cmd)?;
     let table_name = if fib.table_one { "1Table" } else { "0Table" };

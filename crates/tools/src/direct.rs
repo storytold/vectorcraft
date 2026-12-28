@@ -2088,6 +2088,7 @@ fn selects_more(cx: &ToolContext, actions: &[Action]) -> bool {
         let Action::Exec(cmd, params) = action else { return false };
         match cmd.as_str() {
             "select.toggle" => !id_of(params).is_some_and(|id| own.contains(&id)),
+            "select.add" => params["ids"].as_array().into_iter().flatten().any(|id| !id.as_u64().is_some_and(|id| own.contains(&NodeId(id)))),
             "select.anchors" => !takes_away(params) || id_of(params).is_some_and(picks_one),
             "select.anchorsMany" => {
                 let mut items = params["items"].as_array().into_iter().flatten();
@@ -2687,7 +2688,9 @@ impl Tool for DirectSelectionTool {
                     return out;
                 }
                 if let Some((id, anchors)) = hit_frame_edge(cx, p, tol) {
-                    return self.press_frame_edge(cx, id, anchors, p, ev.mods.shift);
+                    let out = self.press_frame_edge(cx, id, anchors, p, ev.mods.shift);
+                    self.settle_mesh_points(cx, ev, points, None, &out);
+                    return out;
                 }
                 if let Some(drag) = spine_segment_drag(cx, p, ev.mods, held, &more, || hit_test(cx.doc, p, cx.selection_hit_options())) {
                     self.press_spine_segment(cx, p, drag);
@@ -3139,7 +3142,7 @@ fn at_a_mask(cx: &ToolContext, id: NodeId, path: Option<&PathData>, p: Point, to
 fn clipping_child(doc: &vectorcraft_doc::Document, pair: &[NodeId]) -> Option<(NodeId, bool)> {
     let &[holder, child] = pair else { return None };
     let holder = doc.node(holder).filter(|n| n.clips())?;
-    Some((holder.id, holder.children()?.first()?.id == child))
+    Some((holder.id, holder.clipping_path()?.id == child))
 }
 
 fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {
@@ -3822,11 +3825,13 @@ impl DirectSelectionTool {
     /// Restore mesh picks when a press keeps the selection, even if Alt is down.
     /// Shift keeps the picks throughout. A press on a mesh with picks leaves them cleared.
     fn settle_mesh_points(&mut self, cx: &ToolContext, ev: &PointerEvent, points: Option<LetGo>, pressed: Option<&[NodeId]>, out: &[Action]) {
-        if !matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. } | State::Segment { .. }) {
+        // A press on a type frame or path reshapes that type and moves no selection.
+        let reshapes_type = matches!(self.state, State::TypeArea { .. });
+        if !reshapes_type && !matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. } | State::Segment { .. }) {
             return;
         }
         let Some(points) = points else { return self.join_if_adding(cx, out) };
-        if out.is_empty() && !pressed.is_some_and(|ids| points.picks_any(ids)) {
+        if !reshapes_type && out.is_empty() && !pressed.is_some_and(|ids| points.picks_any(ids)) {
             self.mesh.take_back(cx, points);
             self.alt_move_press = ev.mods.alt && !self.mesh.selection().is_empty();
         }

@@ -286,6 +286,21 @@ fn insert_menu_item_goes_after_the_given_step_or_at_the_end_runs_nothing_and_pla
     assert_eq!(x(&app), 2.0, "the move of 2 moved the group");
 }
 
+#[test]
+fn an_inserted_outline_stroke_step_plays_with_on_art() {
+    let (mut app, _, [path, _]) = app_with_two_rectangles();
+    clear_steps(&mut app, 0, 0);
+    let effect = "path.outlineStroke";
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "effect.apply", "params": {"effect": effect}})).unwrap();
+    assert_eq!(steps(&app, 0, 0), [("effect.apply".to_string(), json!({"effect": effect, "defaultOnArt": true}))]);
+
+    play(&mut app, 0, 0).unwrap();
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(path)).unwrap();
+    let applied = &node.appearance.effects[0];
+    assert_eq!(applied.id, effect);
+    assert_eq!(applied.params["onArt"], true);
+}
+
 /// An inserted Ungroup step holds `includeClipGroups` as Ungroup Keeps Clipping Masks sets it at insertion, and
 /// plays that way whatever the preference is at playback.
 #[test]

@@ -74,6 +74,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
         sel.set([cid]);
@@ -356,6 +357,9 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
+            if let Some(first) = parts.first() {
+                d.clipping_replacements.push((*id, first.id));
+            }
             released.push((*id, parts));
         }
         d.insert_beside(released, true)?;
@@ -365,48 +369,22 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     ok()
 }
 
-/// Refresh clipping marks after edits that retain first-member mask order.
-pub(crate) fn refresh_positional_masks(before: &Document, doc: &mut Document) {
-    fn changes(original: &Document, before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<(NodeId, bool)>) {
-        for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
-            let Some(children) = node.children() else { continue };
-            let old = old.or_else(|| (node.id.0 < original.peek_next_id()).then(|| original.node_arc(node.id)).flatten());
-            if old.is_some_and(|n| Arc::ptr_eq(n, node)) {
-                continue;
-            }
-            let old_members = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
-            let first_art = |members: &[Arc<Node>]| members.iter().find(|n| !n.is_ruler_guide()).map(|n| (n.id, n.is_clipping_path()));
-            let old_mask = old.filter(|n| n.clips()).and_then(|_| first_art(old_members));
-            // A clip that the edit made with its mark on another member, or that had it there, keeps it.
-            let by_mark = |members: &[Arc<Node>]| members.iter().find(|n| n.is_clipping_path()).map(|n| n.id);
-            let kept = |id| old.is_none_or(|n| n.clips() && by_mark(old_members) == Some(id) && old_mask != Some((id, true)));
-            let placed = by_mark(children).filter(|&id| kept(id));
-            let first = first_art(children).filter(|&(id, marked)| marked || (placed.is_none() && old_mask != Some((id, false))));
-            let mask = node.clips().then(|| first.map(|(id, _)| id).or(placed)).flatten();
-            for child in children {
-                let marked = child.is_clipping_path();
-                let should_mark = mask == Some(child.id);
-                if marked != should_mark {
-                    out.push((child.id, should_mark));
-                }
-            }
-            changes(original, old_members, children, out);
-        }
-    }
-
-    let mut updates = Vec::new();
-    changes(before, &before.layers, &doc.layers, &mut updates);
-    for (id, marked) in updates {
-        if let Some(node) = doc.node_mut(id) {
-            node.set_clipping_path(marked);
-        }
-    }
-}
-
 /// Make `top` (a path, compound path or text object) the clipping path: it loses its paint (it
 /// stays unpainted after Release).
 pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Result<()> {
     as_clipping_path(d.node_mut(top).ok_or(EngineError::NoNode(top))?)
+}
+
+/// Take the clipping path mark ([`Node::is_clipping_path`]) off the objects `ids` but `keep`, which
+/// becomes their clip's clipping path.
+pub(in super::super) fn unmark_but(d: &mut Document, ids: &[NodeId], keep: NodeId) {
+    for id in ids.iter().filter(|id| **id != keep) {
+        if let Some(n) = d.node_mut(*id)
+            && n.is_clipping_path()
+        {
+            n.set_clipping_path(false);
+        }
+    }
 }
 
 /// A group mask needs eligible members and at least one visible member.
@@ -503,10 +481,9 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
             mark_clipping_path(n);
         }
         crate::cmd::intertwine::check_joining(d, &ids, "object.clippingMask.make")?;
+        unmark_but(d, &ids, top);
         let gid = d.alloc_id();
-        // The topmost object, the clipping path, goes first, and the others follow in paint order.
-        crate::cmd::textwrap::wrap_objects(d, &ids, |mut children| {
-            children.rotate_right(1);
+        crate::cmd::textwrap::wrap_objects(d, &ids, |children| {
             let mut g = Node::new(gid, NodeKind::Group { children, clip: true });
             g.extras_mut().clip_wrapper = true;
             g
@@ -538,16 +515,19 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
         let mut taken_apart = vec![];
         for id in &ids {
             if stray_clipping_path(d, *id)
-                && let Some(n) = d.node_mut(*id)
+                && let Some(node) = d.node_mut(*id)
             {
-                n.set_clipping_path(false);
+                node.set_clipping_path(false);
             }
             let apart = d.node(*id).is_some_and(|n| n.clips() && n.extras().clip_wrapper && !carries_own_look(n));
+            let mask_index = d.node(*id).and_then(Node::clipping_path_index);
             release_clip(d, *id);
             if apart && let Some(NodeKind::Group { children, .. }) = d.node(*id).map(|n| &n.kind) {
                 // The clipping path goes back over the art it clipped.
                 let mut members: Vec<Node> = children.iter().map(|c| (**c).clone()).collect();
-                members.rotate_left(1);
+                if let Some(index) = mask_index {
+                    members[index..].rotate_left(1);
+                }
                 taken_apart.push((*id, members));
             }
         }
@@ -584,11 +564,10 @@ fn carries_own_look(n: &Node) -> bool {
         || extras != *fresh.extras()
 }
 
-/// Whether `id` is a path marked as a clipping path that clips nothing: not the bottom child of a
-/// clip group or clipping layer. A paste made one before #9227; the path commands skip it.
+/// Whether `id` is marked as a clipping path without being its parent's mask.
 fn stray_clipping_path(d: &Document, id: NodeId) -> bool {
     let marked = d.node(id).is_some_and(Node::is_clipping_path);
-    marked && !d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    marked && !d.parent_of(id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|n| n.id == id)
 }
 
 /// The nearest clip group and its children at or above `id`.
@@ -607,7 +586,10 @@ fn clip_edit_candidates<'a>(d: &'a Document, objects: &'a [NodeId], mask: bool) 
         .iter()
         .filter_map(move |id| clip_group_children(d, *id))
         .filter(move |(group, _)| groups.insert(*group))
-        .filter_map(move |(_, children)| if mask { children.get(..1) } else { children.get(1..) })
+        .filter_map(move |(_, children)| {
+            let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
+            Some(if mask { std::slice::from_ref(clip).iter().chain(&[]) } else { clipped })
+        })
         .flatten()
         .filter(|n| !n.is_ruler_guide())
         .map(|n| n.id)
