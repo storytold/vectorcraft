@@ -248,6 +248,40 @@ pub fn pdf_pages(n: usize) -> Vec<u8> {
     pdf_of(&head.into_iter().chain((0..n).map(|_| page.to_string())).collect::<Vec<String>>())
 }
 
+// ---------- one image ----------
+
+/// The 8-bit RGB samples of an image `side` pixels wide and high, noise that doesn't compress.
+pub fn noise(side: u32) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let len = side as usize * side as usize * 3;
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(len.div_ceil(8)).flatten().take(len).collect()
+}
+
+/// An uncompressed TIFF at 300 ppi of the [`noise`] `samples`, `side` pixels wide and high.
+pub fn tiff_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let mut img = Image::from_raw(side, side, ChannelLayout::Rgb, SampleType::U8, samples.to_vec()).unwrap();
+    img.meta.dpi = Some((300.0, 300.0));
+    craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap()
+}
+
+/// A page that draws the [`noise`] `samples`, `side` pixels wide and high, as one uncompressed image.
+pub fn pdf_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let entries = format!("/Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceRGB /BitsPerComponent 8");
+    let blank = " ".repeat(samples.len());
+    let mut file = pdf_page("200 0 0 200 0 0 cm /I Do", "/XObject << /I 5 0 R >>", vec![stream(&entries, &blank)]);
+    // The objects are text, so the samples take the place of the spaces afterwards. The image is the
+    // last stream.
+    let end = file.windows(10).rposition(|w| w == b"\nendstream").unwrap();
+    file[end - samples.len()..end].copy_from_slice(samples);
+    file
+}
+
 // ---------- editing data and PostScript ----------
 
 /// A file whose editing data holds `layers` and whose page draws `page`: the same art, since the

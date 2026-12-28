@@ -206,6 +206,42 @@ fn hyphenated_lines_keep_their_hyphens_as_point_type() {
     }
 }
 
+/// The text that does not fit the frame starts a line of the point type, also where the last line that fits
+/// ends in a hyphen that layout draws.
+#[test]
+fn text_past_the_frame_starts_a_line_as_point_type() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    let (mut in_words, mut at_spaces) = (0, 0);
+    for lines in 1..5 {
+        let mut s = session();
+        let height = 20.0 * f64::from(lines);
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": height}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let Some(last) = lay.lines.last().filter(|_| lay.overflow) else { continue };
+        let left = original[last.end..].trim_start();
+        let in_word = !original[..original.len() - left.len()].ends_with(' ');
+        *(if in_word { &mut in_words } else { &mut at_spaces }) += 1;
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let converted = obj(&s, id).plain_text();
+        assert!(converted.ends_with(&format!("{}\n{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
+        assert_eq!(converted.replace("-\n", "").replace('\n', " "), original, "{height} pt");
+    }
+    assert!(in_words > 0 && at_spaces > 0, "{in_words} frames end inside a word, {at_spaces} at a space");
+    // A break of the text's own is the only one there, and the spaces after it stay.
+    for original in ["First\u{2028}  second", "First\n  second"] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 30}, "text": original}));
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let held: Vec<_> = lay.lines.iter().map(|l| l.start..l.end).collect();
+        assert!(lay.overflow && held.len() == 1, "{original:?}: one line fits, not {held:?}");
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        assert_eq!(obj(&s, id).plain_text(), original);
+    }
+}
+
 #[test]
 fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
     let original = "Internationalization of typography requires extraordinary consideration";

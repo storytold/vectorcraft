@@ -785,6 +785,7 @@ fn main() -> std::process::ExitCode {
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);

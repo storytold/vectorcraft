@@ -684,6 +684,15 @@ impl TextObject {
     pub fn char_paint_reach(&self) -> f64 {
         self.char_stroke_reach().max(self.transformed_outset(self.char_fill_outset()))
     }
+    /// [`Self::char_paint_reach`] of the character fills and strokes whose paint and opacity `shows` picks.
+    pub fn char_paint_reach_of(&self, shows: impl Fn(&Paint, f32) -> bool) -> f64 {
+        let fill = |r: &TextRun| if shows(&r.style.fill, 1.0) { r.style.fill.contour_outset() } else { 0.0 };
+        let stroke = |r: &TextRun| {
+            let stroke = r.style.has_stroke().then(|| r.style.stroke_layer());
+            stroke.filter(|st| shows(&st.paint, st.opacity)).map_or(0.0, |st| st.reach())
+        };
+        self.transformed_outset(self.runs.iter().map(|r| fill(r).max(stroke(r))).fold(0.0, f64::max))
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either

@@ -270,6 +270,39 @@ fn links_cover_the_objects_of_another_document() {
     assert!(report.warnings.iter().any(|w| w.contains("URLs aren't clickable")), "{:?}", report.warnings);
 }
 
+/// The links of another document's type cover it in the composite fonts of that document, on the layers
+/// and in a symbol: also when the exported document has none, or another one of the same name.
+#[test]
+fn links_cover_the_type_of_another_document_in_its_composite_fonts() {
+    use vectorcraft_doc::{CharStyle, CompositeFont, CompositePart, CompositeParts, Symbol, TextObject};
+    let font = |size: f64| {
+        let part = CompositePart { size, ..CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular") };
+        CompositeFont { name: "Sized parts".into(), parts: CompositeParts::all(part), custom: Vec::new() }
+    };
+    let typed = |y: f64| {
+        let style = CharStyle { size: 24.0, font_family: "Sized parts".into(), ..CharStyle::default() };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, y), "Hello", style))));
+        n.edit_attrs(|a| a.url = "https://example.com/type".into());
+        n
+    };
+    let mut from = doc(300.0, 100.0);
+    from.composite_fonts.push(font(300.0));
+    add(&mut from, typed(40.0));
+    from.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(typed(80.0)) });
+    let mut placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    placed.edit_attrs(|a| a.url = "https://example.com/symbol".into());
+    add(&mut from, placed);
+    let own = links(&export(&from, &PdfOptions::default()).unwrap());
+    assert!(own[0].len() >= 2, "{own:?}");
+    for fonts in [vec![], vec![font(50.0)]] {
+        let mut flat = doc(300.0, 100.0);
+        flat.composite_fonts = fonts.into();
+        let o = PdfOptions { links_from: Some(from.clone()), ..Default::default() };
+        let found = links(&export(&flat, &o).unwrap());
+        assert_eq!(found, own, "with {} composite fonts in the exported document", flat.composite_fonts.len());
+    }
+}
+
 #[test]
 fn pdfx_files_have_no_links() {
     let mut d: Document = doc(200.0, 100.0);

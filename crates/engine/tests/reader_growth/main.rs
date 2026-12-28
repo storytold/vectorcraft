@@ -6,7 +6,7 @@
 //!
 //! A time says nothing in a test run beside others, so the test here compares only what doesn't
 //! depend on the machine: the bytes each reader allocates for a file and for one four times as
-//! large.
+//! large. The memory a native export to a file holds is checked here too, where bytes are counted.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,8 +23,10 @@ use std::time::Duration;
 
 use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
+use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
 /// keep the machine busy hardly change it, unlike the time on the clock.
@@ -189,6 +191,94 @@ fn the_svg_of_many_gradients_opens_with_all_of_them() {
     let mut fills = 0;
     doc.walk(|n| fills += usize::from(matches!(n.appearance.fill_paint(), Paint::Gradient(_))));
     assert_eq!(fills, 2000);
+}
+
+/// Exporting a native file to a path writes the document's images into it as they are held, without
+/// a copy of the file in memory.
+#[test]
+fn a_native_export_to_a_file_holds_no_copy_of_it() {
+    const IMAGE: usize = 32 << 20;
+    let _one = measuring();
+    set_up();
+    let mut png = files::png_rows(1);
+    // Bytes after a PNG's end are left alone, and are saved with it.
+    png.resize(IMAGE, 0);
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("large".into(), ImageBlob::png(png));
+    let (layer, id) = (doc.default_layer().unwrap(), doc.alloc_id());
+    let xf = Affine::IDENTITY;
+    let picture = ImageObject { key: "large".into(), width: 256, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(picture)))).unwrap();
+    let mut s = vectorcraft_engine::Session::new();
+    s.add_document(doc, None);
+    s.execute("select.all", &json!({})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("native-export-memory");
+    for (command, name) in
+        [("document.export", "all.vectorcraft"), ("document.export", "all.vctemplate"), ("document.exportSelection", "selection.vectorcraft")]
+    {
+        let path = dir.join(name);
+        let params = json!({"path": path, "preview": false, "pdfCompatible": false});
+        let r = measure(IMAGE, || s.execute(command, &params).map_err(|e| e.to_string()));
+        let reply = r.output.unwrap();
+        assert!(r.peak < IMAGE, "{command} to {name} held {} bytes more", r.peak);
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(reply["bytes"], json!(written.len()), "{command} to {name}");
+        let read = vectorcraft_format::load(&written).unwrap();
+        assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "{command} to {name} left the image out");
+        assert_eq!(read.template, name.ends_with(".vctemplate"), "{name}");
+    }
+    // A frontend that writes the selection's file itself holds no copy either.
+    let path = dir.join("streamed.vectorcraft");
+    let params = json!({"format": "vectorcraft", "preview": false, "pdfCompatible": false});
+    let r = measure(IMAGE, || s.export_native_selection(&params, || std::fs::File::create(&path)).map_err(|e| e.to_string()));
+    let (reply, writer) = r.output.unwrap();
+    assert!(writer.is_some(), "{reply}");
+    assert!(reply.get("dataBase64").is_none() && reply["format"] == "vectorcraft", "{reply}");
+    assert!(r.peak < IMAGE, "the streamed selection held {} bytes more", r.peak);
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!(reply["bytes"], json!(written.len()));
+    let read = vectorcraft_format::load(&written).unwrap();
+    assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the streamed selection left the image out");
+    // Nor does one that knows the file and gives a writer for it.
+    let path = dir.join("known.vectorcraft").to_string_lossy().into_owned();
+    let r = measure(IMAGE, || {
+        let (_, selection) = s.prepare_native_selection(&params).map_err(|e| e.to_string())?;
+        let selection = selection.ok_or("the native selection is not prepared")?;
+        selection.write_with(&path, &mut |p, fill| vectorcraft_engine::cmd::fileio::write_file_with(p, fill), &|| Ok(())).map_err(|e| e.to_string())
+    });
+    let reply = r.output.unwrap();
+    assert!(r.peak < IMAGE, "the selection written to a known file held {} bytes more", r.peak);
+    let known = std::fs::read(&path).unwrap();
+    assert_eq!(reply["bytes"], json!(known.len()), "{reply}");
+    let read = vectorcraft_format::load(&known).unwrap();
+    assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the selection written to a known file left the image out");
+}
+
+/// While one large image opens, its samples and the PNG the document keeps are held once each: a TIFF
+/// takes less than three times its samples beside the file, and a PDF, whose reader may keep a copy of
+/// the file, less than one time more. The image is past the 64 MiB the PDF reader keeps decoded.
+#[test]
+fn one_large_image_opens_without_a_second_copy_of_its_png() {
+    type MakeFile = fn(u32, &[u8]) -> Vec<u8>;
+    const SIDE: u32 = 5000;
+    let _one = measuring();
+    set_up();
+    let samples = files::noise(SIDE);
+    let files: [(&str, MakeFile, f64); 2] = [("a.tif", files::tiff_image, 3.0), ("a.pdf", files::pdf_image, 3.75)];
+    for (name, file, most) in files {
+        // What the process makes once isn't part of a read.
+        Reader::Open(name).prepare(file(8, &samples[..8 * 8 * 3]))().map(drop).unwrap();
+        let bytes = file(SIDE, &samples);
+        let read = measure(bytes.len(), Reader::Open(name).prepare(bytes));
+        let Ok(Output::Document(doc)) = read.output else { panic!("{name}: not read") };
+        let sizes: Vec<_> = doc.images.values().map(|image| vectorcraft_doc::header_size(&image.bytes)).collect();
+        assert_eq!(sizes, [Some((SIDE, SIDE))], "{name}");
+        let held = read.peak as f64 / samples.len() as f64;
+        assert!(held < most, "{name}: {held:.2} times the samples");
+        let png = &doc.images.values().next().unwrap().bytes;
+        let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap().into_rgb8();
+        assert!(rgb.as_raw() == &samples, "{name}: RGB pixels differ");
+    }
 }
 
 /// The counts show a reader that copies all it has read for each part.

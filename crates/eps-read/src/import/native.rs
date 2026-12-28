@@ -78,6 +78,8 @@ use slots::join_pieces;
 #[cfg(test)]
 pub(crate) use slots::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT, with_mask_copies};
 pub use slots::{MAX_TEXT, is_loss};
+#[cfg(test)]
+pub(crate) use symbols_left_out::SYMBOL_TYPE_UNREAD;
 
 #[cfg(test)]
 mod tests {

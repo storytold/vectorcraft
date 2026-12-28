@@ -28,6 +28,7 @@ pub mod extra;
 pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
@@ -236,6 +237,14 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -435,24 +444,46 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The paths whose anchors or segments the drag under way names by index though they aren't
-    /// selected, once it has begun. The session ends the drag when a command from outside the tool
-    /// numbers them anew.
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
+    }
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
     fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
         vec![]
     }
     /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
     /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
