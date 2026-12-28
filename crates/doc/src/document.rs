@@ -128,6 +128,7 @@ impl Document {
             mounted_art: _,
             clipping_replacements: _,
             clipping_copies: _,
+            numbered_starts: _,
             link_given: _,
             prepared_placed: _,
             editable_read: _,
@@ -396,6 +397,7 @@ impl Document {
             mounted_art: vec![],
             clipping_replacements: vec![],
             clipping_copies: vec![],
+            numbered_starts: vec![],
             link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
@@ -1074,6 +1076,7 @@ impl Document {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
         let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
+        let listed: std::collections::HashSet<NodeId> = anchors.iter().copied().collect();
         let mut replaced = vec![];
         for (up, kids) in places.iter().filter(|_| replace) {
             let Some(clip) = self.node_at(up) else { continue };
@@ -1083,7 +1086,7 @@ impl Document {
             if let Some((_, k)) = kids.iter().find(|(i, _)| *i == mask)
                 && let [new] = lists[*k].as_slice()
                 && clip.children().is_some_and(|c| c.len() > removed + 1)
-                && !anchors.contains(&new.id)
+                && !listed.contains(&new.id)
                 && takes_clipping_role(new)
             {
                 replaced.push((anchors[*k], new.id));

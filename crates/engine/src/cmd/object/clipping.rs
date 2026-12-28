@@ -2,7 +2,7 @@
 //! among its members, and stops clipping when the edit takes the clipping path out of it.
 //! Explicit blend starts follow the same key members when the edit reorders them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
@@ -64,6 +64,8 @@ struct Changes {
     release: Vec<NodeId>,
     /// Explicit blend starts to follow the same key member after a reorder.
     starts: Vec<(NodeId, usize, u32)>,
+    /// The blends whose starts count the reordered members already ([`Document::numbered_starts`]).
+    numbered: HashSet<NodeId>,
     /// The clipping paths of those, moved out of them.
     moved_out: Vec<NodeId>,
     /// Releasing an ordinary group must not change its scripting type.
@@ -97,7 +99,7 @@ struct Changes {
 /// the passes of the same edit that call this again after they change art. A release that would turn an
 /// ordinary image group into a tracing returns an error so the edit rolls back atomically.
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> crate::Result<()> {
-    let mut out = Changes::default();
+    let mut out = Changes { numbered: doc.numbered_starts.iter().copied().collect(), ..Default::default() };
     let replacements = Replacements::new(&doc.clipping_replacements);
     walk(before, doc, &before.layers, &doc.layers, &replacements, &mut out);
     if out.makes_tracing
@@ -155,8 +157,12 @@ fn walk<'a>(old: &'a Document, doc: &Document, before: &'a [Arc<Node>], after: &
     }
 }
 
-/// An explicit start keeps its member when an edit reorders a blend key's children.
+/// An explicit start keeps its member when an edit reorders a blend key's children, unless the edit
+/// numbered it for their new order.
 fn remap_starts(before: &Node, after: &Node, out: &mut Changes) {
+    if out.numbered.contains(&after.id) {
+        return;
+    }
     let (NodeKind::Blend { children: old, spec: was }, NodeKind::Blend { children: new, spec: now }) = (&before.kind, &after.kind) else { return };
     for (key, start) in now.starts.iter().enumerate() {
         let Some(start) = *start else { continue };

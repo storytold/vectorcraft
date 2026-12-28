@@ -1816,15 +1816,21 @@ fn an_unchanged_container_masked_by_an_instance_records_nothing() {
     assert!(patch(&mut s, &json!({"replace": [same]})).unwrap().get("step").is_none(), "nothing changed");
 }
 
-/// A locked clip whose clipping path is under its art can be unlocked, though its clipping path
-/// goes on top, and is still refused with other changes.
+/// A locked clip whose clipping path is under its art can be sent back and unlocked, its clipping
+/// path staying where it is, and is still refused with other changes.
 #[test]
 fn a_locked_clip_with_its_clipping_path_under_the_art_unlocks() {
-    let (mut s, _, [group, _, mask]) = clipped_by("compound path");
+    let (mut s, layer, [group, art, mask]) = clipped_by("compound path");
     s.execute("select.set", &json!({"ids": [mask]})).unwrap();
     s.execute("object.arrange.sendToBack", &json!({})).unwrap();
     s.execute("object.setProps", &json!({"ids": [group], "locked": true})).unwrap();
     let mut json = node(&mut s, group);
+    assert_eq!(children(&s, group), [mask, art]);
+    // Sent back as it was read, with another object added.
+    let added = node(&mut s, art);
+    patch(&mut s, &json!({"replace": [json], "insert": [{"parent": layer, "node": added}]})).unwrap();
+    assert_eq!(children(&s, layer).len(), 2, "the clip and the added object");
+    assert_eq!(children(&s, group), [mask, art]);
     json["locked"] = json!(false);
     let mut faded = json.clone();
     faded["opacity"] = json!(0.5);
@@ -1832,6 +1838,7 @@ fn a_locked_clip_with_its_clipping_path_under_the_art_unlocks() {
     patch(&mut s, &json!({"replace": [json]})).unwrap();
     assert!(!s.active().unwrap().doc.node(NodeId(group)).unwrap().locked);
     assert_eq!(clipping_path(&s, group), Some(mask));
+    assert_eq!(children(&s, group), [mask, art]);
 }
 
 /// An `order` entry that moves the clipping path of a locked clip among its members is refused, and
@@ -1893,16 +1900,23 @@ fn a_replaced_blends_start_follows_the_member_an_order_moves() {
     let (mut s, _, [art, mask, other]) = three_rectangles();
     let key = id(&s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap());
     let blend = id(&s.execute("object.blend.make", &json!({"ids": [key, other], "steps": 1})).unwrap());
-    let mut sent = node(&mut s, blend);
-    let members = sent["kind"]["children"][0]["kind"]["children"].as_array().unwrap();
-    let place = |member: u64| u32::try_from(members.iter().position(|m| m["id"] == json!(member)).unwrap()).unwrap();
-    // The second of the four anchors of the art.
-    let start = place(art) * 4 + 1;
-    sent["kind"]["spec"]["starts"] = json!([start, null]);
-    patch(&mut s, &json!({"replace": [sent], "order": [{"parent": key, "children": [mask, art]}]})).unwrap();
-    assert_eq!(children(&s, key), [mask, art]);
-    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &s.active().unwrap().doc.node(NodeId(blend)).unwrap().kind else { panic!("a blend") };
-    assert_eq!(spec.starts, [Some(5), None], "the art's second anchor, after the four of the clipping path");
+    // Sends the blend starting from the second of the four anchors of `member`, and `order` for its key.
+    // Gives the start it has then.
+    let mut start_from = |member: u64, order: [u64; 2]| {
+        let mut sent = node(&mut s, blend);
+        let members = sent["kind"]["children"][0]["kind"]["children"].as_array().unwrap();
+        let place = members.iter().position(|m| m["id"] == json!(member)).unwrap();
+        sent["kind"]["spec"]["starts"] = json!([place * 4 + 1, null]);
+        patch(&mut s, &json!({"replace": [sent], "order": [{"parent": key, "children": order}]})).unwrap();
+        assert_eq!(children(&s, key), order);
+        let doc = &s.active().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Blend { spec, .. } = &doc.node(NodeId(blend)).unwrap().kind else { panic!("a blend") };
+        spec.starts[0]
+    };
+    assert_eq!(start_from(art, [mask, art]), Some(5), "after the four anchors of the clipping path");
+    assert_eq!(start_from(art, [art, mask]), Some(1), "back at the bottom");
+    // The start has the number it had, for another member.
+    assert_eq!(start_from(mask, [mask, art]), Some(1), "the clipping path's own");
 }
 
 /// An empty thread list names no frame: a patch of only that changes nothing and records no step.

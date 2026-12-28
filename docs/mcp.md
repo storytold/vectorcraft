@@ -1777,7 +1777,8 @@ undo step:
 - `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
   `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
   The clipping path of a clip sent with its children goes on top of them, also when that clip is sent back
-  unchanged. A patch that changes nothing leaves the clipping path of a clip it sends where it was. An
+  unchanged. A patch that changes nothing leaves the clipping path of a clip it sends where it was, and so does
+  one that sends a locked clip back without `editLocked`. An
   `order` entry for that clip applies after that: its children go in the listed order (a layer's ruler guides stay
   above its art), and the clipping path still clips wherever the entry puts it among them. A clip sent without its
   old clipping path, or with that one not marked `clipping`, clips by its first object marked `clipping`, or by its

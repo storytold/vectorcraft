@@ -1051,7 +1051,7 @@ impl Session {
             }
             Ok(v) => {
                 // The clips are settled: the next edit starts from none.
-                if !st.doc.clipping_replacements.is_empty() || !st.doc.clipping_copies.is_empty() {
+                if st.doc.has_clipping_records() {
                     Arc::make_mut(&mut st.doc).clear_clipping_records();
                 }
                 st.selection.prune(&st.doc);

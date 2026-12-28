@@ -340,6 +340,10 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // Before the inserts, so a container sent with its children keeps the new ones put in it. An
     // object sent with another file has a new link.
     let files = ops.replaces.iter().any(|(node, _)| super::links::holds_link(node)).then(|| super::links::shown_files(doc));
+    // The keys of the blends the patch writes that have explicit starts, as those starts number them:
+    // a blend sent without its keys has the ones it had.
+    let kept = ops.replaces.iter().filter(|(node, keep)| *keep && has_starts(node));
+    let mut numbered: Vec<_> = kept.filter_map(|(node, _)| Some((node.id, doc.children(Some(node.id))?.to_vec()))).collect();
     for (node, keep) in &ops.replaces {
         let node = placed_in(doc, node);
         replace(doc, node, *keep)?;
@@ -376,12 +380,10 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // The lists the patch wrote: those that what it wrote is in, and those it holds.
     let mut lists: HashSet<Option<NodeId>> = written.iter().map(|id| doc.parent_of(*id)).chain(written.iter().copied().map(Some)).collect();
     let whole = ops.replaces.iter().filter(|(_, keep)| !*keep).map(|(node, _)| node.id).chain(inserted.iter().copied());
-    // The keys of the blends it wrote that have explicit starts, as those starts number them.
-    let mut numbered: Vec<_> = ops.replaces.iter().filter(|(_, keep)| *keep).filter_map(|(node, _)| numbered_keys(doc.node(node.id)?)).collect();
     for node in whole.filter_map(|id| doc.node(id)) {
         node.walk(&mut |n| {
             held.push(n.id);
-            numbered.extend(numbered_keys(n));
+            numbered.extend(n.children().filter(|_| has_starts(n)).map(|keys| (n.id, keys.clone())));
             if n.children().is_some() {
                 lists.insert(Some(n.id));
             }
@@ -403,6 +405,9 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     gather(doc, &orders)?;
     for (parent, slots) in &orders {
         order(doc, *parent, slots)?;
+    }
+    if let Some(locked) = &locked {
+        locked.keep_clipping_path_places(doc, &orders)?;
     }
     follow_orders(doc, &numbered);
     lists.extend(orders.iter().map(|(parent, _)| *parent));
@@ -468,6 +473,32 @@ impl Locked {
     fn threads(doc: &Document, ids: &HashSet<NodeId>) -> HashSet<Vec<NodeId>> {
         let threads = doc.text_threads.iter().filter(|thread| thread.iter().any(|id| ids.contains(id)));
         threads.map(|thread| thread.iter().copied().filter(|id| super::threads::is_frame(doc, *id)).collect()).collect()
+    }
+
+    /// Puts the clipping path of each locked clip that was sent back, which the patch has on top, where
+    /// it lay among the same members. Not in the clips that `orders` lists: [`Self::check`] refuses
+    /// another order of theirs.
+    fn keep_clipping_path_places(&self, doc: &mut Document, orders: &[(Option<NodeId>, Vec<NodeId>)]) -> Result<()> {
+        let ordered: HashSet<NodeId> = orders.iter().filter_map(|(parent, _)| *parent).collect();
+        let places = |n: &Node| n.children().into_iter().flatten().map(|c| c.id).collect::<Vec<_>>();
+        let mut moved = vec![];
+        for (_, root) in &self.roots {
+            if doc.node(root.id).is_none_or(|now| std::ptr::eq(now, &**root)) {
+                continue;
+            }
+            root.walk(&mut |was| {
+                let Some(path) = was.clipping_path().filter(|_| !ordered.contains(&was.id)).map(|c| c.id) else { return };
+                let Some(now) = doc.node(was.id).filter(|now| now.clipping_path().is_some_and(|c| c.id == path)) else { return };
+                let (before, after) = (places(was), places(now));
+                if before != after && before.iter().filter(|id| **id != path).eq(after.iter().filter(|id| **id != path)) {
+                    moved.push((was.id, before));
+                }
+            });
+        }
+        for (clip, members) in moved {
+            order(doc, Some(clip), &members)?;
+        }
+        Ok(())
     }
 
     /// Refuses a patch that changed locked art, moved it out of its layer or group, removed it, put
@@ -949,16 +980,13 @@ fn parse_node(json: Value, key: &str) -> Result<Node> {
     Ok(node)
 }
 
-/// The id and the keys of `n`, a blend with an explicit start.
-fn numbered_keys(n: &Node) -> Option<(NodeId, Vec<Arc<Node>>)> {
-    match &n.kind {
-        NodeKind::Blend { children, spec } if spec.starts.iter().any(Option::is_some) => Some((n.id, children.clone())),
-        _ => None,
-    }
+/// Whether `n` is a blend with an explicit start.
+fn has_starts(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.starts.iter().any(Option::is_some))
 }
 
-/// The explicit starts of the blends in `numbered` ([`numbered_keys`]) keep their members after the
-/// order lists moved those within a key.
+/// The explicit starts of the blends in `numbered`, each with its keys as those starts number them,
+/// keep their members after the order lists moved those within a key.
 fn follow_orders(doc: &mut Document, numbered: &[(NodeId, Vec<Arc<Node>>)]) {
     for (id, keys) in numbered {
         let Some(NodeKind::Blend { children, spec }) = doc.node(*id).map(|n| &n.kind) else { continue };
@@ -977,6 +1005,7 @@ fn follow_orders(doc: &mut Document, numbered: &[(NodeId, Vec<Arc<Node>>)]) {
         {
             spec.starts = starts;
         }
+        doc.numbered_starts.push(*id);
     }
 }
 

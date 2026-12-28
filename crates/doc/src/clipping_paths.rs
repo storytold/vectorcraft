@@ -66,10 +66,16 @@ impl Document {
     }
 
     /// Forget the clipping paths replaced and copied so far ([`Self::clipping_replacements`],
-    /// [`Self::clipping_copies`]): an edit starts and ends with none.
+    /// [`Self::clipping_copies`]) and [`Self::numbered_starts`]: an edit starts and ends with none.
     pub fn clear_clipping_records(&mut self) {
         self.clipping_replacements.clear();
         self.clipping_copies.clear();
+        self.numbered_starts.clear();
+    }
+
+    /// Whether [`Self::clear_clipping_records`] has something to forget.
+    pub fn has_clipping_records(&self) -> bool {
+        !self.clipping_replacements.is_empty() || !self.clipping_copies.is_empty() || !self.numbered_starts.is_empty()
     }
 
     /// Put the clipping path of every clip group and clipping layer in the stored art at `at`: in
