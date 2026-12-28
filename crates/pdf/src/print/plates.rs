@@ -2034,7 +2034,7 @@ fn patch_value(raw: &mut Value, before: &Value, after: Value) {
     }
 }
 
-fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
+pub(super) fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
     if let NodeKind::Image(image) = &node.kind {
         taken.insert(image.key.clone());
     }

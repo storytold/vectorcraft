@@ -2328,6 +2328,9 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
                     // The white covers the light cyan, so what is below the pattern shows without the setting.
                     check("white", at(white), if overprint && !discard { 0..=2 } else { 253..=255 });
                 }
+                // The tile's own ink prints with and without overprint.
+                let (_, own) = plate_of(&d, if *name == "black" { "Black" } else { "Magenta" }, level);
+                check("its own ink", own.over_white(magenta.0, magenta.1)[0], 0..=2);
             }
         }
     }

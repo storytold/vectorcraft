@@ -396,3 +396,38 @@ fn a_masked_object_keeps_its_mask_beside_the_effect_images() {
     assert_eq!(red(120, 100), 255, "the half outside the mask is hidden");
     assert!(red(51, 100) > 128, "the feathered edge fades: {}", red(51, 100));
 }
+
+/// An opaque overprinting fill of a magenta pattern leaves the cyan below it on the Cyan plate also when
+/// the page has see-through art elsewhere on the same background, which PostScript separations flatten.
+/// One that doesn't overprint knocks out.
+#[test]
+fn an_overprinting_pattern_beside_see_through_art_keeps_the_ink_below_on_separations() {
+    for (overprint, expected) in [(true, 255), (false, 0)] {
+        let (mut s, below) = square("cmyk", Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        s.edit("Pattern", |d, _| {
+            let rectangle = |x: f64, y: f64, side: f64, paint: Paint| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + side, y + side));
+                Node::path(NodeId(0), path, Appearance::basic(paint, Paint::None, 0.0))
+            };
+            let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.patterns.push(PatternDef::new("Magenta", vec![Arc::new(rectangle(0.0, 0.0, 20.0, magenta))]));
+            let mut art = rectangle(55.0, 55.0, 40.0, Paint::Pattern { pattern: "Magenta".into(), xf: craft_geom::Affine::IDENTITY });
+            *art.appearance.items[0].overprint_mut() = overprint;
+            let mut faded = rectangle(110.0, 110.0, 30.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            faded.opacity = 0.5;
+            assert!(d.node(below).is_some());
+            for mut n in [art, faded] {
+                n.id = d.alloc_id();
+                d.insert(d.default_layer(), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for format in ["pdf", "postscript"] {
+            let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan");
+            let (pattern, faded) = (cyan[75 * 200 + 75], cyan[125 * 200 + 125]);
+            assert!(pattern.abs_diff(expected) <= 2, "{format}, overprint {overprint}: {pattern}, not {expected}");
+            assert!(faded.abs_diff(128) <= 2, "{format}: the see-through art is flattened: {faded}");
+        }
+    }
+}

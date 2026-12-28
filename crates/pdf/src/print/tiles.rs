@@ -27,7 +27,11 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, BTreeSet<S
     for s in &doc.symbols {
         symbols.entry(s.name.as_str()).or_insert_with(|| (&*s.art, s.art.count()));
     }
-    let taken = doc.patterns.iter().map(|p| p.name.clone()).collect();
+    // A copy doesn't take the name of a missing pattern that some art uses.
+    let mut taken: BTreeSet<String> = doc.patterns.iter().map(|p| p.name.clone()).collect();
+    for root in roots() {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| super::plates::reserve_node_names(n, &mut taken));
+    }
     let mut copies = Copies { doc, symbols, names: BTreeMap::new(), taken, pending: vec![], left: MAX_INSTANCE_ART };
     let mut d = doc.clone();
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
