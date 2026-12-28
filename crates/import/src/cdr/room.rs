@@ -110,6 +110,7 @@ pub(super) mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         }
     }
 
