@@ -60,7 +60,9 @@ fn the_dialog_lists_what_can_be_downloaded_and_requests_nothing() {
     dialog_on(&mut app, &["Fetchme Sans3", "No Such Font Family", "Zz Book"]);
     assert_eq!(
         field(&app, "downloadable"),
-        json!([{"family": "Fetchme Sans3", "style": "Regular", "source": "Google Fonts", "license": "OFL-1.1", "size": 1000}])
+        json!([{
+            "family": "Fetchme Sans3", "style": "Regular", "source": "Google Fonts", "addedSource": false, "license": "OFL-1.1", "size": 1000,
+        }])
     );
     assert_eq!((field(&app, "downloadAccess"), field(&app, "downloadState")), (json!("notChosen"), json!("")));
     for wrong in [json!("all"), json!([]), json!([{"family": "No Such Font Family", "style": "Regular"}]), json!([{"family": "Fetchme Sans3"}])] {
@@ -147,16 +149,95 @@ fn a_refused_batch_restores_the_unset_download_fields() {
     }
 }
 
+/// The open dialog looks its fonts up again when the font list has another source, and says that the person added it.
+#[test]
+fn a_font_of_a_source_added_meanwhile_is_offered_with_that_source() {
+    use crate::font_downloads::tests::{one_file_family, with_added};
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("added-source"), &store);
+    dialog_on(&mut app, &["Studio Only"]);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 40)]));
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    let offered = field(&app, "downloadable");
+    assert_eq!((&offered[0]["source"], &offered[0]["addedSource"]), (&json!("Studio Fonts"), &json!(true)), "{offered}");
+
+    // The list gives the font another file before the download that was asked for is confirmed.
+    set_field(&app, "download", json!(true)).unwrap();
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 41)]));
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    answer_ok(&mut app);
+    assert_eq!(field(&app, "downloadError"), font_downloads::OFFER_CHANGED);
+    assert!(installed(&store).is_empty());
+
+    let panel = crate::tests::panel_harness::Panel::showing(app, |_, ui| {
+        for (source, added) in [("Studio Fonts", true), ("Google Fonts", false)] {
+            let offer = Offer { source: source.into(), added, license: "OFL-1.1".into(), ..Offer::default() };
+            Text::new(details(ui, &offer)).show(ui);
+        }
+    });
+    let texts: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).collect();
+    let says = |source: &str| texts.iter().any(|text| text.starts_with(&format!("Can be downloaded from {source} (license")));
+    assert!(says("Studio Fonts, a source you added") && says("Google Fonts"), "{texts:?}");
+}
+
+#[test]
+fn a_failed_font_list_refresh_clears_offers_and_pending_downloads() {
+    use crate::font_downloads::tests::test_index;
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("failed-font-list-refresh"), &store);
+    dialog_on(&mut app, &["Zz Static"]);
+    assert_eq!(families(&field(&app, "downloadable")), ["Zz Static"]);
+    set_field(&app, "download", json!(true)).unwrap();
+
+    store.fail_index("Can't read the font list");
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+    assert_eq!(field(&app, "downloadError"), "Can't read the font list");
+    assert_eq!(field(&app, "download"), false);
+    assert!(set_field(&app, "download", json!(true)).is_err());
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(families(&field(&app, "downloadable")), ["Zz Static"]);
+    assert!(field(&app, "downloadError").is_null());
+}
+
+#[test]
+fn confirming_a_download_after_its_only_source_is_removed_reports_the_refusal() {
+    use crate::font_downloads::tests::{one_file_family, test_index, with_added};
+    let store = Fake::new(Access::On);
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 40)]));
+    let mut app = app_with(&folder("removed-source"), &store);
+    dialog_on(&mut app, &["Studio Only"]);
+    set_field(&app, "download", json!(true)).unwrap();
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+
+    assert!(answer_ok(&mut app));
+    downloaded(&mut app);
+    assert_eq!(field(&app, "downloadError"), "Studio Only Regular can't be downloaded");
+    assert_eq!((store.access(), installed(&store)), (Access::On, vec![]));
+}
+
 #[test]
 fn a_download_request_names_the_style_even_when_it_is_empty() {
-    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), size: 1000 };
+    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), ..Offer::default() };
     let font = Font { family: "Zz Static".into(), style: String::new() };
-    let mut part = Part { offers: vec![(font.clone(), offer)], ..Part::default() };
+    let mut part = Part { offers: vec![(font.clone(), offer.clone())], ..Part::default() };
     let refused = part.set("download", &json!([{"family": "Zz Static", "weight": "Bold"}])).unwrap();
     assert!(refused.is_err(), "`style` is missing");
     assert!(part.wanted.is_empty());
     part.set("download", &json!([{"family": "Zz Static", "style": ""}])).unwrap().unwrap();
-    assert_eq!(part.wanted, [font]);
+    assert_eq!(part.wanted, [(font, offer)]);
 }
 
 #[test]

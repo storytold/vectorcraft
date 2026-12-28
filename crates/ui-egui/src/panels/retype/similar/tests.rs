@@ -162,6 +162,89 @@ fn the_fonts_found_are_listed_with_where_they_come_from_and_nothing_is_requested
     assert!(families(&similar(&mut app)).is_empty(), "Reset Retype Panel clears them");
 }
 
+/// A changed list can add a built-in offer. Failed rows keep their messages while their offers stay the same.
+#[test]
+fn a_changed_font_list_is_looked_up_again() {
+    use crate::font_downloads::tests::{one_file_family, with_added, with_craft_fonts};
+    let store = Fake::new(Access::On);
+    let mut app = listed(&store, &[("Craft Only", "Regular"), ("Zz Static", "Bold")]);
+    app.similar_fonts.rows[0].state = State::Failed("no answer".into());
+    let change = |app: &mut VectorcraftApp, index| {
+        store.set_index(index);
+        app.font_downloads.list_changed();
+    };
+    change(&mut app, with_added(&[one_file_family("Craft Only", "craft", 40)]));
+    step(&mut app);
+    assert_eq!(families(&similar(&mut app)), ["Zz Static"]);
+    change(&mut app, with_craft_fonts(&[one_file_family("Craft Only", "craft", 40)]));
+    step(&mut app);
+    let list = similar(&mut app);
+    assert_eq!(families(&list), ["Craft Only", "Zz Static"]);
+    assert_eq!((&list["fonts"][0]["source"], &list["fonts"][1]["error"]), (&json!("Craft Fonts"), &json!("no answer")));
+
+    app.similar_fonts.rows[0].state = State::Failed("no answer".into());
+    change(&mut app, with_craft_fonts(&[one_file_family("Craft Only", "craft", 41)]));
+    step(&mut app);
+    let list = similar(&mut app);
+    assert_eq!(list["fonts"][0]["state"], "offered");
+    assert!(list["fonts"][0]["error"].is_null());
+
+    // The download request still uses the displayed offer when the new list points to a different file.
+    change(&mut app, with_craft_fonts(&[one_file_family("Craft Only", "craft", 42)]));
+    ask(&mut app, "Craft Only", "Regular").unwrap();
+    step(&mut app);
+    assert_eq!(similar(&mut app)["error"], font_downloads::OFFER_CHANGED);
+    assert!(installed(&store).is_empty());
+    app.font_downloads.list_changed();
+    step(&mut app);
+    assert_eq!(similar(&mut app)["error"], font_downloads::OFFER_CHANGED);
+    ask(&mut app, "Craft Only", "Regular").unwrap();
+    step(&mut app);
+    assert_eq!(installed(&store), [("Craft Only".to_string(), Caller::Agent)]);
+}
+
+#[test]
+fn a_failed_first_font_list_read_retries_the_search_results_after_a_list_change() {
+    use crate::font_downloads::tests::test_index;
+    let store = Fake::new(Access::On);
+    store.fail_index("Can't read the font list");
+    let mut app = listed(&store, &[("Zz Static", "Bold")]);
+    let list = similar(&mut app);
+    assert_eq!(list["error"], "Can't read the font list");
+    assert_eq!(list["searching"], false);
+    assert!(families(&list).is_empty());
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    step(&mut app);
+    let list = similar(&mut app);
+    assert_eq!(families(&list), ["Zz Static"]);
+    assert!(list["error"].is_null());
+}
+
+#[test]
+fn a_successful_font_list_read_clears_the_previous_read_error() {
+    use crate::font_downloads::tests::test_index;
+    let store = Fake::new(Access::On);
+    let mut app = listed(&store, &[("Zz Static", "Bold")]);
+    assert!(app.similar_fonts.searched);
+    assert_eq!(families(&similar(&mut app)), ["Zz Static"]);
+
+    store.fail_index("Can't read the font list");
+    app.font_downloads.list_changed();
+    step(&mut app);
+    assert!(!app.similar_fonts.searched);
+    assert_eq!(similar(&mut app)["error"], "Can't read the font list");
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    step(&mut app);
+    assert!(app.similar_fonts.searched);
+    let list = similar(&mut app);
+    assert!(list["error"].is_null());
+    assert_eq!(families(&list), ["Zz Static"]);
+}
+
 #[test]
 fn a_font_that_is_no_longer_installed_is_offered_again() {
     let store = Fake::new(Access::On);
