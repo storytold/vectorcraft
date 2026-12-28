@@ -291,9 +291,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// The Allow Snapping preference, also used for slice snapping to ruler guides. Off disables
-    /// Smart Guides and Snap to Grid, Pixel and Point. Snap to Slices, Tangent and Perpendicular
-    /// retain their settings and require Smart Guides.
+    /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
+    /// The slice tools read this field for their own ruler-guide pass.
     pub allow_snapping: bool,
     /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
     /// a transform tool's reference point snaps to.

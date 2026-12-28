@@ -207,7 +207,10 @@ struct ResizeSnap {
 impl ResizeSnap {
     /// For a handle of user slice `id`.
     fn new(cx: &ToolContext, id: NodeId) -> Self {
-        Self { art: PointSnap::scaling_slice(cx, id, || Targets::collect(cx.snap_art(), &[], None)), rulers: Targets::rulers(cx) }
+        Self {
+            art: PointSnap::scaling_slice(cx, id, || Targets::collect(cx.snap_art(), &[], None)),
+            rulers: Targets::rulers(&ToolContext { guides_visible: true, ..*cx }),
+        }
     }
 
     /// Snap the resize `a` ([`scale_for_drag`]) of the slice `rect` by `handle`: the handle snaps
@@ -740,8 +743,8 @@ mod tests {
         }
     }
 
-    /// A drawn slice's corner and a resized slice's side land on a ruler guide, locked or not, until
-    /// the guides are hidden or Allow Snapping is turned off, before the press or during the drag.
+    /// A drawn slice's dragged corner and a resized slice's side snap to locked or unlocked ruler
+    /// guides when the guides are shown and Allow Snapping is on at the drag event.
     #[test]
     fn slices_leave_hidden_ruler_guides_alone() {
         let (mut d, a, _) = doc_with_slices();
@@ -760,6 +763,8 @@ mod tests {
             (&shown, &locked, 78.0),
             (&locked, &locked, 78.0),
             (&ruler_only, &ruler_only, 78.0),
+            (&hidden, &locked, 78.0),
+            (&off, &ruler_only, 78.0),
             (&shown, &hidden, 80.0),
             (&hidden, &hidden, 80.0),
             (&shown, &off, 80.0),
