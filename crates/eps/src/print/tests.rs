@@ -1271,6 +1271,35 @@ fn forbidden_font_stays_art_with_a_note() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
+/// A font kept with the document has only the glyphs its file shows: a complete job sends it when it
+/// may be embedded as a subset, and prints its type as outlines when it may be embedded whole only.
+#[test]
+fn a_kept_font_that_may_only_be_sent_whole_prints_as_outlines() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let family = "Printed Kept Blocks";
+    for (fs_type, sent) in [(0x0008, true), (0x0108, false)] {
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), fs_type: Some(fs_type), ..Default::default() };
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 700.0)).to_bezpath();
+        let font = build_file_font(&info, &[FileGlyph { ch: 'A', outline, advance: 500.0 }]).unwrap();
+        let mut d = Document::new(200.0, 100.0);
+        d.images.insert("kept".into(), ImageBlob::new(FILE_FONT_MIME, font));
+        let style = CharStyle { font_family: family.into(), size: 24.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "A", style);
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "kept".into() }], "A")));
+        let (id, layer) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d), Vec::<String>::new());
+
+        let out = print(&[page(&d, None)], &[0], &fonts_job(PrintFonts::Complete)).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.contains("> show"), sent, "{fs_type:#06x}: {ps}");
+        let warned = out.warnings.iter().any(|w| w.contains(family) && w.contains("doesn't allow"));
+        assert_eq!(warned, !sent, "{fs_type:#06x}: {:?}", out.warnings);
+    }
+}
+
 #[test]
 fn complete_large_font_fails_before_partial_output() {
     let face = face_of(vectorcraft_text::FALLBACK_FAMILY);

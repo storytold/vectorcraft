@@ -24,7 +24,8 @@ pub enum Embedding {
     Subset,
     /// The font may be embedded whole only (no subsetting).
     Whole,
-    /// Restricted licence, or bitmap embedding only: the outlines may not be embedded.
+    /// Restricted licence, bitmap embedding only, or a font that may be embedded whole only of which
+    /// just a part is at hand ([`FontFace::embedding`]): the outlines may not be embedded.
     Forbidden,
 }
 
@@ -44,17 +45,21 @@ impl Embedding {
     }
 }
 
-/// The license flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
-/// that may be embedded whole, which beats one that may be embedded as a subset; `a` when they
-/// allow the same. A font without flags reads as print and preview (4), as a font built from it
-/// does ([`crate::build_file_font`]).
+/// The license flags (OS/2 `fsType`) of a font with glyphs of a font with flags `a` and of one with
+/// flags `b`, in either order: the usage permission that allows less (restricted, then preview and
+/// print, then editable, then installable), read as [`Embedding::from_fs_type`] reads it, with the
+/// limits of both on subsetting (bit 8) and to bitmaps (bit 9). A font without flags reads as
+/// preview and print (4), as a font built from it does ([`crate::build_file_font`]); equal flags
+/// stay as they are.
 pub fn stricter_fs_type(a: Option<u16>, b: Option<u16>) -> Option<u16> {
-    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
-        Embedding::Subset => 0,
-        Embedding::Whole => 1,
-        Embedding::Forbidden => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
+    if a == b {
+        return a;
+    }
+    let (a, b) = (a.unwrap_or(4), b.unwrap_or(4));
+    // The most permissive bit set; the lower the bit, the less it allows. None for installable.
+    let usage = |fs: u16| [0x0008, 0x0004, 0x0002].into_iter().find(|bit| fs & bit != 0);
+    let stricter = [usage(a), usage(b)].into_iter().flatten().min().unwrap_or(0);
+    Some(stricter | ((a | b) & 0x0300))
 }
 
 /// A font file a document carries.
@@ -88,9 +93,14 @@ pub fn fs_type_of(font: &skrifa::FontRef<'_>) -> Option<u16> {
 }
 
 impl FontFace {
-    /// What the face's licence allows (a face without an `OS/2` table states no restriction).
+    /// What the face's licence allows (a face without an `OS/2` table states no restriction). A font
+    /// kept with a document ([`crate::FontDb::keep_file_font`]) has only the glyphs its file shows,
+    /// so one that may be embedded whole only may not be embedded.
     pub fn embedding(&self) -> Embedding {
-        Embedding::from_fs_type(self.fs_type())
+        match Embedding::from_fs_type(self.fs_type()) {
+            Embedding::Whole if self.partial => Embedding::Forbidden,
+            allowed => allowed,
+        }
     }
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows

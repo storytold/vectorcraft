@@ -22,7 +22,7 @@ use super::{
     gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
     shading_gradient,
 };
-use crate::import_fonts::program_facts;
+use crate::import_fonts::{FileProgram, program_facts};
 use crate::import_scan::MAX_NESTING;
 use crate::import_text::{LineFacts, LineStrokes, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
@@ -4215,13 +4215,13 @@ impl<'p> Builder<'p> {
         let outline = o.outline();
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
-        if let Some(font) = self.file_font(key, o, &look) {
+        if let Some(program) = self.file_font(key, o, &look) {
             // A glyph set vertically has no horizontal width: its column's, twice its center.
             let advance = match vx {
                 Some(vx) => 2.0 * vx,
                 None => width.map_or(500.0, f64::from),
             };
-            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
+            let kept = self.file_glyphs.gather_or_match(program, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
                 line.file_font = true;
                 line.file_conflict |= !kept;
@@ -4245,14 +4245,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The font among the glyphs gathered for fonts kept with the document that glyphs of font
-    /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
-    /// face has its PostScript name, and its family and style aren't available as named. Decided
-    /// once per font.
-    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    /// `key` (drawn with `look`) go into, with the program's license flags: when the file carries
+    /// the font's program, no installed face has its PostScript name, and its family and style
+    /// aren't available as named. Decided once per font.
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<FileProgram> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        let font = self.keeps_file_font(key, o, look).then(|| {
+        let program = self.keeps_file_font(key, o, look).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -4263,10 +4263,10 @@ impl<'p> Builder<'p> {
             };
             let (ascent, descent) = metrics.unwrap_or_default();
             let info = || FileFontInfo { family: look.family.clone(), style: look.style.clone(), postscript, ascent, descent, fs_type };
-            self.file_glyphs.font(&look.family, &look.style, info)
+            FileProgram { font: self.file_glyphs.font(&look.family, &look.style, info), fs_type }
         });
-        self.file_fonts.insert(key, font);
-        font
+        self.file_fonts.insert(key, program);
+        program
     }
 
     /// Whether the font qualifies to be kept with the document.

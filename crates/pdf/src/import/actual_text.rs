@@ -20,7 +20,6 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 use vectorcraft_doc::stroke_geometry::stretched::LINE_OUTLINE;
-use vectorcraft_text::FileGlyph;
 
 /// The most glyphs of a span that wait for its end, for bounded memory on hostile input: the span
 /// is placed with those it has then, and its later glyphs up to as many at a time, with no text.
@@ -1519,7 +1518,7 @@ impl Builder<'_> {
                 continue;
             };
             let (keep, font) = *fonts.entry(g.font).or_insert_with(|| match self.file_fonts.get(&g.font) {
-                Some(font) => (font.is_some(), *font),
+                Some(program) => (program.is_some(), program.map(|p| p.font)),
                 None => (self.keeps_file_font(g.font, &o.glyph, &g.look), self.file_glyphs.font_index(&g.look.family, &g.look.style)),
             });
             if !keep {
@@ -1953,22 +1952,14 @@ impl Builder<'_> {
         // A font the file carries for a family that isn't available draws the replacement's
         // characters with the glyphs gathered for them: the line keeps this glyph only where the
         // replacement names its own characters and the font holds this glyph for them.
-        if let Some(font) = self.file_font(g.font, &glyph, &g.look) {
+        if let Some(program) = self.file_font(g.font, &glyph, &g.look) {
             if let Some(line) = &mut self.text {
                 line.file_font = true;
             }
             if drawn.is_some() {
-                let mut conflict = false;
-                let mut chars = g.own.chars();
-                let first = chars.next();
-                let multi_char = chars.next().is_some();
-                if let (Some(ch), false) = (first, multi_char) {
-                    if self.file_glyphs.wants(font, ch) {
-                        self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                    } else {
-                        conflict = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                    }
-                }
+                let multi_char = g.own.chars().nth(1).is_some();
+                let single = !multi_char && !g.own.is_empty();
+                let mut conflict = single && !self.file_glyphs.gather_or_match(program, &g.own, &outline, advance);
                 if outline.elements().is_empty() {
                     self.actual.note_blank();
                 } else {

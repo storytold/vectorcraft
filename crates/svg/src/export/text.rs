@@ -247,7 +247,7 @@ impl Writer<'_> {
         let to_user = self.xf * t.xf;
         let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
             if self.opts.embed_fonts {
-                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
+                self.left_out_font(db, &lay).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
             } else {
                 own_paint::named_fonts_draw(t, &lay)
             }
@@ -345,10 +345,9 @@ impl Writer<'_> {
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
     /// drawn in a font only the document carries ([`vectorcraft_doc::FileFonts`]), which a reader
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
-    /// it with every one of those glyphs: the font's license allows embedding, its whole file may go
-    /// into the SVG where it has to ([`Self::whole_font_refused`]), no glyph has color art, and none
-    /// stands for several characters in a font embedded as a subset (subsets hold no ligatures or
-    /// other layout features; a font embedded whole keeps them).
+    /// it with every one of those glyphs: the font's license allows embedding it as a subset (such a
+    /// font is one: [`FontFace::embedding`]), no glyph has color art, and none stands for several
+    /// characters (subsets hold no ligatures or other layout features).
     fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
@@ -359,11 +358,6 @@ impl Writer<'_> {
         }
         if self.tiny() {
             return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
-        }
-        if self.left_out_font(db, lay, |g| db.is_file_font(g.font_id)) == Some(LeftOut::Refused) {
-            return Some(
-                "type in a font only the document carries is exported as outlines: the font can only be embedded whole, and its file is outside the allowed read scope",
-            );
         }
         let plain = t.plain_text();
         // The license of each font once: neighboring glyphs mostly share one.
@@ -380,7 +374,7 @@ impl Writer<'_> {
             if g.image.is_some() || g.colour.is_some() {
                 return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded");
             }
-            if embedding == Embedding::Subset && plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
+            if plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
                 return Some(
                     "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded",
                 );
@@ -394,17 +388,11 @@ impl Writer<'_> {
         self.opts.may_embed_whole.is_some_and(|check| !(check.0)(face))
     }
 
-    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` that `of` picks out of the file,
-    /// by the font's license. Color glyphs are never drawn from an embedded font, so theirs don't
-    /// count.
-    fn left_out_font(
-        &self,
-        db: &FontDb,
-        lay: &vectorcraft_text::TextLayout,
-        of: impl Fn(&vectorcraft_text::PositionedGlyph) -> bool,
-    ) -> Option<LeftOut> {
+    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` out of the file, by the font's
+    /// license. Color glyphs are never drawn from an embedded font, so theirs don't count.
+    fn left_out_font(&self, db: &FontDb, lay: &vectorcraft_text::TextLayout) -> Option<LeftOut> {
         use vectorcraft_text::embed::Embedding;
-        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none() && of(g));
+        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none());
         let ids: BTreeSet<u32> = drawn.map(|g| g.font_id).collect();
         ids.into_iter().filter_map(|id| db.face_by_id(id)).find_map(|face| match face.embedding() {
             Embedding::Forbidden => Some(LeftOut::License),
@@ -536,7 +524,7 @@ impl Writer<'_> {
                 self.warn(why);
                 return self.text_outlines(n, t, lay);
             }
-            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay, |_| true)).flatten() {
+            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay)).flatten() {
                 self.warn(match why {
                     LeftOut::License => "bidirectional text is exported as outlines: its font's license doesn't allow embedding",
                     LeftOut::Refused => {

@@ -9,7 +9,7 @@ use super::{
     LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
     TextLine, TextShow, TypeStroke,
 };
-use crate::import_fonts::FileFontGlyphs;
+use crate::import_fonts::{FileFontGlyphs, FileProgram};
 use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Point, Vec2};
@@ -925,8 +925,9 @@ pub(super) struct Builder<'p> {
     pub(super) file_glyphs: FileFontGlyphs,
     /// The lines of type in those fonts whose letters reorder and join, and the fonts to set them in.
     pub(super) carried: CarriedType,
-    /// Font (cache key) → its font among `file_glyphs`; `None`: its type takes the font it names.
-    pub(super) file_fonts: HashMap<u128, Option<usize>>,
+    /// Font (cache key) → its program, with its font among `file_glyphs`; `None`: its type takes the
+    /// font it names.
+    pub(super) file_fonts: HashMap<u128, Option<FileProgram>>,
     /// Font (cache key) → its characters by glyph, for CID-keyed fonts embedded without a
     /// ToUnicode map.
     pub(super) cid_text: HashMap<u128, Option<Arc<CidText>>>,
