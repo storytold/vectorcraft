@@ -1,12 +1,23 @@
-//! What an imported drawing may hold so that its saved document opens again.
+//! How many objects and anchors an imported drawing may hold.
 
 use craft_cdr::Warning;
-use vectorcraft_doc::Node;
 use vectorcraft_doc::appearance::{AppearanceItem, Arrowhead};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::node::MAX_READ_NODES;
+use vectorcraft_doc::source::{Chunks, need_memory};
+use vectorcraft_doc::{Document, Node};
 
 use super::shapes::Builder;
+
+/// The objects that are made between two checks of the free memory, and as many times
+/// [`ANCHORS_EACH`] anchors.
+const CHECK_OBJECTS: usize = 1 << 16;
+/// The checks of the free memory start after as many objects or anchors as this many steps.
+const FREE_STEPS: usize = 16;
+/// The anchors that count as one object for the checks of the free memory.
+const ANCHORS_EACH: usize = 8;
+/// About the bytes that storing one pixel of a bitmap takes: its RGBA or CMYK value, and the encoded copy.
+const PIXEL_MEMORY: u64 = 8;
 
 /// How many anchors and objects the document may still get.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +30,8 @@ pub(super) struct Room {
 }
 
 impl Room {
-    /// What a saved document is read with, less the objects that [`super::MAX_LAYERS`] layers take.
+    /// What one chunk may hold: as much as a saved document is read with, less the objects that
+    /// [`super::MAX_LAYERS`] layers take.
     pub(super) const FULL: Room = Room { anchors: MAX_READ_ANCHORS, objects: MAX_READ_NODES - super::MAX_LAYERS };
 
     /// What a copy of `n` takes, with the objects in it, its opacity mask and its arrowheads.
@@ -38,15 +50,21 @@ impl Room {
     fn and(self, other: Room) -> Room {
         Room { anchors: self.anchors.saturating_add(other.anchors), objects: self.objects.saturating_add(other.objects) }
     }
+
+    /// [`Self::FULL`] for each of `chunks`.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
+        Self { anchors: chunks.count(Self::FULL.anchors), objects: chunks.count(Self::FULL.objects) }
+    }
 }
 
 impl Builder {
     /// Takes `anchors` and `objects` from what the document may still get. When it may not get
-    /// that many of either, this takes nothing, notes the limits warning and returns false.
+    /// that many of either, or the memory ran out, this takes nothing, notes the limits warning and
+    /// returns false.
     #[must_use]
     pub(super) fn take_room(&mut self, anchors: usize, objects: usize) -> bool {
         let left = self.room.anchors.checked_sub(anchors).zip(self.room.objects.checked_sub(objects));
-        let Some((anchors, objects)) = left else {
+        let Some((anchors, objects)) = left.filter(|_| self.has_memory()) else {
             self.note(Warning::TooDeep);
             return false;
         };
@@ -58,6 +76,47 @@ impl Builder {
     pub(super) fn give_back(&mut self, room: Room) {
         self.room = self.room.and(room);
     }
+
+    /// The anchors and objects the document has.
+    fn taken(&self) -> Room {
+        let all = Room::in_chunks(self.chunks);
+        Room { anchors: all.anchors.saturating_sub(self.room.anchors), objects: all.objects.saturating_sub(self.room.objects) }
+    }
+
+    /// Whether there is memory for more objects. When memory checks are on, they start once the
+    /// drawing has many objects.
+    fn has_memory(&mut self) -> bool {
+        if self.checks_memory && !self.no_memory {
+            let taken = self.taken();
+            let steps = taken.objects.saturating_add(taken.anchors / ANCHORS_EACH) / CHECK_OBJECTS;
+            if steps >= FREE_STEPS && steps > self.memory_checks {
+                self.memory_checks = steps;
+                self.no_memory = need_memory(0).is_err();
+            }
+        }
+        !self.no_memory
+    }
+
+    /// Whether there is memory to store a bitmap of `pixels` pixels. When memory checks are on, they
+    /// run for a large bitmap, and once for many small ones.
+    pub(super) fn has_memory_for_pixels(&mut self, pixels: u64) -> bool {
+        if self.checks_memory && !self.no_memory {
+            let bytes = pixels.saturating_mul(PIXEL_MEMORY);
+            self.no_memory = self.pixel_memory.take(bytes, bytes).is_err();
+        }
+        !self.no_memory
+    }
+
+    /// Whether `doc`, the document made, has more than the objects and anchors of `most`, with which a
+    /// saved document is read. Only a document that took more than one chunk may hold is counted.
+    pub(super) fn is_too_large_to_save(&self, doc: &Document, most: (usize, usize)) -> bool {
+        let taken = self.taken();
+        if taken.anchors <= Room::FULL.anchors && taken.objects <= Room::FULL.objects {
+            return false;
+        }
+        let (objects, anchors) = doc.native_read_size();
+        objects > most.0 || anchors > most.1
+    }
 }
 
 #[cfg(test)]
@@ -65,9 +124,9 @@ pub(super) mod tests {
     use std::sync::Arc;
 
     use craft_cdr::model as cd;
+    use vectorcraft_doc::NodeKind;
     use vectorcraft_doc::geom::path::with_anchor_budget;
     use vectorcraft_doc::node::with_node_budget;
-    use vectorcraft_doc::{Document, NodeKind};
 
     use super::*;
 
@@ -245,6 +304,106 @@ pub(super) mod tests {
             assert_eq!((left, b.notes.as_slice()), (0, [Warning::TooDeep].as_slice()), "{angle}: {room:?}");
             assert_eq!(b.room, room, "{angle}: {room:?}");
         }
+    }
+
+    /// Every total of a drawing of two chunks is that of two drawings.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_drawing_may_hold_as_much_for_each_chunk() {
+        let guides = vec![cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle: 0.0, hidden: false }; super::super::MAX_GUIDES + 1];
+        let d = drawing(vec![], guides);
+        for (chunks, kept, notes) in [(1, super::super::MAX_GUIDES, vec![Warning::TooDeep]), (2, super::super::MAX_GUIDES + 1, vec![])] {
+            let mut b = Builder::in_chunks(Chunks::of(chunks, 1));
+            let doc = b.document(&d);
+            assert_eq!((doc.layers[0].children().map(Vec::len), b.notes), (Some(kept), notes), "{chunks}");
+        }
+        let totals = |chunks| {
+            let b = Builder::in_chunks(Chunks::of(chunks, 1));
+            let left = [b.room.anchors, b.room.objects, b.copies_left, b.pattern_art_left, b.cells_left, b.text_paths_left, b.blend_copies_left];
+            (left, b.recolored_left)
+        };
+        let ((one, pixels), two) = (totals(1), totals(2));
+        assert_eq!(two, (one.map(|n| 2 * n), 2 * pixels));
+    }
+
+    /// The free memory of a drawing of more than one chunk is checked once it has many objects, and
+    /// nothing more is made when little is left.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_large_drawing_ends_when_the_memory_runs_out() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let takes = |chunks, objects, free| {
+            let mut b = Builder::in_chunks(Chunks::of(chunks, 1));
+            b.room.objects -= objects;
+            let took = with_free(Some(free), None, || b.take_room(2, 1));
+            assert_eq!((took, b.notes.is_empty()), (!b.no_memory, !b.no_memory), "{chunks} {objects} {free}");
+            took
+        };
+        let many = FREE_STEPS * CHECK_OBJECTS;
+        assert!(takes(1, many, 0), "one chunk");
+        assert!(takes(2, many - 1, 0), "few objects");
+        assert!(takes(2, many, SPARE_MEMORY));
+        assert!(!takes(2, many, SPARE_MEMORY - 1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_drawing_past_what_a_saved_document_may_hold_is_too_large_to_save() {
+        let mut b = Builder::in_chunks(Chunks::of(2, 1));
+        let doc = b.document(&drawing(vec![curve(2), curve(3)], vec![]));
+        let (objects, anchors) = doc.native_read_size();
+        assert!(!b.is_too_large_to_save(&doc, (0, 0)), "it took no more than one chunk may hold");
+        b.room.objects -= Room::FULL.objects;
+        assert!(!b.is_too_large_to_save(&doc, (objects, anchors)));
+        assert!(b.is_too_large_to_save(&doc, (objects - 1, anchors)));
+        assert!(b.is_too_large_to_save(&doc, (objects, anchors - 1)));
+    }
+
+    /// Storing a bitmap needs free memory when the drawing has more than one chunk.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_bitmap_is_not_stored_without_free_memory() {
+        use super::super::portion::CHECK_BYTES;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let raster = Arc::new(cd::Raster { width: 2, height: 1, pixels: cd::Pixels::Gray(vec![0, 255]), alpha: None });
+        let stores = |chunks, free| {
+            let mut b = Builder::in_chunks(Chunks::of(chunks, 1));
+            // The bitmaps before this one took all but its bytes of what is stored between two checks.
+            assert!(b.pixel_memory.take(CHECK_BYTES - 2 * PIXEL_MEMORY, 0).is_ok());
+            let stored = with_free(Some(free), None, || b.stored_bitmap(&raster, [None, None]));
+            assert_eq!((stored.is_none(), b.doc.images.is_empty()), (b.no_memory, b.no_memory), "{chunks} {free}");
+            !b.no_memory
+        };
+        assert!(stores(1, 0), "one chunk");
+        assert!(stores(2, SPARE_MEMORY + 2 * PIXEL_MEMORY));
+        assert!(!stores(2, SPARE_MEMORY + 2 * PIXEL_MEMORY - 1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_checked_drawing_of_one_chunk_ends_when_the_memory_runs_out() {
+        use super::super::portion::CHECK_BYTES;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let checked = || {
+            let mut b = Builder::new();
+            b.checks_memory = true;
+            b
+        };
+        with_free(Some(SPARE_MEMORY - 1), None, || {
+            let mut b = checked();
+            b.room.objects -= FREE_STEPS * CHECK_OBJECTS - 1;
+            assert!(b.take_room(0, 1));
+            assert!(!b.take_room(0, 1));
+            assert!(b.no_memory);
+
+            let mut b = checked();
+            let raster = Arc::new(cd::Raster { width: 2, height: 1, pixels: cd::Pixels::Gray(vec![0, 255]), alpha: None });
+            assert!(b.pixel_memory.take(CHECK_BYTES - 2 * PIXEL_MEMORY, 0).is_ok());
+            assert!(b.stored_bitmap(&raster, [None, None]).is_none());
+            assert!(b.doc.images.is_empty());
+            assert!(b.no_memory);
+        });
     }
 
     #[test]

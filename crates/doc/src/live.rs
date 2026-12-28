@@ -69,6 +69,9 @@ pub use envelope::{
     envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
+pub use expand::max_generated;
+#[cfg(feature = "generated-limit")]
+pub use expand::with_max_generated;
 pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
     counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,

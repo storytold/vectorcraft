@@ -2298,10 +2298,11 @@ mod tests {
         run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": "threeD.extrude", "params": {} }));
         let mut panel = Panel::new(app, show);
         panel.frame();
+        // A row's accessible name holds its name and its detail.
         let name = {
             let app = panel.app();
             let st = app.session.active().unwrap();
-            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| r.name).unwrap()
+            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| format!("{}, {}", r.name, r.detail)).unwrap()
         };
         panel.secondary_click(&name);
         assert!(panel.shows("Effect Settings…"), "a known effect offers its settings");

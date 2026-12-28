@@ -2,7 +2,7 @@
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, Source, SourceError, with_free};
 use vectorcraft_doc::{Document, NodeKind};
 use vectorcraft_testkit::TempDir;
 
@@ -147,6 +147,22 @@ fn the_layers_of_a_file_on_disk_are_read_only_when_asked_for() {
         let read = import_names(&program, editing_data, false, NameEncoding::default()).unwrap();
         assert_eq!(read.document.layers.iter().any(|layer| layer.name.as_deref() == Some("Sketch")), editing_data);
     }
+}
+
+#[test]
+fn a_file_on_disk_needs_room_to_hold_its_editing_copy() {
+    let line = "% padding\n";
+    let padding = line.repeat((craft_eps::MAX_EXTENDED_HEADER + craft_eps::MAX_TRAILER) / line.len() + 1);
+    let read = |marker: &str| {
+        let bytes = eps(&format!("0 0 10 10 rectfill\n{padding}{marker}"));
+        let (_dir, file) = on_disk(&bytes);
+        let eps = EpsFile::open(Source::File(&file)).unwrap();
+        with_free(Some(SPARE_MEMORY), None, || import_file(&eps, true, false, NameEncoding::default(), false))
+    };
+    let err = read("%AI5_BeginLayer\n%AI5_EndLayer--").err().unwrap();
+    assert!(matches!(&err, ReadError::Source(SourceError::Memory)));
+    assert_eq!(err.to_string(), SourceError::Memory.to_string());
+    assert_eq!(objects(&read("").unwrap().document).len(), 1);
 }
 
 /// A file cut short while its program is read gives an error, not the art before the cut.

@@ -2086,9 +2086,12 @@ fn an_image_with_a_profile_is_written_in_srgb() {
         let im = ImageObject { key: "raster-1".into(), width: 2, height: 2, xf: Affine::scale(5.0), link, placement, pixels: None };
         vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
     });
-    d.images.insert("raster-1".into(), ImageBlob::new("image/png", png));
+    let original = ImageBlob::new("image/png", png);
+    let original_name = format!("{}.png", original.content_key());
+    d.images.insert("raster-1".into(), original);
     let out = export(&d, &opts(&d)).unwrap();
     assert_eq!(out.images.len(), 1);
+    assert_ne!(out.images[0].name, original_name, "an SVG can link the original PNG beside this drawing");
     let written = craft_image_codecs::decode(&out.images[0].bytes).unwrap();
     assert_eq!((written.to_rgba8(), written.icc), (shown, None));
 }

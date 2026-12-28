@@ -61,7 +61,7 @@ pub fn after_start(app: &mut VectorcraftApp, stopped: Vec<Item>) {
     if !stopped.is_empty() {
         ask_about_stopped(app, &stopped);
     } else if safe_mode::active() {
-        app.status(vectorcraft_plugins::Error::SafeMode.to_string());
+        app.status_first(vectorcraft_plugins::Error::SafeMode.to_string());
     }
 }
 

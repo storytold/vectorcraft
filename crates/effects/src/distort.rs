@@ -263,6 +263,12 @@ pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
 /// one image), so the limit is on the result, not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
+/// [`MAX_COPY_OBJECTS`], or less when a test runs with a lower limit on generated objects
+/// ([`vectorcraft_doc::live::max_generated`]).
+pub(crate) fn max_copy_objects() -> usize {
+    MAX_COPY_OBJECTS.min(vectorcraft_doc::live::max_generated())
+}
+
 #[cfg(test)]
 thread_local! {
     /// The copies Transform effects have made on this thread.
