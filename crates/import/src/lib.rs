@@ -4,7 +4,8 @@
 //!
 //! - `load`: an image file as an image a document keeps, in the formats its `reads_kind` lists.
 //! - `psdread`: PSD and PSB files' merged image; `psdlayers`, `psdvector`, `psdcomps` and
-//!   `psdslices`: their layers, vector masks, layer comps and slices.
+//!   `psdslices`: their layers, vector masks, layer comps and slices; `psdsource`: such a file, in
+//!   memory or read in parts from disk.
 //! - `pcraftread`: `.pcraft` documents as one image.
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
 //!   each.
@@ -35,6 +36,7 @@ pub mod psdcomps;
 pub mod psdlayers;
 pub mod psdread;
 pub mod psdslices;
+pub mod psdsource;
 mod psdvector;
 pub mod pxrread;
 #[cfg(feature = "test-access")]

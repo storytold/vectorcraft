@@ -55,6 +55,9 @@ pub struct Reading<'a> {
     /// Set by the reader of a raster image that can tell whether the file stores RGB colors, which
     /// decides whether File › Open asks about an image without a profile.
     pub stores_rgb: &'a Cell<Option<bool>>,
+    /// Set by the reader of a layered raster image whose layers can't be read, so that its merged image
+    /// came in.
+    pub layers_unread: &'a Cell<bool>,
 }
 
 /// A document as its reader read it.
@@ -126,17 +129,18 @@ impl FileInput {
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
 /// a reader that takes parts of it, so its caller can leave it on disk ([`FileInput::File`]). `false`
-/// for a file that import options, an importer plug-in or the text readers may take: those are handed
-/// the whole file.
+/// for a file that import options other than those for layers and slices, an importer plug-in or the
+/// text readers may take: those are handed the whole file.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
-    !load::gives_import_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
+    !load::gives_whole_file_options(p) && !crate::cmd::place::opens_as_text(name, head) && load::read_in_parts(name, head).is_some()
 }
 
 /// The file at `path` for a read with `document.open`'s params `p`: on disk when its reader takes
-/// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options, `whole`
-/// runs first so it can check the importer's size limit before opening the file.
+/// parts of it ([`opens_in_parts`]), otherwise as `whole` reads it. With import options other than
+/// those for layers and slices, `whole` runs first so it can check the importer's size limit before
+/// opening the file.
 pub(super) fn input(path: &str, p: &serde_json::Value, whole: impl FnOnce() -> Result<Vec<u8>>) -> Result<FileInput> {
-    if load::gives_import_options(p) {
+    if load::gives_whole_file_options(p) {
         return whole().map(Into::into);
     }
     match super::access::open_document_file(path)?.filter(|file| opens_in_parts(path, file.head(), p)) {

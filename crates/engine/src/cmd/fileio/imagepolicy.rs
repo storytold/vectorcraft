@@ -113,7 +113,6 @@ impl ImageProfile {
             // An image without a profile from these readers may have been converted to sRGB from the
             // colors its file stores.
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
-            "psd" | "psb" => psdread::untagged_rgb(file),
             "pcraft" => pcraftread::untagged_rgb(file),
             // Grays that are read as RGB, and a BMP's profile, which its reader leaves out.
             "bmp" => !bmp_names_profile(file) && !bmp_is_gray(file).unwrap_or(false),

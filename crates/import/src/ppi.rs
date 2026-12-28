@@ -16,6 +16,11 @@ pub fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
 
 const INCH_M: f64 = 0.0254;
 
+/// [`resolution`] of a PSD or PSB file.
+pub(super) fn psd_resolution(file: &super::psdsource::PsdSource<'_>) -> Option<(f64, f64)> {
+    super::psdread::resolution(file).filter(in_range)
+}
+
 /// The resolution a file declares as (horizontal, vertical) ppi; `None` when it declares none (or
 /// only an aspect ratio), and for an AVIF file, whose resolution [`super::avifread::decode`] gives
 /// with its pixels.
@@ -26,7 +31,7 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if super::jxlread::is_jxl(bytes) {
         jxl(bytes)
     } else if super::psdread::is_psd(bytes) {
-        super::psdread::resolution(bytes)
+        return psd_resolution(&bytes.into());
     } else if super::pcxread::is_pcx(bytes) {
         super::pcxread::resolution(bytes)
     } else if super::jp2read::is_jpeg2000(bytes) {

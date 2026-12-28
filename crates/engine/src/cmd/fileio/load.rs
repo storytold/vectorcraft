@@ -10,6 +10,7 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFontFace, FileFonts, ImageBlob, LinkInfo, NodeId, NodeKind, TextObject, TextRun};
 pub use vectorcraft_engine_base::file_name;
+use vectorcraft_import::load::psd_image;
 use vectorcraft_import::load::raster_image_shared;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
@@ -18,6 +19,7 @@ pub(crate) use vectorcraft_import::load::{
 use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
 pub(crate) use vectorcraft_import::load::{psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+use vectorcraft_import::psdsource::PsdSource;
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
 #[cfg(test)]
@@ -1746,12 +1748,12 @@ fn load_through(
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
-            let left_out = std::cell::Cell::new(false);
-            let reading = Reading { name, options: opts, icc_left_out: &left_out, stores_rgb: &stores_rgb };
+            let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
+            let reading = Reading { name, options: opts, icc_left_out: &left_out, stores_rgb: &stores_rgb, layers_unread: &unread };
             // The inks of a raster image file go through the same settings whichever way it is read.
             let result = importing_drawing(&mut inks, format.raster.then_some(&raster_inks), || read(source, &reading));
             source.finish()?;
-            icc_left_out = left_out.get();
+            (icc_left_out, layers_unread) = (left_out.get(), unread.get());
             let reader::Read { doc, warnings, native } = result?;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
@@ -2091,11 +2093,6 @@ fn load_through(
             let (doc, warnings) = super::cdr::import_cmx(bytes)?;
             (doc, warnings, false)
         }
-        "psd" | "psb" if opts.layers => {
-            let (doc, warnings, unread) = noting_inks(&mut inks, &raster_inks, || layered_doc(&title, bytes, opts))?;
-            layers_unread = unread;
-            (doc, warnings, false)
-        }
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -2118,18 +2115,6 @@ fn load_through(
         }
         _ => return Err(err(format!("{} files can't be opened yet", format.label))),
     };
-    // A PSD or PSB file's slices become user slices over its canvas (`importSlices`, default on),
-    // whether its layers or its merged image came in.
-    if matches!(format.id, "psd" | "psb")
-        && opts.import_slices
-        && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
-    {
-        let (slices, notes) = super::psd_slices(bytes, canvas);
-        for (rect, options) in slices {
-            crate::cmd::slices::add_slice(&mut doc, rect, options);
-        }
-        warnings.extend(notes);
-    }
     // A PDF, `.ai` or `.ait` read from its pages or its editing copy, not restored from the document
     // it carries, opens with the File Info it gives (a PostScript `.ai` gives none).
     if matches!(format.id, "pdf" | "ai" | "ait")
@@ -2464,9 +2449,9 @@ impl LinkedInks {
 /// again when the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
 struct InkFile {
     name: String,
-    /// `None` when there wasn't the memory to keep them: the file then opens in the colors it was
-    /// decoded in.
-    bytes: Option<Arc<Vec<u8>>>,
+    /// `None` when there wasn't the memory to keep it, or the system couldn't keep it open: the file
+    /// then opens in the colors it was decoded in.
+    file: Option<FileInput>,
     /// What was left to do once it was decoded.
     rest: Rest,
     /// The color settings the inks last went through.
@@ -2474,10 +2459,15 @@ struct InkFile {
 }
 
 impl InkFile {
-    /// The file `name` (`file`) that `loaded` was decoded from. `None` when no inks became RGB.
+    /// The file `name` (`file`) that `loaded` was decoded from, left on disk when it was read in
+    /// parts. `None` when no inks became RGB.
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
-        Ok(Some(Self { name: name.to_owned(), bytes: FileBytes::whole(file)?.kept(), rest, inks }))
+        let file = match file {
+            FileSource::File(on_disk) if !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            _ => FileBytes::whole(file)?.kept().map(FileInput::Bytes),
+        };
+        Ok(Some(Self { name: name.to_owned(), file, rest, inks }))
     }
 }
 
@@ -2790,7 +2780,7 @@ impl ReadFile {
     /// Put `bytes` in place of those kept to decode the file again.
     pub(crate) fn keep_bytes(&mut self, bytes: Option<Vec<u8>>) {
         if let Some(source) = &mut self.source {
-            source.bytes = bytes.map(Arc::new);
+            source.file = bytes.map(FileInput::from);
         }
     }
 }
@@ -2835,6 +2825,19 @@ pub fn read_input_for_open(
     ask: bool,
 ) -> Result<ReadFile> {
     input.read(|input| read_source_for_open(name, input, from, p, update_links, low_res_proxy_eps, ask))
+}
+
+/// [`read_input_for_open`] of a file on disk that its caller keeps, to read it again with other params.
+pub fn read_open_file_for_open(
+    name: &str,
+    file: &reader::OpenFile,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    read_source_for_open(name, FileSource::File(file), from, p, update_links, low_res_proxy_eps, ask)
 }
 
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
@@ -2904,7 +2907,22 @@ const IMPORT_OPTIONS: [&str; 19] = [
 /// adds its preferences to `p` under other keys (`textAsDefault`, `svgSizing`). `null` and `{}` give
 /// none.
 pub fn gives_import_options(p: &Value) -> bool {
-    IMPORT_OPTIONS.iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty())))
+    IMPORT_OPTIONS.iter().any(|key| gives(p, key))
+}
+
+/// The [`IMPORT_OPTIONS`] for the layers and slices of a file, which its reader follows when it takes
+/// parts of the file.
+const LAYER_OPTIONS: [&str; 4] = ["layers", "hiddenLayers", "layerComp", "importSlices"];
+
+/// Whether `p` gives import options ([`gives_import_options`]) that may take the whole file: any but
+/// [`LAYER_OPTIONS`].
+pub(super) fn gives_whole_file_options(p: &Value) -> bool {
+    IMPORT_OPTIONS.iter().any(|key| !LAYER_OPTIONS.contains(key) && gives(p, key))
+}
+
+/// Whether `p` gives the import option `key`.
+fn gives(p: &Value, key: &str) -> bool {
+    p.get(key).is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
 }
 
 /// [`read_for_open`]; with `ask` (the desktop app's File › Open), a document whose profile
@@ -3324,17 +3342,20 @@ impl ReadFile {
     fn decode_again(&mut self) -> Result<()> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
-        let bytes = source.bytes.as_ref().filter(|_| assigned);
+        let file = source.file.as_ref().filter(|_| assigned);
         // A template is never read as text, and the `text` options are for plain text, which has no inks.
-        let decode = |bytes: &Arc<Vec<u8>>| {
-            let file = FileSource::Shared(bytes);
+        let decode = |file: &FileInput| {
+            let file = match file {
+                FileInput::Bytes(bytes) => FileSource::Shared(bytes),
+                FileInput::File(file) => FileSource::File(file),
+            };
             if self.as_template {
                 load_through(&source.name, file, &opts, Some(&through))
             } else {
                 text_or_load(&source.name, file, &Value::Null, &opts, &through)
             }
         };
-        let loaded = bytes.and_then(|bytes| decode(bytes).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
+        let loaded = file.and_then(|file| decode(file).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
         let rest = source.rest;
         #[cfg(test)]
         if let Some(run) = AFTER_DECODE_AGAIN.take() {
@@ -4085,37 +4106,73 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     open_read(s, file)
 }
 
-/// The layers of the PSD or PSB file `bytes` as layers (`layers` on in `opts`), or its merged image
-/// when it has none or they can't be read, the warnings, and whether the layers couldn't be read
-/// ([`Loaded::layers_unread`]). A `layerComp` the file doesn't list is an error.
-fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>, bool)> {
-    let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
-    let ppi = super::ppi::resolution(bytes);
+/// Reads a PSD or PSB file: its layers ([`layered_doc`]) or its merged image, and its slices.
+pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<reader::Read> {
+    let (file, title) = (PsdSource::from(source), file_name(reading.name));
+    let read = if reading.options.layers {
+        layered_doc(&title, &file, reading)
+    } else {
+        psd_image(&file).and_then(|mut img| {
+            reading.icc_left_out.set(img.icc_left_out);
+            let note = img.note.take();
+            Ok((image_doc(&title, img)?, note.into_iter().collect()))
+        })
+    };
+    // What was read before the file couldn't be read any further is incomplete.
+    file.check()?;
+    let (mut doc, mut warnings) = read?;
+    // The slices become user slices over the canvas (`importSlices`, default on), whether the layers
+    // or the merged image came in.
+    if reading.options.import_slices
+        && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
+    {
+        let (slices, notes) = super::psd_slices(&file, canvas);
+        for (rect, options) in slices {
+            crate::cmd::slices::add_slice(&mut doc, rect, options);
+        }
+        warnings.extend(notes);
+    }
+    reading.stores_rgb.set(Some(psdread::untagged_rgb(&file)));
+    Ok(reader::Read { doc, warnings, native: None })
+}
+
+/// The layers of a PSD or PSB file as layers (`layers` on in the options), or its merged image when it
+/// has none or they can't be read ([`Reading::layers_unread`]), and the warnings. A `layerComp` the
+/// file doesn't list is an error.
+fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Result<(Document, Vec<String>)> {
+    let opts = reading.options;
+    let comp = super::psdcomps::chosen(file, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
     let mut notes = Vec::new();
     let mut merged_error = None;
     if comp.is_none() {
-        let has_layers = || super::psd_info(bytes).is_ok_and(|info| info.layers > 0);
-        match psd_spot_image(bytes, ppi, &vectorcraft_color::cms::active()) {
+        let has_layers = || -> Result<bool> {
+            let has_layers = super::psd_info(file).is_ok_and(|info| info.layers > 0);
+            file.check()?;
+            Ok(has_layers)
+        };
+        match psd_spot_image(file, &vectorcraft_color::cms::active()) {
             Ok(Some(mut img)) => {
-                if has_layers() {
+                if has_layers()? {
                     notes.push(PSD_KEEP_SPOTS.into());
                 }
                 notes.extend(img.note.take());
-                return Ok((image_doc(name, img)?, notes, false));
+                return Ok((image_doc(name, img)?, notes));
             }
             Ok(None) => {}
             Err(error) => {
+                file.check()?;
                 notes.push(error.note());
                 if matches!(error, SpotError::Damaged(_)) {
-                    let layered = has_layers();
-                    let merged = if layered { psd_composite_before_layers(bytes, ppi) } else { psd_composite(bytes, ppi) };
+                    let layered = has_layers()?;
+                    let merged = if layered { psd_composite_before_layers(file) } else { psd_composite(file) };
+                    file.check()?;
                     match merged {
                         Ok(mut img) => {
                             if layered {
                                 notes.push(PSD_MERGED_AFTER_SPOT_DAMAGE.into());
                             }
                             notes.extend(img.note.take());
-                            return Ok((image_doc(name, img)?, notes, false));
+                            return Ok((image_doc(name, img)?, notes));
                         }
                         Err(e) => merged_error = Some(e),
                     }
@@ -4123,30 +4180,33 @@ fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document
             }
         }
     }
-    let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
-    // A canceled read isn't layers that can't be read.
+    let layers = super::psdlayers::import_active(file, opts.hidden_layers, comp.as_ref());
+    // A canceled read, or a file that can't be read any further, isn't layers that can't be read.
     vectorcraft_doc::cancel::check()?;
-    let unread = layers.is_err();
+    file.check()?;
     match layers {
         Ok(Some((doc, warnings))) => {
             if comp.is_some() {
-                notes.extend(psd_comp_spot_note(bytes));
+                notes.extend(psd_comp_spot_note(file));
             }
             if let Some(e) = merged_error {
                 notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
             }
             notes.extend(warnings);
-            return Ok((doc, notes, false));
+            return Ok((doc, notes));
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
         Ok(None) if comp.is_some() => return Err(bad("document.open", "no layers for the layer comp")),
         Ok(None) => {}
         Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => notes.push(format!("the layers can't be read ({e}): the file opened as its merged image")),
+        Err(e) => {
+            reading.layers_unread.set(true);
+            notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+        }
     }
-    let mut img = psd_composite(bytes, ppi)?;
+    let mut img = psd_composite(file)?;
     notes.extend(img.note.take());
-    Ok((image_doc(name, img)?, notes, unread))
+    Ok((image_doc(name, img)?, notes))
 }
 
 fn is_loss(note: &str) -> bool {

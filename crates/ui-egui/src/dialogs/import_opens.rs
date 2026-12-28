@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use craft::ui::dialog::DialogId;
 use serde_json::Value;
-use vectorcraft_engine::cmd::fileio::{self, FileBytes};
+use vectorcraft_doc::source::Source;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::{dxf_import, host, import_pdf, psd_import, text_import};
@@ -50,7 +51,7 @@ impl ImportOpens {
 #[derive(Debug)]
 struct Waiting {
     name: String,
-    bytes: Arc<Vec<u8>>,
+    file: Held,
     path: Option<String>,
     /// `document.open`'s params.
     params: Value,
@@ -60,6 +61,15 @@ struct Waiting {
     automated: bool,
     /// Its read stays in the background ([`crate::opening::hide_all`]).
     background: bool,
+}
+
+/// What is kept of a file that waits for its dialog.
+#[derive(Debug)]
+enum Held {
+    /// All its bytes.
+    Bytes(Arc<Vec<u8>>),
+    /// The open file, left on disk.
+    OnDisk(Arc<OpenFile>),
 }
 
 /// The path of a file that was asked about, `None` for one without, and the opening of the dialog that asks.
@@ -87,13 +97,39 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
     if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
         return ask(app, name, file, path, p);
     }
-    let asks = text || import_pdf::asks_to_open(name, file) || dxf_import::asks(name, bytes) || (!gives_layers(p) && psd_import::asks(bytes));
-    if !asks {
-        return false;
+    let asks = text
+        || import_pdf::asks_to_open(name, file)
+        || dxf_import::asks(name, bytes)
+        || (!gives_layers(p) && psd_import::asks(Source::Borrowed(bytes)));
+    if asks {
+        wait(app, name, Held::Bytes(file.to_shared()), path, p);
     }
+    asks
+}
+
+/// [`offer`] of `file`, opened at `path` and left on disk for its reader ([`fileio::opens_in_parts`]):
+/// only a PSD file asks. A file without a question is given back.
+pub(crate) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: OpenFile, p: &Value) -> Option<OpenFile> {
+    if gives_layers(p) {
+        return Some(file);
+    }
+    if app.import_opens.is_empty() && !asking(app) {
+        let file = Arc::new(file);
+        // The dialog holds the file it asks about.
+        return if ask_on_disk(app, path, &file, p) { None } else { Arc::into_inner(file) };
+    }
+    if !psd_import::asks(Source::File(&file)) {
+        return Some(file);
+    }
+    wait(app, path, Held::OnDisk(Arc::new(file)), Some(path), p);
+    None
+}
+
+/// Keeps the file `name` with what its request came with until its turn ([`open_next`]).
+fn wait(app: &mut VectorcraftApp, name: &str, file: Held, path: Option<&str>, p: &Value) {
     let waiting = Waiting {
         name: name.to_string(),
-        bytes: file.to_shared(),
+        file,
         path: path.map(str::to_string),
         params: p.clone(),
         scope: ScopeHandle::capture(),
@@ -101,7 +137,6 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
         background: app.opening.queued_in_background,
     };
     app.import_opens.waiting.push(waiting);
-    true
 }
 
 /// Asks about the next file that waits, once no modal dialog or popup is open (a panel in an icon
@@ -109,14 +144,22 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
 /// reported, and the next one comes.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     while !app.import_opens.is_empty() && !app.dialog_has_keys() {
-        let Waiting { name, bytes, path, params, scope, automated, background } = app.import_opens.waiting.remove(0);
+        let Waiting { name, file, path, params, scope, automated, background } = app.import_opens.waiting.remove(0);
         let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
         scope.run(|| {
             file_asks::as_automated(app, automated, |app| {
-                if ask(app, &name, (&bytes).into(), path.as_deref(), &params) {
+                let asks = match &file {
+                    Held::Bytes(bytes) => ask(app, &name, bytes.into(), path.as_deref(), &params),
+                    Held::OnDisk(file) => ask_on_disk(app, &name, file, &params),
+                };
+                if asks {
                     return;
                 }
-                if let Err(e) = io::open_document(app, &name, &bytes, path, &params) {
+                let opened = match &file {
+                    Held::Bytes(bytes) => io::open_document(app, &name, bytes, path, &params),
+                    Held::OnDisk(file) => io::open_document_on_disk(app, &name, file, &params),
+                };
+                if let Err(e) = opened {
                     io::report_open_error(app, &fileio::file_name(&name), &e);
                 }
             });
@@ -168,6 +211,15 @@ fn ask(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&
         || (!gives_layers(p) && psd_import::offer(app, name, file, owned(), None));
     if asks {
         note_asked(app, path);
+    }
+    asks
+}
+
+/// [`ask`] about `file`, opened at `path` and left on disk.
+fn ask_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>, p: &Value) -> bool {
+    let asks = !gives_layers(p) && psd_import::offer_on_disk(app, path, file);
+    if asks {
+        note_asked(app, Some(path));
     }
     asks
 }
@@ -274,6 +326,56 @@ mod tests {
             assert_eq!(app.import_opens.len(), 1, "{kind}");
             assert_eq!(Arc::strong_count(&bytes), 3, "{kind}: so does the second one, which waits");
         }
+    }
+
+    /// Layered PSD files on disk ask in turn, and OK opens from disk. One without a question opens
+    /// at once. A file changed during its dialog keeps the dialog. A replacement in the queue
+    /// opens neither import options nor a document.
+    #[test]
+    fn psd_files_left_on_disk_ask_in_turn_and_open_from_there() {
+        let dir = vectorcraft_testkit::TempDir::new("import-opens-on-disk");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let layered = psd_import::tests::sliced(&psd_import::tests::layered());
+        let (one, two) = (write("one.psd", &layered), write("two.psd", &layered));
+        let three = write("three.psd", &layered);
+        let mut app = dialog::app();
+        app.services.read = Some(Box::new(|_| panic!("the file is read in parts")));
+        app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+        assert_eq!(io::open_file(&mut app, &one, true).unwrap(), Value::Null);
+        assert_eq!(io::open_file(&mut app, &two, false).unwrap(), Value::Null);
+        assert_eq!(io::open_file(&mut app, &three, false).unwrap(), Value::Null);
+        assert_eq!((app.session.documents().len(), app.import_opens.len()), (0, 2));
+        std::fs::rename(&three, dir.join("original-three.psd")).unwrap();
+        write("three.psd", b"another file");
+        assert_eq!(dialog::fields(&app, psd_import::KIND)["hasSlices"], true);
+        confirm(&mut app, psd_import::KIND);
+        let doc = &app.session.doc().unwrap().doc;
+        assert_eq!((doc.layers.len(), doc.slices.len()), (2, 1));
+        assert_eq!(app.session.doc().unwrap().links_from.as_deref(), Some(one.as_str()));
+
+        assert!(dialog::is_open(&app, psd_import::KIND), "the second file asks");
+        dialog::set(&app, psd_import::KIND, "convert", json!("flatten"));
+        std::fs::write(&two, b"another file").unwrap();
+        let changed = vectorcraft_doc::source::SourceError::Changed.to_string();
+        assert_eq!(dialog::confirm(&mut app, psd_import::KIND).unwrap_err(), changed);
+        assert!(dialog::is_open(&app, psd_import::KIND));
+        cancel(&mut app, psd_import::KIND);
+        assert!(!dialog::is_open(&app, psd_import::KIND));
+        assert_eq!((app.session.documents().len(), app.import_opens.len()), (1, 0));
+        let message = crate::dialogs::confirm::MESSAGE;
+        assert!(dialog::is_open(&app, message));
+        dialog::cancel(&app, message);
+
+        // One RGB pixel without layers.
+        let flat = write("flat.psd", b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0a\x14\x1e");
+        io::open_file(&mut app, &flat, false).unwrap();
+        assert!(!dialog::is_open(&app, psd_import::KIND));
+        assert_eq!(app.session.documents().len(), 2);
+        assert_eq!(app.session.doc().unwrap().links_from.as_deref(), Some(flat.as_str()));
     }
 
     #[test]
