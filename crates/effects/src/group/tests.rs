@@ -3828,7 +3828,7 @@ fn an_instances_canvas_effects_follow_the_fill_and_stroke_of_stretched_type() {
     }
     let mut stretched = type_h();
     let NodeKind::Text(text) = &mut stretched.kind else { panic!("type fixture") };
-    text.xf = Affine::scale_non_uniform(2.0, 1.0);
+    text.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0);
     text.runs[0].style.stroke = Paint::solid(Color::BLACK);
     text.runs[0].style.stroke_width = 2.0;
     let art = Node::group(NodeId(20), vec![Arc::new(stretched)]);
