@@ -347,6 +347,142 @@ fn a_member_is_kept_in_its_clipping_compound_path() {
     assert_eq!((anchors(&s, start).0.len(), anchors(&s, member).0.len()), (3, 3));
 }
 
+/// What holds the paths of a clipping path: nothing, or what this command makes of them.
+const HOLDERS: [Option<&str>; 3] = [None, Some("object.compoundPath.make"), Some("object.group")];
+
+/// Draws the open paths `members` and makes them, in their `holder`, the clipping path of a group, with
+/// nothing selected after. Returns the members and what is marked as the clipping path.
+fn clipping(s: &mut Session, members: &[&str], holder: Option<&str>) -> (Vec<NodeId>, NodeId) {
+    let art = open_path(s, "M350 420 L380 430");
+    let ids: Vec<NodeId> = members.iter().map(|d| open_path(s, d)).collect();
+    let mut mask = ids[0];
+    if let Some(make) = holder {
+        let raw: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        s.execute("select.set", &json!({ "ids": raw })).unwrap();
+        mask = id_of(&s.execute(make, &json!({})).unwrap());
+    }
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(clips(s, mask));
+    (ids, mask)
+}
+
+/// Whether `id` is in the document as the clipping path of its group.
+fn clips(s: &Session, id: NodeId) -> bool {
+    let doc = &s.doc().unwrap().doc;
+    let group = doc.parent_of(id).and_then(|up| doc.node(up));
+    group.and_then(|g| g.clipping_path()).is_some_and(|n| n.id == id && n.is_clipping_path())
+}
+
+/// `connect` of `path.freehand` refuses a clipping path and a path in a compound path or group that is one,
+/// for a stroke of one point too, and changes nothing.
+#[test]
+fn a_stroke_does_not_connect_a_path_to_a_clipping_path() {
+    for holder in HOLDERS {
+        let mut s = session();
+        let id = open_path(&mut s, "M100 100 L200 100");
+        let (members, _) = clipping(&mut s, &["M300 100 L400 100 L400 200"], holder);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for points in [json!([[200, 100], [250, 130], [300, 100]]), json!([[200, 100]])] {
+            let p = json!({"points": points, "extend": {"id": id.0, "end": "end"}, "connect": {"id": members[0].0, "end": "start"}});
+            let e = s.execute("path.freehand", &p).unwrap_err().to_string();
+            assert!(e.contains("connect names a clipping path"), "{holder:?}: {e}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{holder:?}");
+        assert_eq!(undo_len(&s), undo, "{holder:?}");
+    }
+}
+
+/// A stroke connects two paths in one clipping compound path or group, which goes on clipping.
+#[test]
+fn a_stroke_connects_two_paths_in_one_clipping_path() {
+    for holder in ["object.compoundPath.make", "object.group"] {
+        let mut s = session();
+        let (members, mask) = clipping(&mut s, &["M100 100 L200 100", "M300 100 L400 100"], Some(holder));
+        let p = json!({
+            "points": [[200, 100], [250, 130], [300, 100]],
+            "extend": {"id": members[0].0, "end": "end"},
+            "connect": {"id": members[1].0, "end": "start"},
+        });
+        s.execute("path.freehand", &p).unwrap();
+        assert!(clips(&s, mask), "{holder}");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.parent_of(members[0]), doc.node(members[1]).is_none()), (Some(mask), true), "{holder}");
+        assert_eq!(anchors(&s, members[0]).0.last(), Some(&Point::new(400.0, 100.0)), "{holder}");
+    }
+}
+
+/// A Join tool scrub passes over the end of a clipping path: it joins the path to the next end, or nothing
+/// when there is none. One that starts on the clipping path adds the other path to it.
+#[test]
+fn a_join_scrub_leaves_a_clipping_path_in_its_group() {
+    for holder in HOLDERS {
+        let mut s = session();
+        let id = open_path(&mut s, "M100 100 L200 100");
+        let (members, mask) = clipping(&mut s, &["M205 100 L300 150 L300 250"], holder);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let scrub = json!({"points": [[198, 92], [212, 92]]});
+        assert_eq!(s.execute("path.joinScrub", &scrub).unwrap(), json!({ "id": null }), "{holder:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{holder:?}");
+        assert_eq!(undo_len(&s), undo, "{holder:?}");
+
+        let next = open_path(&mut s, "M210 100 L210 20");
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(s.execute("path.joinScrub", &scrub).unwrap(), json!({"id": id.0}), "{holder:?}");
+        assert!(s.doc().unwrap().doc.node(next).is_none(), "{holder:?}");
+        assert!(clips(&s, mask), "{holder:?}");
+        assert_eq!(anchors(&s, members[0]).0.len(), 3, "{holder:?}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [next.0]})).unwrap();
+        s.execute("object.hide", &json!({})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let back = json!({"points": [[212, 92], [198, 92]]});
+        assert_eq!(s.execute("path.joinScrub", &back).unwrap(), json!({"id": members[0].0}), "{holder:?}");
+        assert!(clips(&s, mask), "{holder:?}");
+        assert_eq!(anchors(&s, members[0]).0.len(), 4, "{holder:?}");
+    }
+}
+
+/// A Join tool scrub trims and joins two crossing paths that are in one clipping compound path or group,
+/// which goes on clipping.
+#[test]
+fn a_join_scrub_trims_two_paths_in_one_clipping_path() {
+    for holder in ["object.compoundPath.make", "object.group"] {
+        let mut s = session();
+        let (members, mask) = clipping(&mut s, &["M100 300 L400 300", "M250 100 L300 100 L300 380"], Some(holder));
+        s.execute("path.joinScrub", &json!({"points": [[380, 285], [285, 365]]})).unwrap();
+        assert!(clips(&s, mask), "{holder}");
+        let doc = &s.doc().unwrap().doc;
+        let left: Vec<NodeId> = members.into_iter().filter(|id| doc.node(*id).is_some()).collect();
+        assert_eq!((left.len(), doc.parent_of(left[0])), (1, Some(mask)), "{holder}");
+        assert_eq!(anchors(&s, left[0]).0.len(), 4, "{holder}: both paths up to the crossing, in one");
+    }
+}
+
+/// A Join tool scrub over the overhanging ends of a path and a clipping path that cross trims neither,
+/// whichever of the two is on top.
+#[test]
+fn a_join_scrub_does_not_trim_a_clipping_path() {
+    for (holder, on_top) in HOLDERS.into_iter().flat_map(|holder| [(holder, true), (holder, false)]) {
+        let mut s = session();
+        if on_top {
+            open_path(&mut s, "M100 300 L400 300");
+        }
+        clipping(&mut s, &["M250 100 L300 100 L300 380"], holder);
+        if !on_top {
+            open_path(&mut s, "M100 300 L400 300");
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let scrub = json!({"points": [[380, 285], [285, 365]]});
+        assert_eq!(s.execute("path.joinScrub", &scrub).unwrap(), json!({ "id": null }), "{holder:?}, on top: {on_top}");
+        assert_eq!(s.doc().unwrap().doc, before, "{holder:?}, on top: {on_top}");
+        assert_eq!(undo_len(&s), undo, "{holder:?}, on top: {on_top}");
+    }
+}
+
 /// Each tool's drag from an end of a path that is not selected to an end of another makes one path of the two,
 /// in one undo step, and with the option off draws a new path.
 #[test]

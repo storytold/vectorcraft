@@ -16665,7 +16665,13 @@ in `path.curvatureEdit`; `perpendicular`, `keepAngles` and `nearPointer` in `pat
 an open end, and an `end` of "start" or "end") before a stroke of one point returns, so a bad `connect` is refused
 there too and a `brush.freehand` call does not change the path's brush or the selection. `extend` and `connect` take the
 last open subpath of their path, or the one that `subpath` (an index) names; a `subpath` that is not an open subpath of
-the path is an error.
+the path is an error. A `connect` that names the clipping path of a group or a layer, or a path in a compound path or group that is
+one, is refused with `connect names a clipping path, which is not joined on to another path`, unless `extend` names a path
+in the same compound path or group. A Pencil stroke that ends on such a path continues the path it started on without connecting.
+`path.joinScrub` passes over a clipping path in the same way. It joins the first end along the scrub to the next end whose
+path it can remove: not one on a clipping path that the first path is not in. When the first end is on a clipping path, the
+other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
+to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere.
 
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
 corner anchors at the point), with the current stroke. So that the dot shows, a butt cap becomes round, and the dot

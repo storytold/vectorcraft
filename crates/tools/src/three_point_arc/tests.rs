@@ -523,7 +523,9 @@ fn the_pointer_shows_what_an_end_on_a_path_does() {
             let line = craft_geom::shapes::line(from.into(), to.into());
             let mut line = vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art());
             line.set_clipping_path(clips);
-            d.insert(Some(d.layers[0].id), 0, line).unwrap();
+            let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![line.into()]);
+            group.set_clips(clips);
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
         }
         let (s, p) = (Selection::default(), paint());
         let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };

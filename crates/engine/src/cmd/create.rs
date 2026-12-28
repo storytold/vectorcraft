@@ -982,12 +982,9 @@ fn open_ends_at(s: &Session, a: Point, b: Point) -> Result<(Option<OpenEnd>, Opt
     Ok((start, end.filter(|end| Some(*end) != start && !takes_clipping_path(&st.doc, start, *end))))
 }
 
-/// Whether joining `end` into `start` removes a clipping path or takes a member out of a clipping compound path.
+/// Whether joining `end` into `start` takes away a clipping path ([`Document::join_takes_clipping_path`]).
 fn takes_clipping_path(d: &Document, start: Option<OpenEnd>, end: OpenEnd) -> bool {
-    let Some(start) = start.filter(|start| start.0 != end.0) else { return false };
-    let clips = |id| d.node(id).is_some_and(Node::is_clipping_path);
-    let compound = super::path::compound_or_self(d, end.0);
-    clips(end.0) || (compound != end.0 && clips(compound) && compound != super::path::compound_or_self(d, start.0))
+    start.is_some_and(|start| d.join_takes_clipping_path(start.0, end.0))
 }
 
 /// The `join` of `p`, off by default. `joinStart` or `joinEnd` without it is an error.
