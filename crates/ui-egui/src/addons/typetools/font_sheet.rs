@@ -85,7 +85,9 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             let rows = vec![
                 Param::new("text", tl!("Sample Text:"), ParamKind::text(SAMPLE)),
                 Param::number("size", tl!("Size:"), 12.0, 1.0, 1).unit(UnitKind::Points).bounds(Some(1.0), Some(1296.0)),
-                Param::new("sizes", tl!("Sizes (pt, comma-separated):"), ParamKind::text("")),
+                Param::new("sizes", tl!("Sizes (pt):"), ParamKind::text(""))
+                    .hint(tl!("Separate sizes with commas"))
+                    .tooltip(tl!("Separate sizes with commas")),
                 Param::new("filter", tl!("Font Names Containing:"), ParamKind::text("")),
                 Param::new("allStyles", tl!("Every Style"), ParamKind::bool(false)),
                 Param::new("labels", tl!("Label Each Font"), ParamKind::bool(true)),

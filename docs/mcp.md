@@ -32855,6 +32855,7 @@ the fonts can be compared on the artboard or printed.
 |---|---|
 | `text` | one line of sample text, at most 1000 characters, without line or paragraph breaks or other control characters (`The quick brown fox jumps over the lazy dog`) |
 | `size` | the sample's size, pt 1…1296 (12) |
+| `sizes` | a list of 1 to 8 different point sizes from 1 to 1296. When given, it replaces `size`. Each family gets the sample in each size. |
 | `filter` | only the families whose name contains this text, in any case; empty: every family |
 | `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. Giving both is an error, even with an empty `filter` |
 | `allStyles` | false; true: one entry for each style of each family |

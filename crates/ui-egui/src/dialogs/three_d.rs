@@ -214,7 +214,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
     let dialog = HostedParamDialog::new(&ctx, "effect.dialog", fields, move |f| {
         let rows = revolve::params(&read(&build_data), f, Place::Dialog);
         let reset = revolve::reset_all_button(&footer_effect, f).or_else(|| super::three_d_classic::map_done_button(f));
-        let dialog = ParamDialog::new("effect.dialog", title.clone(), rows).values(Bind::bound(f)).previews(true).layout(ParamLayout::Stacked);
+        let dialog = ParamDialog::new("effect.dialog", title.clone(), rows)
+            .values(Bind::bound(f))
+            .previews(true)
+            .layout(ParamLayout::Document)
+            .caption_column(true);
         let dialog = match reset {
             Some(reset) => dialog.extra_buttons(vec![reset]),
             None => dialog,
