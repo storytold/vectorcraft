@@ -105,7 +105,7 @@ fn rows(presets: &Arc<[(String, String)]>) -> Vec<Param> {
         Param::section(tl!("Options")),
         check_param("editableEps", tl!("Editable EPS"))
             .tooltip(TooltipSpec::new(tl!("Include an editing copy for other applications. Requires one artboard and the whole document."))),
-        check_param("includeLinkedFiles", tl!("Include Linked Files")),
+        check_param("includeLinkedFiles", tl!("Include Linked Files")).beside_previous(),
         check_param("thumbnails", tl!("Include Document Thumbnails")),
         check_param("cmykPostScript", tl!("Include CMYK PostScript in RGB Files")),
         check_param("compatibleGradients", tl!("Compatible Gradient and Gradient Mesh Printing")),

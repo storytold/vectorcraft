@@ -45,7 +45,7 @@ pub fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, more: fn(&Node)
             None => return true,
         }
         if n.clips() {
-            return n.children().and_then(|children| children.first()).is_some_and(|clip| over(clip, left, more, hides));
+            return n.clipping_path().is_some_and(|clip| over(clip, left, more, hides));
         }
         !matches!(n.kind, NodeKind::Envelope { .. }) && hides.children(n).any(|c| over(c, left, more, hides))
     }

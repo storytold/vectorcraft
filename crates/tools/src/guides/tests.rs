@@ -1438,7 +1438,9 @@ fn drawn_points_line_up_with_the_x_height_of_a_single_line() {
     let lay = layout_text(FontDb::global(), &t);
     assert_eq!(lay.lines.len(), 1);
     let g = lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()).expect("a glyph with an outline");
-    assert!(g.scale > 1.2, "Glyph Scaling widens the glyph: {}", g.scale);
+    t.para.justify = vectorcraft_doc::Justify::Left;
+    let unscaled = layout_text(FontDb::global(), &t);
+    assert!(g.outline.bounding_box().width() > unscaled.glyphs[0].outline.bounding_box().width() * 1.2);
     let expected = (t.xf * g.origin).y - (300.0 - x_height);
     let (q, _) = Targets::for_drawing(&d, &[], None, Some(GlyphSnap::default())).snap_point(Point::new(30.0, expected + 2.0), 4.0);
     assert!((q.y - expected).abs() < 1e-9, "{q:?}, x-height {expected}");

@@ -60,12 +60,14 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.knockout_shape = inst.knockout_shape;
         group.extras_mut().mask = mask.clone();
         group.stand_in_for(inst);
+        d.mark_clipping_replacement(&[inst.id], &mut group);
         return Some(group);
     }
     if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
     art.stand_in_for(inst);
+    d.mark_clipping_replacement(&[inst.id], &mut art);
     Some(art)
 }
 
@@ -230,18 +232,25 @@ impl InstanceClip {
 
     /// The place of child `index` of `n`, which is at this place.
     pub fn child(self, n: &Node, index: usize) -> Self {
+        self.member(n, n.clipping_path_index() == Some(index))
+    }
+
+    /// The place of a member of `n`, which is at this place: of its clipping path (`is_clip`), or of
+    /// another one. For a loop over the members, which looks for the clipping path once.
+    pub fn member(self, n: &Node, is_clip: bool) -> Self {
         if matches!(n.kind, NodeKind::Envelope { .. }) {
             Self { in_envelope: true, ..self }
         } else if n.clips() {
-            self.clipped_child(index)
+            self.clipped_child(is_clip)
         } else {
             self
         }
     }
 
-    /// The place of child `index` of a clip group at this place.
-    pub fn clipped_child(self, index: usize) -> Self {
-        Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+    /// The place of a member of a clip group at this place: of its clipping path (`is_clip`), or of
+    /// the art it clips.
+    pub fn clipped_child(self, is_clip: bool) -> Self {
+        Self { adds_nothing: is_clip || (self.in_envelope && self.adds_nothing), ..self }
     }
 }
 

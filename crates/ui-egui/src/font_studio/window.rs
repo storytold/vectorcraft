@@ -4,7 +4,7 @@ use craft::behavior::IconId;
 use craft::theme::TypeRole;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
-use craft::ui::contract::{Gap, PopupKind, Trigger};
+use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
 use craft::ui::display::Shade;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
@@ -586,12 +586,13 @@ impl Contents<'_> {
                 wide_text(ui, tr("Right characters"), 1, &mut s.kern_right);
             });
             let caption = tr("Kerning adjustment in font units");
-            Text::new(caption).show(ui);
-            list_row(ui, "kerning-group-amount", |ui| {
-                number_field(ui, caption, &mut s.kern_delta, i16::MIN..=i16::MAX);
-                if Button::new(tr("Set all combinations")).show(ui).clicked() {
-                    *action = Some("kern-group");
-                }
+            Field::new(caption).layout(FieldLayout::Above).show(ui, |ui, _| {
+                list_row(ui, "kerning-group-amount", |ui| {
+                    number_field(ui, caption, &mut s.kern_delta, i16::MIN..=i16::MAX);
+                    if Button::new(tr("Set all combinations")).show(ui).clicked() {
+                        *action = Some("kern-group");
+                    }
+                });
             });
         });
         changed |= kerning_classes::show(ui, s, &st.doc, lang);

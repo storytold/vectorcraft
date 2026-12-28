@@ -307,6 +307,7 @@ pub(super) struct LayerAttrs {
     pub(super) printable: bool,
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
+    pub(super) dim_all_art: bool,
     pub(super) color: Option<LayerColor>,
     /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
     /// next is the layer's.
@@ -369,6 +370,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::after_unread_object`] when it opened.
+    pub(super) after_unread_object: bool,
     /// [`Reader::plugin_ended`] when it opened.
     pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
@@ -393,6 +396,8 @@ pub(super) struct Frame {
     pub(super) base: usize,
     /// Where what it holds starts in the data.
     pub(super) start: usize,
+    /// Whether a child with an incomplete opacity mask was removed.
+    pub(super) mask_owner_left_out: bool,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
@@ -527,8 +532,9 @@ pub(super) enum LayerMark {
     /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
     Art,
     /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
-    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
-    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
+    /// template, prints and shows in Preview, the percentage its images are dimmed to, and whether
+    /// Dim All Art is enabled for a template layer.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>, bool)),
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,
@@ -600,6 +606,11 @@ impl UnreadMarks {
                 self.within.remove(&n.id);
             });
         }
+    }
+
+    /// What the marked objects hold that isn't read, in reading order.
+    pub(super) fn kinds(&self) -> impl Iterator<Item = &String> {
+        self.marks.iter().flat_map(|(_, kinds)| kinds)
     }
 
     /// The marks, in reading order.
@@ -739,6 +750,9 @@ pub(super) struct PatternHead {
 /// What a reader of a symbol's definition has read of the symbol besides its art.
 #[derive(Debug, Default)]
 pub(super) struct SymbolHead {
+    /// Its art is written in art space (y up), as `%AI10_BeginSymbol` starts it, not in the
+    /// symbol's own space ([`super::Reader::space`]).
+    pub(super) art_space: bool,
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     /// Its export type is Graphic ([`crate::symbol_guides`]).
@@ -842,6 +856,10 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data names the file for its page to include (`%%IncludeFile:`).
+    pub(super) named: bool,
+    /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
+    pub(super) raster: bool,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -867,6 +885,8 @@ pub(super) struct PlacedTail {
     pub(super) id: NodeId,
     /// Its image's key in the document's images.
     pub(super) key: String,
+    /// The key before the page suffix, when the stored key already has one.
+    pub(super) preview_key: Option<String>,
     /// The size of its box.
     pub(super) size: (f64, f64),
     /// Its image's blob was stored for it, not shared with an earlier image.
@@ -1001,6 +1021,11 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
+/// The note for an object with no drawn look in the file whose style isn't read whole: it comes in without
+/// the effects that aren't read, or without the style where more of it isn't.
+pub(crate) const APPEARANCE_LEFT_OUT: &str =
+    "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

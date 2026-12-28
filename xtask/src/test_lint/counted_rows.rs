@@ -300,15 +300,25 @@ fn ends_alike(path: &[&str], modules: &[String]) -> bool {
 
 /// The type of the `impl` whose head runs from `start` to the `{` at `open`.
 fn impl_type(m: &[u8], start: usize, open: usize) -> String {
-    type_name(m, (start, words(m, b"where", start, open).first().copied().unwrap_or(open)))
+    type_name(m, before_where(m, start, open))
+}
+
+/// The head from `start` to `open` up to its `where`.
+fn before_where(m: &[u8], start: usize, open: usize) -> (usize, usize) {
+    (start, words(m, b"where", start, open).first().copied().unwrap_or(open))
 }
 
 /// The type of the `impl` around `pos`, which `Self` stands for.
 fn type_around(m: &[u8], pos: usize) -> Option<String> {
+    impl_head(m, pos).map(|head| type_name(m, head))
+}
+
+/// The head of the `impl` around `pos`, without its `where`.
+pub(super) fn impl_head(m: &[u8], pos: usize) -> Option<(usize, usize)> {
     let mut at = pos;
     while let Some((open, start)) = enclosing_block(m, at) {
         if let Some((keyword, _)) = associated_item_header(&m[start..open]) {
-            return (keyword == b"impl").then(|| impl_type(m, start, open));
+            return (keyword == b"impl").then(|| before_where(m, start, open));
         }
         at = open;
     }

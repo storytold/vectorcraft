@@ -792,13 +792,16 @@ impl Writer<'_> {
     /// Is instance `n` of symbol `symbol`, placed by `xf` on the layers or in a symbol's definition
     /// (`in_symbol`), written as an instance ([`Self::live_instance`]) of a definition that takes only
     /// matrices that move it, as one with an envelope does ([`Self::keeps_scale`])? One of a symbol that
-    /// shows itself is not: some of its art is written as art.
+    /// shows itself is not: some of its art is written as art. In a document of more symbols than
+    /// [`MAX_SYMBOLS`], any symbol not defined yet may be one of those left out
+    /// ([`Self::define_symbol`]), whose instances are written as art.
     pub(super) fn keeps_moved_definition(&mut self, n: &Node, symbol: &str, xf: Affine, in_symbol: bool) -> bool {
         let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
         let overrides = &n.extras().symbol_overrides;
         let held = self.definition_xf(symbol);
         let xf = xf * held.inverse();
         (self.symbols_live || in_symbol)
+            && (self.symbol_doc.symbols.len() <= MAX_SYMBOLS || self.defined_symbols.contains(symbol))
             && only_moves(xf)
             && self.needs_definition(n, symbol, xf)
             && !self.symbol_paints_pattern(symbol)

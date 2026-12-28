@@ -147,9 +147,10 @@ impl<'a> EmptyInstances<'a> {
             return None;
         }
         let children = n.children()?;
-        let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
+        let source = n.extras().shaper.is_some() || n.extras().trace.is_some();
+        let kept = n.clipping_path_index().or(source.then_some(0));
         let mut changed: Option<Vec<Arc<Node>>> = None;
-        for (i, c) in children.iter().enumerate().skip(kept).filter(|(_, c)| c.visible) {
+        for (i, c) in children.iter().enumerate().filter(|(i, c)| kept != Some(*i) && c.visible) {
             let new = if c.is_guide() || self.is_empty(c) { Some(hidden(c)) } else { self.with_hidden_members(c) };
             if let Some(new) = new
                 && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
@@ -402,6 +403,20 @@ mod tests {
         symbol(&mut d, "Mixed", art, false);
         let mixed = instance(&mut d, "Mixed");
         assert_eq!(members_shown(&d, &mixed), [false, false, true]);
+    }
+
+    /// A clip group keeps its clipping path as it is wherever it lies, here an instance that shows
+    /// nothing, and an empty instance at the bottom of its art is hidden.
+    #[test]
+    fn a_clipping_path_on_top_stays_and_the_empty_art_below_it_is_hidden() {
+        let mut d = doc();
+        let mut mask = Node::clone(&instance(&mut d, "Hidden"));
+        mask.set_clipping_path(true);
+        let members = vec![instance(&mut d, "Hidden"), square(&mut d, true), Arc::new(mask)];
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
+        let mut empty = EmptyInstances::new(&d, std::slice::from_ref(&group));
+        let out = empty.hidden_in(&group);
+        assert_eq!(out.children().unwrap().iter().map(|n| n.visible).collect::<Vec<_>>(), [false, true, true]);
     }
 
     /// A Repeater that draws its sources one at a time centers each on its cell by its turned art.

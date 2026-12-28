@@ -8,6 +8,14 @@
 //! Display rules for what the format leaves open: a picture whose only color channel is R is
 //! gray; a missing color channel is 0 and a missing A is opaque; a null tile is transparent when
 //! the picture has A and black otherwise. The x and y offsets are not read.
+//!
+//! On disk, the tile pointer table is read first, then the tiles in file order.
+
+use vectorcraft_doc::source::Source;
+
+use super::Result;
+use super::load::err;
+use super::window::Window;
 
 /// The size of the header, after which the tile pointer table starts.
 const HEADER: usize = 512;
@@ -67,11 +75,11 @@ impl Layout {
     /// The display value of the sample at `at` in `bytes`. A 12-bit sample is the low 12 bits of a
     /// two-byte value, where 0 is 0.0, 2048 is 1.0, 2049 to 3071 are past 1.0 and 3072 to 4095 are
     /// below 0.0; values outside 0.0 to 1.0 are clamped.
-    fn sample(&self, bytes: &[u8], at: usize) -> Result<u8, String> {
+    fn sample(&self, bytes: &[u8], at: usize) -> Result<u8> {
         if !self.wide {
-            return bytes.get(at).copied().ok_or_else(|| TRUNCATED.to_string());
+            return bytes.get(at).copied().ok_or_else(|| err(TRUNCATED));
         }
-        let pair = bytes.get(at..at + 2).ok_or(TRUNCATED)?;
+        let pair = bytes.get(at..at + 2).ok_or_else(|| err(TRUNCATED))?;
         let v = u32::from(u16::from_le_bytes([pair[0], pair[1]]) & 0x0fff);
         let v = if v >= 3072 { 0 } else { v.min(2048) };
         Ok(((v * 255 + 1024) / 2048) as u8)
@@ -79,7 +87,7 @@ impl Layout {
 
     /// The RGBA pixel of the samples for `channels` read from `bytes` at `at`, combined with
     /// `base` (the channels not read, such as a packet's common A).
-    fn pixel(&self, bytes: &[u8], at: usize, channels: &[usize], mut base: [u8; 4]) -> Result<[u8; 4], String> {
+    fn pixel(&self, bytes: &[u8], at: usize, channels: &[usize], mut base: [u8; 4]) -> Result<[u8; 4]> {
         for (i, &c) in channels.iter().enumerate() {
             base[c] = self.sample(bytes, at + i * self.sample)?;
         }
@@ -101,52 +109,72 @@ impl Layout {
     }
 }
 
-/// The pixels of Pixar picture `bytes`, which [`is_pxr`] accepts, refused when they take more
+/// The `len` bytes at `at`; an error when the file ends before them.
+fn bytes_at<'b>(bytes: &'b mut Window<'_>, at: u64, len: usize) -> Result<&'b [u8]> {
+    bytes.get(at, len)?.ok_or_else(|| err(TRUNCATED))
+}
+
+/// The pixels of Pixar picture `file`, which [`is_pxr`] accepts, refused when they take more
 /// than `max_alloc` bytes as RGBA before anything is decoded.
-pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
-    let head = bytes.get(..HEADER).ok_or(TRUNCATED)?;
+pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImage> {
+    let head = file.head().get(..HEADER).ok_or_else(|| err(TRUNCATED))?;
     let le = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
     let (h, w, tile_h, tile_w) = (le(416), le(418), le(420), le(422));
     let (format, storage, block, alpha_mode) = (le(424), le(426), le(428), le(430));
     // Sizes must be positive; the format field holds only the four channel bits; the storage modes
     // are 0 to 3 and the alpha modes 0 and 1.
     if w == 0 || h == 0 || tile_w == 0 || tile_h == 0 {
-        return Err(DAMAGED.into());
+        return Err(err(DAMAGED));
     }
     if format == 0 || format > 15 || storage > 3 || alpha_mode > 1 {
-        return Err(DAMAGED.into());
+        return Err(err(DAMAGED));
     }
     let (w, h, tile_w, tile_h) = (usize::from(w), usize::from(h), usize::from(tile_w), usize::from(tile_h));
     if w as u64 * h as u64 * 4 > max_alloc {
-        return Err(format!("an image of {w} × {h} pixels is too large to draw"));
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
     let wide = storage % 2 == 1;
     let layout = Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
     let (across, down) = (w.div_ceil(tile_w), h.div_ceil(tile_h));
-    // A table end past the largest address is past the end of the file too.
-    let table_end = across.checked_mul(down).and_then(|n| n.checked_mul(8)).and_then(|n| n.checked_add(HEADER)).ok_or(TRUNCATED)?;
-    let table = bytes.get(HEADER..table_end).ok_or(TRUNCATED)?;
-    let empty = if layout.alpha { [0; 4] } else { [0, 0, 0, 255] };
-    let mut img = image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba(empty));
-    // The encoded data read in all, which a file whose tiles each hold their own data stays within.
-    let mut left = bytes.len();
-    for (n, entry) in table.as_chunks::<8>().0.iter().enumerate() {
-        let pointer = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
-        let length = i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+    // Both counts are at most 65,535.
+    let count = across as u64 * down as u64;
+    let table_end = HEADER as u64 + count * 8;
+    if table_end > file.len() {
+        return Err(err(TRUNCATED));
+    }
+    let count = u32::try_from(count).map_err(|_| err(TRUNCATED))?;
+    // Where each stored tile is and which one it is: no more bytes than the table takes in the file.
+    let mut tiles = Vec::new();
+    let mut bytes = Window::new(file);
+    for n in 0..count {
+        let [p0, p1, p2, p3, l0, l1, l2, l3] = bytes.array(HEADER as u64 + u64::from(n) * 8)?.ok_or_else(|| err(TRUNCATED))?;
+        let pointer = u32::from_le_bytes([p0, p1, p2, p3]);
+        let length = i32::from_le_bytes([l0, l1, l2, l3]);
         if pointer == 0 {
             continue;
         }
-        // A tile that starts past the end of the file; every offset read from here stays near the
-        // file's length, so it fits a 32-bit address.
-        if length == -1 || pointer >= bytes.len() {
-            return Err(TRUNCATED.into());
+        // A tile that starts past the end of the file.
+        if length == -1 || u64::from(pointer) >= file.len() {
+            return Err(err(TRUNCATED));
         }
         // Tile data follows the tile pointer table; a pointer into the header or the table would
         // read them as pixels.
-        if pointer < table_end {
-            return Err(BAD_DATA.into());
+        if u64::from(pointer) < table_end {
+            return Err(err(BAD_DATA));
         }
+        tiles.try_reserve(1).map_err(|_| err("the Pixar tile table is too large to read"))?;
+        tiles.push((pointer, n));
+    }
+    tiles.sort_unstable();
+
+    let empty = if layout.alpha { [0; 4] } else { [0, 0, 0, 255] };
+    let mut img = image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba(empty));
+    // The encoded data read in all, which a file whose tiles each hold their own data stays within.
+    let mut left = file.len();
+    for (pointer, n) in tiles {
+        let pointer = u64::from(pointer);
+        let n = usize::try_from(n).map_err(|_| err(TRUNCATED))?;
         let (x0, y0) = (n % across * tile_w, n / across * tile_h);
         // The part of the tile inside the picture; the pixels of border tiles past its edges are
         // stored and skipped.
@@ -155,9 +183,9 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
             img.put_pixel((x0 + x) as u32, (y0 + y) as u32, image::Rgba(layout.shown(px)));
         };
         if storage >= 2 {
-            dumped(bytes, pointer, tile, &layout, &mut put)?;
+            dumped(&mut bytes, pointer, tile, &layout, &mut put)?;
         } else {
-            encoded(bytes, pointer, tile, usize::from(block), &layout, &mut left, &mut put)?;
+            encoded(&mut bytes, pointer, tile, u64::from(block), &layout, &mut left, &mut put)?;
         }
     }
     Ok(img)
@@ -174,15 +202,17 @@ struct Tile {
 
 /// Read a dumped tile at `at`: its pixels row by row, each pixel's samples in channel order. The
 /// whole tile must be in the file; only its part inside the picture is read.
-fn dumped(bytes: &[u8], at: usize, tile: Tile, layout: &Layout, put: &mut impl FnMut(usize, usize, [u8; 4])) -> Result<(), String> {
+fn dumped(bytes: &mut Window<'_>, at: u64, tile: Tile, layout: &Layout, put: &mut impl FnMut(usize, usize, [u8; 4])) -> Result<()> {
     let size = layout.stored.len() * layout.sample;
-    let end = tile.w.checked_mul(tile.h).and_then(|n| n.checked_mul(size)).and_then(|n| n.checked_add(at)).ok_or(TRUNCATED)?;
-    if end > bytes.len() {
-        return Err(TRUNCATED.into());
+    // The sides are at most 65,535 pixels of at most 8 bytes, and `at` has 32 bits.
+    let line = tile.w as u64 * size as u64;
+    if at + line * tile.h as u64 > bytes.len() {
+        return Err(err(TRUNCATED));
     }
     for y in 0..tile.shown_h {
+        let row = bytes_at(bytes, at + y as u64 * line, tile.shown_w * size)?;
         for x in 0..tile.shown_w {
-            put(x, y, layout.pixel(bytes, at + (y * tile.w + x) * size, &layout.stored, [0, 0, 0, 255])?);
+            put(x, y, layout.pixel(row, x * size, &layout.stored, [0, 0, 0, 255])?);
         }
     }
     Ok(())
@@ -203,14 +233,14 @@ fn dumped(bytes: &[u8], at: usize, tile: Tile, layout: &Layout, put: &mut impl F
 /// edge are skipped, and the bytes read count against `left`, the encoded data left to read in
 /// the whole file: tiles that share their data are refused once it is used up.
 fn encoded(
-    bytes: &[u8],
-    mut at: usize,
+    bytes: &mut Window<'_>,
+    mut at: u64,
     tile: Tile,
-    block: usize,
+    block: u64,
     layout: &Layout,
-    left: &mut usize,
+    left: &mut u64,
     put: &mut impl FnMut(usize, usize, [u8; 4]),
-) -> Result<(), String> {
+) -> Result<()> {
     let all = &layout.stored;
     let colors: Vec<usize> = all.iter().copied().filter(|c| *c != 3).collect();
     let mut block_ended = false;
@@ -218,30 +248,29 @@ fn encoded(
         let mut x = 0;
         while x < tile.w {
             let start = at;
-            let head = bytes.get(at..at + 2).ok_or(TRUNCATED)?;
-            let head = u16::from_le_bytes([head[0], head[1]]);
+            let head = u16::from_le_bytes(bytes.array(at)?.ok_or_else(|| err(TRUNCATED))?);
             let (kind, count) = (head >> 12, usize::from(head & 0x0fff) + 1);
             if kind == 0 {
                 if block == 0 || block_ended {
-                    return Err(BAD_DATA.into());
+                    return Err(err(BAD_DATA));
                 }
                 block_ended = true;
                 at = (at / block + 1) * block;
                 if at >= bytes.len() {
-                    return Err(TRUNCATED.into());
+                    return Err(err(TRUNCATED));
                 }
-                *left = left.checked_sub(at - start).ok_or(BAD_DATA)?;
+                *left = left.checked_sub(at - start).ok_or_else(|| err(BAD_DATA))?;
                 continue;
             }
             block_ended = false;
             at += 2;
             let shared = matches!(kind, 3 | 4);
             if shared && (!layout.alpha || colors.is_empty()) {
-                return Err(BAD_DATA.into());
+                return Err(err(BAD_DATA));
             }
             let (channels, base) = if shared {
-                let a = layout.sample(bytes, at)?;
-                at += layout.sample;
+                let a = layout.sample(bytes_at(bytes, at, layout.sample)?, 0)?;
+                at += layout.sample as u64;
                 (&colors, [0, 0, 0, a])
             } else {
                 (all, [0, 0, 0, 255])
@@ -250,35 +279,32 @@ fn encoded(
             match kind {
                 1 | 3 => {
                     if x + count > tile.w {
-                        return Err(BAD_DATA.into());
+                        return Err(err(BAD_DATA));
                     }
-                    let end = at + count * size;
-                    if end > bytes.len() {
-                        return Err(TRUNCATED.into());
-                    }
+                    let samples = bytes_at(bytes, at, count * size)?;
                     for i in 0..count.min(tile.shown_w.saturating_sub(x)) {
-                        put(x + i, y, layout.pixel(bytes, at + i * size, channels, base)?);
+                        put(x + i, y, layout.pixel(samples, i * size, channels, base)?);
                     }
-                    at = end;
+                    at += (count * size) as u64;
                     x += count;
                 }
                 2 | 4 => {
                     for _ in 0..count {
-                        let run = usize::from(*bytes.get(at).ok_or(TRUNCATED)?) + 1;
+                        let run = usize::from(bytes.byte(at)?.ok_or_else(|| err(TRUNCATED))?) + 1;
                         if x + run > tile.w {
-                            return Err(BAD_DATA.into());
+                            return Err(err(BAD_DATA));
                         }
-                        let px = layout.pixel(bytes, at + 1, channels, base)?;
-                        at += 1 + size;
+                        let px = layout.pixel(bytes_at(bytes, at + 1, size)?, 0, channels, base)?;
+                        at += 1 + size as u64;
                         for i in 0..run.min(tile.shown_w.saturating_sub(x)) {
                             put(x + i, y, px);
                         }
                         x += run;
                     }
                 }
-                _ => return Err(BAD_DATA.into()),
+                _ => return Err(err(BAD_DATA)),
             }
-            *left = left.checked_sub(at - start).ok_or(BAD_DATA)?;
+            *left = left.checked_sub(at - start).ok_or_else(|| err(BAD_DATA))?;
         }
     }
     Ok(())

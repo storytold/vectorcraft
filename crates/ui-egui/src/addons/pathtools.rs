@@ -10,6 +10,7 @@
 
 pub mod corner;
 pub mod dashes;
+pub mod parallel_offset;
 pub mod set_corners;
 pub mod shape;
 pub mod shared_edge;
@@ -123,10 +124,12 @@ pub fn menu() -> Vec<Node> {
         tool("Slide Anchor Along Path", slide_anchor::ID),
         cp("Shared Edge Merge Tool", shared_edge::COMMAND, json!({})),
         tool("Tangent Circle Tool", tangent_circle_tool::ID),
+        cp("Parallel Offset Tool", parallel_offset::TOOL_COMMAND, json!({})),
         tool("Trim at Crossings Tool", trim::ID),
         Sep,
         cp("Anchor Inspector", "window.panel", json!({ "panel": ID })),
         cp("Parametric Shape", "window.panel", json!({ "panel": shape::ID })),
+        cp("Parallel Offset", "window.panel", json!({ "panel": parallel_offset::ID })),
         Sep,
         cp("Add Points at Crossings", "addon.pathtools.crossings", json!({})),
         cp("Split at Crossings", "addon.pathtools.crossings", json!({ "cut": true })),
@@ -361,12 +364,12 @@ fn options_params(tool: &str, lengths: LengthUnits) -> Vec<Param> {
             Param::new("radius", tl!("Radius"), kind).length(lengths),
             Param::new("addPoints", tl!(tangent_circle_tool::ADD_POINTS), ParamKind::bool(false)),
             Param::new("center", tl!("Circle Center"), ParamKind::bool(true)),
-            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)),
+            Param::new("radii", tl!("Circle Radii Lines"), ParamKind::bool(true)).beside_previous(),
             Param::new("color", tl!("Color"), ParamKind::choice(colors, Some("red".into()))),
             Param::new("snapTolerance", tl!("Snap Tolerance"), snap).unit(UnitKind::Pixels),
             Param::new("snapWithoutGuides", tl!("Snap When Smart Guides Are Off"), ParamKind::bool(true)),
             Param::new("askRadius", tl!("Ask For Circle Radius"), ParamKind::bool(false)),
-            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)),
+            Param::new("autoUpdateDefault", tl!("Auto-Update Default"), ParamKind::bool(false)).beside_previous(),
         ];
     }
     let (size, tolerance) = (anchor_eraser::SIZE_RANGE, anchor_eraser::TOLERANCE_RANGE);

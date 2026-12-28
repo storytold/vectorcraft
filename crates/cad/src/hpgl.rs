@@ -22,7 +22,7 @@
 //! [`export`] writes the visible art over a region as an HP-GL or HP-GL/2 plot, and
 //! [`export_regions`] one plot per region with one pen numbering: see [`write`].
 //!
-//! - `lex`: the bytes as instructions, numbers, labels and PE data.
+//! - `lex`: the bytes as instructions, numbers, labels and PE data, a file on disk part by part.
 //! - `plot`: the instructions played on the pen, as shapes.
 //! - `write`: the writer, paths to pen moves.
 
@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{
     ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer,
 };
@@ -80,41 +81,63 @@ const FIRST: &[[u8; 2]] = &[
 /// WD, DT, SM and PE. An instruction the reader doesn't know counts when its numbers end with a
 /// semicolon.
 pub fn is_hpgl(bytes: &[u8]) -> bool {
-    holds_instructions(bytes, true)
+    start(&mut Lexer::new(bytes), true) != Start::Other
+}
+
+/// Does `head`, the first bytes of a longer file, tell that [`is_named_hpgl`] holds for the whole
+/// file? Not when the bytes end before the check does: the prolog before the instructions may be
+/// long, and what comes next may be something else.
+pub fn head_tells_hpgl(head: &[u8]) -> bool {
+    start(&mut Lexer::new(head), false) == Start::Plot
 }
 
 /// Does `bytes` start like a file named as an HP-GL plot file ([`import`] reads it)? As
 /// [`is_hpgl`] checks, but any instruction may come first.
 pub fn is_named_hpgl(bytes: &[u8]) -> bool {
-    holds_instructions(bytes, false)
+    start(&mut Lexer::new(bytes), false) != Start::Other
 }
 
-/// Does `bytes` hold HP-GL instructions as [`is_hpgl`] checks? When `strict` is false, any of them
-/// may come first: a file picked by its extension may start with one a plot file seldom starts
+/// What the start of a file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// HP-GL instructions, as many as are checked.
+    Plot,
+    /// HP-GL instructions up to the end of the bytes, which comes before the check ends.
+    Short,
+    /// Something else.
+    Other,
+}
+
+/// Does the file start with HP-GL instructions as [`is_hpgl`] checks? When `strict` is false, any of
+/// them may come first: a file picked by its extension may start with one a plot file seldom starts
 /// with (`SI`, `DI`). Either way, at least one of the instructions checked must be one the reader
 /// knows.
-fn holds_instructions(bytes: &[u8], strict: bool) -> bool {
-    let mut lex = Lexer::new(bytes);
+fn start(lex: &mut Lexer, strict: bool) -> Start {
     let mut terminator = lex::ETX;
     let mut first = 0;
     let mut any_known = false;
+    let known_or_other = |known: bool, start: Start| if known { start } else { Start::Other };
     for n in 0..8 {
         if n > 0 && lex.pos() > first + 4096 {
-            return any_known;
+            return known_or_other(any_known, Start::Plot);
         }
-        let Some(op) = lex.op(true) else { return n > 0 && any_known && lex.done() };
+        let Some(op) = lex.op(true) else { return known_or_other(n > 0 && any_known && lex.done(), Start::Short) };
         if n == 0 {
             first = lex.pos();
         }
         if strict && n == 0 && !FIRST.contains(&op) {
-            return false;
+            return Start::Other;
         }
         let known = PLAYED.contains(&op) || IGNORED.contains(&op);
         any_known |= known;
         match &op {
             b"CO" => {
                 if !lex.comment() {
-                    return false;
+                    return Start::Other;
+                }
+                // What comes after the bytes tells whether it is a comment.
+                if lex.done() {
+                    return known_or_other(any_known, Start::Short);
                 }
             }
             b"LB" | b"BL" | b"WD" => lex.label(terminator),
@@ -132,19 +155,58 @@ fn holds_instructions(bytes: &[u8], strict: bool) -> bool {
             // when numbers and a semicolon follow it.
             _ => {
                 if !lex.closed_params() {
-                    return false;
+                    return Start::Other;
                 }
             }
         }
     }
-    any_known
+    known_or_other(any_known, Start::Plot)
 }
 
 /// Read an HP-GL file. It may start with any instruction the reader knows, or one of another set
 /// that a semicolon ends; the rest of [`is_hpgl`]'s check applies, and at least one instruction the
 /// reader knows must be among those it checks.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    read(bytes, Keep::Canvas, true)
+    import_file(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// Read an HP-GL file as [`import`] does, reading a file on disk in parts.
+/// Reading stops early when the plot reaches the import limit for objects or points.
+/// The caller ends with [`Source::finish`].
+pub fn import_file(file: Source<'_>) -> Result<Imported, ReadError> {
+    read(file.head(), || Lexer::of(file), Keep::Canvas, true)
+}
+
+/// Why a plot file isn't read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The file can't be read to its end.
+    Source(SourceError),
+    /// What the file holds isn't a plot.
+    Plot(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source(e) => e.fmt(f),
+            Self::Plot(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<SourceError> for ReadError {
+    fn from(e: SourceError) -> Self {
+        Self::Source(e)
+    }
+}
+
+impl From<&str> for ReadError {
+    fn from(why: &str) -> Self {
+        Self::Plot(why.to_owned())
+    }
 }
 
 /// Read an HP-GL file to place, as [`import`] reads one to open, except that every page has its
@@ -159,7 +221,8 @@ pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported,
 
 /// Read a plot for placement within the destination document's coordinate limit.
 pub fn import_to_place_with_limit(bytes: &[u8], placed: Option<Affine>, limit: f64) -> Result<Imported, String> {
-    read(bytes, placed.map_or(Keep::All, |m| Keep::Placed(m, limit)), false)
+    let keep = placed.map_or(Keep::All, |m| Keep::Placed(m, limit));
+    read(bytes, || Lexer::new(bytes), keep, false).map_err(|e| e.to_string())
 }
 
 /// Which pages of a plot [`build`] keeps for the canvas's edge.
@@ -174,20 +237,34 @@ enum Keep {
     All,
 }
 
-/// The plot in `bytes`, its pages kept for the canvas's edge by `keep` and its artboards limited
-/// to [`MAX_PAGES`] when `cap` is set (see [`build`]).
-fn read(bytes: &[u8], keep: Keep, cap: bool) -> Result<Imported, String> {
-    if !holds_instructions(bytes, false) {
-        return Err("not an HP-GL file".into());
+/// The plot of the file that starts with `head` and that `open` gives from its start, its pages kept
+/// for the canvas's edge by `keep` and its artboards limited to [`MAX_PAGES`] when `cap` is set (see
+/// [`build`]).
+fn read<'a>(head: &[u8], open: impl Fn() -> Lexer<'a>, keep: Keep, cap: bool) -> Result<Imported, ReadError> {
+    // The first bytes nearly always tell, without a read of a long first instruction to its end.
+    if !head_tells_hpgl(head) {
+        let mut lex = open();
+        let holds = start(&mut lex, false);
+        if let Some(e) = lex.take_error() {
+            return Err(e.into());
+        }
+        if holds == Start::Other {
+            return Err("not an HP-GL file".into());
+        }
     }
-    let mut lex = Lexer::new(bytes);
+    let mut lex = open();
     let mut plot = Plot::new();
     while !plot.full
         && let Some(op) = lex.op(false)
     {
         plot.op(op, &mut lex);
     }
-    Ok(build(plot.finish(lex.raster), keep, cap))
+    if let Some(e) = lex.take_error() {
+        return Err(e.into());
+    }
+    let raster = lex.raster;
+    drop(lex);
+    Ok(build(plot.finish(raster), keep, cap))
 }
 
 fn rgb(c: [u8; 3]) -> Paint {

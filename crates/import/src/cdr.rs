@@ -1,8 +1,9 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
 //! fills, two-color pattern, vector pattern, bitmap and texture fills and outlines, bitmaps,
-//! artistic text as point type or type on a path and paragraph text as area type, their hidden and
-//! locked states, fill rules and uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! artistic text as point type or type on a path and paragraph text as area type, blends, hidden and
+//! locked object states, fill rules, uniform and graded transparency, and flat drop shadows with
+//! their hidden state. VectorCraft maps what `craft-cdr` reads to editable art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -12,15 +13,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_cdr::model::{self as cd, LayerKind};
-use craft_cdr::{Limits, Warning};
+use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
+use vectorcraft_doc::source::{OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
-use crate::Result;
+use crate::blend_depth::{UNBLENDED, unblend_deep};
+use crate::{EngineError, Result};
 
 mod arrows;
 mod bitmaps;
+mod blends;
+mod effects;
 mod fountain;
 mod room;
 mod shapes;
@@ -30,10 +35,22 @@ mod vector_tiles;
 pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, drop shadows, extrusions, text of versions before 7 and other objects VectorCraft doesn't read yet were left ",
-    "out, or text formatting it doesn't read yet (some places of text on a path, shifted or turned characters, character and ",
-    "word spacing, indents, decorations and multibyte characters) was not kept"
+    "CDR drop shadows, extrusions, blends of versions before 9, text of versions before 7 and other objects VectorCraft ",
+    "doesn't read yet were left out, or blend settings (how the steps spread along a path) or text formatting it doesn't read ",
+    "yet (some places of text on a path, shifted or turned characters, character and word spacing, indents, decorations and ",
+    "multibyte characters) was not kept"
 );
+const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, are a second shadow of one object or are past the import limits were left out";
+const SHADOW_INKS: &str = "Registration and spot colors in CDR drop shadows were converted to process colors";
+const BLENDS_APPROXIMATED: &str = concat!(
+    "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, their uneven steps were approximated, ",
+    "and text and bitmaps with both a drop shadow and a blend mode blend as groups"
+);
+const BLENDS_SPLIT: &str =
+    "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
+const BLEND_STEP_LOCKS_LOST: &str = "locks on CDR blend steps were dropped where a key object was unlocked";
+const BLEND_SHADOWS: &str = "the steps of CDR blends next to an object with a drop shadow cast it too";
+const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
     "version 13 or on text or bitmaps and PostScript fills were left out, and so were two-color pattern, vector pattern, ",
@@ -150,17 +167,62 @@ pub fn is_cdr(bytes: &[u8]) -> bool {
     craft_cdr::is_cdr(bytes)
 }
 
-/// The drawing of a `.cdr` or `.cdt` file, with its warnings.
+/// [`is_cdr`] for a file on disk. Of a zipped drawing it reads the directory at the end and the headers
+/// of its members.
+pub fn is_cdr_file(file: &OpenFile) -> std::result::Result<bool, SourceError> {
+    Ok(craft_cdr::is_cdr_from(&InParts(Source::File(file)))?)
+}
+
+/// A file that `craft-cdr` reads in ranges.
+struct InParts<'a>(Source<'a>);
+
+impl ReadAt for InParts<'_> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        std::io::Read::read_exact(&mut self.0.reader(offset), out)
+    }
+}
+
+/// What `whole` reads from the bytes of a file in memory, or `parts` from one on disk, within the limits
+/// for its size. An error of the file itself is that of its [`Source`]; `refused` tells what is wrong
+/// with a drawing that can't be read.
+fn read_drawing<T>(
+    file: Source<'_>,
+    whole: fn(&[u8], Limits) -> std::result::Result<T, craft_cdr::Error>,
+    parts: fn(&dyn ReadAt, Limits) -> std::result::Result<T, ReadError>,
+    refused: fn(craft_cdr::Error) -> EngineError,
+) -> Result<T> {
+    let limits = limits_for_len(usize::try_from(file.len()).unwrap_or(usize::MAX));
+    match file {
+        Source::File(_) => parts(&InParts(file), limits).map_err(|e| match e {
+            ReadError::Source(e) => SourceError::from(e).into(),
+            ReadError::File(why) => refused(why),
+        }),
+        Source::Borrowed(_) | Source::Shared(_) => whole(file.head(), limits).map_err(refused),
+    }
+}
+
+/// [`import_from`] of a file in memory.
 pub fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, limits_for_len(bytes.len())).map_err(|e| match e {
+    import_from(Source::Borrowed(bytes))
+}
+
+/// The drawing of a `.cdr` or `.cdt` file, with its warnings. Of a file on disk, only the parts that the
+/// drawing needs are read, or all of one of version 1 or 2. The caller runs [`Source::finish`] after it,
+/// also after an error.
+pub fn import_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let read = read_drawing(file, craft_cdr::read_with_effects, craft_cdr::read_with_effects_from, |e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT, BITMAPS_CUT, None);
-    if d.left_out.emptied_clips > 0 || frames_emptied {
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, &read.blends, &read.shadows, note, PAGES_CUT, BITMAPS_CUT, None);
+    if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -171,11 +233,18 @@ pub fn is_cmx(bytes: &[u8]) -> bool {
     craft_cdr::is_cmx(bytes)
 }
 
-/// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
-/// and outlines, mapped as a `.cdr` drawing's are.
+/// [`import_cmx_from`] of a file in memory.
 pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read_cmx(bytes, limits_for_len(bytes.len())).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    let (doc, warnings, _) = build(&d, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
+    import_cmx_from(Source::Borrowed(bytes))
+}
+
+/// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
+/// and outlines, mapped as a `.cdr` drawing's are. Of a file on disk, only the parts that the drawing
+/// needs are read. The caller runs [`Source::finish`] after it, also after an error.
+pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
+    let refused = |why: craft_cdr::Error| err(format!("this CMX file can't be read ({why})"));
+    let d = read_drawing(file, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
+    let (doc, warnings, _) = build(&d, &[], &[], cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN));
     Ok((doc, warnings))
 }
 
@@ -190,17 +259,21 @@ pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (
     (doc, b.notes)
 }
 
-/// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// container was left clipping nothing because the mapping left out its contents. `with_arrowheads`
-/// is the warning of a drawing that opens with arrowheads.
+/// The document of `d` with its `blends` and `shadows`, one warning for each kind of content left out
+/// or changed, and whether a container was left clipping nothing because the mapping left out its
+/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads.
 fn build(
     d: &cd::Drawing,
+    blends: &[cd::BlendChain],
+    shadows: &[cd::DropShadow],
     note: fn(Warning) -> &'static str,
     pages_cut: &str,
     bitmaps_cut: &str,
     with_arrowheads: Option<&str>,
 ) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
+    b.blends = blends::chains(d, blends);
+    b.shadows = effects::shadows(d, shadows);
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
     for w in d.warnings.iter().chain(&b.notes) {
@@ -232,6 +305,13 @@ fn build(
     if b.fountain_approximated {
         warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
+    if b.shadows_left_out {
+        warnings.push(SHADOWS_LEFT_OUT.to_string());
+    }
+    if b.shadow_inks_lost {
+        warnings.push(SHADOW_INKS.to_string());
+    }
+    warnings.extend(blend_warnings(&mut b, &mut doc));
     if b.thin_heads {
         warnings.push(THIN_HEADS.to_string());
     }
@@ -240,6 +320,25 @@ fn build(
     }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
+}
+
+/// The warnings for the blends that `b` changed, and for those nested too deep for `doc`, which it
+/// takes apart.
+fn blend_warnings(b: &mut shapes::Builder, doc: &mut Document) -> Vec<String> {
+    // First, because this removes the copies of the blends it takes apart.
+    let unblended = unblend_deep(&mut doc.layers, 1, &mut b.shared_copies);
+    [
+        (b.blends_approximated, BLENDS_APPROXIMATED),
+        (!b.shared_copies.is_empty(), BLENDS_SPLIT),
+        (b.blend_step_locks_lost, BLEND_STEP_LOCKS_LOST),
+        (b.blend_shadows, BLEND_SHADOWS),
+        (b.blend_steps_lost, BLEND_STEPS_LOST),
+        (unblended, UNBLENDED),
+    ]
+    .into_iter()
+    .filter(|(shown, _)| *shown)
+    .map(|(_, warning)| warning.to_string())
+    .collect()
 }
 
 /// Where each page lies in the document: its artboard, and the map from its own space (points
@@ -387,6 +486,7 @@ impl shapes::Builder {
         for (i, p) in placed.iter().enumerate() {
             self.guides(&d.guides, p, Some(i as u32 + 1));
         }
+        let guides_shown = self.guide_list.len() + self.guide_paths.len();
         if !self.guide_paths.is_empty() {
             let paths = std::mem::take(&mut self.guide_paths);
             // At the layer limit the guide paths go on the top shown layer instead of a layer of
@@ -413,14 +513,7 @@ impl shapes::Builder {
             if layers.len() >= MAX_LAYERS {
                 self.notes.push(Warning::TooDeep);
             } else {
-                let mut art = std::mem::take(&mut self.hidden_paths);
-                for g in std::mem::take(&mut self.hidden_guides) {
-                    let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard };
-                    art.push(Arc::new(Node::new(self.doc.alloc_id(), kind)));
-                }
-                let mut out = LayerOut::new(HIDDEN_GUIDES_LAYER.to_string());
-                out.add(art, cd::Flags { hidden: true, locked: false });
-                layers.push(out);
+                layers.extend(self.hidden_guides_layer(guides_shown));
             }
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
@@ -483,13 +576,46 @@ impl shapes::Builder {
         }
     }
 
+    /// The hidden layer of the hidden guides, which take only what the art shown and the `shown` guides
+    /// leave of the document's room and of [`MAX_GUIDES`]. `None` when that is nothing.
+    fn hidden_guides_layer(&mut self, shown: usize) -> Option<LayerOut> {
+        let mut art = std::mem::take(&mut self.hidden_paths);
+        let mut guides = std::mem::take(&mut self.hidden_guides);
+        let left = MAX_GUIDES.saturating_sub(shown);
+        if art.len() + guides.len() > left {
+            self.note(Warning::TooDeep);
+        }
+        art.truncate(left);
+        art.retain(|path| self.take_room(path.path_data().map_or(0, |p| p.anchor_count()), 1));
+        // A path without room leaves its place to a guide, which takes no anchors.
+        guides.truncate(left - art.len());
+        for g in guides {
+            if !self.take_room(0, 1) {
+                break;
+            }
+            let kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard };
+            art.push(Arc::new(Node::new(self.doc.alloc_id(), kind)));
+        }
+        if art.is_empty() {
+            return None;
+        }
+        let mut out = LayerOut::new(HIDDEN_GUIDES_LAYER.to_string());
+        out.add(art, cd::Flags { hidden: true, locked: false });
+        Some(out)
+    }
+
     /// `guides` of a page placed by `p`: horizontal and vertical ones as guides of the page's
-    /// artboard, others as guide paths.
+    /// artboard, others as guide paths. Hidden ones leave the number of guides to those shown.
     fn guides(&mut self, guides: &[cd::Guideline], p: &Placed, artboard: Option<u32>) {
         for g in guides {
-            if self.guide_list.len() + self.guide_paths.len() + self.hidden_guides.len() + self.hidden_paths.len() >= MAX_GUIDES {
-                self.notes.push(Warning::TooDeep);
+            let shown = self.guide_list.len() + self.guide_paths.len();
+            if shown >= MAX_GUIDES {
+                self.note(Warning::TooDeep);
                 return;
+            }
+            if g.hidden && shown + self.hidden_guides.len() + self.hidden_paths.len() >= MAX_GUIDES {
+                self.note(Warning::TooDeep);
+                continue;
             }
             let at = p.to_doc * kurbo::Point::new(g.at.x, g.at.y);
             let turn = g.angle.rem_euclid(180.0);
@@ -501,7 +627,7 @@ impl shapes::Builder {
             let straight = vertical || turn.abs() < 1e-9;
             if !straight {
                 self.angled_guide(at, g.angle, p.rect, g.hidden);
-            } else if self.take_room(0, 1) {
+            } else if g.hidden || self.take_room(0, 1) {
                 let list = if g.hidden { &mut self.hidden_guides } else { &mut self.guide_list };
                 list.push(Guide { artboard, ..Guide::new(vertical, if vertical { at.x } else { at.y }) });
             }

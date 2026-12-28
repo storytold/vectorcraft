@@ -263,6 +263,8 @@ fn barred(text: &str, style: CharStyle) -> (TextObject, Option<Rect>, Rect) {
     let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
     let bars = vectorcraft_text::decorations(&laid, db, &t);
     assert_eq!(bars.len(), 1, "{text:?}");
+    let span = laid.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    assert!((bars[0].1.bounding_box().width() - span).abs() < 1e-6);
     t.cached_bounds = Some(laid.bounds);
     (t, ink, bars[0].1.bounding_box())
 }

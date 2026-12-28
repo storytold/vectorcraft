@@ -296,7 +296,7 @@ impl<'a> Reader<'a> {
 mod tests {
     use vectorcraft_zip as zip;
 
-    use super::super::{MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
+    use super::super::{FileSource, MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
     use super::*;
     use crate::tests::READERS;
 
@@ -432,7 +432,7 @@ mod tests {
             let mut part = part_of("hdr", text);
             part.push_str(&" ".repeat(MAX_PART - main.len() - part.len()));
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/settings.xml", &settings), ("word/h.xml", &part)];
-            let (story, warnings) = import(&zip::store(&files).unwrap(), READERS, "test").unwrap();
+            let (story, warnings) = import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").unwrap();
             (story.paras.len(), warnings)
         };
         let past = |name: &str| format!("with the parts before it, `word/{name}.xml` unpacks to more than 16 MB");
@@ -453,7 +453,7 @@ mod tests {
             let rels = rels([("a".to_string(), "h.xml".to_string())]);
             let part = part_of("hdr", &["<w:p/>".repeat(paragraphs - 1), "<w:p><w:r><w:t>Header</w:t></w:r></w:p>".to_string()].concat());
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/h.xml", &part)];
-            import(&zip::store(&files).unwrap(), READERS, "test").map(|(story, _)| story.paras.len())
+            import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").map(|(story, _)| story.paras.len())
         };
         // The main text's second paragraph is blank: it is dropped, and counts too.
         assert_eq!(places(MAX_PARAGRAPHS - 2).unwrap(), MAX_PARAGRAPHS - 1);

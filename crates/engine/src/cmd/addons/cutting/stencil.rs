@@ -128,6 +128,7 @@ fn bridges_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, original) = s.edit("Stencil Bridges", |d, sel| {
         let mut made = shape_node(d, path, None);
         style.apply(&mut made);
+        crate::cmd::object::mark_replacement(d, &roots, &mut made);
         textwrap::share_wrap(d, &mut made, &roots);
         // The originals go to another layer, with the text wrap options of a live object they leave.
         let originals = keep.then(|| roots.iter().filter_map(|id| Some(textwrap::taken_to(d, *id, None)?.into_owned())).collect());

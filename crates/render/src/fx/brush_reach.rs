@@ -1318,7 +1318,7 @@ impl PaintedShapes<'_, '_> {
                 let drawn = children.iter().skip(usize::from(n.extras().shaper.is_some()));
                 return drawn.filter(|c| c.visible && c.opacity > 0.0 && !c.is_guide() && !c.is_template()).all(|c| self.object(c));
             }
-            NodeKind::Group { children, clip: true } if plain && children.first().is_none_or(|c| clips_alone(c)) => return self.clip_region(n),
+            NodeKind::Group { clip: true, .. } if plain && n.clipping_path().is_none_or(|c| clips_alone(c)) => return self.clip_region(n),
             NodeKind::Image(_) if plain && painted.is_empty() => return self.clip_region(n),
             _ => {}
         }

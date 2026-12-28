@@ -1006,8 +1006,8 @@ impl PlacedCopies<'_> {
                 Some(Arc::new(group))
             }
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-                let mut clipping = n.clips();
-                with_children(n, &mut |c| if std::mem::take(&mut clipping) { None } else { self.placed(c) })
+                let clipping = n.clipping_path().map(|c| c.id);
+                with_children(n, &mut |c| if clipping == Some(c.id) { None } else { self.placed(c) })
             }
             _ => None,
         }
@@ -1300,7 +1300,8 @@ fn placed_instances(
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             let mut out: Option<Vec<Arc<Node>>> = None;
-            for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
+            let clip = n.clipping_path_index();
+            for (i, c) in children.iter().enumerate().filter(|(i, _)| clip != Some(*i)) {
                 if let Some(new) = placed_instances(doc, brushes, c, placing, picked, budget, depth)
                     && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
                 {
@@ -1520,7 +1521,7 @@ fn is_bare(n: &Node) -> bool {
 
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
 /// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
-/// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
+/// group keeps its clipping path, with all but the sublayers `left_out` picks in
 /// it, and a Shaper group and a layer or group with an effect or a fill or stroke that draws with
 /// its members ([`has_effects`]) keep all they hold. When that fill, or one around `n` (`around`),
 /// draws only with their closed subpaths ([`uses_closed_only`]), the picked sublayers, images and
@@ -1543,15 +1544,15 @@ fn without_nodes(
     if n.extras().shaper.is_some() || (!closed && (around != MemberUse::Nothing || has_effects(doc, brushes, &drawn))) {
         return None;
     }
+    let clip_at = vectorcraft_doc::clipping_path_in(children).filter(|_| *clip);
     let around = if closed { MemberUse::ClosedShapes } else { MemberUse::Nothing };
     let mut taken = false;
     let kept: Vec<Arc<Node>> = children
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let clipping = *clip && i == 0;
             at.push(i as u32);
-            let out = if clipping {
+            let out = if clip_at == Some(i) {
                 // An object that paints nothing still shapes the region.
                 let sublayers = |n: &Node| n.is_layer() && left_out(n);
                 Some(without_nodes(doc, brushes, c, &sublayers, around, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
@@ -1682,14 +1683,18 @@ fn hidden_nodes(
         } else {
             let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
             let around = around.inside(doc, brushes, l);
-            let (clip, members) = children.split_at(usize::from(l.clips()).min(children.len()));
-            let shown_clip = hidden_nodes(doc, brushes, clip, &|n| n.is_layer() && left_out(n), around);
-            let shown = hidden_nodes(doc, brushes, members, left_out, around);
-            (shown_clip.is_some() || shown.is_some()).then(|| {
-                let (clip, members) = (shown_clip.as_deref().unwrap_or(clip), shown.as_deref().unwrap_or(members));
+            // The clipping path stays where it is among the members: what is under it, the clipping
+            // path and what is over it are looked in apart. Without one, all are under it.
+            let at = l.clipping_path_index().unwrap_or(children.len());
+            let (below, rest) = children.split_at(at);
+            let (clip, above) = rest.split_at(rest.len().min(1));
+            let layers = |n: &Node| n.is_layer() && left_out(n);
+            let parts = [(below, left_out), (clip, &layers as &dyn Fn(&Node) -> bool), (above, left_out)]
+                .map(|(members, left_out)| (members, hidden_nodes(doc, brushes, members, left_out, around)));
+            parts.iter().any(|(_, new)| new.is_some()).then(|| {
                 let mut n = (**l).clone();
                 if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut n.kind {
-                    *children = clip.iter().chain(members).cloned().collect();
+                    *children = parts.iter().flat_map(|(old, new)| new.as_deref().unwrap_or(old)).cloned().collect();
                 }
                 Arc::new(n)
             })
