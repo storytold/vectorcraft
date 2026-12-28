@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, coverage};
 
 use super::addons::{Role, RoleTable};
@@ -12,15 +13,17 @@ use super::links::LinkBase;
 use super::{CommandSpec, Result, Session, bad, cmd, cutjob, fileio, given, has_doc, text_param};
 use crate::EngineError;
 
+/// The paired PDF export command id.
 pub const CMD: &str = "cut.exportPdfs";
 
+/// Registers the paired PDF export command.
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
         "cut.exportPdfs",
         "Export Print and Cut PDFs…",
         ["Object", "Cutting"],
         None,
-        "{folder: absolute path of an existing folder, name: job name, cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines in other layers are in neither file, including their fills, and a warning names each layer. Export fails if a printing artwork layer has a live object that mixes role lines with other artwork. Put them in separate objects. An error when several layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
+        "{folder: absolute path of an existing folder, name: job name (surrounding spaces and a lowercase .pdf ending are removed; control characters are refused), cut?: top-level layer id (default: the only layer of nothing but Cut and fold lines that has Cut lines, or when no layer has Cut lines the only one of nothing but fold lines), marks?: top-level layer id or null for none (default: the layer cut.marks made), printSuffix?: \"_print\", cutSuffix?: \"_cut\"} write <name><printSuffix>.pdf, the visible printing layers and the marks with the cut layer hidden and set not to print, and <name><cutSuffix>.pdf, only the cut layer and the marks. Both have every artboard and no editing data. A role counts only on a visible top stroke with positive width and opacity. Objects with cut or fold lines on other layers are in neither file, including their fills. A warning names each layer. A blend, envelope, repeat, or Intertwine object on a printing artwork layer that mixes role lines with other artwork must be separated into distinct objects before exporting. A clipping path's own paint counts as artwork. An error when several cut layers fit and none is given, and when either file exists: neither is written then → {print, cut, warnings}",
         has_doc,
         export
     )]
@@ -41,11 +44,11 @@ pub struct Candidates {
 }
 
 impl Candidates {
-    /// The layers the cut layer is suggested from: those with Cut lines, or without any those with
-    /// other lines. A layer that also holds artwork, which the print file would lose, is not suggested.
+    /// Layers that draw only role lines, preferring Cut lines and excluding marks layers.
     pub fn suggested_cut(&self) -> Vec<u64> {
-        let from = if self.cut.is_empty() { &self.folds } else { &self.cut };
-        from.iter().copied().filter(|id| self.only_lines.contains(id)).collect()
+        let ordinary = |id: &u64| !self.marks.contains(id);
+        let from = if self.cut.iter().any(ordinary) { &self.cut } else { &self.folds };
+        from.iter().copied().filter(ordinary).filter(|id| self.only_lines.contains(id)).collect()
     }
 
     /// Whether layer `id` has a line of any role.
@@ -67,12 +70,10 @@ pub fn candidates(d: &Document) -> Candidates {
         let id = layer.id.0;
         if cutjob::marks_value(layer).is_some() {
             found.marks.push(id);
-            continue;
         }
         let mut contents = Contents::default();
         for object in output_objects(layer) {
-            let part = object.contents(&roles);
-            contents.add(part.role, part.artwork);
+            contents.add(object.contents(&roles));
         }
         if contents.role == Some(Role::Cut) {
             found.cut.push(id);
@@ -96,11 +97,16 @@ struct Contents {
 }
 
 impl Contents {
-    fn add(&mut self, role: Option<Role>, artwork: bool) {
+    fn add(&mut self, part: Self) {
         if self.role != Some(Role::Cut) {
-            self.role = role.or(self.role);
+            self.role = part.role.or(self.role);
         }
-        self.artwork |= artwork;
+        self.artwork |= part.artwork;
+    }
+
+    /// Whether the contents draw artwork or a role stroke.
+    fn draws(&self) -> bool {
+        self.artwork || self.role.is_some()
     }
 }
 
@@ -114,22 +120,29 @@ struct OutputObject<'a> {
 impl OutputObject<'_> {
     /// The object's own role, when the stroke that gives it draws.
     fn role(&self, roles: &RoleTable) -> Option<Role> {
-        if self.clipping || !self.node.appearance.stroke().is_some_and(|s| s.visible && s.width > 0.0 && s.opacity > 0.0) {
+        if self.clipping {
             return None;
         }
-        roles.role_of(self.node)
+        roles.drawn_role_of(self.node)
+    }
+
+    /// What a collected leaf draws.
+    fn leaf_contents(&self, roles: &RoleTable) -> Contents {
+        let role = self.role(roles);
+        Contents { role, artwork: role.is_none() && (self.clipping || draws_artwork(self.node)) }
     }
 
     /// What the object draws: for a live object ([`is_live`]), what its members draw.
     fn contents(&self, roles: &RoleTable) -> Contents {
         if self.clipping || !is_live(self.node) {
-            let role = self.role(roles);
-            return Contents { role, artwork: role.is_none() };
+            return self.leaf_contents(roles);
         }
         let mut contents = Contents::default();
         for member in collect_output(self.node, true) {
-            let role = member.role(roles);
-            contents.add(role, role.is_none() && (member.clipping || draws_artwork(member.node)));
+            contents.add(member.leaf_contents(roles));
+            if contents.role == Some(Role::Cut) && contents.artwork {
+                break;
+            }
         }
         contents
     }
@@ -147,12 +160,28 @@ fn draws_artwork(n: &Node) -> bool {
     }
     n.appearance.has_crop_marks()
         || n.appearance.effects.iter().any(|effect| effect.paints_without_input())
-        || n.appearance.items.iter().any(|item| {
-            item.visible()
-                && item.opacity() > 0.0
-                && (item.paints_without_input()
-                    || (coverage::draws_color(item.paint()) && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)))
-        })
+        || n.appearance.items.iter().any(item_draws)
+}
+
+fn item_draws(item: &AppearanceItem) -> bool {
+    let has_width = !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    item.visible() && item.opacity() > 0.0 && (item.paints_without_input() || (has_width && coverage::draws_color(item.paint())))
+}
+
+/// Whether a clipping path has paint of its own.
+fn draws_clip_paint(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    [paint.background, paint.fill, paint.stroke].iter().flatten().any(clip_part_draws)
+}
+
+fn clip_part_draws(part: &Node) -> bool {
+    if !part.visible || part.opacity <= 0.0 {
+        return false;
+    }
+    if matches!(part.kind, NodeKind::Group { .. }) {
+        return part.appearance.items.iter().any(item_draws) || part.drawn_children().any(|child| clip_part_draws(child));
+    }
+    draws_artwork(part)
 }
 
 /// Whether a sublayer prints. True for anything else.
@@ -166,12 +195,18 @@ fn output_objects(layer: &Node) -> Vec<OutputObject<'_>> {
     collect_output(layer, false)
 }
 
+/// Whether the layer has anything to output.
+fn has_output(layer: &Node, roles: &RoleTable) -> bool {
+    output_objects(layer).iter().any(|object| object.contents(roles).draws())
+}
+
 /// The members of `n` that output draws. A blend draws its hidden members too.
 fn drawn_members(n: &Node) -> Vec<&Arc<Node>> {
-    if matches!(n.kind, NodeKind::Blend { .. }) {
-        return n.children().into_iter().flatten().collect();
+    match &n.kind {
+        NodeKind::Blend { children, .. } => children.iter().collect(),
+        NodeKind::Repeat(spec) => spec.repeated().iter().filter(|c| c.visible && sublayer_prints(c)).collect(),
+        _ => n.drawn_children().filter(|c| sublayer_prints(c)).collect(),
     }
-    n.drawn_children().filter(|c| sublayer_prints(c)).collect()
 }
 
 /// The objects that `root` draws, a clipping path when it has paint of its own. With `expand_live`,
@@ -185,8 +220,7 @@ fn collect_output(root: &Node, expand_live: bool) -> Vec<OutputObject<'_>> {
             continue;
         }
         if object.clipping {
-            let paint = node.clip_paint();
-            if [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|part| draws_artwork(&part)) {
+            if draws_clip_paint(node) {
                 out.push(object);
             }
         } else if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || (expand_live && is_live(node)) {
@@ -208,11 +242,11 @@ fn unprinted_sublayers(layer: &Node) -> Vec<NodeId> {
     let mut out = vec![];
     let mut stack = vec![layer];
     while let Some(node) = stack.pop() {
-        for sublayer in node.children().into_iter().flatten().filter(|c| c.is_layer()) {
-            if sublayer.visible && sublayer_prints(sublayer) {
-                stack.push(sublayer);
-            } else {
-                out.push(sublayer.id);
+        for child in node.children().into_iter().flatten() {
+            if child.is_layer() && (!child.visible || !sublayer_prints(child)) {
+                out.push(child.id);
+            } else if matches!(child.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+                stack.push(child);
             }
         }
     }
@@ -248,11 +282,15 @@ impl Picked {
             None if found.marks.is_empty() => None,
             value => Some(choose(d, value, "marks", &found.marks)?),
         };
-        if marks == Some(cut) || found.marks.contains(&cut.0) || marks.is_some_and(|id| found.has_lines(id.0)) {
+        if marks == Some(cut) || found.marks.contains(&cut.0) {
             return Err(bad(CMD, "`cut` and `marks` must be separate layers: one with the lines to cut, one with the registration marks"));
         }
+        if marks.is_some_and(|id| found.has_lines(id.0)) {
+            return Err(bad(CMD, "the `marks` layer must not contain cut or fold lines"));
+        }
         let picked = Self { cut, marks };
-        if d.layers.iter().any(|l| picked.has(l) && output_objects(l).is_empty()) {
+        let roles = RoleTable::of(d);
+        if d.layers.iter().any(|l| picked.has(l) && !has_output(l, &roles)) {
             return Err(bad(CMD, "the cut layer and the registration layer must each hold visible objects"));
         }
         Ok(picked)
@@ -271,15 +309,16 @@ impl Picked {
         d.drop_lookup_cache();
         let artwork = || d.layers.iter().filter(|l| !self.has(l));
         // A PDF with layers keeps the ones that do not show or print, so those sublayers are taken out.
-        let sublayers: Vec<NodeId> = artwork().flat_map(|l| unprinted_sublayers(l)).collect();
-        let lines = omitted_lines(artwork().map(Arc::as_ref), &RoleTable::of(source))?;
+        let sublayers: Vec<NodeId> = d.layers.iter().flat_map(|l| unprinted_sublayers(l)).collect();
+        let roles = RoleTable::of(source);
+        let lines = omitted_lines(artwork().map(Arc::as_ref), &roles)?;
         d.remove_many(&sublayers)?;
         for id in lines {
             if let Some(line) = d.node_mut(id) {
                 line.visible = false;
             }
         }
-        if !d.layers.iter().any(|l| !self.has(l) && !output_objects(l).is_empty()) {
+        if !d.layers.iter().any(|l| !self.has(l) && has_output(l, &roles)) {
             return Err(bad(CMD, "there is no artwork to print: put it on a visible layer that prints, apart from the cut lines and the marks"));
         }
         self.show(&mut d, false);
@@ -287,11 +326,13 @@ impl Picked {
     }
 
     /// The document of the cut file: the cut layer and the marks of `source`.
-    fn cut(&self, source: &Document) -> Document {
+    fn cut(&self, source: &Document) -> Result<Document> {
         let mut d = source.clone();
         d.layers.retain(|l| self.has(l));
         self.show(&mut d, true);
-        d
+        let sublayers: Vec<NodeId> = d.layers.iter().flat_map(|l| unprinted_sublayers(l)).collect();
+        d.remove_many(&sublayers)?;
+        Ok(d)
     }
 
     /// Makes the marks layer of `d` visible and printing, and the cut layer too when `cut` is set, else
@@ -318,7 +359,7 @@ impl Picked {
             } else {
                 return None;
             };
-            Some(format!("The {what} on layer \"{}\" (id {}) are in neither file", l.name.as_deref().unwrap_or("Layer"), l.id.0))
+            Some(format!("The {what} on layer \"{}\" (id {}) are in neither file.", l.name.as_deref().unwrap_or("Layer"), l.id.0))
         });
         left.collect()
     }
@@ -339,9 +380,7 @@ fn omitted_lines<'a>(artwork: impl Iterator<Item = &'a Node>, roles: &RoleTable)
                 let id = object.node.id.0;
                 return Err(bad(
                     CMD,
-                    format!(
-                        "Object {id} on layer {name:?} contains both cut or fold lines and artwork. Put them in separate objects before exporting."
-                    ),
+                    format!("Object {id} on layer {name:?} mixes cut or fold lines with other artwork. Put them in separate objects."),
                 ));
             }
             lines.push(object.node.id);
@@ -357,15 +396,20 @@ fn paths(p: &Value) -> Result<(String, String)> {
     if !folder.is_absolute() {
         return Err(bad(CMD, "`folder` must be an absolute path"));
     }
-    let name = text_param(p, "name", CMD)?.unwrap_or_default().trim();
+    let name = text_param(p, "name", CMD)?.unwrap_or_default();
+    if name.chars().any(char::is_control) {
+        return Err(bad(CMD, "`name` must not contain control characters"));
+    }
+    let name = name.trim();
     let name = name.strip_suffix(".pdf").unwrap_or(name);
     let print = text_param(p, "printSuffix", CMD)?.unwrap_or("_print");
     let cut = text_param(p, "cutSuffix", CMD)?.unwrap_or("_cut");
     if [name, print, cut].iter().any(|part| part.trim().is_empty()) {
         return Err(bad(CMD, "`name`, `printSuffix` and `cutSuffix` must not be empty"));
     }
-    if print.to_lowercase() == cut.to_lowercase() {
-        return Err(bad(CMD, "`printSuffix` and `cutSuffix` must differ in more than case"));
+    let normalized = |suffix: &str| suffix.nfc().collect::<String>().to_lowercase();
+    if normalized(print) == normalized(cut) {
+        return Err(bad(CMD, "`printSuffix` and `cutSuffix` must differ after case and Unicode normalization"));
     }
     let path = |suffix: &str| -> Result<String> {
         let file = format!("{name}{suffix}.pdf");
@@ -376,8 +420,10 @@ fn paths(p: &Value) -> Result<(String, String)> {
         let path = target.to_str().ok_or_else(|| bad(CMD, "`folder` must be Unicode text"))?;
         #[cfg(not(target_arch = "wasm32"))]
         fileio::may_write(path)?;
-        if target.try_exists().map_err(|e| EngineError::Other(format!("{path}: {e}")))? {
-            return Err(EngineError::Other(format!("{path} already exists: choose another name, suffix or folder")));
+        match target.symlink_metadata() {
+            Ok(_) => return Err(EngineError::Other(format!("{path} already exists: choose another name, suffix or folder"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(EngineError::Other(format!("{path}: {e}"))),
         }
         Ok(path.to_string())
     };
@@ -401,7 +447,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Both are encoded before either is written.
     let (print_bytes, mut notes) = encode(&picked.print(&source, &found)?, true)?;
-    let (cut_bytes, cut_notes) = encode(&picked.cut(&source), false)?;
+    let (cut_bytes, cut_notes) = encode(&picked.cut(&source)?, false)?;
     notes.extend(cut_notes);
     let mut warnings = picked.left_out(&source, &found);
     for text in fileio::note_texts(&notes) {
@@ -536,6 +582,7 @@ mod tests {
         assert_eq!(std::fs::read(taken).unwrap(), b"previous");
         for more in [
             json!({"cutSuffix": "_PRINT"}),
+            json!({"printSuffix": "_caf\u{e9}", "cutSuffix": "_cafe\u{301}"}),
             json!({"cutSuffix": "/other"}),
             json!({"cutSuffix": " "}),
             json!({"name": ""}),
@@ -543,6 +590,154 @@ mod tests {
         ] {
             refused(&mut s, more);
         }
+        assert!(refused(&mut s, json!({"name": "\tPanel\n"})).contains("control characters"));
+    }
+
+    /// A dangling link at the cut file name prevents the print write.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_destination_link_prevents_both_writes() {
+        let mut s = job();
+        let dir = TempDir::new("paired-dangling-link");
+        let cut = dir.join("Panel_cut.pdf");
+        let missing = dir.join("missing.pdf");
+        std::os::unix::fs::symlink(&missing, &cut).unwrap();
+        let error = s.execute(CMD, &json!({"folder": dir.to_string_lossy(), "name": "Panel"})).unwrap_err().to_string();
+        assert!(error.contains("Panel_cut.pdf") && error.contains("already exists"), "{error}");
+        assert!(!dir.join("Panel_print.pdf").exists() && !missing.exists());
+        assert_eq!(std::fs::read_link(cut).unwrap(), missing);
+    }
+
+    /// A write veto triggered after the print file appears preserves that file.
+    #[test]
+    fn the_second_write_can_fail_after_the_first_is_saved() {
+        let mut s = job();
+        let dir = TempDir::new("paired-second-write");
+        let print = dir.join("Panel_print.pdf");
+        let saved = print.clone();
+        let guard = std::rc::Rc::new(
+            move |path: &Path| {
+                if path.ends_with("Panel_cut.pdf") && saved.is_file() { Err("cut write refused".to_owned()) } else { Ok(()) }
+            },
+        );
+        let error = crate::file_access::with_write_guard(guard, || s.execute(CMD, &json!({"folder": dir.to_string_lossy(), "name": "Panel"})))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(print.to_str().unwrap()) && error.contains("cut write refused"), "{error}");
+        assert!(std::fs::read(print).unwrap().starts_with(b"%PDF-"));
+        assert!(!dir.join("Panel_cut.pdf").exists());
+    }
+
+    /// Invalid layer and folder parameters leave the output directory empty.
+    #[test]
+    fn invalid_layers_and_folders_are_refused() {
+        let mut s = job();
+        let cut = candidates(&s.doc().unwrap().doc).cut[0];
+        assert!(refused(&mut s, json!({"cut": cut, "marks": cut})).contains("must be separate layers"));
+        assert!(refused(&mut s, json!({"cut": "invalid"})).contains("`cut` must be a layer id"));
+        assert!(refused(&mut s, json!({"folder": "relative"})).contains("must be an absolute path"));
+        let dir = TempDir::new("paired-missing-folder");
+        let missing = dir.join("missing");
+        let error = s.execute(CMD, &json!({"folder": missing, "name": "Panel"})).unwrap_err().to_string();
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read_dir(dir.as_path()).unwrap().count(), 0);
+    }
+
+    /// Explicitly omitting marks removes generated marks from both PDFs.
+    #[test]
+    fn null_marks_excludes_generated_marks_from_both_files() {
+        let mut s = job();
+        let dir = TempDir::new("paired-no-marks");
+        let (reply, print, cut) = pair(&mut s, &dir, json!({"marks": null, "name": "  Panel.pdf  "}));
+        assert_eq!(reply["print"].as_str(), dir.join("Panel_print.pdf").to_str());
+        for file in [&print, &cut] {
+            let paths = boxes(vectorcraft_pdf::import(file).unwrap(), false);
+            assert!(paths.iter().all(|r| r.x0 > 100.0 && r.x1 < 700.0), "{paths:?}");
+        }
+    }
+
+    /// A generated marks layer with a role stroke stays a marks candidate and is refused.
+    #[test]
+    fn role_lines_on_generated_marks_are_rejected_as_marks() {
+        let mut s = job();
+        let found = candidates(&s.doc().unwrap().doc);
+        let (marks, knife) = (found.marks[0], found.cut[0]);
+        s.execute("layer.setProps", &json!({"id": marks, "locked": false})).unwrap();
+        let layer = s.doc().unwrap().doc.node(NodeId(marks)).unwrap();
+        let ids: Vec<_> = layer.children().unwrap().iter().map(|mark| mark.id.0).collect();
+        s.execute("addon.packaging.setRole", &json!({"ids": ids, "role": "cut"})).unwrap();
+        let found = candidates(&s.doc().unwrap().doc);
+        assert_eq!(found.marks, [marks]);
+        assert!(found.has_lines(marks));
+        assert_eq!(found.suggested_cut(), [knife]);
+        assert!(refused(&mut s, json!({})).contains("`marks` layer must not contain cut or fold lines"));
+    }
+
+    /// The cut and marks layers keep only sublayers that show and print.
+    #[test]
+    fn both_files_drop_unprinted_sublayers_of_cut_and_marks() {
+        let mut s = job();
+        let found = candidates(&s.doc().unwrap().doc);
+        let (knife, marks) = (found.cut[0], found.marks[0]);
+        s.execute("layer.setProps", &json!({"id": marks, "locked": false})).unwrap();
+        for (parent, start) in [(knife, 400), (marks, 500)] {
+            for (i, props) in [json!({"visible": false}), json!({"template": true}), json!({"printable": false})].into_iter().enumerate() {
+                let id = s.execute("layer.newSublayer", &json!({"parent": parent})).unwrap()["id"].clone();
+                let x = start + i * 30;
+                s.execute("shape.rectangle", &json!({"x": x, "y": 250, "width": 20, "height": 20})).unwrap();
+                let mut props = props;
+                props["id"] = id;
+                s.execute("layer.setProps", &props).unwrap();
+            }
+        }
+        let dir = TempDir::new("paired-unprinted-sublayers");
+        let (_, print, cut) = pair(&mut s, &dir, json!({}));
+        for file in [&print, &cut] {
+            let paths = boxes(vectorcraft_pdf::import(file).unwrap(), false);
+            assert!([400., 430., 460., 500., 530., 560.].into_iter().all(|x| !starts_at(&paths, x)), "{paths:?}");
+        }
+    }
+
+    /// A Repeater of role strokes stays a cut candidate with a painted boundary.
+    #[test]
+    fn a_painted_repeater_boundary_is_not_printing_artwork() {
+        let mut s = artwork();
+        let knife = add_lines(&mut s, "Repeater", "cut", 320.0).as_u64().unwrap();
+        let line = s.doc().unwrap().doc.node(NodeId(knife)).unwrap().children().unwrap()[0].id.0;
+        let boundary = s.execute("shape.rectangle", &json!({"x": 300, "y": 180, "width": 200, "height": 180})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Paint boundary", |d, _| {
+            d.node_mut(NodeId(boundary)).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.repeater.make", &json!({"ids": [line, boundary], "boundary": boundary})).unwrap();
+        assert_eq!(candidates(&s.doc().unwrap().doc).suggested_cut(), [knife]);
+        let dir = TempDir::new("paired-repeater");
+        pair(&mut s, &dir, json!({}));
+    }
+
+    /// Unpainted paths cannot satisfy the output guards or disqualify a cut candidate.
+    #[test]
+    fn unpainted_paths_do_not_count_as_output() {
+        let mut s = artwork();
+        let art = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        let knife = add_lines(&mut s, "Knife", "cut", 320.0).as_u64().unwrap();
+        let line = s.doc().unwrap().doc.node(NodeId(knife)).unwrap().children().unwrap()[0].id;
+        let plain = s.execute("shape.rectangle", &json!({"x": 420, "y": 200, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        let clear = |s: &mut Session, ids: &[NodeId]| {
+            s.edit("Clear paint", |d, _| {
+                for &id in ids {
+                    d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+                }
+                Ok(())
+            })
+            .unwrap();
+        };
+        clear(&mut s, &[art, NodeId(plain)]);
+        assert_eq!(candidates(&s.doc().unwrap().doc).suggested_cut(), [knife]);
+        assert!(refused(&mut s, json!({})).contains("no artwork to print"));
+        clear(&mut s, &[line]);
+        assert!(refused(&mut s, json!({"cut": knife})).contains("must each hold visible objects"));
     }
 
     #[test]
@@ -610,16 +805,20 @@ mod tests {
         assert_eq!(found.suggested_cut(), vec![knife]);
         let error = refused(&mut s, json!({}));
         assert!(error.contains("Mixed") && error.contains("separate objects"), "{error}");
+        let dir = TempDir::new("paired-mixed-cut");
+        pair(&mut s, &dir, json!({"cut": mixed}));
     }
 
     #[test]
-    fn a_fill_prints_when_its_role_stroke_does_not_draw() {
+    fn filled_objects_print_only_when_their_role_stroke_does_not_draw() {
         let mut s = artwork();
         let layer = s.execute("layer.new", &json!({"name": "Fills", "top": true})).unwrap()["id"].as_u64().unwrap();
-        for (x, visible, width, opacity) in [(420, false, 1.0, 1.0), (520, true, 0.0, 1.0), (620, true, 1.0, 0.0)] {
+        for (x, role, visible, width, opacity) in
+            [(420, "cut", false, 1.0, 1.0), (520, "cut", true, 0.0, 1.0), (620, "cut", true, 1.0, 0.0), (720, "crease", true, 1.0, 1.0)]
+        {
             let id = s.execute("shape.rectangle", &json!({"x": x, "y": 200, "width": 72, "height": 40})).unwrap()["id"].as_u64().unwrap();
-            s.execute("addon.packaging.setRole", &json!({"ids": [id], "role": "cut"})).unwrap();
-            s.edit("Turn off role stroke", |d, _| {
+            s.execute("addon.packaging.setRole", &json!({"ids": [id], "role": role})).unwrap();
+            s.edit("Paint fill and stroke", |d, _| {
                 let n = d.node_mut(NodeId(id)).unwrap();
                 n.appearance.set_fill(Paint::solid(Color::BLACK));
                 let stroke = n.appearance.stroke_mut().unwrap();
@@ -628,11 +827,16 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(!candidates(&s.doc().unwrap().doc).has_lines(layer));
+        let found = candidates(&s.doc().unwrap().doc);
+        assert!(found.cut.is_empty());
+        assert_eq!(found.folds, vec![layer]);
         add_lines(&mut s, "Knife", "cut", 320.0);
         let dir = TempDir::new("paired-role-stroke");
-        let (_, print, _) = pair(&mut s, &dir, json!({}));
+        let (reply, print, cut) = pair(&mut s, &dir, json!({}));
         assert!([420.0, 520.0, 620.0].into_iter().all(|x| shows(&print, x)));
+        assert!(!shows(&print, 720.0) && !shows(&cut, 720.0));
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("objects with cut or fold lines on layer \"Fills\"")));
     }
 
     #[test]
@@ -647,16 +851,23 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        add_lines(&mut s, "Knife", "cut", 320.0);
+        let art_layer = s.doc().unwrap().doc.layers[0].id.0;
+        let knife = add_lines(&mut s, "Knife", "cut", 320.0).as_u64().unwrap();
         assert!(refused(&mut s, json!({})).contains("no artwork to print"));
 
+        let d = &s.doc().unwrap().doc;
+        let role_stroke = d.node(NodeId(knife)).unwrap().children().unwrap()[0].appearance.stroke().unwrap().paint.clone();
         let black = Paint::solid(Color::BLACK);
-        for appearance in [Appearance::basic(black.clone(), Paint::None, 0.0), Appearance::basic(Paint::None, black, 1.0)] {
+        for appearance in [Appearance::basic(black, Paint::None, 0.0), Appearance::basic(Paint::None, role_stroke, 1.0)] {
             s.edit("Paint clipping path", |d, _| {
-                d.node_mut(NodeId(mask)).unwrap().appearance = appearance.into();
+                let mask = d.node_mut(NodeId(mask)).unwrap();
+                mask.appearance = appearance.into();
+                // The first child still clips the group.
+                mask.set_clipping_path(false);
                 Ok(())
             })
             .unwrap();
+            assert!(!candidates(&s.doc().unwrap().doc).has_lines(art_layer));
             let dir = TempDir::new("paired-painted-clip");
             pair(&mut s, &dir, json!({}));
         }

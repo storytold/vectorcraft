@@ -11270,6 +11270,8 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
+  It gives `cut.exportPdfs` a folder named for each source file or data set inside `destinationFolder`.
+  Each pair keeps the job name and suffixes from the recorded step.
   Such a Save or Save As step, and the save or export of `destination: "folder"`, fail before they write when one of
   their files, named with the artboard names the document has when they run, is a file that a save wrote for another
   file or data set or from another document, or that any other step wrote earlier in the batch, also at a path of its
@@ -18529,7 +18531,7 @@ VectorCraft's own:
   changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
   `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
   `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
-  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `document.exportForScreens`, `assets.export`, `assets.export3D` and `cut.exportPdfs` steps into it. Any other step that writes a file, such as
   `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
   placed.
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
@@ -23823,32 +23825,38 @@ dry-run and export a cut job but not run a machine.
 
 On desktop, Object › Cutting › Export Print and Cut PDFs… asks for the job name, the cut layer, the registration
 marks layer and the two suffixes, then for the output folder. The web app shows the command turned off, because it
-can't write into a folder. Keep the artwork, the lines to cut and the registration marks on separate top-level
-layers. The cut layer and the registration marks layer are exported whole, with their visible sublayers and groups.
+can't write into a folder. Artwork is required on a separate visible printing layer. The cut layer and the registration
+marks layer include their visible printing sublayers and groups. Hidden, template and nonprinting sublayers are omitted.
 
-`cut.exportPdfs` takes `folder` (an absolute path), `name`, optional `printSuffix` and `cutSuffix` (`_print` and
-`_cut` by default), and optional top-level layer ids `cut` and `marks`:
+`cut.exportPdfs` takes `folder` (the absolute path to an existing folder), `name`, optional `printSuffix` and `cutSuffix`
+(`_print` and `_cut` by default), and optional top-level layer ids `cut` and `marks`. It removes surrounding spaces and a
+lowercase `.pdf` ending from `name`. Control characters in the name are refused.
 
 ```json
 {"name":"run_command","arguments":{"command":"cut.exportPdfs","params":{"folder":"/tmp","name":"sticker"}}}
 ```
 
-Without `cut`, the cut layer is the only layer with lines of the Cut role (`addon.packaging.setRole`), or, when no
-layer has any, the only layer with Crease, Partial Cut or Perforation lines. A layer that also holds artwork is not
-taken for it. Without `marks`, the marks are those of the layer that `cut.marks` made, and `null` leaves the marks
-out. The command fails when several layers fit or none does; give the id then, and for cut lines without a role.
+Without `cut`, the command considers layers with Cut lines (`addon.packaging.setRole`) first. If no layer other than
+the marks layer has Cut lines, it considers layers with Crease, Partial Cut or Perforation lines. A suggested layer
+must draw only role lines. Give the cut layer id when several layers fit, when none fits, or when the cut lines lack a role.
+
+Without `marks`, the command uses the layer that `cut.marks` made, if there is one. If there is no marks layer or
+`marks` is `null`, both files omit marks. The command always refuses a generated marks layer nested inside another
+layer. The marks layer must be separate from the cut layer and free of cut or fold lines.
 
 - The print PDF has the visible layers that print and the marks. It also holds the cut layer, hidden and set not to
   print, so that its paths can be shown again in an editor to adjust the artwork.
 - The cut PDF has the cut layer and the marks, and no artwork.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
-lines on any other layer are in neither file, including their fills, and a warning names each such layer. Artwork
-in separate objects still prints. If a blend, envelope, repeat, or Intertwine object on a printing artwork layer
-contains both role lines and other artwork, the command fails and asks you to put them in separate objects. Lines
-inside a symbol or a placed file are not recognized and print with the rest of its art.
+lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
+A warning names each affected layer. Artwork in separate objects still prints. If a blend, envelope, repeat,
+or Intertwine object on a printing artwork layer contains both role lines and other artwork, the command fails
+and asks you to put them in separate objects. A clipping path's own visible fill or stroke counts as artwork.
+Lines inside a symbol or a placed file are not recognized and print with the rest of its art.
 Both PDFs have every artboard and no editing data, and both are made before either is written.
-The command never replaces a file: when either one exists, it fails and writes neither. When the second file can't
+The suffixes must differ after case and Unicode normalization. If either destination name is taken, including by
+a dangling link, the command writes neither file. When the second file can't
 be written, the error names the first, which stays. The reply is `{print, cut, warnings}`, with the two paths.
 Nothing is sent to a device.
 

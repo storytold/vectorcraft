@@ -9,6 +9,7 @@ use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, P
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+/// The command the dialog runs after the user picks a folder.
 pub(crate) use vectorcraft_engine::cmd::paired_pdf::CMD;
 use vectorcraft_engine::cmd::paired_pdf::{Candidates, can_export, candidates};
 
@@ -60,6 +61,7 @@ fn chosen(value: &Value, marks: bool) -> Result<Value, String> {
     }
 }
 
+/// Opens the form. The command runs after the user confirms and picks a folder.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     if !file_asks::can(app, PickKind::Folder) {
