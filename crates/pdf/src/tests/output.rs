@@ -1703,9 +1703,13 @@ fn grays_in_an_opacity_mask_stay_gray_in_pdf_x() {
         d.node_mut(target).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         let r = standard_pdf(&d, json!({"standard": "pdfX4"}));
         let t = String::from_utf8_lossy(&r.bytes).into_owned();
-        let mut found = spaces(&t);
-        found.sort_unstable();
-        assert_eq!(found, [false, true], "opacity {opacity}, own mask {own}: {t}");
+        // Whether each image that `drawn` names is DeviceGray.
+        let found = |drawn: &std::collections::HashSet<u32>| -> Vec<bool> {
+            let bodies = drawn.iter().map(|n| t.split(&format!("\n{n} 0 obj")).nth(1).unwrap().split("endobj").next().unwrap());
+            bodies.flat_map(&spaces).collect()
+        };
+        let (inside, elsewhere) = crate::export::mask_art(&r.bytes);
+        assert_eq!((found(&elsewhere), found(&inside)), (vec![true], vec![false]), "opacity {opacity}, own mask {own}: {t}");
         import(&r.bytes).unwrap();
     }
 }
