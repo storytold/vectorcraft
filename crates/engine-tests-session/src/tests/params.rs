@@ -369,7 +369,7 @@ fn export_for_screens_refuses_a_key_no_format_reads() {
         ),
         (json!({"formats": [{"format": "jpg", "sufix": "@2x"}]}), "unknown parameter `formats[0].sufix`; did you mean `formats[0].suffix`?".into()),
         (json!({"settings": {"pnj": {}}}), "unknown parameter `settings.pnj`; did you mean `settings.png`?".into()),
-        (json!({"settings": {"dxf": {}}}), "unknown parameter `settings.dxf`; `settings` takes: ".into()),
+        (json!({"settings": {"template": {}}}), "unknown parameter `settings.template`; `settings` takes: ".into()),
         (
             json!({"settings": {"png": {"bckground": "white"}}}),
             "unknown parameter `settings.png.bckground`; did you mean `settings.png.background`?".into(),
