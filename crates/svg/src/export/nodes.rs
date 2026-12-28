@@ -3663,6 +3663,7 @@ impl Writer<'_> {
                             let c = a.count_with_masks() as u64;
                             (a, c)
                         }) else {
+                            self.warn("symbol instances that exceeded the object limit were left out");
                             break 'instance_art;
                         };
                         let Some(copy) = self.start_symbol_copy(&art) else { break 'instance_art };
