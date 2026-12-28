@@ -254,7 +254,7 @@ fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Opt
         artboards::set_props(app, &indices, json!({}), |j, _| Some(json!({ "index": j, "color": color }))).ok();
     }
     if pick {
-        app.run("ui.colorPicker", json!({ "artboard": i })).ok();
+        crate::panels::run_or_report(app, "ui.colorPicker", json!({ "artboard": i }));
     }
 }
 

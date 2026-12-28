@@ -7,6 +7,23 @@ include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_readers.rs");
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_import.rs");
 
 #[test]
+fn bitmap_limits_follow_the_larger_raster_allowance_for_long_files() {
+    use super::cdr::limits_for_len;
+    use vectorcraft_doc::{MAX_RASTER_ALLOC, with_max_raster_alloc};
+
+    let defaults = craft_cdr::Limits::default();
+    let long = 2 << 20;
+    let large = 4u64 << 30;
+    assert_eq!(with_max_raster_alloc(MAX_RASTER_ALLOC, || limits_for_len(long)), defaults);
+    with_max_raster_alloc(large, || {
+        let raised = |bytes| craft_cdr::Limits { image_bytes: bytes, bitmap_bytes: bytes, tile_bytes: bytes, ..defaults };
+        let expected = usize::try_from(large).map_or(defaults, raised);
+        assert_eq!(limits_for_len(long), expected);
+        assert_eq!(limits_for_len(100), defaults);
+    });
+}
+
+#[test]
 fn objects_keep_the_file_order_front_to_back() {
     let v = V(1100);
     let rect =

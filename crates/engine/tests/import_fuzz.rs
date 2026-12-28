@@ -9308,7 +9308,8 @@ fn pdf_a_huge_form_drawn_over_and_over_is_refused_in_bounded_time() {
     let one_form = (64 << 20) + square.len();
     assert!(walked > 0, "the page's scan reads the form");
     assert!(walked <= vectorcraft_pdf::form_content_limit() + one_form, "{walked} bytes of form content walked");
-    assert!(e.as_deref().is_some_and(|e| e.contains("no document was imported")), "{e:?}");
+    let limit = format!("the forms a page draws have more than {} bytes of content", vectorcraft_pdf::form_content_limit());
+    assert!(e.as_deref().is_some_and(|e| e.contains(&limit) && e.contains("no document was imported")), "{e:?}");
 }
 
 // A large file the reader would fail on says which stream (#4366): an image with its size in

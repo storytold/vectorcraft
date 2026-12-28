@@ -271,6 +271,7 @@ pub mod live_paint_gaps {
 }
 pub mod missing_fonts;
 pub mod missing_links;
+pub mod mojikumi_sets;
 pub mod navigator_panel_options;
 pub mod new_brush;
 pub use vectorcraft_ui_dialogs::new_color_group;
@@ -582,6 +583,8 @@ mod tests_export;
 mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
+#[cfg(test)]
+mod tests_moved_path;
 #[cfg(test)]
 mod tests_package;
 #[cfg(test)]
