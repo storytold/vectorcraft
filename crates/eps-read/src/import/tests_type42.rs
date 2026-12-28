@@ -10,7 +10,7 @@ use skrifa::{FontRef, MetadataProvider};
 use vectorcraft_doc::{NodeKind, TextObject};
 
 use super::tests::{all, read};
-use super::tests_composite::{FONT, glyph, sfnts};
+use super::tests_composite::{FONT, glyph, sfnts, sfnts_of};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
@@ -129,6 +129,30 @@ fn type_in_a_carried_type42_font_draws_with_the_files_glyphs() {
     assert!(vectorcraft_text::layout(db, t).glyphs.iter().all(|g| db.is_file_font(g.font_id)));
     let o = origins(t);
     assert!((o[1] - o[0] - 50.0 * wh).abs() < 0.05, "{o:?}");
+}
+
+/// A string with a glyph too large for the font kept from the file is drawn as outlines, also after
+/// type in that font. Its other characters still come in as type in strings without that glyph.
+#[test]
+fn a_string_with_a_glyph_the_kept_font_cannot_write_is_drawn_as_outlines() {
+    let source = FontRef::new(FONT).unwrap();
+    // At 45 units per em, I still fits the kept font, but the wider W exceeds its coordinate limit.
+    let mut head = source.table_data(skrifa::Tag::new(b"head")).unwrap().as_bytes().to_vec();
+    head[18..20].copy_from_slice(&45u16.to_be_bytes());
+    let program = vectorcraft_text::test_fonts::with_tables(FONT, &[(b"head", Some(head))]).unwrap();
+    let font = font_of(&sfnts_of(&program), &[glyph('I').0, glyph('W').0]);
+    for (shown, text, outlines) in [
+        ("10 20 moveto (\\001\\002) show", "", 2),
+        ("10 20 moveto (\\001) show 10 200 moveto (\\001\\002) show", "I", 2),
+        ("10 20 moveto (\\001\\002) show 10 200 moveto (\\001) show", "I", 2),
+    ] {
+        let r = read(&format!("{font} /Plain42 findfont 4 scalefont setfont {shown}"));
+        let texts = texts(&r);
+        assert_eq!(texts.iter().map(TextObject::plain_text).collect::<String>(), text, "{shown}: {:?}", r.warnings);
+        assert_eq!(texts.iter().filter(|t| t.file_fonts.is_none()).count(), 0, "{shown}: the type is in the font kept from the file");
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, outlines, "{shown}");
+    }
 }
 
 /// A program that shows `ch`, a box `width` wide, in a font program of its own for `/Plain42`

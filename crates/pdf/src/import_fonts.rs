@@ -12,6 +12,7 @@
 //! its glyphs do not draw. The retained font can draw a glyph such as `fi` when the PDF maps it
 //! to several characters.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use kurbo::BezPath;
@@ -22,6 +23,34 @@ use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, M
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes;
 /// a CJK document uses a few thousand characters).
 const MAX_GLYPHS: usize = 200_000;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_GLYPHS`] on this thread, lowered by tests that need more glyphs than it.
+    pub(crate) static TEST_MAX_GLYPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GLYPHS) };
+}
+
+/// [`MAX_GLYPHS`], or its test value on this thread.
+fn max_glyphs() -> usize {
+    #[cfg(test)]
+    let max = TEST_MAX_GLYPHS.get();
+    #[cfg(not(test))]
+    let max = MAX_GLYPHS;
+    max
+}
+
+/// Glyphs that the kept fonts don't have yet, checked together before any of them is gathered
+/// ([`FileFontGlyphs::fits_with`]). Fonts are told apart by family and style, since all programs of
+/// one family and style share a kept font.
+#[derive(Default)]
+pub(crate) struct NewGlyphs<'a> {
+    /// The first outline and advance of each character of a font.
+    first: HashMap<(&'a str, &'a str, char), (BezPath, f64)>,
+    /// How many more glyphs each font needs room for.
+    fonts: HashMap<(&'a str, &'a str), usize>,
+    /// How many more glyphs all fonts need room for.
+    all: usize,
+}
 
 /// The glyphs gathered so far.
 #[derive(Default)]
@@ -146,8 +175,35 @@ impl FileFontGlyphs {
     pub fn wants(&self, font: usize, ch: char) -> bool {
         self.fonts.get(font).is_some_and(|f| {
             let needed = usize::from(!f.reserved.contains(&ch));
-            !f.chars.contains_key(&ch) && self.count + needed <= MAX_GLYPHS && f.room(needed)
+            !f.chars.contains_key(&ch) && self.count + needed <= max_glyphs() && f.room(needed)
         })
+    }
+
+    /// Can the kept font of `family` and `style` draw `glyph` once it also has the glyphs in `new`?
+    /// `font` is the index of that font, or `None` when it isn't made yet. The glyph goes into `new`
+    /// when the font has none for its character. It must be the same glyph as the one the font or
+    /// `new` has for its character. A new glyph needs an outline that can be written, and room beside
+    /// all of `new`.
+    pub fn fits_with<'a>(&self, font: Option<usize>, (family, style): (&'a str, &'a str), glyph: FileGlyph, new: &mut NewGlyphs<'a>) -> bool {
+        let FileGlyph { ch, outline, advance } = glyph;
+        let gathered = font.and_then(|font| self.fonts.get(font));
+        if let Some(held) = gathered.and_then(|f| f.chars.get(&ch).and_then(|&i| f.glyphs.get(i))) {
+            return held.outline == outline && held.advance == advance;
+        }
+        let first = match new.first.entry((family, style, ch)) {
+            Entry::Occupied(first) => return *first.get() == (outline, advance),
+            Entry::Vacant(first) => first,
+        };
+        if !vectorcraft_text::can_write_file_glyph(&outline) {
+            return false;
+        }
+        first.insert((outline, advance));
+        // A character of a ligature has its room already.
+        let needed = usize::from(!gathered.is_some_and(|f| f.reserved.contains(&ch)));
+        let in_font = new.fonts.entry((family, style)).or_default();
+        *in_font += needed;
+        new.all += needed;
+        self.count + new.all <= max_glyphs() && gathered.map_or(*in_font <= MAX_FILE_GLYPHS, |f| f.room(*in_font))
     }
 
     /// Does font `font` still want a ligature for `text` (several characters, at most
@@ -157,14 +213,14 @@ impl FileFontGlyphs {
         (2..=MAX_LIGATURE_CHARS).contains(&n)
             && !text.chars().any(char::is_control)
             && vectorcraft_text::has_single_ligature_segment(text)
-            && self.count < MAX_GLYPHS
+            && self.count < max_glyphs()
             && self.fonts.get(font).is_some_and(|f| {
                 if f.texts.contains_key(text) || !f.room(1) {
                     return false;
                 }
                 let missing: HashSet<_> = text.chars().filter(|ch| !f.chars.contains_key(ch) && !f.reserved.contains(ch)).collect();
                 let needed = 1 + missing.len();
-                self.count + needed <= MAX_GLYPHS && f.room(needed)
+                self.count + needed <= max_glyphs() && f.room(needed)
             })
     }
 
@@ -433,6 +489,31 @@ mod tests {
         g.add(font, FileGlyph { ch: 'f', outline: BezPath::new(), advance: 0.0 });
         assert!(g.fonts[font].chars.contains_key(&'f'));
         assert_eq!(g.count, 2);
+    }
+
+    /// Glyphs checked together share the room that is left in their font and in the whole file. A
+    /// character that a ligature reserved room for, or one checked before, needs no more of it.
+    #[test]
+    fn glyphs_checked_together_share_the_room_left() {
+        let glyph = |ch| FileGlyph { ch, outline: BezPath::new(), advance: 500.0 };
+        let mut g = FileFontGlyphs::default();
+        let full = g.font("F", "Regular", FileFontInfo::default);
+        g.add_ligature(full, FileLigature { text: "ff".into(), outline: BezPath::new(), advance: 0.0 });
+        g.fonts[full].glyphs.resize_with(MAX_FILE_GLYPHS - 3, || glyph('i'));
+        let fits = |g: &FileFontGlyphs, glyphs: &[(&'static str, char)]| {
+            let mut new = NewGlyphs::default();
+            glyphs
+                .iter()
+                .map(|&(family, ch)| g.fits_with(g.font_index(family, "Regular"), (family, "Regular"), glyph(ch), &mut new))
+                .collect::<Vec<_>>()
+        };
+        // The font has room for one more glyph.
+        assert_eq!(fits(&g, &[("F", 'f'), ("F", 'a'), ("F", 'a'), ("F", 'b')]), [true, true, true, false]);
+        // Another font has room of its own, up to the limit of the file.
+        assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true; 3]);
+        TEST_MAX_GLYPHS.set(g.count + 2);
+        assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true, true, false]);
+        TEST_MAX_GLYPHS.set(MAX_GLYPHS);
     }
 
     #[test]

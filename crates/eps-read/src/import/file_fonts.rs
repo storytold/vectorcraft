@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
 use vectorcraft_text::embed::stricter_fs_type;
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
+use vectorcraft_text::{
+    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph, cased_chars, shaped_texts,
+};
 
 /// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
 /// Layout can take missing whitespace from a fallback face.
@@ -76,8 +78,9 @@ impl FileFontGlyphs {
 
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
     /// earlier in `glyphs`, that differs in outline or advance (a font keeps one glyph per
-    /// character), and the font has room for the characters it doesn't have yet? Each glyph is
-    /// compared with the one its character has, once, as PDF import does.
+    /// character), and the font has room for the characters it doesn't have yet and can be written
+    /// with their outlines ([`can_write_file_glyph`])? Each glyph is compared with the one its
+    /// character has, once, as PDF import does.
     pub fn fits(&self, font: usize, glyphs: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get(font) else { return false };
         let mut new: HashMap<char, &FileGlyph> = HashMap::new();
@@ -90,6 +93,7 @@ impl FileFontGlyphs {
             match kept {
                 Some(k) if k.outline != g.outline || k.advance != g.advance => return false,
                 Some(_) => {}
+                None if !can_write_file_glyph(&g.outline) => return false,
                 None => {
                     new.insert(g.ch, g);
                 }

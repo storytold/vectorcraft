@@ -25,9 +25,14 @@ pub(super) fn glyph(c: char) -> (u32, f64) {
 /// `sfnts` strings of [`FONT`]: the first of odd length, ending in a padding byte that isn't part
 /// of the font, the rest split at even lengths.
 pub(super) fn sfnts() -> String {
+    sfnts_of(FONT)
+}
+
+/// [`sfnts`] of `font`, which has more than 20000 bytes.
+pub(super) fn sfnts_of(font: &[u8]) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mut out = format!("<{}00>\n", hex(&FONT[..20000]));
-    for chunk in FONT[20000..].chunks(40000) {
+    let mut out = format!("<{}00>\n", hex(&font[..20000]));
+    for chunk in font[20000..].chunks(40000) {
         out.push_str(&format!("<{}>\n", hex(chunk)));
     }
     out
