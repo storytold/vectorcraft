@@ -316,6 +316,10 @@ pub struct Prefs {
     /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
     /// default), Alt at the release of the button decides between a copy and a move.
     pub alt_drag_keeps_copy: bool,
+    /// Selection & Anchor Display › Draw the Reflect Axis with One Drag: on, a Reflect tool drag draws
+    /// the axis from the point it starts on to the pointer. Off (the default), it draws the axis from
+    /// the reference point.
+    pub reflect_drag_draws_axis: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -1236,6 +1240,7 @@ impl Default for Prefs {
             reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
             alt_drag_keeps_copy: false,
+            reflect_drag_draws_axis: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,

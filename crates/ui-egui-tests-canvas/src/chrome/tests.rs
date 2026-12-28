@@ -1945,6 +1945,21 @@ fn the_zoom_hint_follows_animated_zoom() {
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
 }
 
+/// The Reflect tool's hint says that a drag draws the line while Selection & Anchor Display › Draw the
+/// Reflect Axis with One Drag is on.
+#[test]
+fn the_reflect_hint_follows_the_one_drag_axis() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.select_tool("reflect");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let hint = |bar: &mut Shown| bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+    let off = hint(&mut bar);
+    assert!(off.contains(" to transform") && !off.contains(" along the line"), "{off}");
+    bar.app().run("prefs.set", json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    let on = hint(&mut bar);
+    assert!(on.contains(" along the line to reflect across") && !on.contains(" to transform"), "{on}");
+}
+
 /// With no document the window's title names the app.
 #[test]
 fn window_title_with_no_document_is_the_app_name() {

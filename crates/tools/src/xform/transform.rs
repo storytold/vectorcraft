@@ -23,6 +23,11 @@
 //! selection (#11020): the pointer shows a move cursor over it, the dragged point snaps as a drawn
 //! point does (the selection's own anchors, center and paths, and the ruler guides, included), and
 //! the release sets the point there without changing the document.
+//!
+//! With [`ToolContext::reflect_drag_draws_axis`] on, a drag with the Reflect tool draws the whole axis: its
+//! first point is the pressed one, snapped as a clicked reference point is, also on the reference
+//! point or with an axis waiting for its second point. The axis crosses the view, the host outlines the
+//! art as it was until the release ([`Tool::shows_original`]), and the reference point then goes back to its default.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,6 +110,8 @@ struct Drag {
     revision: (u64, u64),
     /// The press was on the reference point: a drag moves the point and transforms nothing.
     pivot: bool,
+    /// The drag draws a Reflect axis from the pressed point ([`TransformTool::draws_axis`]).
+    draws_axis: bool,
     /// How the last drag event snapped to the angle ticks, to work out the transform again at the
     /// release.
     ticks: TickSnap,
@@ -278,6 +285,16 @@ fn axis_vector(v: Vec2, shift: bool) -> Vec2 {
     if shift { craft_geom::constrain_angle(v, 45.0) } else { v }
 }
 
+/// The direction of the Reflect axis drawn along `v` ([`axis_vector`]): the page's vertical one while
+/// the pointer is on the first point.
+fn axis_direction(v: Vec2) -> Vec2 {
+    if v.hypot() < 1e-9 { Vec2::new(0.0, 1.0) } else { v }
+}
+
+/// How far (in screen pixels) the line of an axis drawn with one drag runs from its first point each
+/// way: past the edges of any view.
+const AXIS_REACH: f64 = 100_000.0;
+
 impl TransformTool {
     pub fn new(kind: TransformKind) -> Self {
         Self {
@@ -422,10 +439,7 @@ impl TransformTool {
                 (a, deg, 0.0)
             }
             TransformKind::Reflect => {
-                let mut v = axis_vector(p - o, shift);
-                if v.hypot() < 1e-9 {
-                    v = Vec2::new(0.0, 1.0);
-                }
+                let v = axis_direction(axis_vector(p - o, shift));
                 let theta = v.y.atan2(v.x);
                 (reflect_matrix(o, theta), craft_geom::normalize_deg(-theta.to_degrees()), 0.0)
             }
@@ -554,9 +568,36 @@ impl TransformTool {
         Action::Dialog(self.kind.id().into(), self.kind.dialog_fields(o))
     }
 
-    /// Is `p` on the reference point, close enough for a press there to drag the point?
+    /// Is `p` on the reference point, close enough for a press there to drag the point? Not with a tool
+    /// whose drags draw an axis from where they start ([`Self::draws_axis`]).
     fn on_reference_point(&self, cx: &ToolContext, p: Point) -> bool {
-        self.reference_point(cx).is_some_and(|r| p.distance(r) <= cx.tol(GRAB_REFERENCE_POINT))
+        !self.draws_axis(cx) && self.reference_point(cx).is_some_and(|r| p.distance(r) <= cx.tol(GRAB_REFERENCE_POINT))
+    }
+
+    /// Does a drag draw a Reflect axis from the point it starts on
+    /// ([`ToolContext::reflect_drag_draws_axis`])?
+    fn draws_axis(&self, cx: &ToolContext) -> bool {
+        self.kind == TransformKind::Reflect && cx.reflect_drag_draws_axis
+    }
+
+    /// Ends the axis the finished drag `d` drew, or one that was waiting for its second point. After
+    /// an axis drawn from the pressed point the reference point is the default one again.
+    fn use_up_axis(&mut self, d: &Drag) {
+        self.drop_axis();
+        if d.draws_axis {
+            self.origin = None;
+        }
+    }
+
+    /// The dashed line of the drag `d` to `to` ([`Self::guide_end`]), and for an axis drawn from the
+    /// pressed point the line across the view, dashed from that point each way.
+    fn guide_overlays(&self, cx: &ToolContext, d: &Drag, to: Point) -> Vec<Overlay> {
+        let line = |b: Point| Overlay::Line { a: d.origin, b, color: super::CYAN, dashed: true };
+        if !d.draws_axis {
+            return vec![line(to)];
+        }
+        let reach = axis_direction(to - d.origin).normalize() * cx.tol(AXIS_REACH);
+        vec![line(d.origin + reach), line(d.origin - reach)]
     }
 }
 
@@ -567,6 +608,12 @@ impl Tool for TransformTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some_and(|d| d.began)
+    }
+
+    /// A drag that draws a Reflect axis from the pressed point, unless it copies or turns only pattern
+    /// tiles, which leaves the art in place.
+    fn shows_original(&self) -> bool {
+        self.drag.is_some_and(|d| d.began && d.draws_axis && !d.copies && !d.backquote)
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
@@ -609,6 +656,7 @@ impl Tool for TransformTool {
                     last: Affine::IDENTITY,
                     revision: cx.revision,
                     pivot,
+                    draws_axis: self.draws_axis(cx),
                     ticks: TickSnap::NONE,
                     level_settings: None,
                     pulled: false,
@@ -630,6 +678,7 @@ impl Tool for TransformTool {
                         return out;
                     }
                     d.began = true;
+                    d.origin = if d.draws_axis { d.point } else { d.origin };
                     if !d.pivot {
                         // The selection moves, so only the other objects are targets. The Scale tool's
                         // drag scales; the others move the art about the reference point.
@@ -732,7 +781,7 @@ impl Tool for TransformTool {
                     };
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
-                    self.drop_axis();
+                    self.use_up_axis(&d);
                     vec![preview(cx, self.kind, m, copy, ev.backquote), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
@@ -859,8 +908,8 @@ impl Tool for TransformTool {
         {
             o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer));
         }
-        if let (Some(d), Some(b)) = (self.drag, self.guide) {
-            o.push(Overlay::Line { a: d.origin, b, color: super::CYAN, dashed: true });
+        if let (Some(d), Some(to)) = (self.drag, self.guide) {
+            o.extend(self.guide_overlays(cx, &d, to));
         }
         // A Reflect axis waiting for its second point: a dashed line from its first point along the
         // axis a click would set.
@@ -2393,6 +2442,187 @@ mod tests {
         let o = Point::new(150.0, 150.0);
         let (m, _) = t.matrix_for(o, Point::new(150.0, 100.0), Point::new(150.0, 50.0), false, Rect::ZERO);
         assert!((m * Point::new(100.0, 120.0)).distance(Point::new(200.0, 120.0)) < 1e-9);
+    }
+
+    /// The context of `cx` with [`ToolContext::reflect_drag_draws_axis`] set to `on` and nothing to snap to.
+    fn one_drag<'a>(d: &'a vectorcraft_doc::Document, s: &'a Selection, p: &'a crate::PaintDefaults, on: bool) -> ToolContext<'a> {
+        ToolContext { reflect_drag_draws_axis: on, smart_guides: false, snap_to_point: false, ..cx(d, s, p) }
+    }
+
+    /// Whether the preview `a` asks for a copy.
+    fn copies(a: &Action) -> bool {
+        let Action::Preview(_, v) = a else { panic!("not a preview: {a:?}") };
+        v["copy"] == json!(true)
+    }
+
+    /// With the preference on, one drag draws the axis from the pressed point to the pointer: the
+    /// art as it was shows during the drag, and the release adds no copy. That holds with an axis waiting from a click, which the drag uses up, and the reference point is the
+    /// center again after it. With the preference off, the axis runs from the reference point.
+    #[test]
+    fn with_the_preference_on_one_drag_draws_the_reflect_axis_from_the_press() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        let press = Point::new(250.0, 50.0);
+        let corner = Point::new(100.0, 120.0);
+        // Straight up, to the right, and along the line y = x - 200.
+        for (to, lands) in
+            [((250.0, 20.0), Point::new(400.0, 120.0)), ((300.0, 50.0), Point::new(100.0, -20.0)), ((300.0, 100.0), Point::new(320.0, -100.0))]
+        {
+            for clicked in [false, true] {
+                let mut t = TransformTool::new(TransformKind::Reflect);
+                if clicked {
+                    click(&mut t, &c, 100.0, 100.0, Mods::default());
+                    assert!(t.ends_on_escape(&c));
+                }
+                t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
+                let drag = t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1));
+                assert_eq!(drag[0], Action::Begin("Reflect".into()));
+                let m = matrix(&drag[1]);
+                assert!((m * press).distance(press) < 1e-9 && (m * corner).distance(lands) < 1e-9, "{to:?}: {m:?}");
+                assert!(!copies(&drag[1]) && t.shows_original());
+                let up = t.pointer(&c, &ev(PointerKind::Up, to.0, to.1));
+                assert_eq!((up.len(), up.last()), (2, Some(&Action::Commit)));
+                assert_eq!(matrix(&up[0]), m);
+                assert!(!copies(&up[0]) && !t.shows_original(), "a release without Alt adds no copy");
+                assert_eq!(t.reference_point(&c), Some(Point::new(150.0, 150.0)));
+                assert!(!t.ends_on_escape(&c), "no axis waits");
+            }
+        }
+        let off = one_drag(&d, &s, &p, false);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        t.pointer(&off, &ev(PointerKind::Down, press.x, press.y));
+        let drag = t.pointer(&off, &ev(PointerKind::Drag, 150.0, 20.0));
+        assert!((matrix(&drag[1]) * corner).distance(Point::new(200.0, 120.0)) < 1e-9, "{drag:?}");
+        assert!(!copies(&drag[1]) && !t.shows_original());
+    }
+
+    /// With the preference on, Alt at the release of the drag, whether or not it was down before,
+    /// keeps the original and adds the reflected copy.
+    #[test]
+    fn alt_at_the_release_of_a_one_drag_reflect_axis_copies() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        for (during, release) in [(false, true), (true, true), (true, false)] {
+            let mods = |on| if on { alt() } else { Mods::default() };
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0).with_mods(mods(during)));
+            t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0).with_mods(mods(during)));
+            let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0).with_mods(mods(release)));
+            assert_eq!(copies(&up[0]), release, "Alt during the drag: {during}, at the release: {release}");
+            assert!((matrix(&up[0]) * Point::new(100.0, 120.0)).distance(Point::new(400.0, 120.0)) < 1e-9);
+        }
+    }
+
+    /// With the preference on, a press on the reference point draws the axis too, and does not show the
+    /// move cursor. A press let go before it becomes a drag is a click, and Escape during the drag
+    /// leaves the reference point where a click put it.
+    #[test]
+    fn a_one_drag_reflect_axis_starts_on_the_reference_point_and_leaves_clicks_and_escape_alone() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        assert_eq!(t.cursor(&c, Point::new(150.0, 150.0), Mods::default()), Cursor::Crosshair);
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 200.0, 150.0));
+        assert!((matrix(&drag[1]) * Point::new(100.0, 120.0)).distance(Point::new(100.0, 180.0)) < 1e-9, "{drag:?}");
+        t.pointer(&c, &ev(PointerKind::Up, 200.0, 150.0));
+        // A move of 1 pixel is a click.
+        let clicked = Point::new(120.0, 80.0);
+        t.pointer(&c, &ev(PointerKind::Down, clicked.x, clicked.y));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 121.0, 80.0)).is_empty());
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 121.0, 80.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(clicked));
+        assert!(t.ends_on_escape(&c), "the click also sets the first point of an axis");
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+        assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(clicked));
+    }
+
+    /// With the preference on, the axis is dashed across the view through the pressed point, on the
+    /// line the preview reflects across: on a 45° step with Shift, and vertical while the pointer is
+    /// back on the pressed point.
+    #[test]
+    fn a_one_drag_reflect_axis_crosses_the_view_through_the_press() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        let press = Point::new(250.0, 50.0);
+        let shift = Mods { shift: true, ..Default::default() };
+        for (to, mods, along) in [
+            ((300.0, 95.0), shift, Vec2::new(1.0, 1.0)),
+            ((290.0, 80.0), Mods::default(), Vec2::new(4.0, 3.0)),
+            ((250.0, 50.0), Mods::default(), Vec2::new(0.0, 1.0)),
+        ] {
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
+            t.pointer(&c, &ev(PointerKind::Drag, 400.0, 60.0));
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(mods));
+            let on_axis = press + along * 10.0;
+            assert!((matrix(&drag[0]) * on_axis).distance(on_axis) < 1e-6, "{to:?}: {drag:?}");
+            let ends: Vec<Vec2> = t
+                .overlays(&c)
+                .iter()
+                .filter_map(|o| match o {
+                    Overlay::Line { a, b, dashed: true, .. } if *a == press => Some(*b - press),
+                    _ => None,
+                })
+                .collect();
+            let [one, other] = ends[..] else { panic!("{to:?}: not two halves: {ends:?}") };
+            assert!(one.dot(along) > 0.0 && other.dot(along) < 0.0, "{to:?}: {ends:?}");
+            for end in [one, other] {
+                assert!(end.hypot() > 10_000.0 && end.normalize().cross(along.normalize()).abs() < 1e-9, "{to:?}: {end:?}");
+            }
+        }
+    }
+
+    /// With the preference on, the art as it was shows while the drag moves it, and not while Alt keeps
+    /// it beside the copy or a backquote drag reflects only the pattern tiles.
+    #[test]
+    fn a_one_drag_reflect_axis_shows_the_original_only_while_the_drag_moves_it() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+        assert!(!t.shows_original(), "a press moves nothing");
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+        assert!(t.shows_original());
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0).with_mods(alt()));
+        assert!(!t.shows_original(), "with Alt");
+        t.pointer(&c, &PointerEvent { backquote: true, ..ev(PointerKind::Drag, 250.0, 20.0) });
+        assert!(!t.shows_original(), "pattern tiles alone");
+    }
+
+    /// With the preference on, the first point of the axis snaps as a clicked reference point does: a
+    /// press near a corner of the art starts the axis on the corner.
+    #[test]
+    fn a_one_drag_reflect_axis_starts_on_the_anchor_near_the_press() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = ToolContext { reflect_drag_draws_axis: true, ..cx(&d, &s, &p) };
+        let corner = Point::new(200.0, 100.0);
+        assert_eq!(clicked(TransformKind::Reflect, &c, Point::new(201.0, 101.0)), corner);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        t.pointer(&c, &ev(PointerKind::Down, 201.0, 101.0));
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 260.0, 37.0));
+        assert!((matrix(&drag[1]) * corner).distance(corner) < 1e-9, "{drag:?}");
     }
 
     /// The ends of the dashed line the tool draws from its reference point, if it draws one.

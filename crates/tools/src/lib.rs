@@ -214,6 +214,11 @@ pub trait Tool: Send {
     fn draws_deferred_square_box(&self) -> bool {
         false
     }
+    /// Does the drag in progress ask the host to show the outlines of the art as it was before the
+    /// drag, under the tool's own overlays?
+    fn shows_original(&self) -> bool {
+        false
+    }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
@@ -1163,6 +1168,7 @@ pub(crate) mod testutil {
             alt_drag_keeps_copy: false,
             // The engine has shown each preview a tool asked for, copies included.
             copy_shown: true,
+            reflect_drag_draws_axis: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,

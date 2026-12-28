@@ -17484,7 +17484,8 @@ Alt-click opens the Reflect dialog and sets no axis, so the plain click after it
 Alt held when the second click is released, the transform has `copy: true` and reflects a copy. With Shift held then, the
 line turns about the first point to the nearest 45° step, as in a Shift-drag: the steps are counted from the selection's
 bounding box, or from the page's axes when anchors selected with Direct Selection reflect alone. A second click whose
-snapped point is within 3 screen pixels of the first point's snapped point does nothing.
+snapped point is within 3 screen pixels of the first point's snapped point does nothing. With the `reflectDragDrawsAxis`
+preference on, one drag draws the whole axis, from the point it starts on.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
@@ -19065,6 +19066,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
   point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an
   Alt-drag that starts on one of several selected width points, or on one half of a discontinuous one, stays a copy.
+- `reflectDragDrawsAxis` (Selection & Anchor Display › Draw the Reflect Axis with One Drag, off by default): what a
+  Reflect tool drag does. Off, it reflects the selection across a line from the reference point to the pointer. On, it
+  reflects across a line from the point where the drag starts, snapped as a click there is, to the pointer, also when
+  it starts on the reference point or after a click that set the first point of an axis. Shift turns the line to the
+  nearest 45° step. While the button is down the reflected art shows, with an outline of the art as it was, or with Alt
+  the original itself. A release without Alt leaves the reflected art alone, and a release with Alt keeps the original
+  and adds a copy, in one undo step either way; with `altDragKeepsCopy` on, a copy that has shown stays one. The
+  reference point then goes back to the center of the selection. Escape cancels the drag and keeps the reference point.
+  Clicks, Alt-clicks and double-clicks do the same on or off.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve

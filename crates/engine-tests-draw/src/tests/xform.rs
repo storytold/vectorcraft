@@ -693,6 +693,92 @@ fn a_copy_run_during_an_alt_drag_copies_the_document_as_the_move_left_it() {
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 6, "the objects and two copies of each");
 }
 
+/// The boxes of the outlines [`Session::overlays`] shows of the art as it was before the drag.
+fn original_boxes(s: &mut Session, v: ViewInfo) -> Vec<Rect> {
+    let outlines = s.overlays(v).into_iter().filter_map(|o| match o {
+        vectorcraft_tools::Overlay::Outlines { paths, .. } => Some(paths.iter().map(craft_geom::Shape::bounding_box).collect::<Vec<_>>()),
+        _ => None,
+    });
+    outlines.flatten().collect()
+}
+
+/// With `reflectDragDrawsAxis` on, a Reflect drag outlines each member of a selected group, and the
+/// whole path when only some of its anchors are selected. With Real-time Drawing off the art itself
+/// stays in place until the release, so no outline of it is added.
+#[test]
+fn a_one_drag_reflect_axis_outlines_the_art_as_it_was() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let drag = |s: &mut Session| {
+        s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+        s.select_tool("reflect", v).unwrap();
+        for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+            s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+        }
+        original_boxes(s, v)
+    };
+    let squares = [100.0, 160.0, 220.0].map(|x| Rect::new(x, 100.0, x + 40.0, 140.0));
+    let mut s = group_and_rect();
+    assert_eq!(drag(&mut s), squares);
+    let mut s = group_and_rect();
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    assert_eq!(drag(&mut s), vec![]);
+    let (mut s, [_, b, _]) = three_squares();
+    s.edit("Pick", |_, sel| {
+        sel.anchors.insert(b, [(0, 0), (0, 1)].into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(drag(&mut s), vec![Rect::new(200.0, 100.0, 240.0, 140.0)]);
+}
+
+/// With `reflectDragDrawsAxis` on, one drag with the Reflect tool reflects the selection across the
+/// vertical line it draws. While the button is down an outline shows where the art was; the
+/// release leaves the reflected object alone, or with Alt the original and a copy, in one undo step,
+/// and Escape leaves the document as it was.
+#[test]
+fn one_drag_of_the_reflect_tool_shows_both_sides_until_the_release() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let at = |s: &mut Session, kind, y, alt| {
+        s.pointer(&PointerEvent::new(kind, 270.0, y).with_mods(Mods { alt, ..Mods::default() }), v).unwrap();
+    };
+    let (from, mirrored) = (Rect::new(200.0, 100.0, 240.0, 140.0), Rect::new(300.0, 100.0, 340.0, 140.0));
+    for (alt, escape) in [(false, false), (true, false), (false, true)] {
+        let what = format!("Alt: {alt}, Escape: {escape}");
+        let (mut s, [a, b, c]) = three_squares();
+        assert!(!s.prefs.reflect_drag_draws_axis, "off by default");
+        s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        s.select_tool("reflect", v).unwrap();
+        at(&mut s, PointerKind::Down, 50.0, false);
+        at(&mut s, PointerKind::Drag, 35.0, false);
+        at(&mut s, PointerKind::Drag, 20.0, false);
+        assert!(close(bounds(&s, b), mirrored), "{what}: {:?}", bounds(&s, b));
+        assert_eq!(original_boxes(&mut s, v), vec![from], "{what}: the outline of the square as it was");
+        if escape {
+            s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+        }
+        at(&mut s, PointerKind::Up, 20.0, alt);
+        assert_eq!(original_boxes(&mut s, v), vec![], "{what}: no outline after the drag");
+        if escape {
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Escape leaves nothing");
+            assert_eq!(undo_len(&s), undo, "{what}");
+            continue;
+        }
+        let reflected = s.doc().unwrap().selection.objects[0];
+        assert!(close(bounds(&s, reflected), mirrored), "{what}: {:?}", bounds(&s, reflected));
+        if alt {
+            assert_eq!(layer_kids(&s, 0), vec![a, b, reflected, c], "{what}: one copy");
+            assert!(close(bounds(&s, b), from), "{what}: the original stays");
+        } else {
+            assert_eq!(layer_kids(&s, 0), vec![a, b, c], "{what}: no copy");
+            assert_eq!(reflected, b, "{what}: the object itself");
+        }
+        assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+    }
+}
+
 /// A command that changes the drag's snapshot during an Alt-drag (showing the perspective grid)
 /// keeps its change in the moves after it, which copy the changed snapshot.
 #[test]
