@@ -179,6 +179,10 @@ impl FlattenReport {
     /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
     /// fixed definitions. A result with new warnings or changed generation budget stays per use.
     pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
+        let with_visibility = |art| Arc::new(Node { visible: mask.art.visible, ..art });
+        if vectorcraft_doc::live::copy_room_limited() {
+            return self.in_mask(make).map(with_visibility);
+        }
         let work = super::effects::raster_staging_work();
         let key = (mask.id(), self.groups_live, self.keeps_live, self.repeaters_left, work);
         if let Some(prepared) = self.prepared_masks.get(&key) {
@@ -187,7 +191,7 @@ impl FlattenReport {
         }
         let before = (self.checkpoint(), self.repeaters_left, work);
         let losses = super::effects::raster_staging_losses();
-        let art = self.in_mask(make).map(|art| Arc::new(Node { visible: mask.art.visible, ..art }));
+        let art = self.in_mask(make).map(with_visibility);
         if before == (self.checkpoint(), self.repeaters_left, super::effects::raster_staging_work()) && !vectorcraft_doc::cancel::is_cancelled() {
             if self.mask_order.len() == 256
                 && let Some(oldest) = self.mask_order.pop_front()
@@ -379,6 +383,10 @@ mod tests {
         let retry = report.prepare_mask(&mask, prepare).unwrap();
         assert_eq!(retry.id, NodeId(3));
         assert!(!Arc::ptr_eq(&retry, &first));
+
+        let (limited, _) =
+            vectorcraft_doc::live::with_copy_room(10, || report.prepare_mask(&mask, |_| Some(Node::group(NodeId(5), vec![]))).unwrap());
+        assert_eq!(limited.id, NodeId(5));
     }
 
     #[test]
