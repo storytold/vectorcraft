@@ -153,7 +153,7 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
         None => target(app).ok_or("no brush selected")?,
     };
     let def = app.run("brush.get", json!({ "name": name }))?;
-    let b: Brush = serde_json::from_value(def.clone()).map_err(|e| e.to_string())?;
+    let b = Brush::from_value(def.clone()).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
     f.insert("__brush".into(), json!(b.name));
     if let Some(st) = app.session.active() {
@@ -421,7 +421,7 @@ pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -
         }
         def[key] = art;
     }
-    let mut b: Brush = serde_json::from_value(def).map_err(|e| e.to_string())?;
+    let mut b = Brush::from_value(def).map_err(|e| e.to_string())?;
     b.sanitize();
     let def = serde_json::to_value(&b).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;

@@ -55,7 +55,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_point, edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points};
+use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points, try_edit_point};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -836,7 +836,8 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 /// ramp drag is kept first as its own undo step. The new selection takes precedence over the drag's pending selection.
 /// A preview that a tool drag began or joined stays open and shows this stop until the popover makes an edit, which
 /// keeps the preview and the edit as one undo step.
-/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were.
+/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were, or the stop
+/// could not be selected, as while a plug-in run holds the documents; a preview kept before that stays kept.
 fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
     let previewed = interaction(app).filter(|_| app.session.previews_stop() || crate::panels::gradient::ramp_owns_open_preview(app));
@@ -856,7 +857,7 @@ fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     }
     let previewing = app.session.previews_stop();
     if previewed.is_some() || app.session.selected_stop() != Some(index) || app.session.shown_stop() != Some(index) {
-        select_stop(app, Some(index));
+        app.run("gradient.selectStop", json!({ "index": index }))?;
     }
     if previewing {
         // Selecting ended the open preview's choice of a stop. Showing this stop there keeps the popover's edits, which
@@ -867,8 +868,8 @@ fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
 }
 
 /// Opens the popover on the stop at `index` of the active gradient, which it selects, or on a freeform gradient's
-/// selected point. Nothing opens without a window or a stop to edit, or when a preview of the stops could not be kept,
-/// whose error the status line shows.
+/// selected point. Nothing opens without a window or a stop to edit, or when a preview of the stops could not be kept
+/// or the stop could not be selected, whose error the status line shows.
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(dialogs) = app.dialogs() else { return };
@@ -968,16 +969,19 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some((name, color)) = filed.swatch
         && let Some(target) = selected(app)
     {
-        if filed.swatch_changes_paints {
-            pick_swatch(app, &target, &name, color);
-        }
-        // Swatches of one color draw alike: the Swatches view shows the one picked, not the first of them.
-        let picked = selected(app).and_then(|target| PickedSwatch::of(app, &target, &name));
-        dialogs.with(|host| {
-            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
-                popover.picked_swatch = picked;
+        let applied = if filed.swatch_changes_paints { pick_swatch(app, &target, &name, color) } else { Ok(()) };
+        match applied {
+            Ok(()) => {
+                // Swatches of one color draw alike: the Swatches view shows the one picked, not the first of them.
+                let picked = selected(app).and_then(|target| PickedSwatch::of(app, &target, &name));
+                dialogs.with(|host| {
+                    if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
+                        popover.picked_swatch = picked;
+                    }
+                });
             }
-        });
+            Err(e) => app.status(e),
+        }
     }
     // The panel edits the popover's stop or point as it is after the edits before it, never the active proxy's paint.
     for output in &filed.panels {
@@ -1023,15 +1027,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh(app, ctx, id, &target);
 }
 
-/// Gives the target the swatch `name`'s colour. A global or spot color (or a tint of one) stays linked, and the
-/// swatch's color keeps its model.
-fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Color) {
+/// Gives the target the swatch `name`'s colour, which keeps its model. A stop stays linked to a global or spot color (or
+/// a tint of one); a freeform point takes `color` without a link. Returns the edit's error.
+fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Color) -> Result<(), String> {
     match target {
-        Target::Stop(_, i) => {
-            let _ = edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released);
-        }
+        Target::Stop(_, i) => edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released),
         Target::Point(_, _, i) => {
-            edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": color_json(&color), "keepModel": true }));
+            let params = json!({ "index": i, "color": color_json(&color), "keepModel": true, "stroke": !app.session.fill_active });
+            try_edit_point(app, "Gradient", params, Live::Released)
         }
     }
 }
@@ -1054,7 +1057,8 @@ fn common_moved_index(app: &VectorcraftApp, paint: &GradientPaint, index: usize,
         .then_some(shown)
 }
 
-/// Apply the `color`, `opacity` and `location` or `spread` (percentages) set in `f` to the target as one edit.
+/// Apply the `color`, `opacity` and `location` or `spread` (percentages) set in `f` to the target as one edit. An error
+/// goes to the status line.
 fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
     if f == &PopoverFields::default() {
         return;
@@ -1075,12 +1079,14 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
                 patch["offset"] = json!(offset);
                 select = common_moved_index(app, paint, *i, offset);
             }
-            if edit_stop(app, *i, patch, false, select, Live::Released).is_ok() && select.is_none() {
-                select_stop(app, None);
+            match edit_stop(app, *i, patch, false, select, Live::Released) {
+                Ok(()) if select.is_none() => select_stop(app, None),
+                Ok(()) => {}
+                Err(e) => app.status(e),
             }
         }
         Target::Point(_, _, i) => {
-            let mut p = json!({ "index": i });
+            let mut p = json!({ "index": i, "stroke": !app.session.fill_active });
             if let Some(c) = f.color {
                 p["color"] = color_json(&c);
             }
@@ -1089,7 +1095,9 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
                     p[k] = json!(v);
                 }
             }
-            edit_point(app, "paint.freeform.setPoint", p);
+            if let Err(e) = try_edit_point(app, "Gradient", p, Live::Released) {
+                app.status(e);
+            }
         }
     }
 }
@@ -1136,6 +1144,68 @@ mod tests {
     fn open_popover(app: &mut VectorcraftApp) {
         open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
+    }
+
+    /// An app whose plug-in run holds the documents, with the swatch Ink and stop 1 selected on a rectangle's gradient,
+    /// or point 1 on its freeform gradient.
+    fn held(point: bool) -> VectorcraftApp {
+        crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+            app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})).unwrap();
+            if point {
+                app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+            }
+            app.run(if point { "paint.freeform.selectPoint" } else { "gradient.selectStop" }, json!({"index": 1})).unwrap();
+        })
+    }
+
+    /// While a plug-in run holds the documents, a swatch, color, opacity, location or spread set in the popover is
+    /// refused: the refusal shows in the status line, the paints stay, the popover stays open and the swatch is not
+    /// remembered as the one picked.
+    #[test]
+    fn an_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
+        let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+        let ink = Color::from_hex("#0066cc").unwrap();
+        let color = PopoverFields { color: Some(ink), ..Default::default() };
+        let opacity = PopoverFields { opacity: Some(40.0), ..Default::default() };
+        let location = PopoverFields { location: Some(70.0), ..Default::default() };
+        let spread = PopoverFields { spread: Some(30.0), ..Default::default() };
+        for (point, amount) in [(false, location), (true, spread)] {
+            let mut app = held(point);
+            open_popover(&mut app);
+            let ctx = ctx(&app);
+            let paints = crate::panels::current_paints(&app);
+            let mut refused = |filed: Filed, what: &str| {
+                app.dialogs().unwrap().with(|host| host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).expect("the popover").filed = filed);
+                app.status("");
+                pump(&mut app, &ctx);
+                assert_eq!(app.ui.status, busy, "point: {point}, {what}: the refusal shows");
+                assert_eq!(crate::panels::current_paints(&app), paints, "point: {point}, {what}: the paints stay");
+                assert!(is_open(&app), "point: {point}, {what}: the popover stays open");
+            };
+            for fields in [color.clone(), opacity.clone(), amount] {
+                let what = format!("{fields:?}");
+                refused(Filed { fields, ..Default::default() }, &what);
+            }
+            refused(Filed { swatch: Some(("Ink".into(), ink)), swatch_changes_paints: true, ..Default::default() }, "swatch");
+            let picked = app.dialogs().unwrap().with(|host| {
+                host.get_by_id::<GradientStopPopover>(dialog_id(KIND)).expect("the popover").picked_swatch.as_ref().map(|picked| picked.name.clone())
+            });
+            assert_eq!(picked, None, "point: {point}: a refused swatch is not remembered");
+        }
+    }
+
+    /// While a plug-in run holds the documents, another stop cannot be selected, so the popover does not open on the
+    /// selected one in its place, and the refusal shows in the status line.
+    #[test]
+    fn the_popover_does_not_open_on_a_stop_whose_selection_is_refused() {
+        let mut app = held(false);
+        app.status("");
+        open_at(&mut app, 0, opener());
+        assert!(!is_open(&app));
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string());
+        assert_eq!(app.session.selected_stop(), Some(1), "the selected stop stays");
     }
 
     /// A refused batch leaves every value of the stop alone, so none is set on it.
@@ -1634,7 +1704,7 @@ mod tests {
             app.run("swatch.new", json!({"name": name, "color": "#00ff00", "spot": true})).unwrap();
         }
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "First green ink", Color::from_hex("#00ff00").unwrap());
+        pick_swatch(&mut app, &target, "First green ink", Color::from_hex("#00ff00").unwrap()).unwrap();
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel).as_deref(), Some("First green ink"));
         panel.click("Second green ink");
@@ -1684,7 +1754,7 @@ mod tests {
         for name in ["First teal", "Second teal"] {
             app.run("swatch.new", json!({"name": name, "color": "#008080"})).unwrap();
         }
-        crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#008080").unwrap(), &json!({}));
+        assert_eq!(crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#008080").unwrap(), &json!({})), Ok(true));
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel).as_deref(), Some("First teal"), "the first matching process swatch is the fallback");
         let undo = panel.app().session.active().unwrap().history.undo.len();
@@ -1894,7 +1964,8 @@ mod tests {
 
         let mut app = self::app();
         app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
-        crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#00ff00").unwrap(), &json!({"swatch": "Green ink", "tint": 40}));
+        let link = json!({"swatch": "Green ink", "tint": 40});
+        assert_eq!(crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#00ff00").unwrap(), &link), Ok(true));
         assert_eq!((stops(&app)[1].tint * 100.0).round(), 40.0);
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel), None, "a 40% tint is not the ink at 100%");
@@ -1963,7 +2034,7 @@ mod tests {
         app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
         let green = Color::from_hex("#00ff00").unwrap();
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "Green ink", green);
+        pick_swatch(&mut app, &target, "Green ink", green).unwrap();
         let mut params = crate::panels::swatch_paint_params(&active_paint(&app));
         params["name"] = json!("Linked gradient");
         app.run("swatch.new", params).unwrap();
@@ -3209,7 +3280,7 @@ mod tests {
         let ink = app.session.active().unwrap().doc.global_color("Ink").unwrap();
         let undo = app.session.active().unwrap().history.undo.len();
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "Ink", Color::BLACK);
+        pick_swatch(&mut app, &target, "Ink", Color::BLACK).unwrap();
         for (was, now) in before.iter().zip(fills(&app)) {
             let (Paint::Gradient(was), Paint::Gradient(now)) = (was, now) else { panic!("expected gradients") };
             let mut expected = was.clone();

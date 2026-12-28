@@ -1041,6 +1041,29 @@ fn the_replace_question_writes_a_file_made_before_its_document_closed() {
     assert_eq!(written, b"the new notes", "{}", app.ui.status);
 }
 
+/// A file made before its save panel opened is written also when its document was closed or reverted while the panel
+/// was open.
+#[test]
+fn the_save_panel_writes_a_file_made_before_its_document_closed() {
+    for close in [true, false] {
+        let (mut app, picker, dir) = on_disk(if close { "made-closed" } else { "made-reverted" });
+        let ask = |app: &mut VectorcraftApp| {
+            let asked = io::write_named(app, None, "notes.css", b"the notes".to_vec(), |_, path| Ok(json!({"path": path})));
+            assert_eq!(asked, Ok(json!({"pending": "fileDialog"})), "closed: {close}");
+            if close {
+                assert!(app.session.close_document(0));
+            } else {
+                app.session.active_mut().unwrap().reverts += 1;
+            }
+            asked
+        };
+        save_via(&mut app, &picker, ask, (&in_dir(&dir, "notes.css"), None));
+        let written = std::fs::read(dir.join("notes.css"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written.ok().as_deref(), Some(b"the notes".as_slice()), "closed: {close}: {}", app.ui.status);
+    }
+}
+
 /// A name typed in an export's save panel with the extension of another format than the one the
 /// export writes gets the written format's extension: Export As PNG with `card.svg` typed goes
 /// on to PNG Options with `card.png`, and each export in the table below does the same.

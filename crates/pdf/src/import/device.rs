@@ -172,6 +172,8 @@ impl Builder<'_> {
         self.claim_frame(group);
         let current = group.or_else(|| self.current_group());
         self.marked.push((group, current));
+        // A tagged file marks some layers' forms as artifacts inside the optional content.
+        self.layer_begins |= self.aligned && self.scan.layer_forms.contains(&at);
     }
 
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
@@ -439,7 +441,7 @@ impl Builder<'_> {
                 };
                 let px = match alpha {
                     _ if white => {
-                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
+                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; w as usize * h as usize]);
                         (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
                     }
                     // An opaque image's samples are encoded as they are.
@@ -715,6 +717,15 @@ impl<'a> Device<'a> for Builder<'_> {
             let clips = self.clips.len();
             self.open_groups.layerless.push(clips);
             self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
+        // The box of a layer that this app wrote ends at the page, where the art in it can go on: it
+        // cuts none of that art.
+        if self.nested == 0 && std::mem::take(&mut self.layer_begins) {
+            self.flush();
+            self.clips.push((self.clipped_view(), false));
+            self.stack.push(Frame::new(FrameKind::Skip));
+            self.clip_pair = Default::default();
+            return;
         }
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
@@ -1054,6 +1065,8 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
+        // The layer's form was not drawn.
+        self.layer_begins = false;
         // The span's glyphs are all known: its replacement goes to the lines and styles they cover.
         if self.actual.ending() {
             self.place_span();

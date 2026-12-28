@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Anchors",
             [],
             None,
-            "{items: [{id, anchors, segments?: [[subpath, segment]…] (mode replace only)}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors, and the listed segments with their endpoints; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
+            "{items: [{id, anchors, segments?: [[subpath, segment]…] (mode replace only)}], mode?: \"set\"|\"add\"|\"toggle\"|\"subtract\"|\"replace\" (set by default; add: true is mode add), add?: bool (an older way to ask for mode add), openGroups?: bool (true by default; for toggle and subtract), directionHandles?: bool (modes set and replace only: Direct Selection shows and drags the handles of the listed anchors, and the ones of the anchors next to them that face them, until the selection changes, also with showHandlesMultipleAnchors off; without effect when a listed object is not a path, is hidden or is locked, or when replace leaves an object or a guide selected that is not listed; an error with segments)}: toggle selects the anchors not selected and deselects the others, subtract deselects them; replace gives each listed selected path exactly the listed existing anchors, and the listed segments with their endpoints; a path left with none leaves the selection; a path (or other object) that toggle or subtract changes inside a selected group or compound path starts from all its anchors, unless some of its own are selected: the outermost selected object around it gives way to the objects inside it on the way down, so the rest of the group stays selected. Live objects such as Objects on Path and Live Paint groups stay selected. Set openGroups: false to leave any enclosing group selected",
             has_doc,
             anchors_many
         ),
@@ -1190,6 +1190,7 @@ fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let endpoints = endpoints?;
     s.select(|d, sel| {
+        sel.direction_handles = false;
         if mode == "set" {
             sel.clear();
             if !refs.is_empty() {
@@ -1313,6 +1314,10 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
         None if bool_or(p, "add", false) => "add",
         None => "set",
     };
+    let handles = switch_or(p, "directionHandles", false, C)?;
+    if handles && !matches!(mode, "set" | "replace") {
+        return Err(bad(C, "`directionHandles` needs mode set or replace"));
+    }
     let raw = p.get("items").and_then(Value::as_array).ok_or_else(|| bad(C, "`items` must be an array of {id, anchors}"))?;
     let mut segments: HashMap<NodeId, BTreeSet<(usize, usize)>> = HashMap::new();
     let mut items: Vec<(NodeId, BTreeSet<(usize, usize)>)> = raw
@@ -1330,6 +1335,9 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(picks) = it.get("segments") {
                 if mode != "replace" {
                     return Err(bad(C, "`segments` needs mode replace"));
+                }
+                if handles {
+                    return Err(bad(C, "give `segments` or `directionHandles`, not both"));
                 }
                 if !picks.is_array() {
                     return Err(bad(C, "`segments` must be an array of [subpath, segment] pairs"));
@@ -1350,6 +1358,7 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
             Ok((id, refs))
         })
         .collect::<Result<_>>()?;
+    let listed: BTreeSet<NodeId> = if handles { items.iter().map(|(id, _)| *id).collect() } else { BTreeSet::new() };
     if s.restoring_selection {
         let doc = &s.doc()?.doc;
         let editable = doc.editable();
@@ -1361,6 +1370,7 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     // leave the whole object selected in its place.
     let drop_non_paths = s.restoring_selection && mode == "replace";
     s.select(|d, sel| {
+        let marked = (mode != "set" && sel.direction_handles).then(|| sel.clone());
         if open {
             let parts: Vec<NodeId> =
                 items.iter().filter(|(id, refs)| !locked_guide_path(d, *id, guides_locked) && names_part(d, *id, refs)).map(|(id, _)| *id).collect();
@@ -1369,7 +1379,27 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
         select_anchor_items(d, sel, items, mode, drop_non_paths);
         // A listed path that is not selected has no picked anchors, and takes no segments.
         sel.segments.extend(segments.into_iter().filter(|(id, _)| sel.anchors.contains_key(id)));
+        if let Some(marked) = marked {
+            list_same_picks(d, sel, marked);
+        }
     })?;
+    if handles {
+        // `select` leaves out locked guides and art on a locked artboard.
+        let st = s.doc_mut()?;
+        let (d, sel) = (&st.doc, &mut st.selection);
+        let path = |id: &NodeId| d.node(*id).and_then(|n| n.path_data());
+        let editable = d.editable();
+        // `replace` leaves a listed path out that is not selected or that gets no anchors.
+        let listed_only = !sel.objects.is_empty() && (mode == "replace" || sel.objects.len() == listed.len()) && sel.guides.is_empty();
+        let can_show = |id: &NodeId| path(id).is_some() && editable(*id);
+        if listed_only && listed.iter().all(can_show) && sel.objects.iter().all(|id| listed.contains(id)) {
+            // A path listed with all its anchors is selected whole; Direction Handles lists them.
+            for id in &sel.objects {
+                sel.anchors.entry(*id).or_insert_with(|| path(id).into_iter().flat_map(|p| p.anchors().map(|(s, i, _)| (s, i))).collect());
+            }
+            sel.direction_handles = true;
+        }
+    }
     ok()
 }
 
@@ -1412,6 +1442,7 @@ pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<
     if items.is_empty() {
         return;
     }
+    sel.direction_handles = false;
     let mut members = Members::of(sel);
     for (id, refs) in items {
         let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
@@ -1469,6 +1500,19 @@ pub(super) fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<
         }
     }
     members.finish(sel);
+}
+
+/// List the anchors in `sel` as `marked` lists them when both hold the same picks. Direction Handles
+/// lists all the anchors of a path, and [`select_anchor_items`] selects such a path as a whole.
+fn list_same_picks(d: &Document, sel: &mut Selection, marked: Selection) {
+    let same = |(id, picked): (&NodeId, &BTreeSet<AnchorRef>)| match sel.anchors.get(id) {
+        Some(now) => now == picked,
+        None => d.node(*id).and_then(|n| n.path_data()).is_some_and(|p| p.anchors().map(|(s, i, _)| (s, i)).eq(picked.iter().copied())),
+    };
+    let same_picks = marked.anchors.iter().all(same) && sel.anchors.keys().all(|id| marked.anchors.contains_key(id));
+    if same_picks && sel.objects == marked.objects {
+        sel.anchors = marked.anchors;
+    }
 }
 
 /// The selected objects of a [`Selection`] while [`select_anchor_items`] changes them. Each
