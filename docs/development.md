@@ -1055,6 +1055,23 @@ When the reader refuses larger files at a limit of its own, the row names words 
 its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
 that gives less than half of what files of two and six parts let expect.
 
+### Exports stay within the limit on generated objects
+
+`crates/engine/tests/reader_growth/writers.rs` holds small documents whose effects, symbols, blends,
+repeats, patterns and brushes multiply each other. The test writes each of them with every exporter
+that keeps art as vectors, except the ones for SVGZ files and templates, which write their art as SVG
+and native files do. It also runs Save to a native file, Expand, Expand Appearance and Flatten
+Transparency. It lowers the limit on generated objects (`vectorcraft_doc::live::with_max_generated`)
+and compares two documents that are past it, one with four times the copies of the other. It fails
+when the larger one makes more objects than the limit and more than twice as many as the smaller one,
+or when it holds more memory than that many objects take and more than twice as much as the smaller one.
+
+- Each document names the writers that still pass the limit. When you fix one, remove its name: the
+  test fails while a writer that stays within the limit is named.
+- Read the limit from `vectorcraft_doc::live::max_generated()` rather than `MAX_GENERATED`, so that the
+  test can lower it.
+- For a new kind of object that repeats other art, add a function that builds a document with it.
+
 ## Bidirectional type
 
 Point, area and path type lay out Hebrew and Arabic with the Unicode bidirectional algorithm

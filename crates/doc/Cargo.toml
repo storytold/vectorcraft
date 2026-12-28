@@ -22,6 +22,8 @@ visual-box-count = []
 # `vectorcraft_doc::cmyk::with_image_room` for other crates' tests (dev-dependencies only).
 # It also gives `with_max_raster_alloc` and `source::with_free`.
 image-room = []
+# `vectorcraft_doc::live::with_max_generated` for other crates' tests (dev-dependencies only).
+generated-limit = []
 
 [dependencies]
 craft-geom = { workspace = true }
