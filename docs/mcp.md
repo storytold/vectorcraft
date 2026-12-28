@@ -16837,10 +16837,11 @@ drag copies only it. A corner that touches the
 middle of another shape's edge has no point there to move with, and a drag of a direction handle moves that handle alone.
 A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
 shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for
-`showHandlesMultipleAnchors`. The drag runs `path.moveAnchors` or `path.reshapeSegment`, an arrow key `object.nudge` and
-the double-click `path.insertAnchor`, each with the other shapes' anchors or segments in `with`. `mods.shift` and
-`mods.alt` at a click straighten a shared curve in every shape, and `mods.cmd` and `mods.alt` delete a shared edge in every
-shape (`path.editSegment` with `with`).
+`showHandlesMultipleAnchors`. Drags run `path.moveAnchors` or `path.reshapeSegment`, selection nudges run `object.nudge`,
+and double-clicks run `path.insertAnchor`, each with the other shapes' anchors or segments in `with`. With
+`arrowKeysMoveHandles` on, an arrow key without Alt nudges shown, picked direction handles with `path.moveHandles`.
+`mods.shift` and `mods.alt` at a click straighten a shared curve in every shape. `mods.cmd` and `mods.alt` delete a
+shared edge in every shape (`path.editSegment` with `with`).
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"pen","events":[{"kind":"down","x":100,"y":300},{"kind":"up","x":100,"y":300},{"kind":"down","x":200,"y":300},{"kind":"drag","x":250,"y":300},{"kind":"up","x":250,"y":300}]}}
@@ -19324,6 +19325,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
   Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
   moves the picked handles, it changes nothing.
+- `arrowKeysMoveHandles` (Selection & Anchor Display › Arrow Keys Move Selected Handles, off by default): with Direct
+  Selection or Shared Points, an arrow key nudges the selection as `object.nudge` does when the preference is off, Alt
+  is held, or no picked handle is shown. Otherwise it moves the shown, picked handles (`path.moveHandles`) by General ›
+  Keyboard Increment along General › Constrain Angle's axes, ten times as far with Shift and a tenth with Cmd/Ctrl.
+  Each press is one undo step and the handles stay picked, even when a press puts one on its anchor. The nudge does
+  not snap to guides, points or the grid. Edited pixel-aligned paths still go back on the pixel grid as with any edit.
+  In the desktop and web apps, an arrow with Backtick held still moves only pattern paint, and Presentation Mode leaves
+  the arrows to the selection. A headless arrow through `press_key` runs only what the tool takes. Use `object.nudge` to nudge the selection
+  headlessly when the tool leaves the arrow key to the window.
 - `altDragKeepsCopy` (Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First, named for Option
   on macOS, off by default): what happens to an Alt-drag on the canvas when Alt is let go before the mouse button. Off,
   Alt at the release decides between a copy and a move. On, a drag that has shown a copy stays a copy until the mouse
