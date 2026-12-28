@@ -24164,7 +24164,11 @@ GIF/JPEG comment, and in a JPEG also as an XMP packet, which `copyright` gives t
 keywords and rating, but not the created and modified dates (a packet over 65,504 bytes is left out with a warning); `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
 without `path` the document's title with the characters Windows does not allow in a file name as `-` and a `-` after
 a Windows device name. With slices (`slice.list`) each image slice becomes `images/<slice name>.<ext>`, with a `-`
-after a Windows device name such as `aux` (`slices: selected` writes the selected ones, `none` one image);
+after a Windows device name such as `aux`. `slices` is `all` (default), `user` (the user and object slices, without the
+auto slices that fill the rest), `selected` or `none` (one image). `user` is an error when the document has slices and
+no user or object slice is in the image, and so is `selected` when no selected slice is. Without a page, slices that
+are all No Image or HTML Text are an error too. The dialog's Slices list has All Slices, All User Slices and
+Selected Slices; it opens on All Slices when `none` is remembered.
 `output: html` adds
 `<stem>.html` placing them, with each slice's URL, target, alt text and status message, and No Image / HTML Text cells.
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
@@ -24244,8 +24248,9 @@ kept and do not change the file. An unknown method or an amount outside 0 to 100
 file size), `seconds` to download at `kbps` (default 56.6), the size, and for palette formats the colour table
 (`colors: [{color, source, transparent, locked, webShifted, shifted, webSafe}]`). The colour table's lists name colours by
 `source` (the colour the reduction made), so a colour keeps its edits when it is web-shifted or snapped. `slice: n`
-previews one slice, and a `slice` that is not a whole number from 1 up is an error; `image: true` adds the file;
-`warnings` holds the export's warnings.
+previews one slice, and a `slice` that is not a whole number from 1 up is an error. `slices` counts the images an
+export writes and is 0 when none of the slices is an image. `image: true` adds the file. `warnings` holds the export's
+warnings.
 
 Delete Color is `colorTable.deleted: ["#rrggbb"…]`, by `source`. The deleted colors leave the table and the file, and
 their pixels take the nearest color left, with the current reduction's color distance and dither; the preview and the
