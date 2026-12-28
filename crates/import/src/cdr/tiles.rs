@@ -557,6 +557,7 @@ mod tests {
             guides: vec![],
             warnings: vec![],
             left_out: Default::default(),
+            open_curves_filled: None,
         };
         let doc = Builder::new().document(&d);
         let [def] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };
