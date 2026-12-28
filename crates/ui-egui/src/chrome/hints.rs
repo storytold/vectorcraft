@@ -15,6 +15,9 @@ pub const HINT_SLOT: craft::ui::runtime::env::SlotKey = "hints";
 /// The hint of the Selection tool while a selected Repeater shows its handles.
 const REPEATER_HANDLES_HINT: &str = "selection.repeater";
 
+/// The hint of the Reflect tool while Draw the Reflect Axis with One Drag is on.
+const REFLECT_AXIS_HINT: &str = "reflect.axis";
+
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
 /// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
@@ -449,6 +452,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Alt+Click", true),
             (" for exact values", false),
         ],
+        REFLECT_AXIS_HINT => &[
+            ("Drag", true),
+            (" along the line to reflect across  |  ", false),
+            ("Alt", true),
+            (" as you release to reflect a copy  |  ", false),
+            ("Click", true),
+            (" to set the reference point  |  ", false),
+            ("Alt+Click", true),
+            (" for exact values", false),
+        ],
         "shapeBuilder" => &[
             ("Drag", true),
             (" across areas of selected paths to merge them  |  ", false),
@@ -827,7 +840,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
-    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT]) {
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT, REFLECT_AXIS_HINT]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
@@ -916,6 +929,7 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
             let hint = match tool {
                 "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
                 "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
+                "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
                 _ => tool,
             };
             hint_segments(app, hint)

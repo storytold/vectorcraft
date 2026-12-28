@@ -11,7 +11,7 @@
 use std::str::FromStr;
 
 use craft_geom::kurbo::{ParamCurveDeriv, PathSeg};
-use craft_geom::{Affine, BezPath, ParamCurve, PathEl, Rect, Shape, Vec2};
+use craft_geom::{Affine, BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_xml::{Doctype, El, Limits, Node, Options, UnknownEntity};
 use svgtypes::{NumberListParser, SimplePathSegment, SimplifyingPathParser};
 
@@ -32,6 +32,12 @@ pub const MAX_SEGMENTS: usize = 2_000;
 
 /// Largest coordinate, length or transform value, in units of the view box.
 const MAX_VALUE: f64 = 10_000.0;
+
+/// Where along a segment, or between two heights of a drawing, [`Part::has_fill`] looks for its fill.
+const ROW_PLACES: [f64; 3] = [0.5, 0.21, 0.83];
+
+/// Most gaps between the heights of a drawing's points that [`Part::fills_a_row`] looks at.
+const MAX_ROW_GAPS: usize = 128;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -271,8 +277,60 @@ impl Part {
             })
         };
         // The midpoints find the fill of most drawings. Where segments cross at their midpoints, both sides
-        // can be outside the fill, so uneven places on each segment follow.
-        [0.5, 0.21, 0.83].into_iter().any(|t| closed.segments().any(|segment| filled_beside(segment, t)))
+        // can be outside the fill, so uneven places on each segment follow. Segments can cross at all of
+        // these, and rows across the drawing then tell.
+        ROW_PLACES.into_iter().any(|t| closed.segments().any(|segment| filled_beside(segment, t))) || self.fills_a_row(&closed)
+    }
+
+    /// Whether the fill of `closed`, this path with each subpath closed, is wider than a point on a
+    /// horizontal row between the heights of its points. At most about [`MAX_ROW_GAPS`] of the gaps
+    /// between those heights are looked at, spread over the drawing.
+    fn fills_a_row(&self, closed: &BezPath) -> bool {
+        let bounds = closed.bounding_box();
+        let size = bounds.width().max(bounds.height());
+        if size <= 0.0 {
+            return false;
+        }
+        let mut edges: Vec<(Point, Point)> = vec![];
+        let (mut first, mut last) = (Point::ZERO, Point::ZERO);
+        craft_geom::flatten(closed.iter(), (size * 1e-3).min(0.05), |el| match el {
+            PathEl::MoveTo(p) => (first, last) = (p, p),
+            PathEl::LineTo(p) => {
+                edges.push((last, p));
+                last = p;
+            }
+            PathEl::ClosePath => {
+                edges.push((last, first));
+                last = first;
+            }
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => {}
+        });
+        let mut heights: Vec<f64> = edges.iter().map(|(from, _)| from.y).collect();
+        heights.sort_by(f64::total_cmp);
+        heights.dedup();
+        let filled_at = |y: f64| {
+            // Where the edges cross the row, and which way: from left to right they add up to the winding.
+            let crossing = |(a, b): &(Point, Point)| {
+                let turn = if a.y <= y { 1 } else { -1 };
+                ((a.y <= y) != (b.y <= y)).then_some((a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), turn))
+            };
+            let mut crossings: Vec<(f64, i32)> = edges.iter().filter_map(crossing).collect();
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let inside = |winding: i32| if self.style.fill_rule == "evenodd" { winding % 2 != 0 } else { winding != 0 };
+            let mut winding = 0;
+            let mut widest = (0.0, 0.0);
+            for ((from, turn), (to, _)) in crossings.iter().zip(crossings.iter().skip(1)) {
+                winding += turn;
+                if inside(winding) && to - from > widest.1 - widest.0 {
+                    widest = (*from, *to);
+                }
+            }
+            // Lines in place of a curve can leave a gap that the curve itself doesn't.
+            widest.1 - widest.0 > 1e-6 && inside(closed.winding(Point::new((widest.0 + widest.1) / 2.0, y)))
+        };
+        let step = heights.len().div_ceil(MAX_ROW_GAPS).max(1);
+        let mut gaps = heights.iter().zip(heights.iter().skip(1)).step_by(step);
+        gaps.any(|(top, bottom)| ROW_PLACES.into_iter().any(|t| filled_at(top + (bottom - top) * t)))
     }
 
     /// Whether it paints an area inside `view`, as far as its bounds tell.
@@ -567,6 +625,8 @@ mod tests {
             r#"<path d="M2 2H20V20H2ZM2 2H20V20H2Z" fill-rule="evenodd"/>"#,
             r#"<path d="M2 2H20V20H2ZM2 2V20H20V2Z" fill-rule="nonzero"/>"#,
             r#"<line x1="1" y1="5" x2="20" y2="5" stroke="red" stroke-width="0"/>"#,
+            // A shallow curve and back along its two halves, which lines can stand in for differently.
+            r#"<path d="M2 2Q12 2.02 22 2Q17 2.01 12 2.01Q7 2.01 2 2Z"/>"#,
         ] {
             assert!(why(&svg(body)).contains("empty"), "{body}: {}", why(&svg(body)));
         }
@@ -574,6 +634,9 @@ mod tests {
         assert!(ToolIcon::parse(&svg(r#"<path d="M30 10L25.5 12L30 14" fill="none" stroke="red" stroke-width="2"/>"#)).is_ok());
         // The curve and the line that closes it cross at the midpoint of both, between two filled lobes.
         assert!(ToolIcon::parse(&svg(r#"<path d="M2 12C8 2 16 22 22 12Z"/>"#)).is_ok());
+        // Long, narrow spikes whose sides are outside the fill at each place looked at on them.
+        let spikes = r#"<path d="M2 2L2002 2L22 2L-978 2002L12 22L-988 -1978L2 2Z"/>"#;
+        assert_eq!(ToolIcon::parse(&svg(spikes)).err().map(|e| e.to_string()), None);
     }
 
     /// Each limit refuses one more than it allows and takes exactly as much.

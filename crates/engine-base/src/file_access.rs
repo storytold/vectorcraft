@@ -35,6 +35,7 @@
 //! link to, each as the person last left the document.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -51,8 +52,32 @@ pub enum Access {
 /// The folders automation may read and write; a kind with no root grants no access of its kind.
 #[derive(Debug)]
 pub struct AutomationRoots {
-    read: Vec<Root>,
-    write: Vec<Root>,
+    read: RootSet,
+    write: RootSet,
+}
+
+#[derive(Debug, Default)]
+struct RootSet {
+    folders: Vec<Root>,
+    /// Shares this scope may look up, from the given and resolved root names.
+    shares: HashSet<String>,
+}
+
+impl RootSet {
+    fn add(&mut self, root: Root, given: &Path) {
+        self.shares.extend([given, &root.resolved].into_iter().filter_map(|path| match elsewhere(&path.to_string_lossy()) {
+            Some(Elsewhere::Share(share)) => Some(share),
+            _ => None,
+        }));
+        if !self.folders.iter().any(|r| r.resolved == root.resolved) {
+            self.folders.push(root);
+        }
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        (!cfg!(windows) || other.shares.is_subset(&self.shares))
+            && other.folders.iter().all(|o| self.folders.iter().any(|r| inside(&o.resolved, &r.resolved)))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -135,13 +160,10 @@ impl AutomationRoots {
         if read.is_empty() && write.is_empty() {
             return Ok(None);
         }
-        let open = |paths: &[&Path], access: Access| -> Result<Vec<Root>, String> {
-            let mut roots: Vec<Root> = Vec::with_capacity(paths.len());
+        let open = |paths: &[&Path], access: Access| -> Result<RootSet, String> {
+            let mut roots = RootSet::default();
             for path in paths {
-                let root = Root::open(path, access)?;
-                if !roots.iter().any(|r| r.resolved == root.resolved) {
-                    roots.push(root);
-                }
+                roots.add(Root::open(path, access)?, path);
             }
             Ok(roots)
         };
@@ -151,7 +173,7 @@ impl AutomationRoots {
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: Vec::new(), write: Vec::new() })
+        Arc::new(Self { read: RootSet::default(), write: RootSet::default() })
     }
 
     /// Roots that grant reading inside `real`, a folder's path with its links followed already. It
@@ -161,8 +183,9 @@ impl AutomationRoots {
         if !real.is_absolute() {
             return Self::none();
         }
-        let root = Root { resolved: real.to_path_buf(), shown: crate::paths::plain(real.to_path_buf()) };
-        Arc::new(Self { read: vec![root], write: Vec::new() })
+        let mut read = RootSet::default();
+        read.add(Root { resolved: real.to_path_buf(), shown: crate::paths::plain(real.to_path_buf()) }, real);
+        Arc::new(Self { read, write: RootSet::default() })
     }
 
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
@@ -174,14 +197,15 @@ impl AutomationRoots {
     /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
     /// roots. Looked up again, `path` may lead to a place that was not checked.
     pub fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
-        let roots = self.of(access);
+        let set = self.of(access);
+        let roots = &set.folders;
         if roots.is_empty() {
             return Err(refused(roots, path, access));
         }
-        // Resolving a path on another computer connects to it: unless a root is on a network
-        // share, such a path is refused by its name before anything is looked up.
-        let remote = cfg!(windows) && network_path(path) && !roots.iter().any(|r| network_path(&r.resolved.to_string_lossy()));
-        if !remote {
+        // Resolving a path on another computer connects to it, and resolving a device opens it: unless
+        // a root is on the same network share, such a path is refused by its name before anything is
+        // looked up.
+        if !cfg!(windows) || may_look_up(path, set) {
             let resolved = resolve(path)?;
             if roots.iter().any(|r| inside(&resolved, &r.resolved)) {
                 return Ok(resolved);
@@ -194,7 +218,7 @@ impl AutomationRoots {
     /// compared with the roots as it is, and not looked up again.
     #[cfg(any(unix, windows))]
     pub fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
-        let roots = self.of(access);
+        let roots = &self.of(access).folders;
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
     }
 
@@ -208,7 +232,7 @@ impl AutomationRoots {
         const MAX_LINKS: usize = 40;
         let mut path = std::path::absolute(path).ok()?;
         for _ in 0..=MAX_LINKS {
-            match self.of(access).iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
+            match self.of(access).folders.iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
                 Walked::Place(place) => return Some(place),
                 Walked::Link(next) => path = next,
             }
@@ -218,11 +242,11 @@ impl AutomationRoots {
 
     /// The folders of the kind `access`, as people read them.
     pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
-        self.of(access).iter().map(|r| r.shown.as_path())
+        self.of(access).folders.iter().map(|r| r.shown.as_path())
     }
 
     /// The roots of the kind `access`.
-    fn of(&self, access: Access) -> &[Root] {
+    fn of(&self, access: Access) -> &RootSet {
         match access {
             Access::Read => &self.read,
             Access::Write => &self.write,
@@ -232,34 +256,35 @@ impl AutomationRoots {
     /// The roots that grant only what both `self` and `other` grant: for each kind, every root of
     /// one that lies inside a root of the other. A kind left with none grants no access of its kind.
     pub fn intersect(&self, other: &Self) -> Arc<Self> {
-        let both = |a: &[Root], b: &[Root]| {
-            let mut out: Vec<Root> = Vec::new();
+        let both = |a: &RootSet, b: &RootSet| {
+            let mut folders: Vec<Root> = Vec::new();
             for r in a
+                .folders
                 .iter()
-                .filter(|r| b.iter().any(|o| inside(&r.resolved, &o.resolved)))
-                .chain(b.iter().filter(|o| a.iter().any(|r| inside(&o.resolved, &r.resolved))))
+                .filter(|r| b.folders.iter().any(|o| inside(&r.resolved, &o.resolved)))
+                .chain(b.folders.iter().filter(|o| a.folders.iter().any(|r| inside(&o.resolved, &r.resolved))))
             {
-                if !out.iter().any(|o| o.resolved == r.resolved) {
-                    out.push(r.clone());
+                if !folders.iter().any(|o| o.resolved == r.resolved) {
+                    folders.push(r.clone());
                 }
             }
-            out
+            let shares = if folders.is_empty() { HashSet::new() } else { a.shares.intersection(&b.shares).cloned().collect() };
+            RootSet { folders, shares }
         };
         Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
     }
 
     /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
-    /// these roots of the same kind.
+    /// these roots of the same kind and, on Windows, these roots allow lookup on each network share
+    /// that `other` does.
     pub fn contains(&self, other: &Self) -> bool {
-        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
-        within(&self.read, &other.read) && within(&self.write, &other.write)
+        self.read.contains(&other.read) && self.write.contains(&other.write)
     }
 
     /// Whether these roots and `other` let the same files be read: each read root of either lies
-    /// inside a read root of the other.
+    /// inside a read root of the other and, on Windows, both allow lookup on the same network shares.
     pub fn same_reads(&self, other: &Self) -> bool {
-        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
-        within(&self.read, &other.read) && within(&other.read, &self.read)
+        self.read.contains(&other.read) && other.read.contains(&self.read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
@@ -267,7 +292,7 @@ impl AutomationRoots {
         let list = |roots: &[Root]| {
             if roots.is_empty() { "none".to_string() } else { roots.iter().map(|r| r.shown.display().to_string()).collect::<Vec<_>>().join(", ") }
         };
-        format!("read {}; write {}", list(&self.read), list(&self.write))
+        format!("read {}; write {}", list(&self.read.folders), list(&self.write.folders))
     }
 }
 
@@ -1205,12 +1230,54 @@ pub fn is_device_name(component: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
-/// Is `path` a Windows name of a file on another computer (`\\server\share\…`, `\\?\UNC\…`)?
-/// (Judged by name alone, so it can be tested on any platform; `check` applies it on Windows only.)
-fn network_path(path: &str) -> bool {
-    let p = path.replace('/', "\\");
-    let upper = p.to_ascii_uppercase();
-    upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\\.\UNC\") || (p.starts_with(r"\\") && !p.starts_with(r"\\?\") && !p.starts_with(r"\\.\"))
+/// Where a Windows path leads when it is not a file or folder on one of this computer's drives.
+#[derive(Debug, PartialEq)]
+enum Elsewhere {
+    /// Another computer: `server\share`, in small letters (`\\server\share\…`, `\\?\UNC\…`).
+    Share(String),
+    /// A device, or a name that the system gives to one (`\\.\pipe\…`, `\\?\GLOBALROOT\…`, `\??\…`).
+    Device,
+}
+
+/// Where the Windows path `path` leads when it is not on one of this computer's drives. (Judged by name
+/// alone, so it can be tested on any platform; the callers apply it on Windows only.)
+fn elsewhere(path: &str) -> Option<Elsewhere> {
+    let p = path.replace('/', "\\").to_lowercase();
+    if p.starts_with(r"\??\") {
+        return Some(Elsewhere::Device);
+    }
+    let share = |rest: &str| {
+        let mut names = rest.split('\\').filter(|name| !name.is_empty());
+        Elsewhere::Share(format!("{}\\{}", names.next().unwrap_or_default(), names.next().unwrap_or_default()))
+    };
+    let rest = p.strip_prefix(r"\\")?;
+    let Some(named) = rest.strip_prefix(r"?\").or_else(|| rest.strip_prefix(r".\")) else { return Some(share(rest)) };
+    // The exact extended prefix preserves trailing dots and spaces.
+    let parent = if let Some(extended) = path.strip_prefix(r"\\?\") {
+        extended.split('\\').any(|name| name == "..")
+    } else {
+        named.split('\\').any(|name| name.starts_with("..") && name.trim_end_matches(['.', ' ']).is_empty())
+    };
+    if parent {
+        return Some(Elsewhere::Device);
+    }
+    if let Some(rest) = named.strip_prefix(r"unc\") {
+        return Some(share(rest));
+    }
+    let on_drive = matches!(named.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
+    // A volume's own name, for one without a drive letter.
+    let on_volume = named.strip_prefix("volume{").is_some_and(|rest| rest.contains(r"}\"));
+    (!on_drive && !on_volume).then_some(Elsewhere::Device)
+}
+
+/// May the file system be asked about the Windows path `path` to compare it with `roots`? Not about a
+/// device, nor about another computer's share that holds none of the roots.
+fn may_look_up(path: &str, roots: &RootSet) -> bool {
+    match elsewhere(path) {
+        None => true,
+        Some(Elsewhere::Device) => false,
+        Some(Elsewhere::Share(share)) => roots.shares.contains(&share),
+    }
 }
 
 /// Why Windows would not take `path` as an ordinary file name, for the first of its components
@@ -1334,12 +1401,12 @@ impl ScriptScope {
     }
 
     /// Is `path` refused by its name alone: a `..` component, a NUL, a Windows device name or
-    /// stream, or a computer on the network?
+    /// stream, a device path or a computer on the network?
     pub fn refused_by_name(path: &Path) -> bool {
         let text = path.to_string_lossy();
         text.contains('\0')
             || path.components().any(|c| c == Component::ParentDir)
-            || (cfg!(windows) && (windows_name_refusal(&text).is_some() || network_path(&text)))
+            || (cfg!(windows) && (windows_name_refusal(&text).is_some() || elsewhere(&text).is_some()))
     }
 
     /// [`ScriptScope::refused_by_name`] for `real`, the real path the system gives a file or folder:
@@ -1910,12 +1977,110 @@ mod tests {
     }
 
     #[test]
-    fn network_paths_are_told_by_name() {
-        for p in [r"\\server\share\x.svg", "//server/share/x.svg", r"\\?\UNC\server\share\x.svg", r"\\?\unc\server\share"] {
-            assert!(network_path(p), "{p}");
+    fn network_and_device_paths_are_told_by_name() {
+        let share = || Some(Elsewhere::Share(r"server\share".into()));
+        for p in
+            [r"\\server\share\x.svg", "//server/share/x.svg", r"\\?\UNC\server\share\x.svg", r"\\?\unc\server\share", r"\\.\UNC\server\share\x.svg"]
+        {
+            assert_eq!(elsewhere(p), share(), "{p}");
         }
-        for p in [r"C:\art\x.svg", r"\\?\C:\art\x.svg", r"\\.\C:\x", "/home/me/x.svg", "x.svg"] {
-            assert!(!network_path(p), "{p}");
+        for p in [
+            r"\\.\pipe\x",
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\x.svg",
+            r"\??\UNC\server\share\x.svg",
+            r"\??\C:\x.svg",
+            r"\\.\C:\..\UNC\server\share\x.svg",
+            r"\\.\C:\...\x.svg",
+            r"\\.\C:\.. \x.svg",
+            r"\\?\C:\..\x.svg",
+            "//?/C:/.. /UNC/server/share/x.svg",
+            r"\\?/C:\...\x.svg",
+            r"\\?\Volume{1b3b1146-4076-11e1-84aa-806e6f6e6963}",
+        ] {
+            assert_eq!(elsewhere(p), Some(Elsewhere::Device), "{p}");
+        }
+        let volume = r"\\?\Volume{1b3b1146-4076-11e1-84aa-806e6f6e6963}\x.svg";
+        for p in [
+            r"C:\art\x.svg",
+            r"\\?\C:\art\x.svg",
+            r"\\?\C:\...\x.svg",
+            r"\\?\C:\.. \x.svg",
+            r"\\.\C:\x",
+            volume,
+            r"C:\art\..\x.svg",
+            "/home/me/x.svg",
+            "x.svg",
+            "",
+        ] {
+            assert_eq!(elsewhere(p), None, "{p}");
+        }
+    }
+
+    /// A root on a network share lets the paths on that share be looked up, however they are written, and
+    /// no path on another one.
+    #[test]
+    fn a_path_is_looked_up_only_on_a_share_that_holds_a_root() {
+        let mut local = RootSet::default();
+        local.add(Root { resolved: r"\\?\C:\art".into(), shown: r"C:\art".into() }, Path::new(r"C:\art"));
+        let mut shared = RootSet { folders: local.folders.clone(), ..RootSet::default() };
+        shared.add(Root { resolved: r"\\?\UNC\server\share\art".into(), shown: r"\\server\share\art".into() }, Path::new(r"\\alias\Équipe\art"));
+        for (path, on_local, on_shared) in [
+            (r"C:\art\x.svg", true, true),
+            (r"\\server\share\art\x.svg", false, true),
+            ("//SERVER/Share/x.svg", false, true),
+            (r"\\ALIAS\équipe\art\x.svg", false, true),
+            (r"\\alias\share\art\x.svg", false, false),
+            (r"\\server\other\x.svg", false, false),
+            (r"\\elsewhere\share\x.svg", false, false),
+            (r"\\.\pipe\x", false, false),
+        ] {
+            assert_eq!((may_look_up(path, &local), may_look_up(path, &shared)), (on_local, on_shared), "{path}");
+        }
+    }
+
+    #[test]
+    fn intersected_roots_only_look_up_shares_allowed_by_both_scopes() {
+        let scope = |alias: &str, common: &str| {
+            let root = Root { resolved: r"\\?\UNC\server\share\art".into(), shown: r"\\server\share\art".into() };
+            let mut read = RootSet::default();
+            read.add(root.clone(), Path::new(alias));
+            read.add(root, Path::new(common));
+            AutomationRoots { read, write: RootSet::default() }
+        };
+        let a = scope(r"\\first\share\art", r"\\common\share\one");
+        let b = scope(r"\\second\share\art", r"\\COMMON\SHARE\two");
+        let ab = a.intersect(&b);
+        let ba = b.intersect(&a);
+        // The folders are the same; on Windows each scope also has a share the other lacks.
+        assert_eq!((a.contains(&b), a.same_reads(&b)), (!cfg!(windows), !cfg!(windows)));
+        assert_eq!((a.contains(&ab), ab.same_reads(&ba)), (true, true));
+        for (path, first, second, both) in [
+            (r"\\first\share\x.svg", true, false, false),
+            (r"\\second\share\x.svg", false, true, false),
+            (r"\\server\share\x.svg", true, true, true),
+            (r"\\common\share\x.svg", true, true, true),
+        ] {
+            assert_eq!((may_look_up(path, &a.read), may_look_up(path, &b.read)), (first, second), "{path}");
+            assert_eq!((may_look_up(path, &ab.read), may_look_up(path, &ba.read)), (both, both), "{path}");
+        }
+    }
+
+    /// Under roots, a path on another computer and a device path are refused, and the file system is not
+    /// asked about them.
+    #[cfg(windows)]
+    #[test]
+    fn network_and_device_paths_are_refused_before_they_are_looked_up() {
+        let roots = AutomationRoots::new(&[Path::new(".")], &[Path::new(".")]).unwrap().unwrap();
+        for access in [Access::Read, Access::Write] {
+            assert_eq!(roots.check("Cargo.toml", access), Ok(()), "a file in the root");
+            assert_eq!(take_lookups().len(), 1, "it was looked up");
+            for path in [r"\\host.invalid\share\x.svg", r"\\.\pipe\vectorcraft-no-such-pipe", r"\??\UNC\host.invalid\share\x.svg"] {
+                let refusal = roots.check(path, access).unwrap_err();
+                assert!(refusal.contains("outside the"), "{refusal}");
+                assert_eq!(take_lookups(), Vec::<PathBuf>::new(), "{path}");
+            }
         }
     }
 

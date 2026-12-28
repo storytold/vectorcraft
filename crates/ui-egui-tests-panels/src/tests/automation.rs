@@ -737,6 +737,24 @@ fn ui_inspect_checks_a_folder_preference_as_trimmed() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `ui.inspect` leaves out the folder of the last Export for Screens and of an export preset outside the read root, and
+/// keeps their other choices and a folder inside it.
+#[test]
+fn ui_inspect_leaves_out_export_folders_outside_the_read_root() {
+    let (mut app, tx, base) = confined("inspect-export-folders");
+    let (inside, outside) = (s(base.join("in")), s(base.join("outside")));
+    let preset = |folder: &str| json!({"name": "p", "settings": {"folder": folder, "prefix": "x-"}});
+    app.ui.engine_prefs = json!({
+        "lastScreenExport": {"folder": outside, "prefix": "x-"},
+        "screenExportPresets": [preset(&outside), preset(&inside)],
+    });
+    let r = request(&mut app, &tx, "ui.inspect", json!({}));
+    let prefs = &r["result"]["ui"]["engine_prefs"];
+    assert_eq!(prefs["lastScreenExport"], json!({"prefix": "x-"}), "{r}");
+    assert_eq!(prefs["screenExportPresets"], json!([{"name": "p", "settings": {"prefix": "x-"}}, preset(&inside)]), "{r}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `ui.inspect` hides a hidden library's id and path in every string it holds: status text, the
 /// command palette query and a script's report show the id and file name shown, and the path appears
 /// nowhere in the reply.

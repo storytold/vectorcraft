@@ -214,7 +214,12 @@ pub struct Archive<'a> {
 impl<'a> Archive<'a> {
     /// The archive `zip`, with at most `max_files` files.
     pub fn open(zip: &'a [u8], max_files: usize) -> Result<Self, ReadError> {
-        Self::list(Input::Memory(zip), max_files)
+        Self::open_checked(zip, max_files, |_, _| Ok(()))
+    }
+
+    /// [`Self::open`], checking the entry count and estimated index bytes before allocating it.
+    pub fn open_checked(zip: &'a [u8], max_files: usize, check: impl FnOnce(usize, u64) -> Result<(), ReadError>) -> Result<Self, ReadError> {
+        Self::list(Input::Memory(zip), max_files, check)
     }
 
     /// The archive of `len` bytes that `read` gives in parts, with at most `max_files` files: `read`
@@ -223,11 +228,21 @@ impl<'a> Archive<'a> {
     /// Opening reads the end of the archive (up to 64 KiB plus the fixed end record) and its list
     /// of files. These reads can include bytes of files that weren't requested.
     pub fn open_parts(len: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a, max_files: usize) -> Result<Self, ReadError> {
-        let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
-        Self::list(Input::Parts { len, read: Box::new(read) }, max_files)
+        Self::open_parts_checked(len, read, max_files, |_, _| Ok(()))
     }
 
-    fn list(zip: Input<'a>, max_files: usize) -> Result<Self, ReadError> {
+    /// [`Self::open_parts`], with the index check of [`Self::open_checked`].
+    pub fn open_parts_checked(
+        len: u64,
+        read: impl Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a,
+        max_files: usize,
+        check: impl FnOnce(usize, u64) -> Result<(), ReadError>,
+    ) -> Result<Self, ReadError> {
+        let len = usize::try_from(len).map_err(|_| ReadError::Damaged(String::new()))?;
+        Self::list(Input::Parts { len, read: Box::new(read) }, max_files, check)
+    }
+
+    fn list(zip: Input<'a>, max_files: usize, check: impl FnOnce(usize, u64) -> Result<(), ReadError>) -> Result<Self, ReadError> {
         let damaged = || ReadError::Damaged(String::new());
         // The end record is 22 bytes followed by a comment of at most 65535 bytes: the signature
         // whose comment ends the archive, else the last signature (the archive has bytes after it).
@@ -253,6 +268,7 @@ impl<'a> Archive<'a> {
             return Err(ReadError::TooManyFiles);
         }
         let mut at = start as usize;
+        check(count, index_bytes(count, zip.len().saturating_sub(at)))?;
         let mut entries = Vec::with_capacity(count);
         let mut records = Records::new(&zip);
         for _ in 0..count {
@@ -361,6 +377,13 @@ impl<'a> Archive<'a> {
         }
         Ok(Some(bytes))
     }
+}
+
+/// Estimates room for the entries, hash table, and both copies of the names after UTF-8 decoding.
+fn index_bytes(count: usize, directory: usize) -> u64 {
+    let names = directory.saturating_sub(count * 46).min(count.saturating_mul(u16::MAX as usize));
+    let entry = size_of::<Entry>() + 3 * (size_of::<(String, usize)>() + 1);
+    count as u64 * entry as u64 + names as u64 * 8
 }
 
 /// The entries of an archive written by [`store`] or [`deflate`] (read through its central

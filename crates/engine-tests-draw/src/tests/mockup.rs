@@ -520,7 +520,12 @@ fn the_artwork_follows_the_folds_or_a_depth_picture() {
         s.execute("object.mockup.set", &json!({"id": id.0, "strength": 0})).unwrap();
         assert!(near(artwork(&mut s, id), flat), "{source}");
         s.execute("object.mockup.relief", &json!({"id": id.0, "source": "none"})).unwrap();
-        assert_eq!(info(&mut s, id)["strength"], Value::Null);
+        let at = info(&mut s, id);
+        assert_eq!(at["strength"], Value::Null);
+        // What is reported can be given back, and changes nothing.
+        let steps = undo_steps(&s);
+        s.execute("object.mockup.set", &json!({"id": id.0, "strength": at["strength"]})).unwrap();
+        assert_eq!((undo_steps(&s), info(&mut s, id)), (steps, at), "{source}");
     }
 }
 
@@ -690,6 +695,49 @@ fn releasing_a_mockup_in_a_blend_keeps_one_key() {
     let [group, last] = ids[..] else { panic!("{ids:?}") };
     assert_eq!((released["ids"].clone(), last), (json!([group.0]), other));
     assert_eq!(keys(&s, group), [photo, square]);
+}
+
+/// The opacity, blend mode and effects of a Mockup itself stay on its group around the photo and the
+/// artwork when it is released, also as a key of a blend.
+#[test]
+fn releasing_a_mockup_keeps_its_own_look() {
+    for (effect, in_blend) in [(None, false), (Some("stylize.dropShadow"), false), (Some("pathfinder.add"), false), (None, true)] {
+        let (mut s, photo, square, id) = mockup();
+        let blend = in_blend.then(|| {
+            let other = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+            let made = s.execute("object.blend.make", &json!({"ids": [id.0, other.0], "steps": 1})).unwrap();
+            (id_of(&made), other)
+        });
+        let effects: Vec<_> =
+            effect.iter().map(|effect| vectorcraft_doc::Effect { id: (*effect).into(), params: json!({}), visible: true }).collect();
+        s.edit("Fade Mockup", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            // An effect alone is a look too.
+            if effects.is_empty() {
+                (n.opacity, n.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+            }
+            n.appearance.effects = effects.clone();
+            Ok(())
+        })
+        .unwrap();
+        let what = format!("effect {effect:?}, in a blend {in_blend}");
+        let before = s.doc().unwrap().doc.node(id).unwrap();
+        let look = (before.opacity, before.blend);
+
+        let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+        assert_eq!(released["ids"], json!([id.0]), "{what}");
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        assert_eq!((n.opacity, n.blend), look, "{what}");
+        assert_eq!(n.appearance.effects, effects, "{what}");
+        assert!(n.extras().mockup.is_none(), "{what}");
+        let parts: Vec<_> = n.children().unwrap().iter().map(|c| (c.id, c.opacity)).collect();
+        assert_eq!(parts, [(photo, 1.0), (square, 1.0)], "{what}");
+        if let Some((blend, other)) = blend {
+            let keys: Vec<NodeId> = d.node(blend).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+            assert_eq!(keys, [id, other], "{what}");
+        }
+    }
 }
 
 /// Artwork whose envelope is locked stays locked, also in the group that keeps the envelope's

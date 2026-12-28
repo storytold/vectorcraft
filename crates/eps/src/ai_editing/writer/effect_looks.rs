@@ -295,12 +295,19 @@ impl Writer<'_> {
         if !data || !self.has_room(SPARE_OBJECTS) || pixels > self.look_pixels_left {
             return None;
         }
-        self.look_pixels_left -= pixels;
-        let mut look = self.effect_members(n, &shown, &art, &area, ppi)?;
-        // The dictionary leaves masks at this depth out, which would expose the full tint.
-        if self.nest >= super::MAX_NEST && look.iter().any(|m| m.extras().mask.is_some()) {
+        let deep = self.nest >= super::MAX_NEST;
+        if deep && pixels > self.unwritten_pixels_left {
             return None;
         }
+        let look = self.effect_members(n, &shown, &art, &area, ppi);
+        // The dictionary leaves masks at this depth out, which would expose the full tint. Such a look
+        // leaves its pixels to those that are written.
+        if deep && look.iter().flatten().any(|m| m.extras().mask.is_some()) {
+            self.unwritten_pixels_left -= pixels;
+            return None;
+        }
+        self.look_pixels_left -= pixels;
+        let mut look = look?;
         if self.doc.color_mode == ColorMode::Cmyk && look.iter().any(|m| matches!(m.kind, NodeKind::Image(_))) {
             self.warn(super::CMYK_EFFECT_LOOKS);
         }
@@ -510,6 +517,16 @@ mod tests {
             assert_eq!(w.effect_look(&n, &n, false).map(|look| look.len()), members, "{left}");
             assert_eq!(w.warnings.iter().any(|warning| warning == super::super::EFFECT_LOOKS), members.is_none(), "{left}");
         }
+        // A look whose mask is nested too deep to be written leaves the pixels to the looks after it, and
+        // takes them from a limit of its own.
+        let look_at = |nest: u32| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            (w.effect_pixels, w.nest) = (true, nest);
+            let written = w.effect_look(&n, &n, false).is_some();
+            (written, w.look_pixels_left < MAX_LOOK_PIXELS, w.unwritten_pixels_left < MAX_LOOK_PIXELS)
+        };
+        assert_eq!(look_at(0), (true, true, false));
+        assert_eq!(look_at(super::super::MAX_NEST), (false, false, true));
     }
 
     #[test]

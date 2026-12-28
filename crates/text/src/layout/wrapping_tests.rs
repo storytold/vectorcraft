@@ -1911,6 +1911,48 @@ fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
     assert!((whole - 73.0).abs() < 0.01 && (grown - whole).abs() < 1e-9, "{grown} {whole}");
 }
 
+/// The every-line composer goes on past a line with an aligned inline graphic to a larger character,
+/// which moves the graphic, when that character's em box top is the lower one: its font's em box lies
+/// lower. Past a line without a graphic such a character changes nothing.
+#[test]
+fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
+    use super::shaped::Shaped;
+    use crate::composer::Measure;
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(crate::test_fonts::height_font(true).expect("the test font builds")), 1);
+    let low = db.face(crate::test_fonts::HEIGHT_FAMILY, "Regular").expect("the test face");
+    low.set_ideographic_centre(-0.45);
+    let mut glyphs = full_width("Abc");
+    for g in &mut glyphs {
+        g.leading = 100.0;
+    }
+    glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0 });
+    // An em of 40 pt whose top is 2 pt above the baseline. That of the others is 8.8 pt above it.
+    glyphs[2].sy = 40.0 / low.units_per_em();
+    glyphs[2].face = low;
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((200.0, 200.0).into()),
+        PathEl::LineTo((0.0, 200.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.measure_caps(true);
+    let para = ParaStyle::default();
+    let line = |glyphs: &[SGlyph], end: usize| {
+        let mut measure = Shaped::new(glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        let width = measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width).expect("a line in the frame");
+        (width, measure.may_widen(&state, 0, end))
+    };
+    let ((two, goes_on), (whole, _)) = (line(&glyphs, 2), line(&glyphs, 3));
+    assert!((two - whole).abs() > 1.0, "the character moves the graphic: {two} {whole}");
+    assert!(goes_on, "the line with the character has other room");
+    glyphs[1].inline = None;
+    assert!(!line(&glyphs, 2).1, "no graphic moves");
+}
+
 /// The glyphs of `text`, each 10 pt wide, with Korean words kept whole unless `anywhere` (Korean
 /// Line Break Anywhere on).
 fn korean(text: &str, anywhere: bool) -> Vec<SGlyph> {

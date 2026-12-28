@@ -12,13 +12,13 @@ use super::reader::point;
 
 /// The most lines a multiline style holds.
 const MAX_LINES: usize = 16;
-/// The most bytes of layer and linetype names the parts of all the multilines of a file have
-/// together: each part copies them.
+/// The most bytes of layer and linetype names the parts of all the multilines of one chunk of a drawing
+/// have together: each part copies them.
 const MAX_NAME_BYTES: usize = if cfg!(test) { 64 << 10 } else { 256 << 20 };
 
 const BAD_MULTILINES: &str = "multilines whose points or lines are missing are left out";
 const MANY_LINES: &str = "multilines are limited to 16 lines each";
-const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all are left out";
+const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all for each 64 MB of the drawing are left out";
 const CUT_FILLS: &str = "the fills of multilines with cuts in them come in uncut";
 const MISSING_STYLES: &str = "multilines whose style is missing come in as plain lines";
 const LONG_STYLES: &str = "multilines whose style has a linetype name longer than 1,024 bytes come in as plain lines";
@@ -57,7 +57,7 @@ impl Converter {
         let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.as_str()).filter(|t| !t.is_empty());
         let names = linetypes.fold(self.name_bytes(&own.layer, &own.linetype), |n, t| n.max(self.name_bytes(&own.layer, t)));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
-        if names > MAX_NAME_BYTES {
+        if names > self.chunks.count(MAX_NAME_BYTES) {
             self.warn(LONG_NAMES);
             return vec![];
         }
