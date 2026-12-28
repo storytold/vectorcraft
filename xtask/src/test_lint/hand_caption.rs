@@ -12,10 +12,11 @@
 //! It does not find a caption whose `Text` goes into a local before it is shown or whose response does, one that
 //! is the last expression of a closure or a block, or a caption that the two places write in different ways.
 
+use super::double_borrow::has_left;
 use super::flow::{arguments, path_start, plain_let, receiver};
 use super::{
-    block_statement_close, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_ident, matching, name_at, norm, norm_words,
-    shadow_binding, skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, turbofish_head, words,
+    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_ident, matching,
+    name_at, norm, norm_words, shadow_binding, skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
 /// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
@@ -45,9 +46,15 @@ fn is_grid_cell(m: &[u8], at: usize) -> bool {
 }
 
 /// Whether the `{` at `block` opens the body of a closure whose parameters come after `from`, with a return
-/// type (`|ui, _| -> () {`) or without.
+/// type (`|ui, _| -> () {`) or without, or a block of the expression that is the body (`|ui, _| if on {`).
 fn is_closure_body(m: &[u8], from: usize, block: usize) -> bool {
-    let leads = |pipe: usize| closure_params_end(m, pipe, block).is_some_and(|end| closure_body_start(m, end, m.len()) == block);
+    let leads = |pipe: usize| {
+        let Some(end) = closure_params_end(m, pipe, block) else { return false };
+        let body = closure_body_start(m, end, m.len());
+        // The `|` between the patterns of a match arm starts no closure, and the `=>` comes before the block.
+        let in_expression = || !has_left(m, pipe) && !contains(&m[body..block], b"=>");
+        body == block || body < block && in_expression() && closure_body_end(m, pipe, m.len()).is_some_and(|last| block < last)
+    };
     // The attribute of a parameter (`|#[expect(unused, reason = "…")] ui, _|`) ends the search of its list.
     m[..block].trim_ascii_end().ends_with(b"|") || (from..block).any(|at| m[at] == b'|' && leads(at))
 }
@@ -198,20 +205,34 @@ fn caption_text(m: &[u8], src: &[u8]) -> Option<String> {
     (!matches!(caption, "" | "\"\"")).then(|| caption.to_owned())
 }
 
-/// Normalized code with each string's original text, apart from a colon at the end of the string.
+/// Normalized code with the original text of each string and character, apart from a colon at the end of a
+/// string.
 fn caption_words(m: &[u8], src: &[u8]) -> String {
-    let quotes: Vec<_> = m.iter().enumerate().filter_map(|(at, &c)| (c == b'"').then_some(at)).collect();
     let mut text = String::new();
-    let mut from = 0;
-    for &[open, close] in quotes.as_chunks::<2>().0 {
-        text.push_str(&norm_words(&m[from..=open]));
-        let literal = &src[open + 1..close];
-        text.push_str(&String::from_utf8_lossy(literal.strip_suffix(b":").unwrap_or(literal)));
-        text.push('"');
+    let (mut from, mut at) = (0, 0);
+    while at < m.len() {
+        let Some(close) = literal_close(m, at) else {
+            at += 1;
+            continue;
+        };
+        text.push_str(&norm_words(&m[from..=at]));
+        let literal = &src[at + 1..close];
+        let literal = if m[at] == b'"' { literal.strip_suffix(b":").unwrap_or(literal) } else { literal };
+        text.push_str(&String::from_utf8_lossy(literal));
+        text.push(char::from(m[at]));
         from = close + 1;
+        at = from;
     }
     text.push_str(&norm_words(&m[from..]));
     text
+}
+
+/// The quote that closes the string or the character whose quote is at `open`. `None` for the quote of a
+/// lifetime, whose name the masked code keeps.
+fn literal_close(m: &[u8], open: usize) -> Option<usize> {
+    let quote = Some(m[open]).filter(|c| matches!(c, b'"' | b'\''))?;
+    let close = (open + 1..m.len()).find(|&at| !matches!(m[at], b' ' | b'\n'))?;
+    (m[close] == quote && (quote == b'"' || close > open + 1)).then_some(close)
 }
 
 #[cfg(test)]
@@ -256,6 +277,38 @@ mod tests {
         assert_eq!(lines(&in_grid), [3, 5], "the row in the cell places the captions");
         let typed = in_grid.replacen("\nRow::new().show(ui, |ui, _| {", "\nRow::new().show(ui, |ui, _| -> () {", 1);
         assert_eq!(lines(&typed), [3, 5], "the closure of the row has a return type");
+        let branch = in_grid.replacen("\nRow::new().show(ui, |ui, _| {", "\nRow::new().show(ui, |ui, _| if on {", 1);
+        assert_eq!(lines(&branch), [3, 5], "the closure of the row has a body without braces");
+    }
+
+    #[test]
+    fn a_cell_of_a_grid_can_be_any_kind_of_closure() {
+        let cell = "Text::new(a).show(ui);\nTextField::new(a, bind).show(ui);";
+        let shown = |shape: &str, call: &str| lines(&format!("{call}.show(ui, {});", shape.replacen("CELL", cell, 1)));
+        for shape in [
+            "|ui, _| -> Wrap<{ 3 }> {\nCELL\n}",
+            "|ui, _| -> Result<Wrap<{ 3 }>, E> {\nCELL\n}",
+            "|ui, _| if enabled {\nCELL\n}",
+            "|ui, _| if rows.iter().any(|row| row.on) {\nCELL\n}",
+            "|ui, _| if enabled { ui.separator(); } else {\nCELL\n}",
+            "|ui, _| match kind { A | B | C => {\nCELL\n} _ => {} }",
+            "|ui, _| match kind { | A | B => {\nCELL\n} _ => {} }",
+            "move |ui, _| unsafe {\nCELL\n}",
+        ] {
+            assert_eq!(shown(shape, "Grid::new(&WIDTHS)"), [0; 0], "{shape}");
+            assert_eq!(shown(shape, "Row::new()"), [2], "{shape}");
+        }
+    }
+
+    #[test]
+    fn a_character_in_a_caption_counts() {
+        let pair = |text: &str, control: &str| lines(&format!("Text::new({text}).show(ui);\nTextField::new({control}, bind).show(ui);"));
+        assert_eq!(pair("'A'.to_string()", "'A'.to_string()"), [1]);
+        assert_eq!(pair("'A'.to_string()", "'B'.to_string()"), [0; 0]);
+        assert_eq!(pair(r"key('\'', '\n')", r"key('\'', '\n')"), [1]);
+        assert_eq!(pair(r"key('\'', '\n')", r"key('\'', '\t')"), [0; 0]);
+        assert_eq!(pair("word::<'a>('A', \"Name\")", "word::<'a>('A', \"Name:\")"), [1], "a lifetime is no character");
+        assert_eq!(pair("word::<'a>('A', \"Name\")", "word::<'a>('B', \"Name\")"), [0; 0]);
     }
 
     #[test]
