@@ -2118,12 +2118,14 @@ fn scribble_stops_testing_for_joins_past_its_work_budget() {
     }
     pts.push(Point::new(400.0, 100.0));
     let comb = PathData::single(SubPath::polyline(&pts, true));
-    let params = json!({"angle": 0, "variation": 0, "curviness": 0, "strokeWidth": 1, "spacing": 5});
+    let params = json!({"angle": 0, "overlapVariation": 0, "spacingVariation": 0, "curviness": 0, "strokeWidth": 1, "spacing": 5});
     let b = Rect::new(0.0, 0.0, 400.0, 100.0);
     let joined = crate::stylize::scribble_within(&comb, b, &params, u64::MAX);
     let split = crate::stylize::scribble_within(&comb, b, &params, 0);
     assert!(!joined.is_empty() && !split.is_empty());
-    assert!(split.subpaths.len() >= joined.subpaths.len(), "{} lines without joins, {} with", split.subpaths.len(), joined.subpaths.len());
+    let connector = Point::new(5.0, 5.0);
+    assert_ne!(joined.to_bezpath().winding(connector), 0);
+    assert_eq!(split.to_bezpath().winding(connector), 0);
     assert!(all_finite(&split));
 }
 

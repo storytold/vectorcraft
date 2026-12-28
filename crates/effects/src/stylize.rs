@@ -127,20 +127,20 @@ fn flatten(path: &PathData) -> Vec<Vec<Point>> {
     polys
 }
 
-/// Whether segment `p`–`q` properly crosses an edge of `polys`: its own ends, which lie on the
-/// outline, don't count, nor does running along an edge.
-fn crosses_outline(p: Point, q: Point, polys: &[Vec<Point>]) -> bool {
-    let (p, q) = (p.lerp(q, 1e-3), q.lerp(p, 1e-3));
-    let side = |a: Point, b: Point, c: Point| (b - a).cross(c - a);
-    // Strictly on opposite sides, beyond rounding noise (the sides are areas: length × length).
-    let apart = |s1: f64, s2: f64, eps: f64| (s1 > eps && s2 < -eps) || (s1 < -eps && s2 > eps);
-    let pq = (q - p).hypot();
+/// Test the actual connector. Catmull-Rom handles at the two interior anchors depend only
+/// on these four adjacent points, even if the chain later takes more spans.
+fn join_crosses_outline(pts: [Point; 4], bends: [f64; 4], curviness: f64, variation: f64, polys: &[Vec<Point>]) -> bool {
+    let segment = if curviness == 0.0 && variation == 0.0 {
+        kurbo::PathSeg::Line(kurbo::Line::new(pts[1], pts[2]))
+    } else {
+        let curve =
+            if variation > 0.0 { varied_curves(&pts, &bends, curviness, variation) } else { catmull_rom(&pts, false, curviness / 100.0 * 2.0) };
+        let (a, b) = (&curve.anchors[1], &curve.anchors[2]);
+        kurbo::PathSeg::Cubic(kurbo::CubicBez::new(a.p, a.h_out, b.h_in, b.p))
+    };
     polys.iter().any(|pl| {
-        pl.windows(2).any(|w| {
-            let (a, b) = (w[0], w[1]);
-            let eps = 1e-9 * pq * (b - a).hypot();
-            apart(side(p, q, a), side(p, q, b), eps) && apart(side(a, b, p), side(a, b, q), eps)
-        })
+        pl.windows(2)
+            .any(|w| segment.intersect_line(kurbo::Line::new(w[0], w[1])).iter().any(|hit| hit.segment_t > 1e-9 && hit.segment_t < 1.0 - 1e-9))
     })
 }
 
@@ -232,10 +232,8 @@ pub(crate) fn scribble_within(path: &PathData, b: Rect, p: &Value, join_work: u6
         return PathData::default();
     }
     let step = spacing.max((y1 - y0) / 2000.0);
-    // One zig-zag per region (#1648): a span continues a chain of the previous row as long as the
-    // line from that row's end to this one's start stays inside the shape; otherwise it starts a
-    // chain of its own. So no line crosses a hole or a notch. In a convex shape that line always
-    // stays inside: one chain, as before.
+    // Continue the previous row's zig-zag only when the jittered connector avoids crossing
+    // the outline, including holes and notches (#1648).
     struct Chain {
         pts: Vec<Point>,
         // Each point's curviness noise in [-1, 1].
@@ -275,25 +273,31 @@ pub(crate) fn scribble_within(path: &PathData, b: Rect, p: &Value, join_work: u6
             let pair = if even { [l, r] } else { [r, l] };
             let bend = [noise(seed, row, 4, 3), noise(seed, row, 5, 3)];
             let bend = if even { bend } else { [bend[1], bend[0]] };
-            // Un-jittered ends of the span in drawing order.
-            let (start, end) = if even { (Point::new(a, y), Point::new(bx, y)) } else { (Point::new(bx, y), Point::new(a, y)) };
-            // The nearest chain of the previous row that this span can join without leaving
-            // the shape.
-            let prev = row.checked_sub(1);
-            let pick = last
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    Some(chains[k].row) == prev
-                        && match join_work.checked_sub(edges) {
-                            Some(left) => {
-                                join_work = left;
-                                !crosses_outline(chains[k].end, start, &polys)
-                            }
-                            None => false,
-                        }
-                })
-                .min_by(|&i, &j| (chains[i].end - start).hypot().total_cmp(&(chains[j].end - start).hypot()));
+            let [start, end] = pair;
+            // Bound visits too, including chains another span already took. Once the budget
+            // runs out keep the nearest acceptable candidate seen so far.
+            let mut pick = None;
+            let mut best = f64::INFINITY;
+            for &k in &last {
+                let Some(left) = join_work.checked_sub(edges) else { break };
+                join_work = left;
+                let c = &chains[k];
+                let distance = (c.end - start).hypot();
+                if c.row == row || distance >= best {
+                    continue;
+                }
+                let n = c.pts.len();
+                if !join_crosses_outline(
+                    [c.pts[n - 2], c.end, start, end],
+                    [c.bends[n - 2], c.bends[n - 1], bend[0], bend[1]],
+                    curviness,
+                    curvy_var,
+                    &polys,
+                ) {
+                    best = distance;
+                    pick = Some(k);
+                }
+            }
             match pick {
                 Some(k) => {
                     let c = &mut chains[k];
@@ -355,4 +359,18 @@ fn varied_curves(pts: &[Point], bends: &[f64], curviness: f64, variation: f64) -
         a.h_out = a.p + (a.h_out - a.p) * k;
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_curved_connector_can_cross_where_its_chord_is_clear() {
+        let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from);
+        let edges = [vec![Point::new(11.0, -1.0), Point::new(11.0, 11.0)]];
+        assert!(!join_crosses_outline(pts, [0.0; 4], 0.0, 0.0, &edges));
+        assert!(join_crosses_outline(pts, [0.0; 4], 100.0, 0.0, &edges));
+        assert!(join_crosses_outline(pts, [1.0; 4], 0.0, 100.0, &edges));
+    }
 }
