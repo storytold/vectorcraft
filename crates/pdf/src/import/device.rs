@@ -93,6 +93,17 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush_glyphs();
         self.flush_type3();
         let walked = self.walked(false);
+        // A form drawn over and over repeats its paths: each drawing is charged for its anchors
+        // (an object per `ELEMENTS_PER_OBJECT`) before they are copied, on top of the object itself.
+        let cost = path.elements().len() / super::entry::ELEMENTS_PER_OBJECT;
+        let Some(left) = self.objects_left.checked_sub(cost) else {
+            self.flush_text();
+            self.path_overprint();
+            self.objects_left = 0;
+            self.warn(super::entry::TOO_MANY_OBJECTS);
+            return;
+        };
+        self.objects_left = left;
         // Check the actual stroke before trying to join it to a preceding text fill. That
         // optimization keeps an average-width editable stroke, which may lose the visible part
         // of a nonuniform stroke whose path is outside the artboard.
@@ -104,15 +115,6 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         self.flush_text();
-        // A form drawn over and over repeats its paths: each drawing is charged for its anchors
-        // (an object per `ELEMENTS_PER_OBJECT`) before they are copied, on top of the object itself.
-        let cost = path.elements().len() / super::entry::ELEMENTS_PER_OBJECT;
-        let Some(left) = self.objects_left.checked_sub(cost) else {
-            self.objects_left = 0;
-            self.warn(super::entry::TOO_MANY_OBJECTS);
-            return;
-        };
-        self.objects_left = left;
         let overprint = self.path_overprint();
         let mut bp = path.clone();
         bp.apply_affine(transform);
