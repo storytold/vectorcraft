@@ -314,17 +314,26 @@ impl Stream<'_> {
         if offset < self.pos {
             // Entries out of order or overlapping (only hand-made files): unpack again from the
             // start.
-            let mut dec = GzDecoder::new(self.file);
-            let skipped = io::copy(&mut (&mut dec).take(self.at.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
-            // The replay also costs the compressed bytes it reads, which blocks that unpack to little
-            // or nothing (empty stored blocks) make far more than the bytes they give: charged too.
-            let read = (self.file.len() - dec.get_ref().len()) as u64;
+            // Bound the compressed input as well as the expanded prefix. Empty stored
+            // blocks can consume the input allowance without producing a single byte.
+            let mut dec = flate2::bufread::GzDecoder::new(self.file.take(self.left));
+            // Include the gap up to this entry: the decoder can consume its compressed
+            // representation while returning the first few bytes of the prefix.
+            let prefix = self.at.saturating_add(offset);
+            let replay = io::copy(&mut (&mut dec).take(prefix.min(self.left.saturating_add(1))), &mut io::sink());
+            let read = self.left - dec.get_ref().limit();
+            if read == self.left && !dec.get_ref().get_ref().is_empty() && !matches!(replay, Ok(n) if n >= prefix) {
+                return Err(FormatError::TooBig);
+            }
+            let skipped = replay.map_err(damaged)?;
+            // The remaining stream is consumed by the normal entry and gap accounting.
+            dec.get_mut().set_limit(u64::MAX);
             self.spend(skipped.max(read))?;
-            if skipped < self.at {
+            if skipped < prefix {
                 return Ok(None);
             }
             self.r = Box::new(dec);
-            self.pos = 0;
+            self.pos = offset;
         }
         let gap = offset - self.pos;
         if self.skip(gap)? < gap {
@@ -415,7 +424,7 @@ mod tests {
         };
         let mut body = b"{}".to_vec();
         body.extend(crate::BLOB_MAGIC);
-        let tail = [7u8, 8];
+        let tail = [0u8, 7, 8];
         let mut file = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
         // 4000 blocks of no data, 20,000 bytes that unpack to nothing.
         for _ in 0..4000 {
@@ -434,8 +443,9 @@ mod tests {
             u.entries_within(wanted, work)
         };
         // An entry inside the one before it starts the stream over.
-        let wanted = [[0, 2], [1, 1]];
-        assert_eq!(read(&wanted, 1 << 20).unwrap(), vec![Some(Arc::new(tail.to_vec())), Some(Arc::new(vec![8]))]);
+        // Leave a one-byte gap so the three bytes copied fit within the three bytes visited.
+        let wanted = [[1, 2], [2, 1]];
+        assert_eq!(read(&wanted, 1 << 20).unwrap(), vec![Some(Arc::new(vec![7, 8])), Some(Arc::new(vec![8]))]);
         assert!(matches!(read(&wanted, 8000), Err(FormatError::TooBig)));
     }
 
