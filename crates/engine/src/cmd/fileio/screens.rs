@@ -540,6 +540,7 @@ fn share_pens(rows: &mut [Row], items: &[Item], base: crate::cmd::links::LinkBas
                     pens.push(pen);
                 }
             }
+            // test-lint: allow silent-cut the caller adds MANY_COLORS to the warnings
             if more && pens.len() == MAX_PENS {
                 break;
             }

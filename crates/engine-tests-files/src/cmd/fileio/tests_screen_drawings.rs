@@ -76,7 +76,8 @@ fn a_dwg_row_writes_a_drawing_of_each_artboard() {
     }
     let r = run(&mut s, "document.exportForScreens", json!({"formats": [{"format": "dwg", "version": "2000", "suffix": "@2x"}]}));
     assert_eq!(names(&r), ["Artboard-1.dwg", "Artboard-2.dwg"]);
-    assert!(files(&r).iter().all(|(_, bytes)| bytes.starts_with(b"AC1015")));
+    let versions: Vec<Vec<u8>> = files(&r).iter().map(|(_, bytes)| bytes[..6].to_vec()).collect();
+    assert_eq!(versions, [b"AC1015", b"AC1015"]);
     let e = s.execute("document.exportForScreens", &json!({"formats": [{"format": "dwg", "version": "r12"}]})).unwrap_err().to_string();
     assert!(e.contains("r12"), "{e}");
 }

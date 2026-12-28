@@ -1214,7 +1214,7 @@ fn zip_with_images(r: Value) -> Result<Value, String> {
     let [first, _, ..] = returned else { return Ok(r) };
     let mut files: Vec<(&str, Vec<u8>)> = Vec::with_capacity(returned.len());
     for file in returned {
-        let bytes = file["dataBase64"].as_str().and_then(|data| vectorcraft_format::base64_decode(data));
+        let bytes = file["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode);
         files.push((file["name"].as_str().unwrap_or_default(), bytes.ok_or("the export returned unreadable data")?));
     }
     let zip = fileio::zip::deflate(&files, fileio::zip::FIXED_TIME, cancel::is_cancelled);
