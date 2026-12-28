@@ -1264,11 +1264,17 @@ impl OutputFiles {
             || (verify_contents
                 && self.hashes.iter().any(|(path, before)| match before {
                     OutputFingerprint::Read(size, hash) => fileio::hash_file(path, *size).as_ref() != Some(hash),
-                    OutputFingerprint::Unreadable { max_size } => {
-                        fileio::file_stamp(path).is_some_and(|(size, _)| size <= *max_size && fileio::hash_file(path, size).is_some())
-                    }
+                    OutputFingerprint::Unreadable { max_size } => fileio::file_stamp(path)
+                        .is_some_and(|(size, _)| can_retry_output_read(size, *max_size) && fileio::hash_file(path, size).is_some()),
                 }))
     }
+}
+
+/// Allows an output read of `size` bytes to be retried within the recorded limit, or, for a linked document
+/// refused at [`MAX_FILE`](super::place::document::MAX_FILE), within the room there is for it now.
+fn can_retry_output_read(size: u64, max_size: u64) -> bool {
+    use super::place::document::{MAX_FILE, file_room};
+    size <= max_size || (max_size == MAX_FILE as u64 && size <= file_room(size) as u64)
 }
 
 /// Record the state before trying the file, so a change during preparation invalidates the result.
@@ -7072,18 +7078,49 @@ mod tests {
         assert!(files.changed(true), "the saved read failure is retried");
     }
 
+    /// A large linked document with unchanged metadata can be retried once it fits in free memory.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn output_does_not_retry_oversized_failed_reads() {
-        let dir = Folder::new("output-oversized-read-failure");
-        let path = dir.file("linked");
-        write(&path, b"linked artwork");
+    fn output_retries_large_linked_documents_when_memory_allows() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("output-memory-read-failure");
+        let path = dir.file("large.vectorcraft");
+        let max_size = MAX_FILE as u64;
+        std::fs::File::create(&path).unwrap().set_len(max_size + 1).unwrap();
         let ((), files) = OutputFiles::capture(|| {
             watch_output_file(&path);
-            // Model a sharing violation using a small read limit.
-            watch_output_read_failure(&path, 4);
+            watch_output_read_failure(&path, max_size);
         });
-        assert!(!files.changed(true), "unlocking an oversized candidate cannot make it usable");
+        let size = fileio::file_stamp(&path).unwrap().0;
+        with_free(Some(0), None, || {
+            assert!(!can_retry_output_read(size, max_size));
+            assert!(!files.changed(true));
+        });
+        // Check eligibility without hashing the sparse file.
+        assert!(with_free(Some(SPARE_MEMORY + size), None, || can_retry_output_read(size, max_size)));
+        // A file with a limit of its own keeps it.
+        assert!(!with_free(Some(SPARE_MEMORY + size), None, || can_retry_output_read(size, 4)));
+    }
+
+    /// Shrinking a file into the read allowance makes it eligible even with its current stamp.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn output_does_not_retry_oversized_failed_reads() {
+        use vectorcraft_doc::source::with_free;
+
+        let dir = Folder::new("output-oversized-read-failure");
+        let path = dir.file("linked.vectorcraft");
+        let max_size = super::super::place::document::MAX_FILE as u64;
+        std::fs::File::create(&path).unwrap().set_len(max_size + 1).unwrap();
+        let ((), mut files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            watch_output_read_failure(&path, max_size);
+        });
+        assert!(!with_free(Some(0), None, || files.changed(true)));
         write(&path, b"art");
+        files.assume_current_stamps();
         assert!(files.changed(true), "shrinking the file makes it eligible for preparation again");
     }
 

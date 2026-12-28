@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
+use vectorcraft_doc::source::{SourceError, need_memory};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
 use super::clipboard::resources::Imported;
@@ -50,7 +51,8 @@ pub const LIBRARY_EXT: &str = "vclibrary";
 pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
 /// The name of a library made without one.
 const DEFAULT_NAME: &str = "My Library";
-/// Bytes a library file may have when read or written (graphics with large images included).
+/// Bytes a library file may have when read or written (graphics with large images included), without a
+/// look at the free memory, and the most in the web app ([`fits`]).
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
@@ -477,10 +479,11 @@ impl Libraries {
     fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
         let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
-            return match serde_json::to_writer(Room(max_file()), lib) {
-                Ok(()) => Ok(None),
-                Err(_) => Err(EngineError::Other(too_large()).into()),
-            };
+            let length = checked_file_len(lib).map_err(EngineError::Other)?;
+            if length > max_file() {
+                build_file_text(lib).map_err(EngineError::Other)?;
+            }
+            return Ok(None);
         };
         let text = file_text(lib).map_err(EngineError::Other)?;
         let written = crate::file_access::unconfined(|| {
@@ -990,11 +993,13 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`file_text`] and [`read_library`] allow in a test, in place of [`MAX_FILE`].
+    /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many times a library's text was built.
+    pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes a library's file may have: [`MAX_FILE`], or fewer in a test.
+/// The bytes one chunk of a library's file may have: [`MAX_FILE`], or fewer in a test.
 fn max_file() -> u64 {
     #[cfg(test)]
     return MAX_FILE_IN_TEST.get();
@@ -1002,23 +1007,82 @@ fn max_file() -> u64 {
     MAX_FILE
 }
 
+/// Can a library's file of `len` bytes be read? One of more than [`max_file`] bytes needs free memory for
+/// its text and for the library read from it, and is not read in the web app.
+fn fits(len: u64) -> bool {
+    len <= max_file() || (!cfg!(target_family = "wasm") && need_memory(len.saturating_mul(2)).is_ok())
+}
+
+/// Can the library's file `text`, now in memory, be parsed? One that [`fits`] only with a look at the
+/// free memory also needs room for its values: a long list of small ones takes many times its text.
+fn parses(text: &[u8]) -> bool {
+    text.len() as u64 <= max_file() || (!cfg!(target_family = "wasm") && need_memory(values_memory(text)).is_ok())
+}
+
+/// Explains why a library file exceeds the read allowance.
+fn library_read_refusal() -> String {
+    if cfg!(target_family = "wasm") { format!("the file is larger than {} MB", MAX_FILE >> 20) } else { SourceError::Memory.to_string() }
+}
+
+/// The most memory the values of the JSON `text` take, in bytes: its strings, and what each object, list
+/// and further item or member takes beside them.
+fn values_memory(text: &[u8]) -> u64 {
+    const OBJECT: u64 = 4 << 10;
+    const VALUE: u64 = 128;
+    let (mut in_string, mut escaped) = (false, false);
+    let mut memory = text.len() as u64;
+    for b in text {
+        if in_string {
+            in_string = escaped || *b != b'"';
+            escaped = !escaped && *b == b'\\';
+        } else {
+            in_string = *b == b'"';
+            let more = match b {
+                b'{' => OBJECT,
+                b'[' | b',' => VALUE,
+                _ => 0,
+            };
+            memory = memory.saturating_add(more);
+        }
+    }
+    memory
+}
+
 fn too_large() -> String {
-    format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    if cfg!(target_family = "wasm") {
+        format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    } else {
+        format!("the library's file could not be read again: {}", SourceError::Memory)
+    }
 }
 
-/// The text of `lib`'s file. An error when it has more than [`max_file`] bytes: the file could not
-/// be read again.
+/// The text of `lib`'s file. An error when the file could not be read again ([`fits`], [`parses`]).
 fn file_text(lib: &Library) -> std::result::Result<String, String> {
-    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
-    if text.len() as u64 > max_file() { Err(too_large()) } else { Ok(text) }
+    checked_file_len(lib)?;
+    build_file_text(lib)
 }
 
-/// Takes at most this many bytes, keeping none: measures a library's file without its text.
-struct Room(u64);
+/// Measures the serialized file and checks that memory has room for it.
+fn checked_file_len(lib: &Library) -> std::result::Result<u64, String> {
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, lib).map_err(|e| e.to_string())?;
+    if fits(length.0) { Ok(length.0) } else { Err(too_large()) }
+}
 
-impl std::io::Write for Room {
+/// Builds the library text after its length was checked, then checks that its values can be read.
+fn build_file_text(lib: &Library) -> std::result::Result<String, String> {
+    #[cfg(test)]
+    FILE_TEXT_BUILDS.set(FILE_TEXT_BUILDS.get() + 1);
+    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
+    if parses(text.as_bytes()) { Ok(text) } else { Err(too_large()) }
+}
+
+/// Counts the bytes written to it and keeps none: measures a library's file without its text.
+struct Length(u64);
+
+impl std::io::Write for Length {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_sub(bytes.len() as u64).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        self.0 = self.0.saturating_add(bytes.len() as u64);
         Ok(bytes.len())
     }
 
@@ -1092,8 +1156,17 @@ fn thumbnail_ok(b64: &str) -> bool {
 /// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
 fn read_library(path: &str) -> Option<Library> {
     let bytes = crate::file_access::unconfined(|| {
-        super::fileio::file_stamp(path).filter(|(len, _)| *len <= max_file()).and_then(|_| super::fileio::read_file(path).ok())
+        let (len, _) = super::fileio::file_stamp(path)?;
+        if !fits(len) {
+            log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+            return None;
+        }
+        super::fileio::read_file(path).ok()
     })?;
+    if !parses(&bytes) {
+        log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+        return None;
+    }
     let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
     lib.sanitize();
     Some(lib)
@@ -3138,19 +3211,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.import";
-    let too_big = || bad(C, format!("the file is larger than {} MB", MAX_FILE >> 20));
+    let too_big = || bad(C, library_read_refusal());
     let bytes: std::borrow::Cow<[u8]> = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => {
-            if super::fileio::file_stamp(path).is_some_and(|(len, _)| len > MAX_FILE) {
+            if super::fileio::file_stamp(path).is_some_and(|(len, _)| !fits(len)) {
                 return Err(too_big());
             }
             super::fileio::read_file(path)?.into()
         }
         (None, Some(text), _) => text.as_bytes().into(),
-        (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into(),
+        (None, None, Some(b64)) => {
+            if !fits(vectorcraft_format::base64_decoded_len(b64)) {
+                return Err(too_big());
+            }
+            vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into()
+        }
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    if bytes.len() as u64 > MAX_FILE {
+    if !parses(&bytes) {
         return Err(too_big());
     }
     let not_library = |e: String| bad(C, format!("not a library file: {e}"));

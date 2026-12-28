@@ -173,7 +173,7 @@ fn failed(mode: Mode, name: &str, e: impl std::fmt::Display) -> EngineError {
 }
 
 /// How much of a file [`detect`] is given: more than its content checks read.
-const SNIFF_BYTES: usize = 64 << 10;
+pub(crate) const SNIFF_BYTES: usize = 64 << 10;
 
 /// Refuses `document.open`'s `dataBase64` in `p` before it is decoded when it holds a file past
 /// [`import::MAX_INPUT_BYTES`] that only an importer reads, by the rule of `read_path`.
@@ -222,6 +222,9 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     let explicit = named(p, cmd)?.is_some();
     if explicit {
         return read_for_importer(path, mode);
+    }
+    if mode == Mode::Place {
+        crate::cmd::place::document::check_placed_file(path, cmd)?;
     }
     if !importer_reads(&extension(path), mode) {
         return super::access::read_file_with(path, true, Some(mode));
