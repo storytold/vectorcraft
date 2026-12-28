@@ -302,6 +302,7 @@ struct Shape {
     dy: f64,
     moved: bool,
     inverted: bool,
+    dilated: bool,
     /// Made solid first: any alpha is full.
     solid: bool,
     /// Alpha was scaled by the recorded gain to preserve pixel coverage at the edge of the least
@@ -310,7 +311,7 @@ struct Shape {
 }
 
 impl Shape {
-    /// Unblurred, unmoved and uninverted, whatever its alpha was multiplied by.
+    /// Unblurred, unmoved, uninverted and undilated, whatever its alpha was multiplied by.
     fn plain(self) -> bool {
         self == Shape { solid: self.solid, normalized: self.normalized, ..Shape::default() }
     }
@@ -333,7 +334,9 @@ enum V {
         opacity: f32,
         clipped: bool,
     },
-    /// The source inside its own blurred silhouette (σ).
+    /// The source inside its blurred raw alpha, before the legacy Feather's final clip.
+    RawFeather(f64),
+    /// A Feather with its fade and clip applied.
     Feathered(f64),
     /// The solid silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
     Fade(f64, usize),
@@ -433,8 +436,14 @@ impl V {
             {
                 V::Paint { shape, color, opacity, clipped: true }
             }
-            (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted && !s.normalized => V::Feathered(s.sd),
-            (f @ V::Feathered(_), V::Alpha(s)) if s.plain() && !s.normalized => f,
+            (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted && !s.normalized && !s.dilated => {
+                if s.solid {
+                    V::Feathered(s.sd)
+                } else {
+                    V::RawFeather(s.sd)
+                }
+            }
+            (V::RawFeather(sd), V::Alpha(s)) if s == Shape::default() => V::Feathered(sd),
             (V::Graphic, V::Stack(steps)) if feather_sd(&steps)? == 0.0 => V::Feathered(0.0),
             (V::Stack(steps), V::Alpha(s)) if s == (Shape { solid: true, ..Shape::default() }) => V::ClippedFade(feather_sd(&steps)?),
             (V::Graphic, V::ClippedFade(0.0)) => V::Feathered(0.0),
@@ -457,8 +466,8 @@ impl V {
         let colour_only = [r, g, b].iter().all(|row| row.iter().take(4).all(|v| *v == 0.0));
         let alpha_only = a.iter().take(3).all(|v| *v == 0.0) && a.get(4) == Some(&0.0);
         let (Some(cr), Some(cg), Some(cb), Some(k)) = (r.get(4), g.get(4), b.get(4), a.get(3)) else { return None };
-        // A glow drawn stronger than its normalized silhouette is no live effect: opacity stops at 100%.
-        let stronger = shape.normalized && *k > 1.0;
+        // Blurring a solid silhouette gives it fractional alpha again.
+        let stronger = (shape.normalized || shape.solid && shape.sd > 0.0) && *k > 1.0;
         (colour_only && alpha_only && !stronger).then(|| V::Paint {
             shape,
             color: Color::rgb(cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0)),
@@ -524,8 +533,8 @@ fn even_space(ts: Affine) -> bool {
     (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c))
 }
 
-/// `filters` (in the order they apply) as the live effects they draw as ([`effects`]), in user space
-/// mapped to the document by `ts`; `None` when they draw as none.
+/// The live effects for `filters` in order, mapped to the document by `ts`.
+/// Returns `None` if any filter cannot be represented as a live effect.
 pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>) -> Option<Vec<Effect>> {
     effects(filters, ts, metadata, Blurs::Exact)
 }
@@ -686,15 +695,14 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                 let srgb = p.color_interpolation() == ColorInterpolation::SRGB;
                 transferred(input(c.input())?, [c.func_r(), c.func_g(), c.func_b(), c.func_a()], srgb, glow_gain)?
             }
-            // Our Outer Glow's silhouette grown by a quarter raster pixel (`export`): a dilation of a
-            // plain silhouette by up to that much at 72 ppi is that step.
+            // Outer Glow grows its silhouette by up to a quarter point.
             Kind::Morphology(m)
                 if m.operator() == MorphologyOperator::Dilate
                     && m.radius_x().get() == m.radius_y().get()
                     && f64::from(m.radius_x().get()) * k <= 0.25 + 1e-6 =>
             {
                 match input(m.input())? {
-                    V::Alpha(s) if s.plain() && !s.normalized => V::Alpha(s),
+                    V::Alpha(s) if s.plain() && !s.normalized => V::Alpha(Shape { dilated: true, ..s }),
                     _ => return None,
                 }
             }
@@ -738,10 +746,12 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
             // A step with a region of its own can cut the art, which a Feather doesn't.
-            V::Feathered(_) if f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
-            V::Feathered(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
+            V::Feathered(_) | V::RawFeather(_) if f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
+            V::Feathered(sd) | V::RawFeather(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::Stack(layers) => match layers.as_slice() {
-                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
+                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic]
+                    if !shape.inverted && !shape.normalized && !(shape.moved && shape.dilated) =>
+                {
                     let (color, opacity) = paint(*color, *opacity);
                     if shape.moved {
                         let v = along(shape.dx, shape.dy);
@@ -759,7 +769,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
                     let p = json!({ "x": num(v.x), "y": num(v.y), "blur": radius(*sd)?, "shade": "darkness", "darkness": darkness, "opacity": opacity, "mode": mode });
                     ("stylize.dropShadow", p)
                 }
-                [V::Graphic, V::Paint { shape, color, opacity, clipped: true }] if !shape.moved => {
+                [V::Graphic, V::Paint { shape, color, opacity, clipped: true }] if !shape.moved && !shape.dilated => {
                     let (color, opacity) = paint(*color, *opacity);
                     let source = if shape.inverted { "edge" } else { "center" };
                     ("stylize.innerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode, "source": source }))

@@ -647,6 +647,26 @@ fn drop_shadow_chains_become_drop_shadows() {
     }
 }
 
+#[test]
+fn boosted_solid_silhouettes_and_dilated_shadows_stay_filters() {
+    let solid = r#"<feComponentTransfer in="SourceAlpha" result="solid"><feFuncA type="linear" slope="255"/></feComponentTransfer>"#;
+    let dilate = r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25" result="grown"/>"#;
+    let offset = r#"<feOffset dx="4" dy="5"/>"#;
+    for (first, input, movement, gain, id) in [
+        ("", "SourceAlpha", offset, 2, "stylize.dropShadow"),
+        ("", "SourceAlpha", "", 2, "stylize.outerGlow"),
+        (solid, "solid", offset, 2, "svg.filter"),
+        (solid, "solid", "", 2, "svg.filter"),
+        (dilate, "grown", offset, 1, "svg.filter"),
+    ] {
+        let (d, w) = open(&format!(
+            r##"<defs><filter id="s">{first}<feGaussianBlur in="{input}" stdDeviation="2"/>{movement}<feColorMatrix values="0 0 0 0 1  0 0 0 0 0  0 0 0 0 0  0 0 0 {gain} 0" result="c"/><feMerge><feMergeNode in="c"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="40" fill="#08f" fill-opacity="0.5" filter="url(#s)"/>"##
+        ));
+        assert!(w.is_empty(), "{w:?}");
+        assert!(matches!(effects(&d).as_slice(), [e] if e.id == id), "{first} {movement} {gain}");
+    }
+}
+
 /// A proportional RGB filter is not additive Darkness. A fully black shadow remains
 /// recognizable, while other proportional transforms are kept as SVG filters rather than
 /// misrepresented.
@@ -891,12 +911,15 @@ fn exported_effects_import_as_the_same_effects() {
 /// A Feather filter as earlier versions wrote it.
 #[test]
 fn an_older_exports_feather_filter_becomes_the_effect() {
-    let (d, w) = open(
-        r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="5" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in" result="f"/><feComposite in="f" in2="SourceAlpha" operator="in"/></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#f)"/>"##,
-    );
+    let written = r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="5" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in" result="f"/><feComposite in="f" in2="SourceAlpha" operator="in"/></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" filter="url(#f)"/>"##;
+    let (d, w) = open(written);
     assert!(w.is_empty(), "{w:?}");
     let fx = vectorcraft_effects::raster_effects(&art(&d)[0].appearance.effects);
     assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius, wide: false }] if *radius == 10.0), "{fx:?}");
+    let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
+    let (d, w) = open(&clipped_again);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(matches!(effects(&d).as_slice(), [e] if e.id == "svg.filter"));
 }
 
 /// The Feather our export writes fades along a solid silhouette. Without that step the filter leaves
@@ -916,10 +939,9 @@ fn a_feather_filter_without_its_solid_step_stays_a_filter() {
     }
 }
 
-/// A Feather blurs sRGB values, and only its own blur is in its filter. A filter that blurs linear RGB
-/// values, blurs its source once more or cuts the art to a step's region looks different and stays a filter.
+/// Changes to the Feather's blur, silhouette, or clip stay in the SVG filter.
 #[test]
-fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
+fn a_feather_filter_that_changes_the_fade_stays_a_filter() {
     let feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 4.0}), visible: true };
     let written = export(&faded_square(1.0, BlendMode::Normal, &[feather], false), &ExportOptions::default());
     let own = r#"<feGaussianBlur in="SourceGraphic" stdDeviation="2"/>"#;
@@ -927,7 +949,20 @@ fn a_feather_filter_that_blurs_otherwise_stays_a_filter() {
     let twice = written.replace(own, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/><feGaussianBlur stdDeviation="2"/>"#);
     // A last step that shows only the left half of the square.
     let cut = written.replace(r#"in2="fade" operator="in"/>"#, r#"in2="fade" operator="in" x="70" y="30" width="30" height="60"/>"#);
-    for (svg, id) in [(&written, "stylize.feather"), (&linear, "svg.filter"), (&twice, "svg.filter"), (&cut, "svg.filter")] {
+    let clipped_again = written.replace("</filter>", r#"<feComposite in2="SourceAlpha" operator="in"/></filter>"#);
+    let grown = written.replacen(
+        r#"<feGaussianBlur in="shape""#,
+        r#"<feMorphology in="shape" operator="dilate" radius="0.25" result="grown"/><feGaussianBlur in="grown""#,
+        1,
+    );
+    for (svg, id) in [
+        (&written, "stylize.feather"),
+        (&linear, "svg.filter"),
+        (&twice, "svg.filter"),
+        (&cut, "svg.filter"),
+        (&clipped_again, "svg.filter"),
+        (&grown, "svg.filter"),
+    ] {
         assert_eq!(svg == &written, id == "stylize.feather", "{svg}");
         let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
         assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id], "{svg}");
@@ -1157,6 +1192,33 @@ fn feather_and_inner_glow_see_blur_in_drawn_brush_art() {
                     assert_eq!(glow_gains(&svg), if blurred { &[][..] } else { &["255"][..] }, "{on_stroke}: {svg}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn an_inner_glow_uses_only_the_drawn_brush_tiles() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    for closed in [true, false] {
+        let mut d = Document::new(200.0, 120.0);
+        let side = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut start = side.clone();
+        start.id = d.alloc_id();
+        start.appearance.fill_mut().unwrap().opacity = 0.4;
+        let brush = Brush { name: "Tiles".into(), kind: BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() }) };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let path = if closed { "M50 40H150V80H50Z" } else { "M50 60H150" };
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg(path).unwrap());
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Tiles".into());
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let gains = glow_gains(&svg);
+        if closed {
+            assert!(gains.is_empty(), "{svg}");
+        } else {
+            assert_eq!(gains, ["255"], "{svg}");
         }
     }
 }
@@ -1403,7 +1465,12 @@ fn an_older_exports_inner_glow_filter_reopens_live() {
     let clip = r#"<feComposite in2="SourceAlpha" operator="in" result="paint"/>"#;
     let twice = written.replace(clip, &format!(r#"<feComposite in2="SourceAlpha" operator="in"/>{clip}"#));
     assert_ne!(twice, written);
-    for (body, id) in [(written, "stylize.innerGlow"), (&twice, "svg.filter")] {
+    let grown = written.replace(
+        r#"<feComponentTransfer in="SourceAlpha">"#,
+        r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25"/><feComponentTransfer>"#,
+    );
+    assert_ne!(grown, written);
+    for (body, id) in [(written, "stylize.innerGlow"), (&twice, "svg.filter"), (&grown, "svg.filter")] {
         let (d, warnings) = open(body);
         assert!(warnings.is_empty(), "{warnings:?}");
         let read: Vec<_> = art(&d).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
@@ -1457,11 +1524,20 @@ fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
         assert!(resvg_render(&repeated, 200, 120).over_white(50, 60)[2] > exported[1]);
         // Missing or mismatched gains and altered clips keep their SVG filter.
         let unmarked = translucent.replace(r#" data-vc-glow-gain="2""#, "");
+        let strengthened = |svg: &str| {
+            let changed = svg.replace(
+                r##"<feFlood flood-color="#ffff00" flood-opacity="1"/><feComposite in2="glow" operator="in"/>"##,
+                r#"<feColorMatrix in="glow" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 0  0 0 0 2 0"/>"#,
+            );
+            assert_ne!(changed, svg);
+            changed
+        };
         for other in [
             unmarked.clone(),
             translucent.replace("data-vc-glow-gain=\"2\"", "data-vc-glow-gain=\"two\""),
             translucent.replace("data-vc-glow-gain=\"2\"", "data-vc-glow-gain=\"NaN\""),
             translucent.replace("slope=\"2\"", "slope=\"3\""),
+            translucent.replacen("<feComponentTransfer", r#"<feFlood flood-opacity="0"/><feComponentTransfer"#, 1),
             translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
             repeated,
             // Unclipped and below the art, as an Outer Glow is.
@@ -1475,10 +1551,8 @@ fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
                     r#"<feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/>"#,
                 ),
             // Twice as strong as the silhouette: opacity can't say that.
-            translucent.replace(
-                r##"<feFlood flood-color="#ffff00" flood-opacity="1"/><feComposite in2="glow" operator="in"/>"##,
-                r#"<feColorMatrix in="glow" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 0  0 0 0 2 0"/>"#,
-            ),
+            strengthened(&translucent),
+            strengthened(&unmarked.replace(r#"slope="2""#, r#"slope="255""#)),
         ] {
             assert_ne!(other, translucent);
             let (back, w) = import_with_report(&other).unwrap();
@@ -1546,6 +1620,17 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     if let Paint::Gradient(g) = &mut dithered.appearance.fill_mut().unwrap().paint {
         g.gradient.dither = true;
     }
+    let clear = GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, blue) }).to_vec(),
+    ));
+    let mut clear_fill = square(0.5);
+    let mut fill = clear_fill.appearance.fill_mut().unwrap().clone();
+    fill.paint = Paint::Gradient(Box::new(clear.clone()));
+    clear_fill.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+    let mut clear_stroke = square(0.5);
+    let stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(clear)), 2.0);
+    clear_stroke.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
     for (what, n, gain) in [
         ("a gradient drawn as an image", dithered, "255"),
         ("a group", faint_group, "4"),
@@ -1553,6 +1638,8 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
         ("a stroke outside its path", outside, "4"),
         ("a gradient", faded(0.5), "2"),
         ("a gradient that fades out", faded(0.0), "255"),
+        ("a transparent gradient fill", clear_fill, "2"),
+        ("a transparent gradient stroke", clear_stroke, "2"),
     ] {
         for source in ["edge", "center"] {
             let glow = Effect {

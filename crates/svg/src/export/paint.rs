@@ -1577,6 +1577,11 @@ impl Writer<'_> {
     fn brush_holds_effect(&self, n: &Node, i: &AppearanceItem, found: fn(&vectorcraft_effects::RasterFx) -> bool) -> bool {
         let AppearanceItem::Stroke(s) = i else { return false };
         let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
+        self.brush_art_matches(n, s, &brush, |tile| self.holds_effect(tile, found, false))
+    }
+
+    /// Whether any drawn tile of this brush matches `found`.
+    pub(super) fn brush_art_matches(&self, n: &Node, s: &StrokeLayer, brush: &vectorcraft_brush::Brush, found: impl Fn(&Node) -> bool) -> bool {
         brush
             .drawn_art(n, s, || match &n.kind {
                 NodeKind::Compound { children, .. } => {
@@ -1589,7 +1594,7 @@ impl Writer<'_> {
             .any(|(_, tile)| {
                 vectorcraft_brush::drawn_tile(self.doc, tile).is_some_and(|mut tile| {
                     tile.visible = true;
-                    self.holds_effect(&tile, found, false)
+                    found(&tile)
                 })
             })
     }

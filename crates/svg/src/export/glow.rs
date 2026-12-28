@@ -39,11 +39,19 @@ pub(super) fn written_opacity(opacity: f32) -> f64 {
 
 /// Does `paint` have a color that isn't opaque? A pattern counts as opaque.
 fn see_through(paint: &Paint) -> bool {
+    gradient_opacity_matches(paint, |opacity| opacity < 1.0)
+}
+
+fn gradient_opacity_matches(paint: &Paint, matches: impl Fn(f32) -> bool) -> bool {
     let Paint::Gradient(g) = paint else { return false };
     match g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
-        Some(freeform) => freeform.points.iter().any(|p| p.opacity < 1.0),
-        None => g.gradient.stops.iter().any(|s| s.opacity < 1.0),
+        Some(freeform) => freeform.points.iter().any(|p| matches(p.opacity)),
+        None => g.gradient.stops.iter().any(|s| matches(s.opacity)),
     }
+}
+
+fn clear_gradient(paint: &Paint) -> bool {
+    see_through(paint) && !gradient_opacity_matches(paint, |opacity| opacity > 0.0)
 }
 
 /// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
@@ -61,7 +69,7 @@ fn translucent(n: &Node) -> bool {
 
 /// Is the fill or stroke `i` not opaque?
 fn faint(i: &AppearanceItem) -> bool {
-    i.opacity() < 1.0 || see_through(i.paint())
+    !clear_gradient(i.paint()) && (i.opacity() < 1.0 || see_through(i.paint()))
 }
 
 /// The least opacity of the gradient stops that `i` is written with: 1 without a gradient, 0 for one
@@ -99,7 +107,7 @@ impl Writer<'_> {
             return None;
         }
         let least = match item {
-            Some(i) => self.least_item_opacity(n, i),
+            Some(i) => self.least_item_opacity(n, i)?,
             None => {
                 // The object's own opacity and mask apply after the filter.
                 let mut art = n.clone();
@@ -150,26 +158,32 @@ impl Writer<'_> {
                     continue;
                 }
             }
-            for i in n.appearance.items.iter().filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0) {
-                least = least.min(around * self.least_item_opacity(n, i));
+            for opacity in n.appearance.items.iter().filter(|i| item_paints(i)).filter_map(|i| self.least_item_opacity(n, i)) {
+                least = least.min(around * opacity);
             }
         }
         least
     }
 
     /// The least written opacity of the fill or stroke `i` of `n`, including its gradient stops.
-    /// Returns zero when the opacity of translucent brush art or other expanded art is unknown.
-    fn least_item_opacity(&self, n: &Node, i: &AppearanceItem) -> f64 {
-        let opacity = written_opacity(i.opacity()) * least_stop(i);
+    /// Returns `None` for transparent paint and zero for unknown opacity.
+    fn least_item_opacity(&self, n: &Node, i: &AppearanceItem) -> Option<f64> {
+        let row_opacity = written_opacity(i.opacity());
+        if row_opacity <= 0.0 {
+            return None;
+        }
         let plain = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. });
         let brush = match i {
-            AppearanceItem::Stroke(s) => self.brushes.stroke(self.doc, s),
+            AppearanceItem::Stroke(s) => self.brushes.stroke(self.doc, s).map(|b| (s, b)),
             AppearanceItem::Fill(_) => None,
         };
-        let faint_brush = brush.as_ref().is_some_and(|b| {
-            let art: Vec<&Node> = b.numbered_art().into_iter().map(|(_, tile)| tile).collect();
-            opacity < 1.0 || self.holds(&art, false, true, translucent)
-        });
-        if faint_brush || (opacity < 1.0 && !plain) { 0.0 } else { opacity }
+        if clear_gradient(i.paint()) && brush.as_ref().is_none_or(|(_, b)| !b.has_art()) {
+            return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
+        }
+        let opacity = row_opacity * least_stop(i);
+        let faint_brush = brush
+            .as_ref()
+            .is_some_and(|(s, b)| opacity < 1.0 || self.brush_art_matches(n, s, b, |tile| self.holds(&[tile], false, true, translucent)));
+        Some(if faint_brush || (opacity < 1.0 && !plain) { 0.0 } else { opacity })
     }
 }
