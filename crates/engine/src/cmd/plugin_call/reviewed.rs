@@ -73,6 +73,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pathtools.inscribedCircle",
     "addon.pathtools.inspect",
     "addon.pathtools.mergeEdge",
+    "addon.pathtools.parallelOffset",
     "addon.pathtools.removeKeepShape",
     "addon.pathtools.setAnchor",
     "addon.pathtools.shape.convert",
