@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_cad::{DxfVersion, Preserve};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_ui_dialogs::drawing_options::{
-    DXF_BINARY as BINARY, dxf_defaults, dxf_kinds, dxf_rows as rows, lay_over, needs_color_note, settle_dxf as settle,
+    DXF_BINARY as BINARY, dxf_defaults, dxf_kinds, dxf_rows as rows, needs_color_note, settle_dxf as settle,
 };
 
 use super::export_host::{self, After, Export, Open};
@@ -79,7 +79,7 @@ pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
         fields.remove(BINARY);
     }
     if let Some(o) = params.as_object() {
-        lay_over("dxf", &mut fields, o);
+        fileio::dxf::merge_format_settings(if dwg { "dwg" } else { "dxf" }, &mut fields, o);
     }
     fields.insert("format".into(), json!(if dwg { "dwg" } else { "dxf" }));
     let mut values = form::fields_of(&dxf_kinds(), &fields);

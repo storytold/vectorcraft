@@ -22953,9 +22953,10 @@ Batch exports (#1935):
   clipping layer counts by the part of its bounds that the outline of the clip shows, and not at all when the outline
   shows none of it. A part that the outline shows by less than 0.01 pt along the edge of the object's bounds does not
   count. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
-  the group or layer has effects, fills or strokes of its own. `selection: "each"` writes no file for an object that
-  its clips hide, and any other export whose objects are all hidden that way fails; a text export still writes the type.
-  Export Selection to DXF, DWG, WMF, PICT and CMX, which write clipped objects whole, measures them whole.
+  the group or layer has effects, fills or strokes of its own. With `selection: "each"`, rows that apply clips skip
+  objects their clips hide. DXF, DWG, WMF, PICT and CMX rows write clipped objects whole, so they still write a file
+  for each of those objects. Other exports that apply clips fail when clips hide every object. A text export still
+  writes the type. Export Selection to DXF, DWG, WMF, PICT and CMX measures clipped objects whole.
   An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
@@ -22969,7 +22970,8 @@ Batch exports (#1935):
 - **Formats:** rows may also be `eps`, `ai` and `vectorcraft` (a document of the item alone). A PDF row with
   `marks` (`{trim, registration, colorBars, pageInfo}`) and a suffix such as `-print` sits next to a plain PDF row.
 - **Plots, drawings and metafiles:** rows may also be `hpgl` (a `.plt` file), `dxf`, `dwg`, `emf`, `wmf`, `pict` and
-  `cmx`, with the options `document.export` takes for the format. A row's size (`scale`, `ppi`, `width`, `height`)
+  `cmx`, with the options `document.export` takes for the format. `artboards`, `range` and `selection` choose the art,
+  so the export ignores a row's `useArtboards` and a drawing's `selectedOnly`. A row's size (`scale`, `ppi`, `width`, `height`)
   does not apply to them. The `scale` in `settings.dxf` or `settings.dwg` is the drawing's own scale. Each file is
   cropped as an export of that format alone is, so a plot of an object in a clip group is cropped to the part that
   shows, and a DXF drawing of it to the whole object. A `dxf` or `dwg` row of artboards writes in each file only the

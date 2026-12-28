@@ -15,6 +15,7 @@ use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_metafile::Kind;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
@@ -267,9 +268,15 @@ impl Row {
             None if format.id == "hpgl" => "PLT".into(),
             None => format.id.to_uppercase(),
         };
+        let format_settings = &settings[format.id];
+        let ignores_use_artboards = matches!(format.id, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx");
+        if ignores_use_artboards {
+            super::encode::use_artboards(C, row)?;
+            super::encode::use_artboards(C, format_settings)?;
+        }
         // The format's settings, without anything that picks artboards or sizes (rows do that).
         let mut options = Map::new();
-        if let Some(o) = settings.get(format.id).and_then(Value::as_object) {
+        if let Some(o) = format_settings.as_object() {
             options.extend(o.iter().filter(|(k, _)| !is_row_key(format.id, k) && k.as_str() != "useArtboards").map(|(k, v)| (k.clone(), v.clone())));
         }
         if let Some(o) = without_artboards(row).as_object_mut() {
@@ -279,7 +286,7 @@ impl Row {
         for k in ARTBOARD_PARAMS {
             options.remove(k);
         }
-        if matches!(format.id, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx") {
+        if ignores_use_artboards {
             options.remove("useArtboards");
         }
         // A file per artboard is for viewing: it doesn't carry the whole document to edit.
@@ -1503,6 +1510,32 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let (items, crop_lobe_fallback) =
         with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base))));
     let items = items?;
+    for row in &rows {
+        let regions = items.iter().filter(|item| !item.is_empty_in(row)).map(|item| item.for_row(row).1);
+        match row.format.id {
+            "hpgl" => {
+                for region in regions {
+                    vectorcraft_cad::hpgl::write::check_region(region).map_err(|e| bad(C, e))?;
+                }
+            }
+            "cmx" => {
+                for region in regions {
+                    vectorcraft_metafile::check_regions(&[region]).map_err(|e| bad(C, e))?;
+                }
+            }
+            id => {
+                let kind = match id {
+                    "emf" => Kind::Emf,
+                    "wmf" => Kind::Wmf,
+                    "pict" => Kind::Pict,
+                    _ => continue,
+                };
+                for region in regions {
+                    super::metafile::check_regions(C, &[region], kind)?;
+                }
+            }
+        }
+    }
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in items.iter().filter(|item| !item.is_empty_in(row)) {
             row.options_for(item.region, item.artboard)?;

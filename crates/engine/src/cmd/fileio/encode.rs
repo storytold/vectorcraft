@@ -1804,8 +1804,11 @@ fn single_file(enc: Encoded, f: &Format, p: &Value) -> Result<(Vec<u8>, Vec<Note
 
 /// One file with the images it links to by name, which go into the same folder, and its notes.
 pub(super) struct WithImages {
+    /// The bytes of the main file alone.
     pub(super) bytes: Vec<u8>,
+    /// The notes from encoding the file.
     pub(super) notes: Vec<Note>,
+    /// The linked images, named relative to the main file's folder.
     pub(super) images: Vec<vectorcraft_svg::LinkedImage>,
 }
 

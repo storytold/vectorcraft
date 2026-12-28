@@ -61,12 +61,18 @@ fn a_web_download_keeps_a_drawing_with_its_images() {
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     app.run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
     export(&mut app);
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": null})).unwrap();
     let log = log.borrow();
-    let [(alone, _), (zipped, bytes)] = log.as_slice() else { panic!("a download for each export") };
-    assert_eq!((alone.as_str(), zipped.as_str()), ("Artboard-1.dxf", "Artboard-1.zip"));
-    let names = zip_names(bytes);
-    assert_eq!((names.len(), names[0].as_str()), (2, "Artboard-1.dxf"));
-    assert!(names[1].ends_with(".png"), "{names:?}");
+    assert_eq!(log.len(), 4, "a download for each export");
+    assert_eq!(log[0].0, "Artboard-1.dxf");
+    for (zipped, bytes) in &log[1..] {
+        assert_eq!(zipped, "Artboard-1.zip");
+        let names = zip_names(bytes);
+        let [drawing, image] = names.as_slice() else { panic!("a drawing and its image: {names:?}") };
+        assert_eq!(drawing, "Artboard-1.dxf");
+        assert!(image.ends_with(".png"), "{names:?}");
+    }
 }
 
 #[test]

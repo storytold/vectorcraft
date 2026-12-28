@@ -1188,10 +1188,13 @@ fn export_files_remembering(
     })
 }
 
-/// Runs the export `id` (`document.exportForScreens` or `assets.export`) for a browser download. With `zip: false`,
-/// as the dialog and the panel ask for one file, a drawing with images comes back as one ZIP ([`zip_with_images`]).
-fn pictures_for_download(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
-    let one_file = params["zip"] == false && names_one_file(app, id, &params);
+/// Runs the export `id` (`document.exportForScreens` or `assets.export`) for a browser download.
+/// When `zip` is omitted, null, or false, a single drawing with its images downloads as one ZIP.
+fn pictures_for_download(app: &mut VectorcraftApp, id: &str, mut params: Value) -> Result<Value, String> {
+    if params.get("zip").is_some_and(Value::is_null) {
+        params["zip"] = Value::Bool(false);
+    }
+    let one_file = matches!(params.get("zip"), None | Some(Value::Bool(false))) && names_one_file(app, id, &params);
     let r = app.run_for_download(id, params)?;
     if one_file { zip_with_images(r) } else { Ok(r) }
 }

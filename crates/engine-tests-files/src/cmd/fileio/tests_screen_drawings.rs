@@ -281,14 +281,29 @@ fn a_refused_option_leaves_no_files() {
     let mut s = two_boards();
     let dir = vectorcraft_testkit::TempDir::new("screens-refused-drawing");
     let folder = dir.join("out");
-    for (row, text) in [
-        (json!({"format": "hpgl", "origin": "middle"}), "`origin` must be one of"),
-        (json!({"format": "dxf", "unit": "furlong"}), "furlong"),
-        (json!({"format": "txt"}), "Export for Screens writes "),
+    for (row, settings, text) in [
+        (json!({"format": "hpgl", "origin": "middle"}), Value::Null, "`origin` must be one of"),
+        (json!({"format": "dxf", "unit": "furlong"}), Value::Null, "furlong"),
+        (json!({"format": "txt"}), Value::Null, "Export for Screens writes "),
+        (json!({"format": "pict", "useArtboards": "yes"}), Value::Null, "useArtboards must be true or false"),
+        (json!({"format": "hpgl", "useArtboards": true}), json!({"hpgl": {"useArtboards": 1}}), "useArtboards must be true or false"),
     ] {
-        let p = json!({"folder": folder.to_string_lossy(), "formats": [{"format": "png"}, row]});
+        let p = json!({"folder": folder.to_string_lossy(), "formats": [{"format": "png"}, row], "settings": settings});
         let e = s.execute("document.exportForScreens", &p).unwrap_err().to_string();
         assert!(e.contains(text) && e.contains("document.exportForScreens"), "{e}");
         assert!(!folder.exists(), "{e}");
     }
+}
+
+#[test]
+fn an_oversized_pict_leaves_no_files() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 32_768, "height": 100}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+    let dir = vectorcraft_testkit::TempDir::new("screens-oversized-pict");
+    let folder = dir.join("out");
+    let p = json!({"folder": folder.to_string_lossy(), "formats": rows(&["svg", "pict"])});
+    let e = s.execute("document.exportForScreens", &p).unwrap_err().to_string();
+    assert!(e.contains("32,767 points") && e.contains("document.exportForScreens"), "{e}");
+    assert!(!folder.exists());
 }
