@@ -1279,7 +1279,7 @@ impl Exporter<'_> {
     pub(super) fn sweep_unwritable(&self, g: &vectorcraft_color::Gradient) -> bool {
         !self.calculators
             || self.overfills_sweep(g)
-            || (g.links_two_inks()
+            || (g.mixes_inks()
                 && !self.keeps_spot_stops(g)
                 && self.shown_gradient(g).is_some_and(|shown| shown.expanded().nth(MAX_SWEEP_STOPS).is_some()))
     }
@@ -1332,7 +1332,7 @@ impl Exporter<'_> {
         page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
-        if g.links_two_inks()
+        if g.mixes_inks()
             && self.spot_stops(&own.gradient).is_none()
             && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
         {

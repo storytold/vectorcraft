@@ -175,14 +175,16 @@ pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
 
 /// `color` of an object of `doc`, linked to the swatch and tint `link`, in the document's color model
 /// ([`in_mode`]), as the reader reads it back from the editing data. In a CMYK document it reads a
-/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent;
-/// a link to another such swatch keeps its color.
+/// color linked to a global or spot swatch of an RGB color as a tint of that color's CMYK equivalent,
+/// or a tint of a spot color, below 100%, as one of the RGB color; a link to another such swatch keeps
+/// its color.
 pub fn linked_in_mode(doc: &Document, color: Color, link: Option<(&str, f32)>) -> Color {
     if doc.color_mode != ColorMode::Cmyk {
         return color;
     }
-    match link.and_then(|(name, tint)| Some((full_color(doc, name)?.0, tint))) {
-        Some((full @ Color::Rgb { .. }, tint)) => in_mode(full, doc.color_mode).tinted(tint),
+    match link.and_then(|(name, tint)| Some((full_color(doc, name)?, tint))) {
+        Some(((full @ Color::Rgb { .. }, true), tint)) if tint < 1.0 => as_written(full).tinted(tint),
+        Some(((full @ Color::Rgb { .. }, _), tint)) => in_mode(full, doc.color_mode).tinted(tint),
         Some(_) => color,
         None => in_mode(color, doc.color_mode),
     }

@@ -934,6 +934,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
                 swatch,
                 tint,
                 plates,
+                tints: None,
             })
         })
         .collect::<Parsed<Vec<_>>>()?;

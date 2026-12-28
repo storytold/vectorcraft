@@ -324,6 +324,8 @@ pub struct Names {
     pub(super) cmyk: bool,
     /// The color each named color of a CMYK document has, by name ([`Names::add_inks`]).
     inks: Arc<HashMap<String, Color>>,
+    /// The names of the global process colors of a CMYK document ([`Names::is_process`]).
+    pub(super) process: Arc<HashSet<String>>,
 }
 
 impl Names {
@@ -344,7 +346,7 @@ impl Names {
 
     /// The names for a reader of part of the same data: these without their notes.
     pub(super) fn part(&self) -> Self {
-        Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), ..Self::default() }
+        Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), process: self.process.clone(), ..Self::default() }
     }
 
     /// The color of the named color `name`, read without a note, when that is a CMYK one. The colors
@@ -360,6 +362,12 @@ impl Names {
             _ => None,
         };
         color.copied().filter(|c| matches!(c, Color::Cmyk { .. }))
+    }
+
+    /// Is `name`, shortened as [`Names::swatch`] does, a global process color, which a gradient stop
+    /// names as it does an ink?
+    pub(super) fn is_process(&self, name: &str) -> bool {
+        self.process.contains(name)
     }
 
     /// `bytes` read in the encoding, without a note (a list or a parameter string that repeats
