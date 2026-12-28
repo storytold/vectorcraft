@@ -165,8 +165,11 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
         let mut visible = n.appearance.effects.iter().filter(|e| e.visible);
         let effect = visible.next()?;
         if visible.next().is_some()
-            || n.appearance.items.iter().any(|i| !i.effects().is_empty() || !matches!(i.paint(), Paint::Solid { .. } | Paint::None))
-            || vectorcraft_brush::has_brush(n)
+            || n.appearance.items.iter().any(|i| {
+                !i.effects().is_empty()
+                    || !matches!(i.paint(), Paint::Solid { .. } | Paint::None)
+                    || matches!(i, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some())
+            })
         {
             return None;
         }
