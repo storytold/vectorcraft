@@ -274,6 +274,13 @@ impl Row {
             super::encode::use_artboards(C, row)?;
             super::encode::use_artboards(C, format_settings)?;
         }
+        if matches!(format.id, "dxf" | "dwg") {
+            for options in [row, format_settings] {
+                if options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
+                    switch_or(options, "selectedOnly", false, C)?;
+                }
+            }
+        }
         // The format's settings, without anything that picks artboards or sizes (rows do that).
         let mut options = Map::new();
         if let Some(o) = format_settings.as_object() {
@@ -288,6 +295,7 @@ impl Row {
         }
         if ignores_use_artboards {
             options.remove("useArtboards");
+            options.remove("rect");
         }
         // A file per artboard is for viewing: it doesn't carry the whole document to edit.
         options.entry("preserveEditing").or_insert(json!(false));
@@ -2112,12 +2120,12 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
 }
 
-/// The path, relative to the export folder, of every file `document.exportForScreens` with params
-/// `p` writes, in the order it writes them, named as [`export`] names them: rows that make the same
-/// file write it once. It encodes and writes nothing and cuts no art out of the document. Like
-/// [`first_file`], it does not refuse what the export refuses for drawing nothing. The Export for
-/// Screens dialog counts these files, and its web build downloads one file as itself and several as
-/// one ZIP.
+/// The paths, relative to the export folder, of the row files `document.exportForScreens` with
+/// params `p` writes, in the order it writes them. Rows that make the same file write it once.
+/// The export reply also lists the images linked by DXF and DWG drawings.
+/// Like [`first_file`], this lists names without encoding, writing, cutting out art, or checking
+/// whether the export would refuse an item for drawing nothing. The Export for Screens dialog
+/// counts these files, and its web build downloads one file as itself and several as one ZIP.
 pub fn file_names(s: &Session, p: &Value) -> Result<Vec<String>> {
     file_names_of(s, &with_preset(s, p)?)
 }

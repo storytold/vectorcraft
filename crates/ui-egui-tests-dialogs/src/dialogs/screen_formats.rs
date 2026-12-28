@@ -122,6 +122,19 @@ mod tests {
         assert_eq!((&r["files"][0]["name"], &r["warnings"]), (&json!("Artboard-1.plt"), &json!([])));
     }
 
+    #[test]
+    fn editing_plot_settings_keeps_the_pen_table() {
+        let mut panel = export_panel();
+        let pens = json!(["#0000ff", "#ff0000"]);
+        set(&panel, "settings", json!({"hpgl": {"pens": pens}}));
+        show_settings(&mut panel, "hpgl", &[]);
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"]["hpgl"].clone();
+        assert_eq!(settings["insideFirst"], true);
+        assert_eq!(settings["pens"], pens);
+    }
+
     /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
     #[test]
     fn the_preset_of_a_drawing_sets_its_format_settings() {
@@ -129,12 +142,19 @@ mod tests {
         show_settings(&mut panel, "dxf", &[]);
         let start = fields(&panel)["settings"]["dxf"].clone();
         assert_eq!((&start["dxfPreset"], &start["version"], &start["includeImages"]), (&json!("custom"), &json!("2018"), &json!(true)));
+        let mut settings = fields(&panel)["settings"].clone();
+        settings["dxf"]["unit"] = json!("Inches");
+        settings["dxf"]["selectedOnly"] = json!(true);
+        set(&panel, "settings", settings);
+        panel.frame();
         panel.click_role("Preset", Role::COMBO_BOX);
         panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
         panel.frame();
         let cnc = fields(&panel)["settings"]["dxf"].clone();
         assert_eq!((&cnc["dxfPreset"], &cnc["version"], &cnc["includeImages"]), (&json!("cnc"), &json!("2000"), &json!(false)));
-        assert_eq!(cnc.as_object().unwrap().len(), start.as_object().unwrap().len(), "every option keeps a value");
+        assert_eq!(cnc["unit"], "Millimeters");
+        assert_eq!(cnc["selectedOnly"], true);
+        assert_eq!(cnc.as_object().unwrap().len(), start.as_object().unwrap().len() + 1);
         panel.click_role("Include Placed Images", Role::CHECK_BOX);
         panel.frame();
         let changed = fields(&panel)["settings"]["dxf"].clone();

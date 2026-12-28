@@ -62,9 +62,11 @@ fn a_web_download_keeps_a_drawing_with_its_images() {
     app.run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
     export(&mut app);
     app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
-    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": null})).unwrap();
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": false})).unwrap();
+    let error = app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": null})).unwrap_err();
+    assert!(error.contains("expected a boolean"), "{error}");
     let log = log.borrow();
-    assert_eq!(log.len(), 4, "a download for each export");
+    assert_eq!(log.len(), 4, "a download for each successful export");
     assert_eq!(log[0].0, "Artboard-1.dxf");
     for (zipped, bytes) in &log[1..] {
         assert_eq!(zipped, "Artboard-1.zip");

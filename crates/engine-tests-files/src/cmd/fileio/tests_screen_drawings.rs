@@ -154,14 +154,23 @@ fn more_colors_than_pens_in_an_export_are_noted() {
 fn a_row_cannot_widen_or_narrow_the_art_of_its_files() {
     let mut s = two_boards();
     for format in DRAWINGS {
-        let wide = json!({"formats": [{"format": format, "useArtboards": false}]});
-        let (wide, plain) = (run(&mut s, "document.exportForScreens", wide), json!({"formats": rows(&[format])}));
-        assert_eq!(files(&wide), files(&run(&mut s, "document.exportForScreens", plain)), "{format}");
+        let plain = run(&mut s, "document.exportForScreens", json!({"formats": rows(&[format])}));
+        let wide = run(&mut s, "document.exportForScreens", json!({"formats": [{"format": format, "useArtboards": false}]}));
+        assert_eq!(files(&wide), files(&plain), "{format}");
+        let narrow = json!({"formats": [{"format": format}, {"format": format, "rect": [10, 10, 20, 20]}]});
+        let narrow = run(&mut s, "document.exportForScreens", narrow);
+        assert_eq!(files(&narrow), files(&plain), "{format}");
+        let label = super::format(format).unwrap().label;
+        let note = json!(format!("`formats[1].rect` was not used: {label} files don't read it"));
+        assert!(narrow["warnings"].as_array().unwrap().contains(&note), "{format}: {}", narrow["warnings"]);
     }
     let row = json!({"formats": [{"format": "dxf", "selectedOnly": true}], "settings": {"dxf": {"selectedOnly": true}}});
     let r = run(&mut s, "document.exportForScreens", row);
     let note = |place: &str| format!("`{place}.selectedOnly` was not used: `selection` exports the selected objects alone");
     assert_eq!(r["warnings"], json!([note("formats[0]"), note("settings.dxf")]));
+    let null = json!({"formats": [{"format": "dxf", "selectedOnly": null}], "settings": {"dxf": {"selectedOnly": null}}});
+    let r = run(&mut s, "document.exportForScreens", null);
+    assert_eq!(r["warnings"], json!([]));
 }
 
 /// A drawing whose image can't be written is not written either.
@@ -281,18 +290,55 @@ fn a_refused_option_leaves_no_files() {
     let mut s = two_boards();
     let dir = vectorcraft_testkit::TempDir::new("screens-refused-drawing");
     let folder = dir.join("out");
-    for (row, settings, text) in [
+    let mut cases = vec![
         (json!({"format": "hpgl", "origin": "middle"}), Value::Null, "`origin` must be one of"),
         (json!({"format": "dxf", "unit": "furlong"}), Value::Null, "furlong"),
         (json!({"format": "txt"}), Value::Null, "Export for Screens writes "),
         (json!({"format": "pict", "useArtboards": "yes"}), Value::Null, "useArtboards must be true or false"),
         (json!({"format": "hpgl", "useArtboards": true}), json!({"hpgl": {"useArtboards": 1}}), "useArtboards must be true or false"),
-    ] {
+    ];
+    for format in ["dxf", "dwg"] {
+        if format == "dwg" && !vectorcraft_cad::dwg::DECODES {
+            continue;
+        }
+        let text = "`selectedOnly` must be true or false";
+        cases.push((json!({"format": format, "selectedOnly": "yes"}), Value::Null, text));
+        cases.push((json!({"format": format, "selectedOnly": false}), json!({(format): {"selectedOnly": 1}}), text));
+    }
+    for (row, settings, text) in cases {
         let p = json!({"folder": folder.to_string_lossy(), "formats": [{"format": "png"}, row], "settings": settings});
         let e = s.execute("document.exportForScreens", &p).unwrap_err().to_string();
         assert!(e.contains(text) && e.contains("document.exportForScreens"), "{e}");
         assert!(!folder.exists(), "{e}");
     }
+}
+
+#[test]
+fn a_zero_width_artboard_is_refused_before_creating_the_folder() {
+    let mut s = two_boards();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let rect = &mut doc.artboards[0].rect;
+    rect.x1 = rect.x0;
+    let dir = vectorcraft_testkit::TempDir::new("screens-zero-width");
+    let folder = dir.join("out");
+    for format in ["hpgl", "cmx", "emf"] {
+        let p = json!({"folder": folder.to_string_lossy(), "artboard": 0, "formats": rows(&["svg", format])});
+        let e = s.execute("document.exportForScreens", &p).unwrap_err().to_string();
+        assert!(e.contains("the export region is empty") && e.contains("document.exportForScreens"), "{format}: {e}");
+        assert!(!folder.exists(), "{format}");
+    }
+}
+
+#[test]
+fn full_document_writes_all_art_to_dxf_and_all_artboards_to_pdf() {
+    let mut s = two_boards();
+    let r = run(&mut s, "document.exportForScreens", json!({"fullDocument": true, "formats": rows(&["pdf", "dxf"])}));
+    let written = files(&r);
+    let [(pdf_name, pdf), (dxf_name, dxf)] = written.as_slice() else { panic!("expected one PDF and one DXF") };
+    assert!(pdf_name.ends_with(".pdf") && dxf_name.ends_with(".dxf"));
+    let drawing = run(&mut s, "document.export", json!({"format": "dxf", "useArtboards": false}));
+    assert_eq!(*dxf, b64(&drawing));
+    assert_eq!(vectorcraft_pdf::import(pdf).unwrap().artboards.len(), 2);
 }
 
 #[test]

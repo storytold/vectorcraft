@@ -672,6 +672,17 @@ pub(crate) fn settings(
                     drawing_options::settle_dxf(&mut values);
                 }
                 let mut next = form::json_of(&params, &values);
+                if drawing || id == "hpgl" {
+                    // Keep settings without a row. The drawing's Scale row also owns `unit`.
+                    next.extend(
+                        mine.iter()
+                            .filter(|(key, _)| {
+                                let key = key.as_str();
+                                !(drawing && key == "unit") && !params.iter().any(|row| row.key == key)
+                            })
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                }
                 for (key, color) in &stored {
                     if let (Some(color), Some(value)) = (color, next.get_mut(*key))
                         && mine.get(*key) == Some(value)
