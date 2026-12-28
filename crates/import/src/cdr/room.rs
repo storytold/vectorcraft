@@ -316,4 +316,24 @@ mod tests {
         assert_eq!(counts, [(true, 1), (false, most - 1)]);
         assert_eq!(b.notes, [Warning::TooDeep]);
     }
+
+    /// With a place for one hidden guide, a hidden guide path whose anchors have no room leaves it to a
+    /// ruler guide.
+    #[test]
+    fn a_hidden_guide_path_without_room_leaves_its_place_to_a_ruler_guide() {
+        let shown = super::super::MAX_GUIDES - 1;
+        let guide = |angle: f64, hidden: bool| cd::Guideline { at: cd::Pt { x: 0.0, y: 0.0 }, angle, hidden };
+        for (anchors, paths, rulers) in [(3, 0, 1), (4, 1, 0)] {
+            let mut guides = vec![guide(45.0, true), guide(0.0, true)];
+            guides.extend((0..shown).map(|_| guide(0.0, false)));
+            let mut b = Builder::new();
+            // The curve takes two anchors and one object.
+            b.room = Room { anchors, objects: shown + 3 };
+            let doc = b.document(&drawing(vec![curve(2)], guides));
+            let hidden: Vec<&Arc<Node>> = doc.layers.iter().filter(|l| !l.visible).filter_map(|l| l.children()).flatten().collect();
+            let made = hidden.iter().filter(|n| matches!(n.kind, NodeKind::RulerGuide { .. })).count();
+            assert_eq!((hidden.len() - made, made), (paths, rulers), "{anchors} anchors");
+            assert_eq!(b.notes, [Warning::TooDeep], "{anchors} anchors");
+        }
+    }
 }
