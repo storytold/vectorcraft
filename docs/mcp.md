@@ -5210,7 +5210,7 @@ Scribble's `angle` is in degrees counterclockwise from level: at 30, the default
 `effect.setParams` with `scribbleAngle: "clockwise"` takes the `angle` in `params` as clockwise for each Scribble it
 changes; the angles of other effects do not turn. Actions recorded when the angle turned clockwise play with it. Any
 word but `clockwise` and `counterclockwise`, the default, is refused for every effect. A batch, also one of saved steps,
-is refused for it before its first step runs.
+is refused for it before its first step runs, also when the word is in a step of an `action.batch` inside it.
 `effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
 guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
 other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes
@@ -11388,7 +11388,9 @@ already walks Image Trace. Short agent entry points:
   the file, as earlier versions play it, and loading and saving negate it: a step recorded with `angle` 30 is saved with
   -30. An `effect.setParams` step with an `angle` and no `scribbleAngle` loads with `scribbleAngle: "clockwise"`.
   Saving a step loaded as clockwise omits `scribbleAngle` again and keeps its angle number unchanged. Other
-  `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. A file with another `format` or a `version` other than
+  `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. An explicit
+  `scribbleAngle: null` loads and saves as null and plays counterclockwise, so taking the null out of a file turns the
+  angle the other way. A file with another `format` or a `version` other than
   1 to 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
@@ -11502,8 +11504,11 @@ already walks Image Trace. Short agent entry points:
   and the step changes nothing, when the marked step did not run before it, made another number of objects or made
   them in another document, or when a Revert has replaced the document since. A history restore between playback batches
   clears the marks for that document. A history step run by the action keeps the marks. The steps of a recorded
-  `command.batch` count as steps of their own, and each plays with the marks of its batch too. A mark that begins with
-  `+` adds the objects of its step to those of the steps before it with that mark. A batch with `discard: true` refuses
+  `command.batch` count as steps of their own, and each plays with the marks of its batch too, at most 128 marks in
+  all. Recording adds no mark past these limits, and later steps then keep the recorded ids of that art. A mark that a
+  reference names cannot contain `:`, where the reference splits. A mark that begins with
+  `+` goes on from the first step with that mark: it stands for every object made since that step began that is still in the
+  document, so `count` includes those of unmarked steps in between. A batch with `discard: true` refuses
   steps with `madeArt` or `pickedArt`. Recording adds no references to steps inside a batch that can open,
   activate, or close a document. Duplicating a step gives the copy fresh marks and updates its references to art made
   within the copy. The ids that a step takes from a `sourceDocument` never get references. A step with a main id from
@@ -16897,7 +16902,8 @@ one, is refused with `connect names a clipping path, which is not joined on to a
 in the same compound path or group. A Pencil stroke that ends on such a path continues the path it started on without connecting.
 `path.joinScrub` passes over a clipping path in the same way. It looks first for two crossing paths whose overhanging ends are
 both scrubbed, and trims and joins those. Only when it finds none does it join the first end along the scrub to the next end
-whose path it can remove: not one on a clipping path that the first path is not in. When the first end is on a clipping path, the
+whose path it can remove: not one on a clipping path that the first path is not in. With more than 64 open subpaths among the
+paths it works on, also ones the scrub does not touch, it does not look for crossings and only joins ends. When the first end is on a clipping path, the
 other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
 to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere.
 
@@ -19468,13 +19474,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
   moves the picked handles, it changes nothing.
 - `arrowKeysMoveHandles` (Selection & Anchor Display › Arrow Keys Move Selected Handles, off by default): with Direct
-  Selection or Shared Points, an arrow key nudges the selection as `object.nudge` does when the preference is off, Alt
-  is held, or no picked handle is shown. Otherwise it moves the shown, picked handles (`path.moveHandles`) by General ›
+  Selection or Shared Points, an arrow key works as it does without the preference when it is off, Alt
+  is held, or no picked handle is shown: it moves what is picked of the selected art, such as a point of a blend's
+  spine, else it nudges the selection as `object.nudge` does. Otherwise it moves the shown, picked handles (`path.moveHandles`) by General ›
   Keyboard Increment along General › Constrain Angle's axes, ten times as far with Shift and a tenth with Cmd/Ctrl.
   Each press is one undo step and the handles stay picked, even when a press puts one on its anchor. The nudge does
   not snap to guides, points or the grid. Edited pixel-aligned paths still go back on the pixel grid as with any edit.
-  In the desktop and web apps, an arrow with Backtick held still moves only pattern paint, and Presentation Mode leaves
-  the arrows to the selection. A headless arrow through `press_key` runs only what the tool takes. Use `object.nudge` to nudge the selection
+  In the desktop and web apps, an arrow with Backtick held still moves only pattern paint. In Presentation Mode the
+  Left and Right arrows step between the artboards, the Up and Down arrows do nothing, and no art moves. A headless arrow through `press_key` runs only what the tool takes. Use `object.nudge` to nudge the selection
   headlessly when the tool leaves the arrow key to the window.
 - `altDragKeepsCopy` (Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First, named for Option
   on macOS, off by default): what happens to an Alt-drag on the canvas when Alt is let go before the mouse button. Off,
@@ -23371,7 +23378,7 @@ Batch exports (#1935):
   when the same batch saves another under its name. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
-  mobile and density rows included. Saved `folders` other than `rows` still sort the files when `subfolders` is saved as
+  mobile and density rows included. Saved `folders` of `format`, `item` or `itemFormat` still sort the files when `subfolders` is saved as
   false; `subfolders: false` in the call itself turns them off, unless the call also gives `folders`, which wins.
 - **What the dialog keeps:** the Export for Screens dialog opens on the document's own export settings
   (`document.exportSettings`). For a setting the document doesn't have, it opens on the one the dialog was last accepted
@@ -33665,7 +33672,7 @@ that length.
 
 ## Action Studio
 
-The Action Studio panel records eligible journaled commands run on the active document (including direct `command.batch` runs, excluding PDF passwords, `text.editRange`, `object.setLiveShape`, `path.appendAnchor`, `path.curvature`, `path.curvatureEdit`, `path.split`, selection commands, `file.new`, `edit.undo`, `edit.redo`, `print.setup`, `file.print`, `paint.toggleActive`, and `*.options` / `*.objectOptions` / `*.settings`) into a per-document list of entries and groups. Recording starts paused unless the `actionStudioAutoRecord` preference (**Record on Start**) is enabled. While the `selectNewlyDrawnObjects` preference is off, what a drawing tool or its dialog draws is recorded without `select: false`, and a trail of shapes is recorded as `command.batch` in place of `shape.drawTrail`. The drawing then selects its art at playback, and the entries after it act on that art. A Blob Brush, Pencil or Paintbrush stroke drawn by hand with Keep Selected off is the exception: it keeps its original parameters in the list, `select: false` included. If the stroke is the newest recorded entry and the next command runs on it (its art is selected before the command, or named in the command's `ids` or `id`), that command records a `ranOnStroke` reference to it. A follow-up that is or contains a Blob Brush step with Merge Only with Selection on records the reference only when the previous stroke is the sole selected object. When both entries play in the same group and the command follows the stroke, playback uses `keepSelected: true` for the stroke and omits `select` when its recorded value is `false`. A stroke played by itself or without a later reference in its group plays with its recorded selection parameters. A drawing command run directly keeps its `select: false` and `keepSelected: false`.
+The Action Studio panel records eligible journaled commands run on the active document (including direct `command.batch` runs, excluding PDF passwords, `text.editRange`, `object.setLiveShape`, `path.appendAnchor`, `path.curvature`, `path.curvatureEdit`, `path.split`, selection commands, `file.new`, `edit.undo`, `edit.redo`, `print.setup`, `file.print`, `paint.toggleActive`, and `*.options` / `*.objectOptions` / `*.settings`) into a per-document list of entries and groups. Recording starts paused unless the `actionStudioAutoRecord` preference (**Record on Start**) is enabled. While the `selectNewlyDrawnObjects` preference is off, what a drawing tool or its dialog draws is recorded without `select: false`, and a trail of shapes is recorded as `command.batch` in place of `shape.drawTrail`. The drawing then selects its art at playback, and the entries after it act on that art. A Blob Brush, Pencil or Paintbrush stroke drawn by hand with Keep Selected off is the exception: it keeps its original parameters in the list, `select: false` included. If the stroke is the newest recorded entry and the next command runs on it (its art is selected before the command, or named in the command's `ids` or `id`), that command records a `ranOnStroke` reference to it. A `command.batch` records one when one of its steps runs on the stroke, by the step's `ids` or `id` or by the selection as the steps before it left it, a saved selection they recalled included. A restored selection step that was skipped because its objects are gone is left out of the recorded batch. A follow-up that is or contains a Blob Brush step with Merge Only with Selection on records the reference only when the previous stroke is the sole selected object. When both entries play in the same group and the command follows the stroke, playback uses `keepSelected: true` for the stroke and omits `select` when its recorded value is `false`. A stroke played by itself or without a later reference in its group plays with its recorded selection parameters. A drawing command run directly keeps its `select: false` and `keepSelected: false`.
 
 - `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit` and `recordingPaused`. An entry's optional `ranOnStroke` is the id of the preceding hand-drawn stroke entry that the command ran on.
 - `actionStudio.rename {id, name}` → `{id, name}`: rename an entry or group (trimmed, non-empty).

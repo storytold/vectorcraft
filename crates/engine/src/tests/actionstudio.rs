@@ -152,6 +152,26 @@ fn an_entry_says_why_it_cannot_play_now() {
     s.execute("actionStudio.play", &json!({ "id": effect })).unwrap();
 }
 
+/// An entry recorded without `ids` for a command that is on in every document says that it needs a selection. A selected
+/// guide is enough for a transform.
+#[test]
+fn an_entry_recorded_without_ids_needs_a_selection() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50 })).unwrap();
+    let entries = ["object.transform", "object.setProps"].map(|command| entry_id(&mut s, command));
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [None, None], "the rectangle is selected");
+    s.execute("select.none", &json!({})).unwrap();
+    let why = crate::cmd::has_selection(&s).unwrap_err();
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [Some(why.clone()), Some(why)]);
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    assert_eq!(play_off_reason(&s, entries[0]), None, "a transform moves a selected guide");
+}
+
 #[test]
 fn recording_pauses_stop_new_entries() {
     let mut s = session_with_doc();

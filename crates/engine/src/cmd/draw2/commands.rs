@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             [],
             None,
-            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the join), tolerance?: pt (12; from 0.001 to 1000)} trim two crossing open paths whose overhanging ends are scrubbed and join them at the crossing, or without such a crossing join the open-path endpoints scrubbed over → {id}, null when nothing is joined. A clipping path is not joined on to a path outside it. A tolerance outside 0.001 to 1000 is refused with an error, and nothing changes",
+            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the join), tolerance?: pt (12; from 0.001 to 1000)} trim two crossing open paths whose overhanging ends are scrubbed and join them at the crossing, or without such a crossing join the open-path endpoints scrubbed over → {id}, null when nothing is joined. With more than 64 open subpaths among the paths it works on, it looks for no crossing and only joins endpoints. A clipping path is not joined on to a path outside it. A tolerance outside 0.001 to 1000 is refused with an error, and nothing changes",
             has_doc,
             join_scrub
         ),

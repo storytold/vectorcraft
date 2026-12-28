@@ -1223,7 +1223,8 @@ pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()
     Ok(())
 }
 
-/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
+/// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
+/// bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else {
         return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
@@ -1288,7 +1289,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
-        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        // A nested `action.batch` checks its steps only as it runs, after the steps before it wrote their files.
+        "command.batch" | "action.batch" if !in_batch || id == "action.batch" => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
         _ => None,
     };
     let empty = Value::Object(Default::default());
