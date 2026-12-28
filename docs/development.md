@@ -976,10 +976,14 @@ long lists, many small records, one long value, nested groups, long names, one s
   as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
   every week.
 
-For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
-and run the command with the case's name. When the reader refuses larger files at a limit of its own,
-the row names words of that error with `.refused(…)`; the command fails on any other refusal. A file
-some of whose parts a command skips, by its own result, counts as refused.
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures and fonts are
+in `pictures.rs`) and a row to `cases.rs`, and run the command with the case's name. A document keeps
+PNG, JPEG, GIF and WebP pictures as their files have them, so their rows also decode the pixels.
+
+When the reader refuses larger files at a limit of its own, the row names words of that error with
+`.refused(…)`; the command fails on any other refusal. A file some of whose parts a command skips, by
+its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
+that gives less than half of what files of two and five parts let expect.
 
 ## Bidirectional type
 

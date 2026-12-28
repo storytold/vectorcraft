@@ -8,7 +8,6 @@ use std::sync::Arc;
 use craft_cdr::synth::{self as cdr, V};
 use craft_cdr::synth_cmx as cmx;
 use craft_geom::Rect;
-use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node};
@@ -20,7 +19,7 @@ use vectorcraft_testkit::fixtures::DocBuilder;
 use crate::affinity_docs;
 
 /// Every value of `0..n`, written with `part` one after another.
-fn list(n: usize, part: impl Fn(usize) -> String) -> String {
+pub fn list(n: usize, part: impl Fn(usize) -> String) -> String {
     (0..n).fold(String::new(), |mut s, i| {
         s.push_str(&part(i));
         s
@@ -82,9 +81,11 @@ pub fn svgz_paths(n: usize) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// `n` SVG filters, each of 64 primitives, the most one has.
+/// `n` SVG filters, each of 64 primitives, the most one has, of 200 numbers. A filter has at most
+/// 64 KB.
 pub fn svg_filters(n: usize) -> Vec<u8> {
-    let primitives = list(64, |i| format!("<feOffset dx=\"{}\" dy=\"1\"/>", i % 9));
+    let table = list(200, |i| format!("0.{} ", i % 9));
+    let primitives = list(64, |_| format!("<feComponentTransfer><feFuncR type=\"table\" tableValues=\"{table}\"/></feComponentTransfer>"));
     svg(&list(n, |i| format!("<filter id=\"f{i}\">{primitives}</filter>")))
 }
 
@@ -116,7 +117,7 @@ pub(super) fn layered(n: usize) -> Document {
     for i in 0..n {
         b.layer(&format!("Layer {i}"));
         let x = (i % 50) as f64;
-        b.rect(Rect::new(x, x, x + 8.0, x + 8.0), Color::rgb8(i as u8, 40, 90), |_| {});
+        b.rect(Rect::new(x, x, x + 8.0, x + 8.0), Color::rgb8(i as u8, (i >> 8) as u8, 90), |_| {});
     }
     b.build()
 }
@@ -362,6 +363,25 @@ pub fn emf_long_line(n: usize) -> Vec<u8> {
     emf(std::iter::once((87, [le32(&[0, 0, 99, 99, n as i32]), le16(&points)].concat())))
 }
 
+/// `n` rectangles drawn by EMF+ records, which one comment of the EMF holds.
+pub fn emf_plus_rects(n: usize) -> Vec<u8> {
+    let record = |kind: u16, flags: u16, data: &[u8]| {
+        let sizes = [12 + data.len() as u32, data.len() as u32];
+        [&kind.to_le_bytes()[..], &flags.to_le_bytes(), &sizes[0].to_le_bytes(), &sizes[1].to_le_bytes(), data].concat()
+    };
+    // The header: its version, no flags, and 96 pixels per inch both ways.
+    let mut records = [&b"EMF+"[..], &record(0x4001, 0, &le32(&[0xdbc0_1002_u32 as i32, 0, 96, 96]))].concat();
+    for i in 0..n {
+        let place = [at(i).0 as f32, at(i).1 as f32, 9.0, 9.0];
+        // FillRects with a color of its own and one rectangle.
+        let color = 0xff00_0000 | (i as u32 & 0xff_ffff);
+        let data = [&le32(&[color as i32, 1])[..], &place.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()].concat();
+        records.extend(record(0x400a, 0x8000, &data));
+    }
+    records.extend(record(0x4002, 0, &[]));
+    emf(std::iter::once((70, [le32(&[records.len() as i32]), records].concat())))
+}
+
 /// A placeable WMF of a 1 × 1 inch box holding `records`.
 fn wmf(records: impl Iterator<Item = (u16, Vec<u8>)>) -> Vec<u8> {
     let mut b: Vec<u8> = vec![0xD7, 0xCD, 0xC6, 0x9A, 0, 0, 0, 0, 0, 0, 0xA0, 0x05, 0xA0, 0x05, 0xA0, 0x05, 0, 0, 0, 0];
@@ -464,17 +484,19 @@ pub fn cmx_squares(n: usize) -> Vec<u8> {
     cmx::riff(&children)
 }
 
+/// `n` paths of 64 points.
 pub fn freehand_paths(n: usize) -> Vec<u8> {
-    vectorcraft_freehand::synth::many_paths(n as u32, 4)
+    vectorcraft_freehand::synth::many_paths(n as u32, 64)
 }
 
-/// One path that a compound path's list names `n` times.
+/// One path of 16 points that a compound path's list names `n` times.
 pub fn freehand_shared_path(n: usize) -> Vec<u8> {
-    vectorcraft_freehand::synth::compound_children(n as u32, 4)
+    vectorcraft_freehand::synth::compound_children(n as u32, 16)
 }
 
+/// A paragraph of `n` words, which a story names 64 times.
 pub fn freehand_long_text(n: usize) -> Vec<u8> {
-    vectorcraft_freehand::synth::repeated_paragraph(&"word ".repeat(n), 1)
+    vectorcraft_freehand::synth::repeated_paragraph(&"word ".repeat(n), 64)
 }
 
 fn affinity(nodes: Vec<vectorcraft_affinity::synth::F>) -> Vec<u8> {
@@ -585,73 +607,7 @@ pub fn docx_styles(n: usize) -> Vec<u8> {
     docx(&list(n, |i| format!("<w:p><w:pPr><w:pStyle w:val=\"S{i}\"/></w:pPr><w:r><w:t>ab</w:t></w:r></w:p>")), &styles)
 }
 
-// ---------- pictures ----------
-
-/// An encoded picture 256 pixels wide and `rows` high whose pixels don't repeat.
-fn picture(rows: usize, format: Format) -> Vec<u8> {
-    let mut seed = 1u32;
-    let pixels = (0..256 * rows * 3)
-        .map(|_| {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 24) as u8
-        })
-        .collect();
-    let image = Image::from_raw(256, rows as u32, ChannelLayout::Rgb, SampleType::U8, pixels).unwrap();
-    craft_image_codecs::encode(&image, format, &EncodeOptions::default()).unwrap()
-}
-
-pub fn png_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::Png)
-}
-
-pub fn jpeg_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::Jpeg)
-}
-
-pub fn tiff_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::Tiff)
-}
-
-pub fn bmp_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::Bmp)
-}
-
-pub fn gif_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::Gif)
-}
-
-pub fn webp_rows(n: usize) -> Vec<u8> {
-    picture(n, Format::WebP)
-}
-
-/// A PNG with `n` short text chunks before its pixels.
-pub fn png_text_chunks(n: usize) -> Vec<u8> {
-    let png = png_rows(4);
-    // The signature and the IHDR chunk are the first 33 bytes.
-    let (head, rest) = png.split_at(33);
-    let mut out = head.to_vec();
-    for i in 0..n {
-        let body = [&b"tEXt"[..], format!("Key{i}\0value").as_bytes()].concat();
-        let mut crc = flate2::Crc::new();
-        crc.update(&body);
-        out.extend((body.len() as u32 - 4).to_be_bytes());
-        out.extend(&body);
-        out.extend(crc.sum().to_be_bytes());
-    }
-    out.extend(rest);
-    out
-}
-
-/// A JPEG with `n` comments before its pixels.
-pub fn jpeg_comments(n: usize) -> Vec<u8> {
-    let jpeg = jpeg_rows(4);
-    let mut out = jpeg[..2].to_vec();
-    (0..n).for_each(|_| out.extend(b"\xff\xfe\x00\x0acomment!"));
-    out.extend(&jpeg[2..]);
-    out
-}
-
-// ---------- swatches, shortcuts, action sets, variables and words ----------
+// ---------- swatches, shortcuts, action sets, variables, graph data and words ----------
 
 pub fn ase_colors(n: usize) -> Vec<u8> {
     let names: Vec<String> = (0..n).map(|i| format!("Color {i}")).collect();
@@ -670,6 +626,10 @@ pub fn gpl_colors(n: usize) -> Vec<u8> {
     format!("GIMP Palette\nName: Many\n#\n{}", list(n, |i| format!("{} {} 9\tColor {i}\n", i % 256, i / 256 % 256))).into_bytes()
 }
 
+/// The rest of a name, where the reader takes too few parts for parts with short names to fill a file
+/// that takes a while to read.
+const LONG_NAME: &str = "of the many parts with names as long as this one that make a file large enough to measure how it is read";
+
 pub fn acb_colors(n: usize) -> Vec<u8> {
     let text = |s: &str| {
         let units: Vec<u16> = s.encode_utf16().collect();
@@ -680,7 +640,7 @@ pub fn acb_colors(n: usize) -> Vec<u8> {
     b.extend((n as u16).to_be_bytes());
     b.extend([0, 7, 0, 0, 0, 0]);
     for i in 0..n {
-        b.extend(text(&format!("Color {i}")));
+        b.extend(text(&format!("Color {i} {LONG_NAME} {LONG_NAME}")));
         b.extend(b"TST001");
         b.extend([i as u8, (i >> 8) as u8, 9]);
     }
@@ -689,7 +649,8 @@ pub fn acb_colors(n: usize) -> Vec<u8> {
 }
 
 pub fn shortcut_entries(n: usize) -> Vec<u8> {
-    format!("/Menus {{ {} }}", list(n, |i| format!("/Entry{i} {{ /Key {} }} ", 65 + i % 20))).into_bytes()
+    let rest = LONG_NAME.replace(' ', "-");
+    format!("/Menus {{ {} }}", list(n, |i| format!("/Entry{i}-{rest} {{ /Key {} }} ", 65 + i % 20))).into_bytes()
 }
 
 pub fn action_steps(n: usize) -> Vec<u8> {
@@ -698,21 +659,32 @@ pub fn action_steps(n: usize) -> Vec<u8> {
     format!("/version 3 {actions}").into_bytes()
 }
 
+/// `n` data sets of 200 variables, close to the most bytes the reader takes.
 pub fn data_set_rows(n: usize) -> Vec<u8> {
-    format!("Name,City,Note\n{}", list(n, |i| format!("person {i},city {i},a few words\n"))).into_bytes()
+    let header = list(199, |v| format!(",V{v}"));
+    format!("Name{header}\n{}", list(n, |i| format!("n{i}{}\n", format!(",{i}x").repeat(199)))).into_bytes()
 }
 
+/// `n` data sets of 100 variables.
 pub fn variable_library(n: usize) -> Vec<u8> {
-    let sets = list(n, |i| format!("<sampleDataSet dataSetName=\"Set {i}\"><Title><p>words {i}</p></Title></sampleDataSet>"));
-    let variable = "<variable varName=\"Title\" trait=\"textcontent\" category=\"text\"/>";
-    let body = format!("<variables>{variable}</variables><sampleDataSets>{sets}</sampleDataSets>");
+    let values = |i: usize| list(100, |v| format!("<V{v}><p>words {i}</p></V{v}>"));
+    let sets = list(n, |i| format!("<sampleDataSet dataSetName=\"Set {i}\">{}</sampleDataSet>", values(i)));
+    let variables = list(100, |v| format!("<variable varName=\"V{v}\" trait=\"textcontent\" category=\"text\"/>"));
+    let body = format!("<variables>{variables}</variables><sampleDataSets>{sets}</sampleDataSets>");
     format!("<svg><variableSets><variableSet varSetName=\"b\" locked=\"none\">{body}</variableSet></variableSets></svg>").into_bytes()
 }
 
+/// `n` rows of a label and 31 values, at most a little less than the 1 MB that a graph data file has.
+pub fn graph_rows(n: usize) -> Vec<u8> {
+    let series = list(31, |s| format!(",S{s}"));
+    format!("{series}\n{}", list(n, |i| format!("row{i}{}\n", format!(",{}", i % 90 + 10).repeat(31)))).into_bytes()
+}
+
+/// `n` words of about 60 letters. A word has at most 64.
 pub fn dictionary_words(n: usize) -> Vec<u8> {
     // Letters only: a word with a digit is refused.
     let word = |mut i: usize| {
-        let mut w = String::from("w");
+        let mut w = "longword".repeat(7);
         while i > 0 {
             w.push(char::from(b'a' + (i % 26) as u8));
             i /= 26;
