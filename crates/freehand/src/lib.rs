@@ -19,7 +19,7 @@ mod records;
 pub mod synth;
 
 pub use arrow::Arrowhead;
-pub use container::{Limits, has_drawing_structure, has_header, is_freehand, may_be_drawing};
+pub use container::{Limits, has_drawing_structure, has_header, is_freehand, may_be_drawing, may_wrap_drawing};
 pub use model::{
     Document, Fill, Image, ImageFile, Item, Layer, LinkedFile, Page, Path, Rgba, Stop, Stroke, Subpath, Text, TextRun, TextShape, Tile, read,
 };

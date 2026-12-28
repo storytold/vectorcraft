@@ -40,9 +40,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, shapes};
-use craft_metafile::{Cap, ClipPath, HAlign, Item, Join, LineStyle, Seg, VAlign};
+use craft_metafile::{Cap, ClipPath, EmfPhysicalSize, HAlign, Item, Join, LineStyle, Seg, UnitFacts, VAlign};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
     NodeKind, PatternDef, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
@@ -51,7 +52,7 @@ use vectorcraft_doc::{
 use super::cut::{cut_to, wide};
 use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, rgb, sane};
 use crate::dib::Rgba;
-use crate::{Imported, Kind};
+use crate::{Imported, Kind, ReadError};
 
 /// Most patterns made for one file. An object finds its pattern by name among all of them.
 const MAX_PATTERNS: usize = 1000;
@@ -80,10 +81,9 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 /// Points a picture unit across and down. `craft_metafile` gives a placeable WMF with a box and an
 /// EMF with a frame in points, and other files in their logical units (WMF; pixels in a metric map
 /// mode) or device units (EMF). The file's frame and unit facts come from
-/// [`craft_metafile::unit_facts`]; the fallback scales here are VectorCraft's policy.
-fn unit(bytes: &[u8]) -> (f64, f64) {
-    use craft_metafile::{EmfPhysicalSize, UnitFacts};
-    match craft_metafile::unit_facts(bytes) {
+/// [`craft_metafile::PartReader::unit_facts`]; the fallback scales here are VectorCraft's policy.
+fn unit(facts: Option<UnitFacts>) -> (f64, f64) {
+    match facts {
         Some(UnitFacts::WmfPlaceableFrame) => (1.0, 1.0),
         // `craft_metafile` plays the metric map modes at 96 pixels an inch, whatever the window.
         Some(UnitFacts::WmfMetricMap) => (PT_PER_PX, PT_PER_PX),
@@ -1265,20 +1265,21 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 }
 
 /// Read an EMF or WMF file.
-pub(crate) fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let wire_kind = craft_metafile::sniff(bytes).ok_or("not an EMF or WMF file")?;
+pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut file = crate::source::Metafile::new(source)?;
+    let wire_kind = file.sniff().ok_or_else(|| "not an EMF or WMF file".to_string())?;
     let kind = match wire_kind {
         craft_metafile::Kind::Emf => Kind::Emf,
         craft_metafile::Kind::Wmf => Kind::Wmf,
     };
-    let pic = craft_metafile::parse(bytes).map_err(|e| match e {
+    let pic = file.parse()?.map_err(|e| match e {
         craft_metafile::Error::NotMetafile | craft_metafile::Error::NotPict => "not an EMF or WMF file".to_string(),
         craft_metafile::Error::BadHeader => format!("the {} header is damaged", kind.id().to_uppercase()),
         craft_metafile::Error::NoRecords => format!("the {} file holds no records", kind.id().to_uppercase()),
     })?;
-    let k = unit(bytes);
+    let k = unit(file.unit_facts()?);
     let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k);
-    if craft_metafile::ends_early(bytes, wire_kind) {
+    if file.ends_early(wire_kind)? {
         m.warn(ENDS_EARLY);
     }
     if pic.truncated {

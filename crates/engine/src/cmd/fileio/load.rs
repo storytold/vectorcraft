@@ -1662,9 +1662,15 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
+/// Nor does a QuickDraw picture, which can start after 512 bytes of any kind, in what can still be a zipped, a
+/// `WL` (CDR versions 1 and 2) or a FreeHand drawing: those are told by offsets that can lie past `head`.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
-    detect("", head).filter(|format| format.reader.takes_parts())?;
-    detect(name, head).filter(|format| format.reader.takes_parts())
+    let format = detect_prefix("", head).filter(|format| format.reader.takes_parts())?;
+    let drawing = head.starts_with(b"PK\x03\x04") || head.starts_with(b"WL") || vectorcraft_freehand::may_wrap_drawing(head);
+    if format.id == "pict" && drawing {
+        return None;
+    }
+    detect_prefix(name, head).filter(|format| format.reader.takes_parts())
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
@@ -2014,18 +2020,6 @@ fn load_through(
         // references are found from the drawing's folder (when it has a path).
         "dxf" | "dwg" | "dwt" => {
             let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref(), opts.xrefs.as_ref())?;
-            (doc, warnings, false)
-        }
-        "emf" | "wmf" => {
-            let (doc, warnings) = super::metafile::import(bytes)?;
-            (doc, warnings, false)
-        }
-        "pict" => {
-            let (doc, warnings) = super::metafile::import_pict(bytes)?;
-            (doc, warnings, false)
-        }
-        "cgm" => {
-            let (doc, warnings) = super::metafile::import_cgm(bytes)?;
             (doc, warnings, false)
         }
         "hpgl" => {

@@ -261,6 +261,17 @@ pub fn may_be_drawing(prefix: &[u8]) -> bool {
     drawing_structure(prefix) != Structure::Invalid
 }
 
+/// Whether `prefix` starts with a chunk, as a wrapped drawing does. The drawing's own chunk can come
+/// after the end of `prefix`, so a prefix can show another format that only the whole file rules out.
+pub fn may_wrap_drawing(prefix: &[u8]) -> bool {
+    match without_macbinary(prefix) {
+        // A long chunk gives its length in four bytes.
+        [0x1C, _, _, 0x80, size, ..] => *size == 4,
+        [first, ..] => *first == 0x1C,
+        [] => false,
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum Structure {
     Invalid,
