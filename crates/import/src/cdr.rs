@@ -224,7 +224,8 @@ fn blend_warnings(b: &shapes::Builder, doc: &mut Document) -> Vec<String> {
         (unblend_deep(&mut doc.layers, 1), UNBLENDED),
     ]
     .into_iter()
-    .filter_map(|(shown, warning)| shown.then(|| warning.to_string()))
+    .filter(|(shown, _)| *shown)
+    .map(|(_, warning)| warning.to_string())
     .collect()
 }
 
