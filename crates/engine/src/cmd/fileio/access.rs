@@ -1,4 +1,5 @@
 use super::{EngineError, Result, Session, Value, bad, json};
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_plugins::import::{self, Mode};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -627,6 +628,26 @@ pub(super) fn open_document_file(path: &str) -> Result<Option<super::reader::Ope
 /// No file: the browser hands the bytes of a file over.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFile>> {
+    Ok(None)
+}
+
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
+/// may not be read or can't be opened. A change during the read returns an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    if may_read(path).is_err() {
+        return Ok(None);
+    }
+    match super::reader::OpenFile::open(std::path::Path::new(path)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e @ SourceError::Changed) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// No file: the browser has no folder to find a drawing in.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn open_xref(_: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     Ok(None)
 }
 

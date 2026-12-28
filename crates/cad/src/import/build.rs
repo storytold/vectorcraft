@@ -24,6 +24,7 @@ use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw
 use super::hatch::{Grad, Second};
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
+use super::xref::not_drawn;
 use crate::dwg::NO_MEMORY;
 use crate::{CAP_HEIGHT, MAX_NEST};
 
@@ -265,6 +266,9 @@ pub(crate) struct Build<'d, 'a> {
     /// How often the free memory was checked, and whether it ran out ([`Build::has_memory`]).
     memory_checks: usize,
     no_memory: bool,
+    /// Why the art of a referenced drawing couldn't be read. `no_memory` is set with it, so that nothing
+    /// more is made ([`Build::check`]).
+    failed: Option<String>,
     conv: Converter,
     doc: Document,
     /// Block items by upper-case name.
@@ -384,6 +388,7 @@ impl<'d, 'a> Build<'d, 'a> {
             most: Most::of(Chunks::default()),
             memory_checks: 0,
             no_memory: false,
+            failed: None,
             conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
@@ -453,6 +458,11 @@ impl<'d, 'a> Build<'d, 'a> {
             }
         }
         !self.no_memory
+    }
+
+    /// Fails once the memory ran out or a referenced drawing couldn't be read.
+    fn check(&self) -> Result<(), String> {
+        if self.no_memory { Err(self.failed.clone().unwrap_or_else(|| NO_MEMORY.into())) } else { Ok(()) }
     }
 
     /// Charge `bytes` against the text budget and check available memory.
@@ -590,9 +600,7 @@ impl<'d, 'a> Build<'d, 'a> {
             if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
                 self.warn(warning);
                 art.bounds = craft_geom::union_opt(art.bounds, self.item_bounds(&it, 0));
-                if self.no_memory {
-                    return Err(NO_MEMORY.into());
-                }
+                self.check()?;
                 continue;
             }
             art.cost = cost;
@@ -624,9 +632,7 @@ impl<'d, 'a> Build<'d, 'a> {
             self.conv.points.leave_model_view();
         }
         let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
-        if self.no_memory {
-            return Err(NO_MEMORY.into());
-        }
+        self.check()?;
         let mut refused = None;
         let (k, size, offset) = match self.placement(bounds, natural, ratio, self.o.fit) {
             Err(why) if fit_on_refusal && !self.o.fit => {
@@ -642,9 +648,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if cancel::is_cancelled() {
             return Err(CANCELED.into());
         }
-        if self.no_memory {
-            return Err(NO_MEMORY.into());
-        }
+        self.check()?;
         let save_budget = save_budget.filter(|(max_nodes, max_anchors)| {
             self.conv.chunks != Chunks::default() || self.nodes >= max_nodes / 2 || self.elements >= max_anchors / 2
         });
@@ -737,7 +741,7 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let mut cost = self.held_cost;
-        let mut items = self.conv.block_items(name, def.prefix.as_deref(), &def.records, def.refs.clone(), |conv, batch| {
+        let items = self.conv.block_items(name, def, |conv, batch| {
             cost = batch.iter().fold(cost, |cost, it| cost.plus(item_cost(it)));
             self.no_memory = Self::has_room_for_more(conv, cost).is_err();
             !self.no_memory
@@ -745,6 +749,15 @@ impl<'d, 'a> Build<'d, 'a> {
         if self.no_memory {
             return None;
         }
+        let mut items = match items {
+            Ok(items) => items,
+            Err(why) => {
+                self.failed = Some(if why == NO_MEMORY { why } else { not_drawn(&def.name, &why) });
+                // Nothing more is made.
+                self.no_memory = true;
+                return None;
+            }
+        };
         self.held_cost = cost;
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);

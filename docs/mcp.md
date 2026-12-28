@@ -22623,15 +22623,18 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. One import reads at most 64 referenced drawings and looks for at most 256 references at their stored paths, found or not.
-For each next file, the byte allowance is the larger of the remaining 256 MiB and one eighth of current free memory after reserving 512 MiB.
-When free memory is unknown or in the web app, only the remaining fixed allowance applies. A path given in `xrefPaths` does not count toward the lookup limit. A reference that isn't found, is too large or can't be read is left out with a warning naming
-it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
+drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory. A DWG still has an 8 GiB size limit.
+Aliases share a read when they name the same version of a file. The entities of a large drawing are read again in batches for each alias. With less than about 2.5 GiB free, the next
+file can have what remains of 256 MiB for all of them, or one eighth of the free memory after reserving 512 MiB where that is more. The references of a drawing that is referenced again
+are followed again, up to 64 drawings and 256 lookups for the imported drawing and for each referenced file read; the rest are left out with a warning.
+When free memory is unknown or in the web app, one import reads at most 64 referenced drawings of 256 MiB together and looks for at most 256 references at their stored paths, found or not. A path given in `xrefPaths` does not count toward the lookup limit. A reference that isn't found, is too large or can't be read at first is left out with a warning naming it.
+The DXF Import Options dialog lists it with Locate…. If the reference's entities can't be read later, the import fails.
+A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
 message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
 file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found, checked}]`, `found`
 being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
-still leave out a file it lists (one past that allowance, or one that can't be read). It looks for at most 256
-references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
+still leave out a file it lists (one that needs more memory than is free, or one that can't be read). In the web app and where
+the free memory isn't known, it looks for at most 256 references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
 means the file was not looked for, not that it is missing. A referenced drawing's raster images link to the files its
 own image definitions name, a relative path found from that drawing's folder. A layer the host saved for a nested
 reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAULT` of the drawing that defines it
