@@ -540,8 +540,8 @@ fn drawn_objects(pdf: &[u8]) -> HashMap<u32, Vec<u32>> {
 }
 
 /// Object numbers of the groups luminosity soft masks draw (`/G n 0 R` in their dictionaries), each with
-/// where its digits start. Text like that in the data of a stream, such as the comment of a JPEG image,
-/// is none.
+/// where its digits start. Text like that in a string or in the data of a stream, such as the comment of a
+/// JPEG image, is none.
 pub(crate) fn luminosity_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
     let mut masks = written_mask_groups(pdf);
     if !masks.is_empty()
@@ -551,13 +551,15 @@ pub(crate) fn luminosity_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
         starts.sort_unstable();
         masks.retain(|(at, _)| {
             let object = starts.partition_point(|start| start <= at).checked_sub(1).and_then(|i| starts.get(i));
-            object.and_then(|start| crate::syntax::indirect(pdf, *start)).is_some_and(|o| *at < o.value_span.1)
+            object
+                .and_then(|start| crate::syntax::indirect(pdf, *start))
+                .is_some_and(|o| crate::syntax::ref_spans(pdf, o.value_span.0, o.value_span.1).iter().any(|(from, ..)| from == at))
         });
     }
     masks
 }
 
-/// [`luminosity_mask_groups`], and what looks like one in the data of a stream.
+/// [`luminosity_mask_groups`], and what looks like one in a string or in the data of a stream.
 fn written_mask_groups(pdf: &[u8]) -> Vec<(usize, u32)> {
     let mut out = vec![];
     let mut from = 0;

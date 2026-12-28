@@ -1744,6 +1744,12 @@ fn a_comment_of_a_gray_jpeg_that_looks_like_a_mask_stays_as_it_is() {
     let t = String::from_utf8_lossy(&bytes).into_owned();
     assert_eq!((t.matches("/Subtype/Image").count(), t.matches("/ColorSpace/DeviceGray").count()), (1, 1), "{t}");
     assert!(crate::export::luminosity_mask_groups(&bytes).is_empty());
+    // Nor is such text in a string, next to a mask.
+    let xref = crate::patch::Xref::read(&bytes).unwrap();
+    let mut patch = crate::patch::Patch::new(&xref);
+    patch.add_object(b"<</A(<</Type/Mask/S/Luminosity/G 1 0 R>>)/B<</Type/Mask/S/Luminosity/G 2 0 R>>>>".to_vec());
+    let bytes = patch.apply(&bytes, &xref).unwrap();
+    assert_eq!(crate::export::luminosity_mask_groups(&bytes).into_iter().map(|(_, n)| n).collect::<Vec<_>>(), [2]);
 }
 
 /// The profiles assigned to a document (Edit › Assign Profile) are its colour spaces whatever the
