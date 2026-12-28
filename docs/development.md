@@ -767,6 +767,23 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 The rule follows the imports of the file and takes a scope from the closure of `std::thread::scope`, from a parameter or a local of the type `std::thread::Scope`, or from a local that holds one. It does not report the `spawn` of another library, such as a `rayon` scope, or code that only `test` or a feature for tests (`any(test, feature = "test-access")`) turns on. Code under `any(test, windows)` ships, so the rule reads it. The rule reads the code of each system by itself, with each feature on and off, so an import or a local under a `cfg` counts only where it builds. It does not follow a path that starts with `crate::` or a name that another file exports again.
 
+### Methods that code has to go through
+
+`shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
+
+| Direct call | Use instead |
+|---|---|
+| `app.ui.status = …` in the interface | `app.status(…)`, which counts the message and clears the previous message's command warnings, print details, and reveal error |
+| `craft_doc::pcraft_layer_rgba`, `craft_doc::pcraft_layer_rgba_with_cancel` | `craft_doc::PcraftLayers`, which opens the file once for all its layers |
+
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, or `a.b =` for an assignment to a field. `.a.b =`, with a dot at the start, leaves out a local named `a`. List each path that a function has, because the rule does not follow a name that another file exports again.
+
+The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
+
+The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
+
+A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+
 ### Clicks that fail without a message
 
 `app.run(id, params)` shows the error of an engine command in the status bar, and any refusal while a plug-in run holds the documents. The error that a command of the app gives itself is only returned. `app.run("ui.swatchOptions", params).ok();` then does nothing and shows nothing when the dialog can't open. Use `run_or_report(app, "ui.swatchOptions", params)` of `crates/ui-egui/src/panels.rs`, or `if let Err(e) = … { app.status(e); }`.
@@ -1072,7 +1089,9 @@ the current window, the grab point lands under the pointer in that pane's own zo
 the source move is rolled back, including when the pointer enters the pane and the button is released
 in the same frame. A release over another view of the source document (Window › New Window) moves the
 artwork there with `object.move`, and Alt copies it. While the artwork is held over a pane, the cursor
-shows a copy or a move. A release over a pane's rulers or scroll bars, or after Escape, changes
+shows a copy or a move. A move with Backquote held shifts only the patterns, so no document takes the
+artwork: released over another pane or window, it shifts the patterns in the source document. A
+release over a pane's rulers or scroll bars, or after Escape, changes
 neither document. A press in another pane with no artwork carried still only makes its document
 current. Page 14 of [the help page](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf)
 describes documents arranged side by side, with items dragged from one document into another.
@@ -1122,7 +1141,10 @@ and cancelling a transfer.
 before editing, targets the current editable insertion context (Paste Remembers Layers does
 not reroute a drag into a matching source layer), and uses the existing
 lossless paste resource pipeline: groups, editable paths/type, images, symbols and patterns
-travel together. Same-name conflicting swatches are added under unique names to preserve
+travel together. A compound path's member dragged without the others arrives as an ordinary path,
+and all its members arrive as the compound path unless a compound path is isolated in the source document,
+in which case the members arrive as separate paths, just as with Copy.
+Same-name conflicting swatches are added under unique names to preserve
 source colours; pattern fills/strokes translate with the dropped artwork to preserve their alignment. The target receives one Undo/Redo step. Invalid or closed sources fail before
 editing. Existing artwork-to-panel drags retain their original behavior.
 

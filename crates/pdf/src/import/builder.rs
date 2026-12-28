@@ -12,14 +12,14 @@ use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_e
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
-    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
+    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
-    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Native, Node,
-    NodeId, NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
-    TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint,
-    gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading,
+    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Node, NodeId,
+    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine,
+    TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape,
+    gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
     shading_gradient,
 };
 use crate::import_fonts::program_facts;
@@ -877,7 +877,10 @@ impl<'p> Builder<'p> {
     /// what the object knocks out, and its opacity mask does not.
     fn masked_object(&mut self, n: Node, mask: OpacityMask) -> Node {
         match self.stop_opacity(&n, &mask) {
-            Some(folded) if !self.is_over_art(&n) => folded,
+            Some(mut folded) if !self.is_over_art(&n) => {
+                note_added_stops(&n, &mut folded, &mut self.colors);
+                folded
+            }
             _ => n.with_mask(Some(Box::new(mask))),
         }
     }
@@ -3112,9 +3115,8 @@ impl<'p> Builder<'p> {
         let inks = walked.and_then(|w| self.scan.ink(w, stroke, pattern));
         match p {
             craft::pdf::interpret::Paint::Color(c) => {
-                let [r, g, b, a] = c.to_rgba().components();
-                let paint = self.colors.solid(c, inks).map_or_else(|| Paint::solid(Color::rgb(round3(r), round3(g), round3(b))), Native::paint);
-                (paint, a)
+                let [.., a] = c.to_rgba().components();
+                (self.colors.solid(c, inks).paint(), a)
             }
             craft::pdf::interpret::Paint::Pattern(pat) => match pat.as_ref() {
                 Pattern::Shading(sp) => {

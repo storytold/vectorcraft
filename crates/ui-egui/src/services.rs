@@ -1,5 +1,7 @@
 use craft::platform::clipboard::ClipboardBackend;
+use craft::platform::drag_out::{DragError, DragOut};
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_doc::source::{OpenFile, SourceError};
 
 use super::{Arc, Mutex, background, place, print};
 
@@ -27,6 +29,9 @@ impl OpenedFile {
         Self { reader: Box::new(file), real }
     }
 }
+
+/// Open a regular file for a reader that takes parts of it.
+pub type OpenSourceFn = Box<dyn Fn(&str) -> Result<OpenFile, SourceError>>;
 
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.
@@ -71,6 +76,10 @@ pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
 
+/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in. After
+/// `Ok`, the drag's end callback runs once, for a drop and for a cancel; until then no other drag leaves the app.
+pub type DragOutFn = Box<dyn FnMut(&egui::Context, egui::ViewportId, DragOut) -> Result<(), DragError>>;
+
 /// Platform services injected by the host app (desktop or web). File dialogs, URLs and the screen
 /// color picker are the framework host's.
 #[derive(Default)]
@@ -83,6 +92,9 @@ pub struct Services {
     /// Reads the first of the formats on the UI thread, without making an offer that
     /// `clipboard_read_later` captured look changed (Windows). Without it, `clipboard` reads them.
     pub clipboard_check: Option<crate::sysclip::CheckClipboard>,
+    /// Captures the clipboard's offer as a paste is given, so that the paste fails when another copy
+    /// replaces it before the worker has read it (macOS and Linux; `clipboard_read_later` does both on Windows).
+    pub clipboard_offer: Option<crate::sysclip::CaptureOffer>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
     /// after a Copy that could not be written to notice a later copy of the same text, and after a
     /// `clipboard.import*` command to notice a later copy.
@@ -94,6 +106,8 @@ pub struct Services {
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
+    /// Starts a drag into another app (macOS). Without it, art dragged out of the app's windows goes nowhere.
+    pub drag_out: Option<DragOutFn>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
@@ -102,6 +116,9 @@ pub struct Services {
     pub pen_use: Option<Box<dyn FnMut(crate::stylus::PenUse)>>,
     pub read: Option<ReadFn>,
     pub open_reader: Option<OpenReaderFn>,
+    /// Open a document whose reader takes parts of the file (desktop). Without it, or for any other
+    /// document, the file is read whole with `open_reader`, `read_head` or `read`.
+    pub open_source: Option<OpenSourceFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
     /// byte past the limit, so a larger file is refused without reading all of it. Without it, the
     /// whole file is read with `read`.

@@ -663,6 +663,25 @@ fn variable_font_settings_are_real_text_in_their_own_glyphs() {
     assert!(widths[0] * 1.1 < widths[1] && widths[1] < widths[2], "{widths:?}");
 }
 
+/// A font whose `post` table ends inside its version, or whose list of glyph names is missing, is
+/// embedded all the same: such a table once made the whole export fail.
+#[test]
+fn type_in_a_font_with_a_damaged_post_table_is_real_text() {
+    use vectorcraft_text::test_fonts::{limited_font, with_tables};
+    let mut no_list = vec![0; 32];
+    no_list[1] = 2;
+    for (family, postscript, post) in
+        [("Pdfshortpost Sans", "PdfshortpostSans-Regular", vec![0, 3]), ("Pdfcutpost Sans", "PdfcutpostSans-Regular", no_list)]
+    {
+        let font = limited_font(family, postscript, "Type").unwrap();
+        assert_eq!(FontDb::global().add_font(with_tables(&font, &[(b"post", Some(post))]).unwrap()), 1, "{family}");
+        let st = CharStyle { font_family: family.into(), ..style(24.0) };
+        let r = pdf(&doc(vec![TextObject::point(Point::new(20.0, 60.0), "Type", st)]), false);
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Type"], "{family}");
+    }
+}
+
 #[test]
 fn gradients_on_real_text_stay_where_they_were() {
     let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));

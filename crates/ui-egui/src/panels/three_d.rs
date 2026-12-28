@@ -730,7 +730,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(kind) = picked_tab(out, shared_type(app).as_ref())
         && let Err(e) = set_type(app, kind)
     {
-        app.ui.status = e;
+        app.status(e);
     }
     // Shown while any selected object's 3D effect takes render settings, whichever is first.
     let renders = selected_renders(app);
@@ -784,7 +784,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if edit_bevels {
         finish(app);
         if let Err(e) = app.run("threeD.bevels.edit", json!({})) {
-            app.ui.status = e;
+            app.status(e);
         }
         return;
     }
@@ -864,7 +864,7 @@ fn export_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     if clicked(&Button::new(tl!("Export 3D Object")).enabled(any).show(ui)) {
         finish(app);
         if let Err(e) = export_3d_object(app) {
-            app.ui.status = e;
+            app.status(e);
         }
     }
 }
@@ -979,7 +979,7 @@ fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, renders: &[Map<String,
         Some(5) => {
             finish(app);
             if let Err(e) = raster::open(app) {
-                app.ui.status = e;
+                app.status(e);
             }
         }
         _ => {}
@@ -1062,7 +1062,7 @@ fn run_action(app: &mut VectorcraftApp, action: materials::Action) {
                 set_selected_graphic(app, count.saturating_sub(1));
             }
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 
@@ -1103,7 +1103,7 @@ fn quick_actions(app: &mut VectorcraftApp, ui: &mut Ui, enabled: bool) {
     if expand {
         finish(app);
         if let Err(e) = expand_as_wireframes(app) {
-            app.ui.status = e;
+            app.status(e);
         }
     }
 }

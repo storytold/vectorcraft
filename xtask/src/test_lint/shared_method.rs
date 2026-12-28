@@ -1,0 +1,856 @@
+//! The `shared-method` rule: code that does by itself what a shared method does.
+//!
+//! [`ROWS`] lists the shared methods. A row names the calls that go around one, where the row applies, the
+//! method to use, the reason, and the functions that keep the direct call. A new shared method needs a row
+//! and no code.
+//!
+//! Unlike the other rules, this one reads every file at every run and fails on every hit, also in lines
+//! that a change leaves alone, and an `allow` comment does not exempt one. A function that has to keep the
+//! direct call goes into [`Row::keeps`]. An entry whose function no longer has the call fails the check too,
+//! so the list only gets shorter.
+//!
+//! The rule reads code: a name in a comment or a string is no hit. It follows the imports of the file
+//! (`use craft_doc::pcraft_layer_rgba as layer;`), `crate::`, `self::` and `super::`. It does not follow a
+//! name that another file exports again, so a row lists each path that a function has.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use super::double_borrow::has_left;
+use super::flow::{Callable, KEYWORDS, callables};
+use super::loops::shipped;
+use super::name_scopes::binders;
+use super::reach::param_spans;
+use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
+use super::{
+    CfgSpan, File, angle_end, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block, enclosing_open,
+    inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs, norm, opens_angle, parallel, pattern_binds, read_small,
+    shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
+};
+
+/// Where the rows are, for the messages.
+const TABLE: &str = "xtask/src/test_lint/shared_method.rs";
+
+/// How many imports a path is followed through.
+const STEPS: usize = 8;
+
+/// A shared method and the calls that go around it.
+struct Row {
+    /// What goes around the method:
+    /// - `a::b::name`: a function or a constant, called or passed on as a value;
+    /// - `.name()`: a call of a method of that name, whatever its type is;
+    /// - `a.b =`: an assignment to that field, also one such as `+=`. With a dot at the start, `.a.b =`, the
+    ///   `a` is a field too, and no local of that name.
+    calls: &'static [&'static str],
+    /// The start of the paths of the files that the row applies to.
+    within: &'static [&'static str],
+    /// Include test code and look up names with the imports of all builds together.
+    tests: bool,
+    /// The shared method.
+    instead: &'static str,
+    /// What goes wrong without it.
+    reason: &'static str,
+    /// The functions that keep the direct call. The shared method itself is one of them.
+    keeps: &'static [Keep],
+}
+
+/// A function that keeps a direct call.
+struct Keep {
+    file: &'static str,
+    function: &'static str,
+    /// Why it does, or the item that moves it.
+    why: &'static str,
+}
+
+const ROWS: &[Row] = &[
+    Row {
+        calls: &[".ui.status ="],
+        within: &["crates/ui-egui/src/", "apps/"],
+        tests: false,
+        instead: "`VectorcraftApp::status(text)`",
+        reason: "it counts the message so a job that ends later does not replace it, and clears the previous message's command warnings, print details, and reveal error",
+        keeps: &[
+            Keep { file: "crates/ui-egui/src/app/commands.rs", function: "status", why: "it is the shared method" },
+            Keep {
+                file: "crates/ui-egui/src/app/commands.rs",
+                function: "set_command_error",
+                why: "a job whose callback runs the command puts its own label before the error while no message is counted",
+            },
+            Keep {
+                file: "crates/ui-egui/src/app/commands.rs",
+                function: "refresh_replace_font_warning",
+                why: "it shortens the warning that is shown, which is no new message",
+            },
+            Keep {
+                file: "crates/ui-egui/src/dialogs/package.rs",
+                function: "packaged",
+                why: "the job that calls it puts its own label before the error while no message is counted",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/three_d.rs",
+                function: "show_rendered_warning_of",
+                why: "it can repeat the warning of a live edit, which the next edit clears while no other message is counted",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/three_d/raster.rs",
+                function: "ok",
+                why: "it can repeat the warning of a live edit, which the next edit clears while no other message is counted",
+            },
+        ],
+    },
+    Row {
+        calls: &["craft_doc::pcraft_layer_rgba", "craft_doc::pcraft_layer_rgba_with_cancel"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_doc::PcraftLayers`",
+        reason: "the function opens the file and reads its list of layers again for each layer",
+        keeps: &[],
+    },
+];
+
+/// Fails when code goes around a shared method, or a function that keeps a direct call no longer has it.
+/// `files` are the Rust files of the repository. The rows are about the repository that has the table, so the
+/// check passes in one without it, such as the repository of a test.
+pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
+    if !files.iter().any(|path| path == TABLE) {
+        return Ok(());
+    }
+    check_rows(root, files, ROWS)
+}
+
+/// [`check`] with the table `rows`.
+fn check_rows(root: &Path, files: &[String], rows: &[Row]) -> Result<(), String> {
+    let covered: Vec<&String> = files.iter().filter(|path| rows.iter().any(|row| row.covers(path))).collect();
+    let mut found: Vec<Direct> = parallel::map(&covered, |path| read_small(root, path).map_or(vec![], |src| direct_calls(rows, path, &src, &[])))
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut paths: Vec<String> = found.iter().map(|direct| direct.path.clone()).collect();
+    paths.dedup();
+    if !paths.is_empty() {
+        // A `cfg` on the `mod` of a file is in another file, so those files are read again with it.
+        let read = cached_read(|path| read_small(root, path));
+        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+        found.retain(|direct| !cfgs.contains_key(&direct.path));
+        found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(rows, path, &src, preds))));
+        found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    }
+    let problems = problems(rows, &found);
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+}
+
+/// A call that goes around the method of a row.
+#[derive(Debug, PartialEq, Eq)]
+struct Direct {
+    /// The index of the row.
+    row: usize,
+    call: &'static str,
+    path: String,
+    line: usize,
+    /// The function that it is in; empty outside of one.
+    function: String,
+}
+
+impl Direct {
+    fn is_kept(&self, rows: &[Row]) -> bool {
+        rows[self.row].keeps.iter().any(|keep| self.is_in(keep))
+    }
+
+    fn is_in(&self, keep: &Keep) -> bool {
+        self.path == keep.file && self.function == keep.function
+    }
+}
+
+impl Row {
+    fn covers(&self, path: &str) -> bool {
+        self.within.iter().any(|start| path.starts_with(start))
+    }
+}
+
+/// A line for each direct call that no row keeps and for each entry that keeps nothing.
+fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
+    let mut problems: Vec<String> = found
+        .iter()
+        .filter(|direct| !direct.is_kept(rows))
+        .map(|direct| {
+            let Row { instead, reason, .. } = &rows[direct.row];
+            let place = if direct.function.is_empty() { String::new() } else { format!(" in `{}`", direct.function) };
+            format!("{}:{}: [shared-method]{place}: `{}`: use {instead}: {reason}", direct.path, direct.line, direct.call)
+        })
+        .collect();
+    if !problems.is_empty() {
+        problems.push(format!("shared-method: a function that has to keep the direct call goes into `keeps` of the row in {TABLE}, with the reason"));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        for keep in row.keeps.iter().filter(|keep| !found.iter().any(|direct| direct.row == index && direct.is_in(keep))) {
+            let calls = row.calls.join("`, `");
+            problems.push(format!(
+                "{TABLE}: [shared-method] `{}` of {} no longer has `{calls}`: remove its entry ({})",
+                keep.function, keep.file, keep.why
+            ));
+        }
+    }
+    problems
+}
+
+/// What a text of [`Row::calls`] names.
+enum Call {
+    Path(Vec<&'static str>),
+    Method(&'static str),
+    Assigned(Vec<&'static str>),
+}
+
+impl Call {
+    fn of(text: &'static str) -> Call {
+        if let Some(fields) = text.strip_suffix(" =") {
+            return Call::Assigned(fields.split('.').collect());
+        }
+        match text.strip_prefix('.').and_then(|name| name.strip_suffix("()")) {
+            Some(name) => Call::Method(name),
+            None => Call::Path(text.split("::").collect()),
+        }
+    }
+
+    /// The names that a file with the call holds.
+    fn names(&self) -> Vec<&'static str> {
+        match self {
+            Call::Path(path) => path.last().copied().into_iter().collect(),
+            Call::Method(name) => vec![name],
+            Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
+        }
+    }
+
+    /// The offsets of the call, combined across shipped builds when `cfgs` is given.
+    fn places(&self, file: &File, m: &[u8], functions: &[Callable], cfgs: Option<&[CfgSpan]>) -> Vec<usize> {
+        let uses = |m: &[u8]| match self {
+            Call::Path(target) => {
+                Names { m, functions, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
+            }
+            Call::Method(name) => words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at)).collect(),
+            Call::Assigned(fields) => {
+                let Some(field) = fields.last() else { return vec![] };
+                words(m, field.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_assigned(m, fields, at)).collect()
+            }
+        };
+        let Some(cfgs) = cfgs else { return uses(m) };
+        let places: BTreeSet<usize> = builds(m, cfgs).flat_map(|code| uses(&code)).collect();
+        places.into_iter().collect()
+    }
+}
+
+/// The calls in one file that go around a method of `rows`. `preds` are the `cfg` predicates that its module
+/// inherits.
+fn direct_calls(rows: &[Row], path: &str, src: &str, preds: &[String]) -> Vec<Direct> {
+    let named = |call: &Call| call.names().iter().all(|name| contains(src.as_bytes(), name.as_bytes()));
+    let asked: Vec<(usize, &'static str, Call)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.covers(path))
+        .flat_map(|(index, row)| row.calls.iter().map(move |&text| (index, text, Call::of(text))))
+        .filter(|(_, _, call)| named(call))
+        .collect();
+    if asked.is_empty() {
+        return vec![];
+    }
+    let file = File::new(path, src);
+    let code = shipped(&file, preds);
+    let functions = callables(&file.m);
+    let mut cfgs = cfg_spans_of(&file.m, file.src, true);
+    cfgs.extend(preds.iter().cloned().map(|pred| CfgSpan { pred, at: 0, end: 0, span: (0, file.m.len()) }));
+    let mut found = vec![];
+    for (row, text, call) in asked {
+        let (m, cfgs) = if rows[row].tests { (Some(&file.m), None) } else { (code.as_ref(), Some(cfgs.as_slice())) };
+        let Some(m) = m else { continue };
+        found.extend(call.places(&file, m, &functions, cfgs).into_iter().map(|at| Direct {
+            row,
+            call: text,
+            path: path.to_owned(),
+            line: file.lines.of(at),
+            function: function_around(&functions, at).map(|own| own.name.clone()).unwrap_or_default(),
+        }));
+    }
+    found
+}
+
+/// The innermost function that has `at` in its body.
+fn function_around(all: &[Callable], at: usize) -> Option<&Callable> {
+    all.iter().filter(|own| own.scope.is_none() && own.body.0 <= at && at <= own.body.1).max_by_key(|own| own.body.0)
+}
+
+/// The path that ends with the `name` at `at`, with whitespace around its `::` or without, and whether it
+/// starts with a `::`. The path of an item of a type, `<T>::name`, starts with an empty name.
+fn path_to(m: &[u8], name: &str, at: usize) -> (Vec<String>, bool) {
+    let (mut path, mut end) = (vec![name.to_owned()], at);
+    while let Some(before) = m[..end].trim_ascii_end().strip_suffix(b"::") {
+        let owner = before.trim_ascii_end();
+        let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let part = norm(&owner[owner.len() - len..]);
+        if KEYWORDS.contains(&part.as_str()) || len == 0 && !ends_in_angles(m, owner.len()) {
+            return (path, true);
+        }
+        path.insert(0, part);
+        if len == 0 {
+            break;
+        }
+        end = owner.len() - len;
+    }
+    (path, false)
+}
+
+/// Whether the `>` before `end` closes an angle group at the same delimiter depth.
+fn ends_in_angles(m: &[u8], end: usize) -> bool {
+    let code = &m[..end];
+    if !code.ends_with(b">") || code.ends_with(b"=>") || code.ends_with(b"->") {
+        return false;
+    }
+    let scope = enclosing_open(code, end - 1);
+    let start = scope.map_or(0, |open| open + 1);
+    (start..end - 1)
+        .rev()
+        .any(|open| code[open] == b'<' && opens_angle(&code[..open]) && angle_end(m, open) == end && enclosing_open(code, open) == scope)
+}
+
+/// The code before `at` up to the dot of a field or a method; `None` when no dot is before `at`.
+fn before_dot(m: &[u8], at: usize) -> Option<&[u8]> {
+    m[..at].trim_ascii_end().strip_suffix(b".").filter(|before| !before.ends_with(b"."))
+}
+
+fn is_method_call(m: &[u8], name: &str, at: usize) -> bool {
+    before_dot(m, at).is_some() && m.get(skip_turbofish(m, skip_ws(m, at + name.len()))) == Some(&b'(')
+}
+
+/// Whether the last of `fields`, at `at`, is assigned.
+fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
+    let Some((last, owners)) = fields.split_last() else { return false };
+    let mut next = skip_ws(m, at + last.len());
+    // `(app.ui.status) = text;`
+    while m.get(next) == Some(&b')') {
+        next = skip_ws(m, next + 1);
+    }
+    // `+=`, `|=` and the like; a shift has two characters before the `=`.
+    let operator = m[next..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
+    let assigns =
+        is_assignment(m, next) || (operator == 1 && !matches!(m[next], b'<' | b'>') || operator == 2) && m.get(next + operator) == Some(&b'=');
+    let mut own = at;
+    assigns
+        && owners.iter().rev().all(|owner| {
+            if owner.is_empty() {
+                return before_dot(m, own).is_some();
+            }
+            let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+            while before.ends_with(b")") {
+                let close = before.len() - 1;
+                let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
+                let head = m[..open].trim_ascii_end();
+                if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
+                    return false;
+                }
+                before = m[..close].trim_ascii_end();
+            }
+            if !ends_with_word(before, owner) {
+                return false;
+            }
+            own = before.len() - owner.len();
+            true
+        })
+}
+
+/// The names that a file imports and the module that the file is.
+struct Names<'a> {
+    m: &'a [u8],
+    functions: &'a [Callable],
+    module: Vec<String>,
+    imports: Vec<Import>,
+    /// The paths followed so far for the target of [`Self::uses`], with where each led. Modules that
+    /// import each other with `*` come back to the same paths.
+    followed: RefCell<HashMap<Step, bool>>,
+}
+
+/// A path to follow, as [`Names::leads`] takes it: the path, where it is written, how many more imports
+/// it may be followed through, and whether it can come through a `*` import.
+type Step = (Vec<String>, usize, usize, bool);
+
+impl Names<'_> {
+    /// Where the code names the function or the constant `target`, apart from its declaration and imports.
+    fn uses(&self, target: &[&str]) -> Vec<usize> {
+        self.followed.borrow_mut().clear();
+        let Some(&last) = target.last() else { return vec![] };
+        // An import can rename what another one renamed.
+        let mut names = BTreeSet::from([last]);
+        loop {
+            let renamed = self.imports.iter().filter(|i| i.path.last().is_some_and(|last| names.contains(last.as_str())));
+            let more: Vec<&str> = renamed.map(|i| i.name.as_str()).filter(|name| *name != "*" && !names.contains(name)).collect();
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+        }
+        let places = names.into_iter().flat_map(|name| words(self.m, name.as_bytes(), 0, self.m.len()).into_iter().map(move |at| (at, name)));
+        let mut uses: Vec<usize> = places.filter(|&(at, name)| self.is_use(name, at, target)).map(|(at, _)| at).collect();
+        uses.sort_unstable();
+        uses
+    }
+
+    fn is_use(&self, name: &str, at: usize, target: &[&str]) -> bool {
+        let m = self.m;
+        let before = m[..at].trim_ascii_end();
+        let next = skip_ws(m, at + name.len());
+        let after = &m[next.min(m.len())..];
+        // A field, a method, a lifetime, a declaration, a macro, the name of a field or a module before a `::`.
+        let of_a_value = before.ends_with(b".") && !before.ends_with(b"..");
+        let declared =
+            ["fn", "mod", "const", "static", "struct", "enum", "trait", "type", "let", "mut"].iter().any(|word| ends_with_word(before, word));
+        let is_macro = after.starts_with(b"!") && !after.starts_with(b"!=");
+        let goes_on = after.starts_with(b":") && skip_turbofish(m, next) == next;
+        let imported = self.imports.iter().any(|i| i.span.0 < at && at < i.span.1);
+        if of_a_value || before.ends_with(b"'") || declared || is_macro || goes_on || imported {
+            return false;
+        }
+        let (path, absolute) = path_to(m, name, at);
+        if absolute {
+            return path == target;
+        }
+        if path.len() == 1 && binders(m).let_declares(name.as_bytes(), at) {
+            return false;
+        }
+        (path.len() > 1 || !self.is_local(name, at)) && self.leads(&path, at, target, STEPS, true)
+    }
+
+    /// Whether `name` at `at` is a local or a parameter.
+    fn is_local(&self, name: &str, at: usize) -> bool {
+        let given = |own: &Callable| {
+            let list = parameter_list(self.m, own).map_or(vec![], |list| param_spans(self.m, list));
+            list.into_iter().any(|(from, to)| pattern_binds(self.m, name.as_bytes(), from, to))
+        };
+        shadow_binding(self.m, name, at).is_some() || function_around(self.functions, at).is_some_and(given)
+    }
+
+    /// Whether `path`, written at `at`, names `target`. With `globs`, it can also come through a `*` import.
+    fn leads(&self, path: &[String], at: usize, target: &[&str], steps: usize, globs: bool) -> bool {
+        let step = (path.to_vec(), at, steps, globs);
+        if let Some(&led) = self.followed.borrow().get(&step) {
+            return led;
+        }
+        let led = self.leads_on(path, at, target, steps, globs);
+        self.followed.borrow_mut().insert(step, led);
+        led
+    }
+
+    /// [`Self::leads`] of a path that was not followed yet.
+    fn leads_on(&self, path: &[String], at: usize, target: &[&str], steps: usize, globs: bool) -> bool {
+        let (Some((first, rest)), Some(steps)) = (path.split_first(), steps.checked_sub(1)) else { return false };
+        let mut module = self.module_at(at);
+        match first.as_str() {
+            "crate" => return self.is_item([&self.module[..1], rest].concat(), target, steps),
+            "self" | "super" => {
+                let ups = path.iter().take_while(|part| *part == "self" || *part == "super").count();
+                for _ in path[..ups].iter().filter(|part| *part == "super") {
+                    module.pop();
+                }
+                return self.is_item([&module, &path[ups..]].concat(), target, steps);
+            }
+            _ => {}
+        }
+        let named: Vec<&Import> = self.imports.iter().filter(|i| &i.name == first && self.sees(at, i)).collect();
+        // The import of the innermost block hides the ones around it.
+        if let Some(block) = named.iter().map(|i| i.block).max() {
+            return named.into_iter().filter(|i| i.block == block).any(|i| {
+                let full = [&i.path, rest].concat();
+                // The path in `use craft_doc;` starts at the crate, and so does the one in `use ::craft_doc::Limits;`.
+                if i.absolute || i.path.first() == Some(first) { full == target } else { self.leads(&full, i.span.0, target, steps, false) }
+            });
+        }
+        let is_here = path.len() == 1 && self.declares(first, at);
+        // A module of that name hides the crate from a path without a leading `::`.
+        path == target && !self.declares_module(first, at)
+            || self.is_item([&module, path].concat(), target, steps)
+            || globs
+                && !is_here
+                && self.imports.iter().filter(|i| i.name == "*" && self.sees(at, i)).any(|i| {
+                    let full = [&i.path, path].concat();
+                    if i.absolute { full == target } else { self.leads(&full, i.span.0, target, steps, false) }
+                })
+    }
+
+    /// Whether the path `full`, which starts at the crate, names `target`, itself or through an import of a
+    /// module of this file. What the module declares or imports by name hides what a `*` brings in.
+    fn is_item(&self, full: Vec<String>, target: &[&str], steps: usize) -> bool {
+        full == target
+            || self.imports.iter().filter(|i| self.is_of_a_module(i)).any(|i| {
+                let (from, module) = (i.span.0, self.module_at(i.span.0));
+                let Some(inside) = full.strip_prefix(module.as_slice()) else { return false };
+                let Some((first, rest)) = inside.split_first() else { return false };
+                let leads = |rest: &[String]| {
+                    let through = [&i.path, rest].concat();
+                    if i.absolute { through == target } else { self.leads(&through, from, target, steps, false) }
+                };
+                if *first == i.name {
+                    return leads(rest);
+                }
+                i.name == "*"
+                    && leads(inside)
+                    && !(if rest.is_empty() { self.declares(first, from) } else { self.declares_module(first, from) })
+                    && !self.imports.iter().any(|named| named.name == *first && self.is_of_a_module(named) && self.module_at(named.span.0) == module)
+            })
+    }
+
+    /// The path of the module around `at`.
+    fn module_at(&self, at: usize) -> Vec<String> {
+        [self.module.clone(), inline_modules(self.m, at)].concat()
+    }
+
+    /// Whether the code at `at` sees the import: it is in the same block or module, or in a block of it.
+    fn sees(&self, at: usize, import: &Import) -> bool {
+        let encloses = |open: usize| open < at && matching(self.m, open).is_some_and(|close| at < close);
+        import.block.is_none_or(encloses) && self.module_at(at) == self.module_at(import.span.0)
+    }
+
+    /// Whether the import is not inside a function.
+    fn is_of_a_module(&self, import: &Import) -> bool {
+        import.block.is_none_or(|open| inline_module_name(&self.m[..open]).is_some())
+    }
+
+    /// Whether the code at `at` sees a `mod name` of its module or of a block around it.
+    fn declares_module(&self, name: &str, at: usize) -> bool {
+        let m = self.m;
+        let sees = |&own: &usize| {
+            ends_with_word(m[..own].trim_ascii_end(), "mod")
+                && enclosing_block(m, own).is_none_or(|(open, _)| open < at && matching(m, open).is_some_and(|close| at < close))
+                && self.module_at(own) == self.module_at(at)
+        };
+        words(m, name.as_bytes(), 0, m.len()).iter().any(sees)
+    }
+
+    /// Whether the module around `at` declares a value named `name`.
+    fn declares(&self, name: &str, at: usize) -> bool {
+        let module = self.module_at(at);
+        let own = |&own: &usize| {
+            let before = self.m[..own].trim_ascii_end();
+            let after = self.m[own + name.len()..].trim_ascii_start();
+            let value = ends_with_word(before, "fn")
+                || after.starts_with(b":")
+                    && (ends_with_word(before, "const")
+                        || ends_with_word(before, "static")
+                        || before.strip_suffix(b"mut").is_some_and(|before| ends_with_word(before.trim_ascii_end(), "static")))
+                || ends_with_word(before, "struct") && matches!(after.first(), Some(b'(' | b';'));
+            value
+                && enclosing_block(self.m, own).is_none_or(|(open, _)| inline_module_name(&self.m[..open]).is_some())
+                && self.module_at(own) == module
+        };
+        words(self.m, name.as_bytes(), 0, self.m.len()).iter().any(own)
+    }
+}
+
+/// The path of the module that the file at `path` is: `vectorcraft_engine::cmd::fileio` for
+/// `crates/engine/src/cmd/fileio.rs`.
+fn file_module(path: &str) -> Vec<String> {
+    let folder = crate_of(path);
+    let name = folder.strip_prefix("crates/").map_or_else(|| folder.trim_start_matches("apps/").to_owned(), |name| format!("vectorcraft_{name}"));
+    let inside = path.strip_prefix(&format!("{folder}/src/")).unwrap_or_default();
+    let inside = inside.strip_suffix(".rs").unwrap_or(inside);
+    let mut module = vec![name.replace('-', "_")];
+    module.extend(inside.split('/').filter(|part| !part.is_empty()).map(str::to_owned));
+    if module.len() > 1 && (module.last().is_some_and(|last| last == "mod") || matches!(inside, "lib" | "main")) {
+        module.pop();
+    }
+    module
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{git, run};
+    use super::{Call, Direct, Keep, Row, TABLE, check, check_rows, direct_calls, is_ident, problems};
+
+    const ROWS: &[Row] = &[
+        Row {
+            calls: &[".ui.status ="],
+            within: &["crates/ui-egui/"],
+            tests: false,
+            instead: "`status(text)`",
+            reason: "it counts the message",
+            keeps: &[Keep { file: "crates/ui-egui/src/app.rs", function: "status", why: "it is the shared method" }],
+        },
+        Row {
+            calls: &["craft_doc::layer", "vectorcraft_doc::pixels::MAX"],
+            within: &["crates/"],
+            tests: false,
+            instead: "`Layers`",
+            reason: "it reads the list once",
+            keeps: &[],
+        },
+        Row {
+            calls: &[".guess()", "r.limit ="],
+            within: &["crates/doc/"],
+            tests: true,
+            instead: "`format`",
+            reason: "it reads every format",
+            keeps: &[],
+        },
+    ];
+
+    /// The line of each hit in `src` at `path`.
+    fn lines(path: &str, src: &str) -> Vec<usize> {
+        direct_calls(ROWS, path, src, &[]).iter().map(|direct| direct.line).collect()
+    }
+
+    fn has_call_form(text: &'static str) -> bool {
+        fn ident(name: &str) -> bool {
+            name.as_bytes().first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') && name.bytes().all(is_ident)
+        }
+        match Call::of(text) {
+            Call::Path(parts) => parts.into_iter().all(ident),
+            Call::Method(name) => ident(name),
+            Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
+        }
+    }
+
+    #[test]
+    fn the_table_uses_the_documented_call_forms() {
+        for row in super::ROWS {
+            for &call in row.calls {
+                assert!(has_call_form(call), "{call}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_call_forms_are_rejected() {
+        for valid in ["a::b::name", ".guess()", "a.b =", ".a.b ="] {
+            assert!(has_call_form(valid), "{valid}");
+        }
+        for invalid in ["", ".guess", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. ="] {
+            assert!(!has_call_form(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_direct_call_is_found_under_every_name() {
+        let cases = [
+            "fn f() {\n    craft_doc::layer(1);\n}\n",
+            "fn f() {\n    return ::craft_doc::layer(1);\n}\n",
+            "fn f(n: u8) {\n    match n { _ => ::craft_doc::layer(n) }\n}\n",
+            "fn f()\n    -> ::craft_doc::layer { todo!() }\n",
+            "fn f(n: u8) {\n    n > ::craft_doc::layer(1);\n}\n",
+            "fn f() {\n    craft_doc /* the crate */ :: layer(1);\n}\n",
+            "use craft_doc::layer;\nfn f() {\n    layer(1);\n}\n",
+            "use craft_doc::{Limits, layer as one};\nfn f() {\n    one::<u8>(1);\n}\n",
+            "use craft_doc as d;\nfn f() {\n    rows.map(d::layer);\n}\n",
+            "use craft_doc::*;\nfn f() {\n    layer(1);\n}\n",
+            "use craft_doc::*;\nstruct layer { value: u8 }\nfn f() {\n    layer(1);\n}\n",
+            "fn f() {\n    use craft_doc::layer;\n    layer(1);\n}\n",
+            "use craft_doc::layer as a;\nuse self::a as b;\nfn f() {\n    b(1);\n}\n",
+            "use craft_doc::layer;\nmod a {\n    use super::*;\n    fn f() {\n        super::layer(1);\n    }\n}\n",
+        ];
+        for (src, line) in cases.iter().zip([2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 4, 5]) {
+            assert_eq!(lines("crates/engine/src/cmd.rs", src), [line], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_glob_import_in_an_inline_module_is_followed() {
+        let through = |items: &str| format!("mod layers {{\n    {items}\n}}\nfn f() {{\n    layers::layer(1);\n}}\n");
+        for items in ["pub use craft_doc::*;", "pub use ::craft_doc::*;", "pub use craft_doc::layer;", "use craft_doc as d; pub use d::*;"] {
+            assert_eq!(lines("crates/engine/src/cmd.rs", &through(items)), [5], "{items}");
+        }
+        for items in ["pub use craft_doc::*; pub fn layer(n: u8) {}", "pub use craft_doc::*; pub use other::layer;", "pub use other::*;"] {
+            assert_eq!(lines("crates/engine/src/cmd.rs", &through(items)), [0; 0], "{items}");
+        }
+    }
+
+    /// Without the paths kept, the number of paths grows as a power of the number of modules, and this
+    /// file does not finish.
+    #[test]
+    fn modules_that_import_each_other_with_globs_are_followed_once() {
+        const MODULES: usize = 12;
+        let modules: String = (0..MODULES)
+            .map(|own| {
+                let globs: String = (0..MODULES).filter(|other| *other != own).map(|other| format!("    pub use super::m{other}::*;\n")).collect();
+                format!("mod m{own} {{\n{globs}}}\n")
+            })
+            .collect();
+        let line = modules.lines().count() + 2;
+        let call = format!("{modules}fn f() {{\n    m0::layer(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call), [0; 0]);
+        let last = format!("mod m{} {{\n", MODULES - 1);
+        let call = call.replace(&last, &format!("{last}pub use craft_doc::layer;\n"));
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call), [line + 1]);
+    }
+
+    #[test]
+    fn a_module_of_the_file_hides_the_crate_of_its_name() {
+        let own = "mod craft_doc {\n    pub fn layer(n: u8) {}\n}\n";
+        let call = |path: &str| format!("{own}fn f() {{\n    {path}(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call("craft_doc::layer")), [0; 0]);
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call("::craft_doc::layer")), [5]);
+        let inside = format!("{own}mod a {{\n    fn f() {{\n        craft_doc::layer(1);\n    }}\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &inside), [6], "another module does not see it");
+        let imported = format!("{own}pub use ::craft_doc::layer;\nfn f() {{\n    self::layer(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &imported), [6], "the import names the crate");
+    }
+
+    #[test]
+    fn a_pattern_that_binds_the_name_is_no_use() {
+        let bound = |code: &str| lines("crates/engine/src/cmd.rs", &format!("use craft_doc::layer;\nfn f() {{\n    {code}\n}}\n"));
+        assert_eq!(bound("let (layer, count) = (1, 2);\n    show(layer, count);"), [0; 0]);
+        assert_eq!(bound("let Some(layer) = one else { return };"), [0; 0]);
+        assert_eq!(bound("let (layer, count) = (layer(1), 2);"), [3], "the initializer names the function");
+    }
+
+    #[test]
+    fn a_path_inside_the_crate_is_followed() {
+        let src = "use super::pixels;\nfn f(n: usize) -> bool {\n    n > crate::pixels::MAX || n > pixels::MAX || n > super::pixels::MAX\n}\n";
+        assert_eq!(lines("crates/doc/src/read.rs", src), [3, 3, 3]);
+        assert_eq!(lines("crates/doc/src/pixels.rs", "const MAX: usize = 1;\nfn f(n: usize) -> bool {\n    n > MAX\n}\n"), [3]);
+        assert_eq!(lines("crates/svg/src/read.rs", src), [0; 0], "another crate has a module of that name");
+    }
+
+    #[test]
+    fn an_assignment_to_the_field_is_found() {
+        let src = "fn f(app: &mut App) {\n    app.ui.status = a();\n    app.ui\n        .status = b();\n    app.ui.status += c();\n    (app.ui.status) = d();\n    (app.ui).status = text;\n    ui.status = None;\n    f(app.ui).status = 1;\n    app.ui().status = 1;\n}\n";
+        assert_eq!(lines("crates/ui-egui/src/a.rs", src), [2, 4, 5, 6, 7]);
+        let owned = "fn f(r: Reader) {\n    r.limit = 1;\n    self.r.limit <<= 1;\n    r.limit < 1;\n}\n";
+        assert_eq!(lines("crates/doc/src/a.rs", owned), [2, 3], "a call without a dot at the start takes a local too");
+        let reads = "fn f(app: &App) -> bool {\n    let status = &app.ui.status;\n    app.job.status = 1;\n    app.gui.status = 1;\n    // app.ui.status = 1;\n    app.ui.status == \"ui.status = \" || app.ui.status <= a\n}\n";
+        assert_eq!(lines("crates/ui-egui/src/a.rs", reads), [0; 0]);
+        assert_eq!(lines("crates/ui-dialogs/src/a.rs", src), [0; 0], "the row is for another crate");
+    }
+
+    #[test]
+    fn a_method_is_found_by_its_name() {
+        let src = "fn guess() {}\nfn f(r: Reader) {\n    r.guess()?;\n    r\n        .guess::<u8>();\n    guess();\n    r.guess;\n}\n";
+        assert_eq!(lines("crates/doc/src/a.rs", src), [3, 5]);
+    }
+
+    #[test]
+    fn other_names_are_not_found() {
+        let cases = [
+            "fn layer(n: u8) {}\nfn f() {\n    layer(1);\n}\n",
+            "use craft_doc::*;\nfn layer(n: u8) {}\nfn f() {\n    layer(1);\n}\n",
+            "use craft_doc::*;\nconst layer: u8 = 1;\nfn f() {\n    show(layer);\n}\n",
+            "use craft_doc::*;\nstatic layer: u8 = 1;\nfn f() {\n    show(layer);\n}\n",
+            "use craft_doc::*;\nstatic mut layer: u8 = 1;\nfn f() {\n    show(layer);\n}\n",
+            "use craft_doc::*;\nstruct layer(u8);\nfn f() {\n    layer(1);\n}\n",
+            "use craft_doc::layer;\nfn f() {\n    let layer = 1;\n    show(layer);\n}\n",
+            "use craft_doc::layer;\nfn f(a: &A) {\n    a.layer(1);\n    a.layer;\n    layer!(1);\n    A { layer: 1 };\n    other::layer(1);\n}\n",
+            "use craft_doc::layer;\nfn f(layer: fn(u8)) {\n    layer(1);\n}\n",
+            "use craft_doc::layer;\nfn f() {\n    use other::layer;\n    layer(1);\n}\n",
+            "#[cfg(windows)]\nuse craft_doc::layer as one;\n#[cfg(not(windows))]\nuse other::one;\n#[cfg(unix)]\nfn f() {\n    one(1);\n}\n",
+            "fn f() {\n    <craft_doc>::layer(1);\n}\n",
+            "fn f() {\n    <T as Trait<A>>::craft_doc::layer(1);\n}\n",
+            "// craft_doc::layer(1)\nfn f() -> &'static str {\n    \"craft_doc::layer(1)\"\n}\n",
+            "mod a {\n    use craft_doc::layer;\n}\nfn f() {\n    layer(1);\n}\n",
+        ];
+        for src in cases {
+            assert_eq!(lines("crates/engine/src/cmd.rs", src), [0; 0], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_cfg_on_the_module_of_the_file_counts() {
+        let src = "#[cfg(windows)]\nuse craft_doc::layer as one;\n#[cfg(unix)]\nuse other::one;\nfn f(r: Reader) {\n    one(1);\n    r.guess();\n}\n";
+        let found =
+            |pred: &str| direct_calls(ROWS, "crates/doc/src/a.rs", src, &[pred.to_owned()]).iter().map(|direct| direct.line).collect::<Vec<_>>();
+        assert_eq!(found("windows"), [6, 7]);
+        assert_eq!(found("unix"), [7]);
+        assert_eq!(found("test"), [7], "only the row for tests too");
+
+        let src = "fn f(mut r: Reader) {\n    r.guess();\n    #[cfg(windows)]\n    r.guess();\n    #[cfg(windows)]\n    r.limit = 1;\n}\n";
+        let rows = [Row { tests: false, ..ROWS[2] }];
+        let found =
+            |pred: &str| direct_calls(&rows, "crates/doc/src/a.rs", src, &[pred.to_owned()]).iter().map(|direct| direct.line).collect::<Vec<_>>();
+        assert_eq!(found("windows"), [2, 4, 6]);
+        assert_eq!(found("unix"), [2]);
+    }
+
+    #[test]
+    fn test_code_counts_only_when_the_row_says_so() {
+        let src = "#[cfg(test)]\nmod tests {\n    fn f(r: Reader) {\n        craft_doc::layer(1);\n        r.guess();\n    }\n}\n";
+        assert_eq!(lines("crates/doc/src/a.rs", src), [5]);
+        assert_eq!(lines("crates/doc/src/tests.rs", "fn f(r: Reader) {\n    craft_doc::layer(1);\n    r.guess();\n}\n"), [3]);
+        let src = "fn f(app: &mut App) {\n    #[cfg(any(test, feature = \"testing\"))]\n    app.ui.status = a();\n    app.ui.status = b();\n}\n";
+        assert_eq!(lines("crates/ui-egui/src/a.rs", src), [4]);
+    }
+
+    #[test]
+    fn a_kept_call_becomes_unused_when_its_module_moves_to_tests() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let parent = "crates/ui-egui/src/lib.rs";
+        let kept = ROWS[0].keeps[0].file;
+        std::fs::create_dir_all(root.join("crates/ui-egui/src")).unwrap();
+        std::fs::write(root.join(parent), "mod app;\n").unwrap();
+        std::fs::write(root.join(kept), "impl App {\n    fn status(&mut self, s: String) {\n        self.ui.status = s;\n    }\n}\n").unwrap();
+        let files = [parent.to_owned(), kept.to_owned()];
+        let check = || check_rows(root, &files, ROWS);
+        assert_eq!(check(), Ok(()));
+
+        std::fs::write(root.join(parent), "#[cfg(test)]\nmod app;\n").unwrap();
+        let failed = check().unwrap_err();
+        assert!(failed.contains(&format!("`status` of {kept} no longer has `.ui.status =`")), "{failed}");
+    }
+
+    const SHARED_HIT: &str = "crates/x/src/lib.rs:2: [shared-method] in `read_layer`: `craft_doc::pcraft_layer_rgba`";
+    const TEST_FILE: &str = "crates/x/tests/waits.rs";
+
+    fn run_with_shared_hit(add_sleep: bool) -> String {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(".cargo/config.toml", "[env]\nPROPTEST_RNG_SEED = \"7\"\n");
+        write(TABLE, "");
+        write("crates/x/src/lib.rs", "fn read_layer() {\n    craft_doc::pcraft_layer_rgba(1);\n}\n");
+        write(TEST_FILE, "#[test]\nfn waits() {\n    assert_eq!(read(), 1);\n}\n");
+        git(root, &["init", "--quiet"]).unwrap();
+        git(root, &["add", "."]).unwrap();
+        let tree = git(root, &["write-tree"]).unwrap();
+        let base = git(root, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", &tree, "-m", "base"]).unwrap();
+        if add_sleep {
+            write(TEST_FILE, "#[test]\nfn waits() {\n    std::thread::sleep(WAIT);\n    assert_eq!(read(), 1);\n}\n");
+        } else {
+            assert_eq!(run(root, &["--all"]), Ok(()));
+        }
+        run(root, &["--base", &base]).unwrap_err()
+    }
+
+    #[test]
+    fn run_reports_a_shared_method_hit_in_an_unchanged_file() {
+        let failed = run_with_shared_hit(false);
+        assert!(failed.contains(SHARED_HIT), "{failed}");
+    }
+
+    #[test]
+    fn run_reports_both_a_shared_method_hit_and_a_changed_line_hit() {
+        let failed = run_with_shared_hit(true);
+        assert!(failed.contains(SHARED_HIT) && failed.contains(&format!("{TEST_FILE}:3: [sleep]")), "{failed}");
+    }
+
+    #[test]
+    fn the_rows_apply_only_to_the_repository_with_the_table() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(root.join(TABLE).is_file(), "the check does nothing when {TABLE} is another file");
+        assert_eq!(check(&root, &[]), Ok(()));
+        let found = check(&root, &[TABLE.to_owned()]);
+        assert!(found.is_err_and(|told| told.contains("no longer has")), "the kept functions are not among the files");
+    }
+
+    #[test]
+    fn the_message_names_the_method_and_an_unused_entry_is_reported() {
+        let kept = "impl App {\n    fn status(&mut self, s: String) {\n        self.ui.status = s;\n    }\n    fn f(&mut self) {\n        self.ui.status = a();\n    }\n}\n";
+        let found = direct_calls(ROWS, "crates/ui-egui/src/app.rs", kept, &[]);
+        let hit =
+            |line, function: &str| Direct { row: 0, call: ".ui.status =", path: "crates/ui-egui/src/app.rs".into(), line, function: function.into() };
+        assert_eq!(found, [hit(3, "status"), hit(6, "f")]);
+        let told = problems(ROWS, &found);
+        assert_eq!(told.len(), 2, "the hit and how to keep one: {told:?}");
+        assert_eq!(told[0], "crates/ui-egui/src/app.rs:6: [shared-method] in `f`: `.ui.status =`: use `status(text)`: it counts the message");
+        assert_eq!(problems(ROWS, &found[..1]), [""; 0]);
+        let unused = problems(ROWS, &[]);
+        assert_eq!(unused.len(), 1, "{unused:?}");
+        assert!(unused[0].contains("`status` of crates/ui-egui/src/app.rs no longer has `.ui.status =`"), "{unused:?}");
+    }
+}

@@ -598,6 +598,29 @@ fn the_eyedropper_armed_for_the_bucket_answers_no_opacity() {
     assert_eq!(proxies(&mut s)["strokeOpacity"], Value::Null);
 }
 
+/// Armed with `paint` while the Live Paint Bucket was in use, the Eyedropper samples into the bucket's color, leaves
+/// the selection as it is and switches back to the bucket.
+#[test]
+fn the_eyedropper_armed_for_the_buckets_paint_leaves_the_selection() {
+    let mut s = session();
+    let source = rect(&mut s, 10.0);
+    s.execute("paint.setFill", &json!({"color": "#336699", "ids": [source.0]})).unwrap();
+    let other = rect(&mut s, 200.0);
+    s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#cc2211"})).unwrap();
+    select(&mut s, &[other]);
+    let art = s.doc().unwrap().doc.clone();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    s.set_tool_option("paint", &json!("livePaintBucket"));
+    assert!(s.tool_paints(false) && s.tool_paints(true));
+    let sampled = node(&s, source).appearance.fill_paint().color();
+    assert_ne!(s.paint.fill.color(), sampled);
+    let asked = s.pointer(&PointerEvent::new(PointerKind::Down, 60.0, 35.0), ViewInfo::default()).unwrap();
+    assert!(asked.iter().any(|r| matches!(r, UiRequest::SwitchTool(tool) if tool == "livePaintBucket")), "the pick asks for the bucket back");
+    assert_eq!(s.paint.fill.color(), sampled, "the bucket's fill");
+    assert_eq!(*s.doc().unwrap().doc, *art, "the selected object keeps its paint");
+}
+
 /// A `swatch` that is no name does not turn a request into an opacity alone: it is an error and
 /// leaves the document as it was.
 #[test]
