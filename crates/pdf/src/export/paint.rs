@@ -516,7 +516,8 @@ impl Exporter<'_> {
     /// The Separation color space of spot swatch `name`. Its alternate is the RGB color of an ink
     /// with an RGB alternate ([`ColorOut::rgb_alternate`](crate::output::ColorOut::rgb_alternate)),
     /// else its CMYK equivalent (a Lab spot color also gets a Lab one, [`crate::lab_spot`], unless
-    /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
+    /// the Spot Colors options use CMYK values or it is named as a process plate); `None` when
+    /// `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
         self.note_long_ink(name);
@@ -545,13 +546,15 @@ impl Exporter<'_> {
 
     /// Records the alternate color for a spot ink named `ink` where the PDF uses Lab or RGB.
     fn record_spot_alternate(&mut self, ink: &str, color: Color) {
-        if let Color::Lab { l, a, b } = color
+        // An ink named as a process plate prints on it, and process art uses that name too: its
+        // spaces keep their CMYK alternate.
+        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink);
+        if !process
+            && let Color::Lab { l, a, b } = color
             && !self.lab_spots.iter().any(|(n, _)| n.as_str() == ink)
         {
             self.lab_spots.push((ink.to_owned(), vectorcraft_color::cms::Lab::new(l, a, b)));
         }
-        // An ink named as a process plate prints on it, and process art uses that name too.
-        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink);
         if !process
             && !self.rgb_spots.iter().any(|(n, _)| n.as_str() == ink)
             && let Some(alternate) = self.out.rgb_alternate(&color, self.intent, self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)

@@ -145,8 +145,8 @@ pub(crate) struct Exporter<'a> {
     page_xf: Affine,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
-    /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
-    lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colours written with a Lab alternate ([`crate::lab_spot`]).
+    lab_spots: Vec<crate::lab_spot::LabSpot>,
     /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// The names of the spot swatches whose own are past [`NameLimit::PDF`].
