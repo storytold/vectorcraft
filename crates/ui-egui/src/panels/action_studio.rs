@@ -2130,6 +2130,33 @@ mod tests {
         assert_eq!(played_text(3), "3 items played");
     }
 
+    #[test]
+    fn playback_reports_placed_file_notes_in_the_status_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("placed.svg");
+        std::fs::write(
+            &file,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+                <filter id="noise"><feTurbulence/></filter>
+                <rect x="1" y="1" width="10" height="10" filter="url(#noise)"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+        run(&mut app, "actionStudio.setRecording", json!({"paused": false}));
+        let placed = app.session.execute("file.place", &json!({"path": file, "link": false})).unwrap();
+        let warning = placed["warnings"].as_array().unwrap().iter().find_map(|note| note.as_str().filter(|text| text.contains("feTurbulence")));
+        let warning = warning.expect("the placed SVG reports its unsupported filter");
+        let entry = entry_ids(&app, "file.place")[0];
+        app.ui.action_playback.speed = PlaybackSpeed::Accelerated;
+        app.ui.status.clear();
+
+        super::play(&mut app, entry);
+
+        assert!(app.ui.status.contains(warning), "placement note appears after playing the entry: {}", app.ui.status);
+    }
+
     /// An app whose list holds one open group of two entries, "First step" and "Second step", and
     /// the group's id.
     fn grouped_app() -> (VectorcraftApp, u64) {

@@ -688,7 +688,10 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     if commands.is_empty() {
         return Err(bad(C, "nothing to play"));
     }
-    s.replay("command.batch", &json!({ "label": name, "commands": commands }))
+    let step_commands: Vec<_> = commands.iter().filter_map(|step| step["command"].as_str()).collect();
+    let mut reply = s.replay("command.batch", &json!({ "label": name, "commands": commands }))?;
+    reply["stepCommands"] = json!(step_commands);
+    Ok(reply)
 }
 
 fn steps(s: &mut Session, p: &Value) -> Result<Value> {
