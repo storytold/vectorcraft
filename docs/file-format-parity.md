@@ -321,7 +321,8 @@ private editing data. VectorCraft:
   width profile an Art brush follows, for as many such paths as one file's reading checks (256), and with the path's
   live effects, which take one of those checks with an Art brush (a Feather or an Inner Glow is kept in the path's live
   style, but its drawn look, which VectorCraft opens, leaves both out, with a warning); a path whose own Calligraphic settings vary at random or
-  whose stroke is too thin for that check, and other brushed strokes, are
+  whose stroke is too thin for that check, one with an Art brush whose recorded pen input changes the stroke's width,
+  and other brushed strokes, are
   written as their brush's art. A document that uses a new document's brushes writes none until a path or type keeps
   one on its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
@@ -560,8 +561,8 @@ private editing data. VectorCraft:
   Intersect, Exclude and Minus Back that of the front member, and the other Pathfinder effects that of every member.
   A group within the limits of a live Pathfinder effect is also written as its drawn look when its paths, counted as
   they are written, pass them. So is a group with Hard Mix or Soft Mix and a fill or stroke with an opacity or a blending
-  mode of its own, and one whose effect takes its paint from a path without points or from a clipping group whose
-  clipping path's fills and strokes are paths of their own.
+  mode of its own, or a fill that the editing copy holds in another color model, and one whose effect takes its paint
+  from a path without points or from a clipping group whose clipping path's fills and strokes are paths of their own.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects, layers and sublayers bound to visibility variables, the
   type bound to text variables, the linked images bound to image variables and the graphs written with their data

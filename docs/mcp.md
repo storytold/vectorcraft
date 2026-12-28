@@ -4008,7 +4008,8 @@ from its PDF content (where plain groups open ungrouped). A warning says why the
 some objects look different, the import first tries to replace each of them with the page's art in its place. When the
 layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
 Where the editing data doesn't say which objects are hidden, an object that the page leaves out stays live and shown
-instead, also over other objects of the same bounds, and a second warning counts these objects on each layer.
+instead, also over other objects of the same bounds, and a second warning counts these objects on each layer. When an
+object with a text wrap is among these objects, or the layers still look different, the file opens from its page content.
 A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
 clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page

@@ -814,11 +814,13 @@ impl<'a> Reader<'a> {
             return;
         }
         let clips = matches!(n.kind, NodeKind::Path { clipping: true, .. });
+        let hidden = self.hidden_ids.contains(&n.id);
         self.gs.stroke_for.painted(clips);
-        // A stroke pattern that isn't read, in a file that leaves out what isn't, strokes with nothing.
+        // A stroke pattern that isn't read, in a file that leaves out what isn't, strokes with nothing. On an
+        // object's copy on `%_` lines it is no part of what shows.
         let unread = self.leave_out_unread && self.pending_unread_stroke;
         if unread {
-            self.unreadable("pattern fills", false);
+            self.unreadable("pattern fills", hidden);
         }
         let st = self.stroke_layer(if unread { Paint::None } else { gs.stroke.clone() }, &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
