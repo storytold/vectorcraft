@@ -1096,6 +1096,36 @@ fn fills_without_hatches_keep_their_outlines() {
     assert!(off.setting_notes.is_empty());
 }
 
+/// 800 diamonds, each around the one before, have more overlapping pairs of segments than one sweep
+/// takes. They are united a few at a time into the largest one.
+#[test]
+fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
+    let mut bp = craft_geom::BezPath::new();
+    for i in 0..800 {
+        let r = 20.0 + 0.02 * f64::from(i);
+        bp.move_to((50.0 - r, 50.0));
+        bp.line_to((50.0, 50.0 - r));
+        bp.line_to((50.0 + r, 50.0));
+        bp.line_to((50.0, 50.0 + r));
+        bp.close_path();
+    }
+    let written = |bp: &craft_geom::BezPath| {
+        let d = doc_with(|d| vec![path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0)]);
+        let out = export(&d, &opts(&d)).unwrap();
+        let loops = entities(&out).iter().find(|e| kind(e) == "HATCH").and_then(|h| get(h, 91)?.trim().parse::<usize>().ok());
+        let outlines = kinds(&out).iter().filter(|k| *k == "LWPOLYLINE").count();
+        (outlines, loops, art_warnings(&out).iter().any(|w| w.contains("too many overlaps")))
+    };
+    assert_eq!(written(&bp), (1, Some(1), false));
+    // A bar that turns the other way cancels the diamonds where it lies over them, so they can't be
+    // united in parts: every outline is written, with a warning.
+    for (i, p) in [(0.0, 45.0), (0.0, 55.0), (100.0, 55.0), (100.0, 45.0)].into_iter().enumerate() {
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    assert_eq!(written(&bp), (801, Some(801), true));
+}
+
 #[test]
 fn an_open_path_s_fill_outline_keeps_its_closing_edge() {
     let mut bp = craft_geom::BezPath::new();
