@@ -429,6 +429,9 @@ fn wants_absolute(reply: &str, path: &str) -> bool {
     !Path::new(path).is_absolute() && reply.contains("must be an absolute folder path")
 }
 
+/// Runs the command with an id and params in a `T`.
+pub type Run<'a, T> = dyn Fn(&mut T, &Folders, &str, &Value) -> Result<String, String> + 'a;
+
 /// A sweep of the params `params`, which runs the commands in a `T` that holds a session.
 pub struct Sweep<'a, T> {
     /// The params to check.
@@ -439,7 +442,7 @@ pub struct Sweep<'a, T> {
     /// A `T` for a session, with the roots of the folders.
     pub start: &'a dyn Fn(Session, &Folders) -> T,
     /// The result or the error of a call of a command, run under the roots of the folders.
-    pub run: &'a dyn Fn(&mut T, &Folders, &str, &Value) -> Result<String, String>,
+    pub run: &'a Run<'a, T>,
     /// The calls that give a path to a param of a command the engine doesn't have, for a command
     /// that asks for more than the path. Return at least one call and the same number for every
     /// path of that param.
