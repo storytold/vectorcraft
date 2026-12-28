@@ -305,7 +305,7 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value>
         }
         // A close before it that still waits for its Save answer is not replaced by this one.
         let saving = app.closing.as_ref().is_some_and(|closing| closing.saving.is_some());
-        let follows = |doc: &u64| saving || subject.1.is_none_or(|uid| uid == *doc);
+        let follows = |(doc, _): &(u64, u64)| saving || subject.1.is_none_or(|uid| uid == *doc);
         if asked.is_none() && app.saves.replace_unanswered.iter().any(follows) {
             return Some(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
         }
@@ -569,7 +569,7 @@ fn quit_unseen(app: &mut VectorcraftApp) {
         background::wait_awaited_within(app, copy_wait());
     }
     app.close_waits.quit_now = true;
-    app.ui.status = "quit".into();
+    app.status("quit");
 }
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
@@ -635,10 +635,33 @@ pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Val
 
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
 /// finish once none is left. While files are being written it goes on in a later frame: the reply is
-/// `{pending: "saving"}`.
+/// `{pending: "saving"}`. Quit first asks about a picture being made with ArtCraft, before any document
+/// closes: the reply is then `{pending: "generateImageQuit"}`.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
     let by = By::now(app);
-    close_all_then(app, if then == "quit" { Then::Quit } else { Then::CloseAll }, by)
+    if then != "quit" {
+        return close_all_then(app, Then::CloseAll, by);
+    }
+    refuse_while_picking(app)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::artcraft_generate::asks_to_quit(app, by.clone()) {
+        return Ok(json!({ "pending": "generateImageQuit" }));
+    }
+    close_all_then(app, Then::Quit, by)
+}
+
+/// The Quit that `by` asked for, after the answer that a picture being made does not keep the app open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn quit_with_picture(app: &mut VectorcraftApp, by: By) -> Result<Value, String> {
+    close_all_then(app, Then::Quit, by)
+}
+
+/// Whether a Quit is under way: it waits for files, asks about a document, or has nothing left to ask. What it asks
+/// before the documents has its answer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn quitting(app: &VectorcraftApp) -> bool {
+    let quits = |then: Then| then.scope() == CloseScope::Quit;
+    app.quits() || app.close_waits.all.is_some_and(quits) || app.closing.as_ref().is_some_and(|closing| quits(closing.then))
 }
 
 /// Must document `d` be asked about before `then`? Quit Without Waiting asks about every modified
@@ -670,7 +693,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if then == Then::Quit {
@@ -678,7 +701,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
         // The host closes the window.
         app.close_waits.finished = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if app.session.documents().is_empty() {

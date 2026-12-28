@@ -59,7 +59,7 @@ fn spot_swatch<'a>(doc: &'a Document, name: &str) -> Option<&'a vectorcraft_colo
 }
 
 /// The index in [`PROCESS_PLATES`] of the process plate named `name`.
-fn process_plate(name: &str) -> Option<usize> {
+pub fn process_plate(name: &str) -> Option<usize> {
     PROCESS_PLATES.iter().position(|p| *p == name)
 }
 
@@ -77,19 +77,20 @@ pub fn plates(doc: &Document) -> Vec<Plate> {
             Plate { name: (*n).into(), spot: false, rgb: c.cmyk_to_srgb(ink, false) }
         })
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    for sw in doc.swatches_iter() {
-        // Only the first swatch of a name is the one [`spot_swatch`] finds.
-        if !seen.insert(sw.name.as_str()) {
-            continue;
-        }
-        if let (true, Some(color)) = (sw.spot, sw.paint.color())
-            && !PROCESS_PLATES.contains(&sw.name.as_str())
-        {
-            v.push(Plate { name: sw.name.clone(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) });
-        }
-    }
+    v.extend(spot_plates(doc).map(|(name, color)| Plate { name: name.into(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) }));
     v
+}
+
+/// The names of the [`plates`] of `doc`, in their order.
+pub fn plate_names(doc: &Document) -> impl Iterator<Item = &str> {
+    PROCESS_PLATES.into_iter().chain(spot_plates(doc).map(|(name, _)| name))
+}
+
+/// The name and ink color of each spot plate of `doc`. Only the first swatch of a name is the one
+/// [`spot_swatch`] finds.
+fn spot_plates(doc: &Document) -> impl Iterator<Item = (&str, Color)> {
+    let mut seen = std::collections::HashSet::new();
+    doc.swatches_iter().filter(move |sw| seen.insert(sw.name.as_str())).filter_map(|sw| Some((sw.name.as_str(), swatch_ink(sw)?)))
 }
 
 /// The ink colour of spot swatch `name` as it shows ([`Document::linked_color`]); `None` when
@@ -144,9 +145,8 @@ pub type StopPlates = Option<[f32; 4]>;
 /// [`inks`] of a colour that may print process plates `plates` with its spot tint. The plates
 /// print only beside a spot ink: a colour without a valid spot link, or linked to Registration,
 /// prints as [`inks`] separates it. A spot ink named like a process plate prints its tint layered
-/// over that plate's amount; EPS export can't write that ink beside process plates in one DeviceN
-/// space, so it writes such a gradient in process colors with a warning. A plate amount that is
-/// not a finite number prints no ink.
+/// over that plate's amount, in print separations and in the gradients PDF and EPS export write in
+/// several inks. A plate amount that is not a finite number prints no ink.
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
     let mut ink = inks(doc, c, color, link, intent);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::writer::{Sheet, Writer, date_time};
@@ -105,6 +107,11 @@ fn export_with_report_inner(
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
+    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
+    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
+    let links = !set.standard.is_pdfx();
+    let links_from = opts.links_from.as_ref().map(|from| if links { baked_for_links(from, layers) } else { Cow::Borrowed(from) });
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
 
     // The file's Title is File Info's; the page information names the document, as its tab does.
     let title = crate::pdfx::title(set.standard, opts.title.clone().unwrap_or_else(|| doc.info_title().to_owned()));
@@ -128,7 +135,7 @@ fn export_with_report_inner(
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    let given = opts.native.as_ref().filter(|_| set.preserve_editing);
     // A native document the reader can't read back isn't embedded (nor its hash written).
     let native = given.filter(|n| crate::editing::fits(n.len()));
     if let Some(large) = given.filter(|_| native.is_none()) {
@@ -160,11 +167,12 @@ fn export_with_report_inner(
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
-    // PDF/X files have no annotations over the art (ISO 15930: only printer's mark and trap
-    // network annotations, outside the bleed box): objects' URLs aren't written as links there.
-    let links = !set.standard.is_pdfx();
+    ex.links_from = links_from.as_deref().map(|from| {
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
+        (from, super::exporter::art_boxes(from))
+    });
     let mut linked = false;
-    for layer in doc.layers.iter().filter(|_| !links) {
+    for layer in links_from.as_deref().unwrap_or(doc).layers.iter().filter(|_| !links) {
         layer.walk(&mut |n| linked |= !n.is_ruler_guide() && n.url().is_some());
     }
     if linked {
@@ -222,6 +230,7 @@ fn export_with_report_inner(
     }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
     let tags = std::mem::take(&mut ex.tags);
+    let link_tags = w.tag_links();
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
@@ -229,7 +238,7 @@ fn export_with_report_inner(
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
     // After the layers' forms are marked as optional content, which artifacts stay inside.
-    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags, &link_tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -245,6 +254,30 @@ fn export_with_report_inner(
     warnings.dedup();
     settings.dedup();
     Ok(Some(ExportReport { bytes, warnings, setting_notes: settings }))
+}
+
+/// Prepares `from` ([`PdfOptions::links_from`]) like the exported document so links cover the art
+/// it draws. A document without linked objects and placed documents stays as it is.
+fn baked_for_links(from: &Document, layers: vectorcraft_effects::WrittenLayers) -> Cow<'_, Document> {
+    let mut holds_links = false;
+    let mut look = |n: &vectorcraft_doc::Node| holds_links |= n.url().is_some() || matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_));
+    from.layers.iter().for_each(|l| l.walk(&mut look));
+    from.symbols.iter().for_each(|s| s.art.walk(&mut look));
+    if !holds_links {
+        return Cow::Borrowed(from);
+    }
+    // Its type is measured in its own composite fonts, not in the exported document's.
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&from.composite_fonts);
+    let drawn = from.with_open_fills_hidden();
+    let changed = {
+        let scoped = vectorcraft_brush::with_placed_brushes(&drawn);
+        let baked = vectorcraft_effects::bake_document_placing_symbols(&scoped, true, layers);
+        baked.or(match scoped {
+            Cow::Owned(scoped) => Some(scoped),
+            Cow::Borrowed(_) => None,
+        })
+    };
+    changed.map_or(drawn, Cow::Owned)
 }
 
 /// The artboards `opts` exports, in page order, with the boxes of their pages: Marks and Bleeds
@@ -406,6 +439,7 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     native: None,
                     private_data: None,
                     thumbnails: vec![],
+                    links_from: None,
                 };
                 let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
                 matches!(written, Err(PdfError::BadSetting(_)))

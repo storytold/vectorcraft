@@ -340,7 +340,7 @@ fn bad_text_paint_is_refused_without_a_change() {
     for (src, want) in [
         ("r.fillColor = 'red';", "fillColor must be a color object"),
         ("var c = new RGBColor(); c.red = 300; r.strokeColor = c;", "RGBColor.red"),
-        ("r.fillColor = new GradientColor();", "not available yet"),
+        ("var c = new GradientColor(); c.gradient = null; r.fillColor = c;", "GradientColor.gradient is null"),
         ("r.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
         ("r.characterAttributes.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
     ] {
@@ -617,7 +617,7 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
-    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    assert!(e.contains("TextFrame.textPath is for area type and type on a path only"), "{e}");
     let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");

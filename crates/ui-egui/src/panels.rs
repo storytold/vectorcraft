@@ -36,7 +36,8 @@ pub mod libraries;
 pub mod library_panel;
 pub mod links;
 pub mod magic_wand;
-pub(crate) mod memo;
+pub(crate) use vectorcraft_ui_dialogs::panels::memo;
+pub(crate) mod menu_options;
 pub mod navigator;
 pub mod opentype;
 pub(crate) mod option_rows;
@@ -48,7 +49,9 @@ pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
-pub(crate) mod rename_key;
+pub(crate) mod rename_key {
+    pub use vectorcraft_ui_dialogs::panels::rename_key::*;
+}
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
@@ -69,10 +72,11 @@ pub mod variables;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, section, srgba, whole_steps};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
-use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
+use craft::color_ui::ui::{ChannelRule, DropperButton, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
@@ -735,6 +739,9 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fonts panel. The web build has no font store, so it has no such panel.
 pub(crate) const FONTS_ID: &str = "fonts";
 
+/// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
+pub(crate) const ARTCRAFT_LIBRARY_ID: &str = "artcraftLibrary";
+
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -782,6 +789,8 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "glyphs" => glyphs::show(app, ui),
         #[cfg(not(target_arch = "wasm32"))]
         FONTS_ID => fonts::show(app, ui),
+        #[cfg(not(target_arch = "wasm32"))]
+        ARTCRAFT_LIBRARY_ID => crate::artcraft_account::show_library(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
@@ -802,6 +811,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
         concept_vector::ID => concept_vector::show(app, ui),
+        crate::artcraft_generate::ID => crate::artcraft_generate::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -915,7 +925,12 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(svg_interactivity::ID, svg_interactivity),
     menu!("colorThemes", color_themes),
     menu!(color_wheel::ID, color_wheel),
-    menu!("layers", layers),
+    PanelMenuSource {
+        id: "layers",
+        rows: |app| layers::menu_rows(app),
+        states: |app, states| layers::menu_states(app, states),
+        run: |app, id, p| layers::run(app, id, p),
+    },
     menu!(links::ID, links),
     menu!(asset_export::ID, asset_export),
     menu!(css_properties::ID, css_properties),
@@ -926,6 +941,10 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("properties", quick_actions_menu, run: quick_actions_menu::command),
     menu!(crate::addons::packaging::ID, packaging_menu, run: runs_none),
 ];
+
+/// The check boxes that a panel draws and that are commands of its module's `run`, by the panel's id. A panel's menu can
+/// have a row for one of them.
+static PANEL_CHECKS: &[(&str, &[transform::OptionCheck])] = &[("transform", &transform::OPTION_CHECKS)];
 
 use crate::addons::packaging as packaging_menu;
 use actions::menu as actions_menu;
@@ -939,14 +958,19 @@ pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
     PANEL_MENUS.iter().find(|m| m.id == id).map_or_else(Vec::new, |m| (m.rows)(app))
 }
 
+/// The ids of the open library panels.
+fn open_library_panels(app: &VectorcraftApp) -> Vec<String> {
+    let layout = crate::panel_docking::layout_of(&app.ui);
+    app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)).collect()
+}
+
 /// Sets the states of every panel menu's commands, the open library panels' included, and of the
 /// Contextual Task Bar's and the Edit Toolbar drawer's.
 pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for menu in PANEL_MENUS {
         (menu.states)(app, states);
     }
-    let layout = crate::panel_docking::layout_of(&app.ui);
-    for panel in app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)) {
+    for panel in open_library_panels(app) {
         library_panel::menu_states(app, &panel, states);
     }
     crate::canvas::task_bar::menu_states(app, states);
@@ -1001,9 +1025,8 @@ pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) 
     run_or_report(app, proxy_cmd(app, alt), params);
 }
 
-/// Runs command `id` with `params` for a click or drop on a paint control, showing any error it returns in the status
-/// line, including the errors no status line shows otherwise: a UI command's, such as `ui.colorPicker`'s, and the
-/// refusal while a plug-in run holds the documents.
+/// Runs command `id` with `params` for a click or drop, showing any error it returns in the status line, including the
+/// errors that [`VectorcraftApp::run`] only returns: a UI command's own, such as `ui.colorPicker`'s.
 pub(crate) fn run_or_report(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
         app.status(e);
@@ -1057,7 +1080,7 @@ pub(crate) struct PaintInputs {
     may_hold_mesh: bool,
     mesh_points: Option<PaintMeshPoints>,
     characters: Option<(NodeId, usize, usize, bool)>,
-    defaults: (Paint, Paint),
+    defaults: (Paint, Paint, vectorcraft_tools::SwatchPlaces),
 }
 
 impl PaintInputs {
@@ -1076,7 +1099,7 @@ impl PaintInputs {
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
             characters: s.proxy_text_selection(),
-            defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
+            defaults: (s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.places),
         })
     }
 
@@ -1093,7 +1116,7 @@ impl PaintInputs {
             && self.selection.1 == st.selection.target
             && self.selection.2 == st.selection.symbol_part
             && self.selection.3 == st.selection.on_path_member
-            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
+            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke && self.defaults.2 == s.paint.places))
             // The revision and selection match, so `may_hold_mesh` still holds.
             && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
             && self.characters == s.proxy_text_selection()
@@ -1756,11 +1779,13 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
 /// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
 /// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
 /// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
-/// shows its options and presets ([`popup_view`]).
+/// shows its options and presets ([`popup_view`]). The eyedropper of Swatches and the mixer ([`paint_dropper`]) closes
+/// the popover.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
     let mut picked = None;
+    let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
             ("swatch-book", tl!("Swatches"), ChipView::Swatches),
@@ -1772,6 +1797,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
+        sampled = paint_dropper(app, ui, view);
         match view {
             ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
             ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
@@ -1801,6 +1827,59 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
+    }
+    // After the body, which commits a field left by the click on the eyedropper.
+    if let Some(target) = sampled {
+        app.ui.paint_popover = None;
+        sample_into(app, &target);
+    }
+}
+
+/// The eyedropper of a Fill/Stroke chip popover. A click gives what the next click on the art recolors
+/// ([`sample_into`]): in Swatches the active fill or stroke, as a click on a swatch there does, and in the mixer what its
+/// sliders edit, which can be a gradient stop or a freeform point. The Gradient view shows none here: its stop row has
+/// its own.
+fn paint_dropper(app: &VectorcraftApp, ui: &mut Ui, view: ChipView) -> Option<color::Target> {
+    let target = match view {
+        ChipView::Swatches => color::Target::Paint(None, None),
+        ChipView::Mixer => color::target_now(app),
+        ChipView::Gradient => return None,
+    };
+    let tip = match &target {
+        color::Target::Stop { .. } => tl!("Eyedropper: click the art to sample the stop's colour"),
+        color::Target::Point { .. } => tl!("Eyedropper: click the art to sample the point's colour"),
+        color::Target::Paint(..) => paint_dropper_tip(app.session.fill_active),
+    };
+    dropper_button(app, ui, tip).then_some(target)
+}
+
+/// The tooltip of an eyedropper that samples into a fill (`fill`) or a stroke.
+fn paint_dropper_tip(fill: bool) -> &'static str {
+    if fill { tl!("Eyedropper: click the art to sample the fill's color") } else { tl!("Eyedropper: click the art to sample the stroke's color") }
+}
+
+/// An eyedropper button with the tooltip `tip`, dimmed while nothing can be painted; whether it was clicked.
+fn dropper_button(app: &VectorcraftApp, ui: &mut Ui, tip: &str) -> bool {
+    let dropper = DropperButton::new(tip.to_owned(), Bind::given(false));
+    let out = if paint_controls_enabled(app) {
+        dropper.show(ui)
+    } else {
+        craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| dropper.show(ui))
+    };
+    out.request.is_some()
+}
+
+/// Arms the Eyedropper for one pick into `target`. A stop or point the mixer shows without one selected is selected
+/// first, for the pick to recolor it. When it can't be selected, as a stop of a picked part of a symbol instance's art
+/// can't, the status line says why and no pick is armed.
+fn sample_into(app: &mut VectorcraftApp, target: &color::Target) {
+    match target {
+        color::Target::Stop { index, .. } => gradient::sample_stop(app, *index),
+        color::Target::Point { index, .. } => {
+            let select = (app.session.selected_freeform_point() != Some(*index)).then(|| ("paint.freeform.selectPoint", json!({ "index": index })));
+            gradient::arm_eyedropper(app, "freeformPoint", select);
+        }
+        color::Target::Paint(..) => gradient::arm_eyedropper(app, "paint", None),
     }
 }
 
@@ -1896,11 +1975,20 @@ pub(crate) fn command_warnings(answer: &Value) -> Option<Vec<&str>> {
 }
 
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
-/// it as one undo step. Falls back to a plain run when no document is open.
+/// it as one undo step. Falls back to a plain run when no document is open. An error shows in the status line,
+/// the refusal while a plug-in run holds the documents included. With no document open a drag previews nothing and
+/// shows no error, since its release can still run `cmd`.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
-    let _ = try_live_run(app, label, cmd, params, phase);
+    let open = app.session.active().is_some();
+    if let Err(e) = try_live_run(app, label, cmd, params, phase)
+        && (open || phase == Live::Released)
+        && app.ui.status != e
+    {
+        app.status(e);
+    }
 }
 
+/// [`live_run`], returning the error. The status line does not show every error this returns: the caller shows it.
 pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
@@ -2011,11 +2099,6 @@ fn set_shown_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> 
     Ok(json!({ "panel": panel, "view": view }))
 }
 
-/// [`crate::i18n::label_or_name`] in the UI language.
-pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
-    crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
-}
-
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
@@ -2087,19 +2170,6 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
 /// A colour as command JSON, keeping its model.
 pub(crate) use vectorcraft_tools::params::color_json;
 
-/// Paint as command params (`{color}`, `{swatch, tint?}`, `{none}`, `{gradient}` (lossless) or
-/// `{pattern}`).
-pub(crate) fn paint_params(p: &Paint) -> Value {
-    match p {
-        Paint::None => json!({"none": true}),
-        Paint::Solid { swatch: Some(n), tint, .. } if *tint < 1.0 => json!({"swatch": n, "tint": tint * 100.0}),
-        Paint::Solid { swatch: Some(n), .. } => json!({"swatch": n}),
-        Paint::Solid { color, .. } => json!({"color": color_json(color)}),
-        Paint::Gradient(g) => json!({"gradient": vectorcraft_tools::params::gradient_params(g)}),
-        Paint::Pattern { pattern, .. } => json!({"pattern": pattern}),
-    }
-}
-
 /// [`paint_params`] for a swatch made from paint the app shows: a color and a gradient's stops
 /// and points keep their color models (`keepModel`), in a CMYK document too.
 pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
@@ -2110,25 +2180,6 @@ pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
     v
 }
 
-/// Egui colour of a document colour.
-pub(crate) fn c32(c: &Color) -> egui::Color32 {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    egui::Color32::from_rgb(r, g, b)
-}
-
-/// A document colour as the framework's colour type: its sRGB, opaque.
-pub(crate) fn srgba(c: &Color) -> Srgba {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)
-}
-
-/// A colour channel row's rule over `range` in whole steps, as the alpha row steps.
-pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
-    let mut rule = ChannelRule::ALPHA;
-    rule.range = range;
-    rule
-}
-
 /// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
 /// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
 /// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
@@ -2137,12 +2188,6 @@ pub(crate) fn ink_steps(ui: &Ui, range: std::ops::RangeInclusive<f64>) -> Channe
     let mut rule = whole_steps(range);
     rule.typed_decimals = GrayModel.channels().first().and_then(|k| ChannelRule::in_scope(ui, &GrayModel, k).typed_decimals);
     rule
-}
-
-/// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular
-/// weight, not bold.
-pub(crate) fn section<'a>(title: impl Into<Label>) -> Section<'a> {
-    Section::fixed(title).strength(HeaderStrength::Normal)
 }
 
 /// A sub-heading over a group of a panel's controls ("Align Objects:", "Shape Modes:"): label text in the normal ink,
@@ -2184,11 +2229,6 @@ pub(crate) fn popover_body<R>(ui: &mut Ui, mut body: impl FnMut(&mut Ui) -> R) -
     out
 }
 
-/// The active color conversions and registered profile contents used by panel pictures.
-pub(crate) fn color_key() -> u64 {
-    vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2207,6 +2247,34 @@ mod tests {
         let stroke = app.session.paint.stroke.clone();
         proxy_picks(&mut app, vec![ProxyPick::Command("paint.swap", json!({}))]);
         assert_eq!(app.session.paint.fill, stroke, "the swap runs");
+    }
+
+    /// While a plug-in run holds the documents, a panel's live edit is refused, and the refusal shows in the status
+    /// line, while dragging and on release.
+    #[test]
+    fn a_live_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        });
+        let doc = app.session.active().unwrap().doc.clone();
+        for phase in [Live::Dragging, Live::Released] {
+            app.status("");
+            live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), phase);
+            assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{phase:?}");
+            assert_eq!(app.session.active().unwrap().doc, doc, "{phase:?}: the document stays");
+        }
+        let sets = app.ui.status_sets;
+        live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), Live::Dragging);
+        assert_eq!(app.ui.status_sets, sets, "the same refusal again does not write the status line");
+    }
+
+    /// With no document open, a drag previews nothing and shows no error.
+    #[test]
+    fn a_live_drag_with_no_document_shows_no_error() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("");
+        live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), Live::Dragging);
+        assert_eq!(app.ui.status, "");
     }
 
     #[test]

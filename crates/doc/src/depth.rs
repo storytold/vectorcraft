@@ -58,7 +58,8 @@ pub fn symbols_note() -> String {
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
 /// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
-/// ([`crate::source_icc::watch_inks`]).
+/// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
+/// ([`crate::placed_document::capture_scope`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     // The memory a test leaves for images on this thread is left on that one too.
     #[cfg(any(test, feature = "image-room"))]
@@ -70,16 +71,22 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
         use crate::source_icc::Handed;
         let carried = crate::cancel::carried();
         let colors = Handed::over();
+        let scoped = crate::placed_document::capture_scope();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
-            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(f));
+            let run = move || {
+                let mut done = None;
+                scoped(&mut || done = Some(f()));
+                done
+            };
+            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
             let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
             // Returns once the thread has ended.
             handover.pass_on();
             let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             Handed::take_back(inks);
-            Some(done)
+            done
         });
         if let Some(done) = threaded {
             return done;
@@ -119,8 +126,9 @@ fn deeper(now: &[Arc<Node>], before: Option<&[Arc<Node>]>, depth: usize, over: &
     false
 }
 
-/// [`deeper`] for the nesting alone.
-fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
+/// Is anything in `now` (each `depth` deep), the art of opacity masks included, deeper than
+/// [`MAX_DEPTH`]?
+pub fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
     deeper(now, None, depth, &|_, _| false)
 }
 
@@ -229,16 +237,11 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Isolation has nothing to do for an object that is not a container, shows no symbol, and whose
-    // fills and strokes do not blend. What a container holds can be of any depth, so it isn't looked
-    // into, and neither is the art of a symbol.
+    // Isolation has nothing to do for an object that is not a container, shows no art by name, and
+    // whose fills and strokes do not blend. What a container holds can be of any depth, so it isn't
+    // looked into, and neither is the art of a symbol, a placed document or a brush.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    let shows_symbols = match &c.kind {
-        NodeKind::SymbolInstance { .. } => true,
-        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-        _ => false,
-    };
-    let isolates = n.isolate && (container || shows_symbols || c.blends_through());
+    let isolates = n.isolate && (container || c.shows_named_art() || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {

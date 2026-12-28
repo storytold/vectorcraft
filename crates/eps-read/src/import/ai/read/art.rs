@@ -3,6 +3,7 @@ use super::containers::close;
 use super::document::TEXT_SLOT;
 use super::legacy_object::LEGACY_TEXT;
 use super::placed_pdf::Brought;
+use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
@@ -13,12 +14,33 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
     Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
+use crate::import::ai::mesh::name_bytes;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
+
+/// The samples a raster's pixels come from ([`Reader::add_raster`]).
+#[derive(Clone, Copy)]
+enum Samples {
+    /// RGB ones, numbers in the document's RGB profile when it has one ([`Reader::rgb_rasters`]).
+    Rgb,
+    /// Ones of another color space, read as RGB pixels in sRGB.
+    ReadAsRgb,
+    /// Ones of another color space, which the image keeps.
+    Own,
+}
+
+/// What ends the key of an image of [`Samples::ReadAsRgb`]: the same pixels from RGB samples are
+/// other colors in a file with a profile, so the two are never one image.
+const READ_AS_RGB: &str = "-read-as-rgb";
+
+/// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
+pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
+     the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \
+     without them";
 
 /// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
 /// the PDF importer reads of one PDF, so that a PDF whose art it cuts short isn't kept. An import can
@@ -356,6 +378,7 @@ impl<'a> Reader<'a> {
             line_outlines: false,
             strokes_in_range: false,
             default_swatches: false,
+            placed: true,
             ..Default::default()
         };
         if in_symbol && !self.symbol_pdfs.start() {
@@ -375,8 +398,9 @@ impl<'a> Reader<'a> {
         // Opening a PDF doesn't check for a cancel: this does before the PDF is opened, and after it,
         // also when it doesn't open.
         cancel::check().map_err(|e| e.to_string())?;
+        let pdf = Arc::new(pdf);
         let read = cancel::quiet(|| {
-            let opened = vectorcraft_pdf::open_pdf(&pdf, None)?;
+            let opened = vectorcraft_pdf::open_shared_pdf(&pdf, None)?;
             // What a PDF in a symbol counts as is for one page: many pages can share one content.
             if in_symbol && opened.page_count() != 1 {
                 return Ok(None);
@@ -396,11 +420,12 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
         };
-        if in_symbol && !(self.symbol_pdfs.takes(&read.document) && read.warnings.iter().all(|w| keeps_art(w))) {
+        let shown = read.apart.as_deref().filter(|_| self.finishes).unwrap_or(&read.document);
+        if in_symbol && !(self.symbol_pdfs.takes(shown) && read.warnings.iter().all(|w| keeps_art(w))) {
             self.left_out_of_symbol();
             return Ok(());
         }
-        let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
+        let mut art: Vec<Node> = shown.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
         let bbox = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
         // Nothing is drawn.
         let Some(bbox) = bbox.filter(|b| b.width() > 0.0 || b.height() > 0.0) else {
@@ -414,14 +439,15 @@ impl<'a> Reader<'a> {
         }
         // Art past the PDF's artboard, its strokes included, which a page with an editor's private
         // data keeps unclipped.
-        let page = read.document.artboards.first().map(|a| a.rect.inflate(0.01, 0.01));
+        let page = shown.artboards.first().map(|a| a.rect.inflate(0.01, 0.01));
         if in_symbol && !page.is_some_and(|page| art.iter().filter_map(Node::visual_bounds).all(|b| page.contains_rect(b))) {
             self.left_out_of_symbol();
             return Ok(());
         }
+        let colors: ForeignColors = read.srgb_but.map(Arc::new);
         // Kept below, once the art is.
         let brought = match self.placed_parts.as_ref() {
-            Some(parts) => parts.read(&read.document, &mut self.global_names),
+            Some(parts) => parts.read(shown, &colors, &mut self.global_names),
             None => Brought::default(),
         };
         if brought.patterns_left_out {
@@ -450,8 +476,7 @@ impl<'a> Reader<'a> {
             * Affine::translate((bounds.x0, bounds.y1))
             * Affine::scale_non_uniform(bounds.width() / bbox.width(), -bounds.height() / bbox.height())
             * Affine::translate((-bbox.x0, -bbox.y0));
-        self.mixed_inks |=
-            read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || (!brought.all_inks && gradients_mix_inks(&read.document));
+        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || (!brought.all_inks && gradients_mix_inks(shown));
         for n in &mut art {
             brought.rename(n);
             n.transform(fit, Scaling { strokes: true, patterns: true, ..Scaling::default() });
@@ -470,6 +495,7 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
+        self.foreign_groups.insert(group.id, Foreign::Members(colors));
         self.partly_read.insert(group.id);
         (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
             (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
@@ -674,7 +700,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
+                Some(to_doc) => m.entry_in(vals, to_doc, &mut self.names),
                 None => m.unread = true,
             }
         }
@@ -694,7 +720,18 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
-        self.mixed_inks |= m.mixes_inks();
+        let names = match &one {
+            Ok(mesh) => name_bytes(mesh),
+            Err(_) => m.patches.iter().map(name_bytes).sum(),
+        };
+        self.mesh_link_bytes = self.mesh_link_bytes.saturating_add(names);
+        let stitched_without_links = !m.named.is_empty() && one.is_ok() && names == 0;
+        self.mixed_inks |= m.mixes_inks() || (stitched_without_links && m.named.iter().any(|n| n.spot));
+        if m.links_dropped || stitched_without_links {
+            self.warn(MESH_LINKS_LIMIT);
+        }
+        // The mesh's color spaces define whether its named swatches are spot or global process.
+        self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();
         match one {
             Ok(one) => {
@@ -982,7 +1019,7 @@ impl<'a> Reader<'a> {
         if channels == 4 {
             // One that can't be encoded is left to the page's art, as a large image is.
             return match Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None)) {
-                Some(blob) => self.add_raster(blob, opacity, &m, (w as u32, h as u32), None),
+                Some(blob) => self.add_raster(blob, Samples::Own, opacity, &m, (w as u32, h as u32), None),
                 None => self.too_large_image(&m, w, h),
             };
         }
@@ -1028,7 +1065,8 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), None, &m, (w as u32, h as u32), None)
+        let samples = if channels == 3 { Samples::Rgb } else { Samples::ReadAsRgb };
+        self.add_raster(ImageBlob::new("image/png", png), samples, None, &m, (w as u32, h as u32), None)
     }
 
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
@@ -1059,7 +1097,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), alpha, m, (w, h), Some(paint))
+        self.add_raster(ImageBlob::new("image/png", png), Samples::Own, alpha, m, (w, h), Some(paint))
     }
 
     /// The color that colorizes an image mask: the fill color, or the document's black
@@ -1158,7 +1196,7 @@ impl<'a> Reader<'a> {
             let Some(png) = raster::gray1_png(samples, ow, oh, s.row().unwrap_or(0) as usize) else {
                 return self.too_large_image(m, s.w, s.h);
             };
-            return self.add_raster(ImageBlob::new("image/png", png), None, m, (ow, oh), colorize);
+            return self.add_raster(ImageBlob::new("image/png", png), Samples::Own, None, m, (ow, oh), colorize);
         }
         let cmyk = s.channels == 4;
         // A colorized image's alpha channel becomes its opacity mask, as at its full size: a
@@ -1192,7 +1230,8 @@ impl<'a> Reader<'a> {
         if k > 1 {
             self.warn(&format!("an embedded image of {} × {} pixels was reduced to {ow} × {oh} pixels to keep the layers", s.w, s.h));
         }
-        self.add_raster(blob, mask.as_deref(), &m, (ow, oh), colorize)
+        let samples = if s.channels == 3 { Samples::Rgb } else { Samples::Own };
+        self.add_raster(blob, samples, mask.as_deref(), &m, (ow, oh), colorize)
     }
 
     /// An image of `w` × `h` pixels past the hard limits, which matrix `m` maps into art space: a
@@ -1216,7 +1255,15 @@ impl<'a> Reader<'a> {
     /// `alpha` (its alpha channel, one byte a pixel) as its opacity mask when it hides part of the
     /// image, and `colorize` as the color that colorizes it. It is on `%_` lines when its samples
     /// are ([`Self::image`]).
-    fn add_raster(&mut self, blob: ImageBlob, alpha: Option<&[u8]>, m: &[f64], (w, h): (u32, u32), colorize: Option<Paint>) -> Result<(), String> {
+    fn add_raster(
+        &mut self,
+        blob: ImageBlob,
+        samples: Samples,
+        alpha: Option<&[u8]>,
+        m: &[f64],
+        (w, h): (u32, u32),
+        colorize: Option<Paint>,
+    ) -> Result<(), String> {
         // The matrix is an art-space matrix (y up) applied to the pixels with their rows running
         // downwards, (u, -v): pixels → (u, -v) → art space. Flipping the matrix's result instead
         // gives the same place only when the image isn't rotated (b = c = 0).
@@ -1234,7 +1281,14 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let mask = alpha.and_then(|a| self.alpha_mask(a, w, h, xf));
-        let key = blob.content_key();
+        let mut key = blob.content_key();
+        match samples {
+            Samples::Rgb => {
+                self.rgb_rasters.insert(key.clone());
+            }
+            Samples::ReadAsRgb => key.push_str(READ_AS_RGB),
+            Samples::Own => {}
+        }
         self.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
         // An image on `%_` lines is the copy of a styled object, as the other objects there are.

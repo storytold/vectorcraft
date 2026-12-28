@@ -101,7 +101,7 @@ impl<'a> Measure<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes(),
-            roomy: doc.symbol_boxes().with_brush_art(),
+            roomy: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
             brushes: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
@@ -141,7 +141,7 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
         }
         _ => {
             if let Some(b) = n.visual_bounds_with(&measure.symbols) {
-                let reach = vectorcraft_brush::reach_within(n);
+                let reach = vectorcraft_brush::reach_within(&measure.roomy, n);
                 let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
                 f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
             }
@@ -234,7 +234,10 @@ impl<'a> Blanks<'a> {
                 if !container.appearance.paints_members() {
                     return false;
                 }
-                let reach = vectorcraft_brush::reach(&container);
+                // The brush art of the paint follows the shapes, whose lengths and corners set its room.
+                let mut styled = n.clone();
+                styled.appearance = container.appearance.clone();
+                let reach = vectorcraft_brush::reach(&self.measure.roomy, &styled);
                 shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
             }) {
                 return true;

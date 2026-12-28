@@ -173,12 +173,29 @@ fn a_registration_mesh_is_written_on_every_plate() {
 
     let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
     m.points[0].color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    // Beside a process color it prints on the process plates, all there are.
     let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
-    assert!(
-        report.warnings.iter().any(|w| w == "gradient meshes that mix Registration with other colors are exported without it on the spot plates"),
-        "{:?}",
-        report.warnings
-    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let text = String::from_utf8_lossy(&report.bytes).into_owned();
+    assert!(!text.contains("/DeviceN") && text.contains("/ShadingType 6"));
+
+    // And on the plate of each spot ink of the document, while one space holds them all.
+    let spot = |i: usize| vectorcraft_color::Swatch {
+        name: format!("Spot{i}"),
+        paint: vectorcraft_color::Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)),
+        global: true,
+        spot: true,
+    };
+    d.swatches.push(spot(0));
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let text = String::from_utf8_lossy(&report.bytes).into_owned();
+    assert!(text.contains("/DeviceN[/Cyan/Magenta/Yellow/Black/Spot0]") && text.contains("/ShadingType 6"));
+
+    d.swatches.extend((1..29).map(spot));
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(!String::from_utf8_lossy(&report.bytes).contains("/DeviceN"));
+    assert!(report.warnings.iter().any(|w| w.contains("with a Registration color are exported without it")), "{:?}", report.warnings);
 }
 
 #[test]
@@ -229,6 +246,30 @@ fn a_see_through_mesh_warns_when_spot_ink_is_lost() {
     m.points[0].set_paint(&tint_paint(0.25));
     let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_see_through_registration_mesh_warns_only_with_a_separate_spot_plate() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let mut d = doc(|_, _| cyan, 0.5);
+    d.color_mode = ColorMode::Cmyk;
+    let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    for p in &mut m.points[1..] {
+        p.set_paint(&Paint::registration());
+    }
+
+    for (spot_name, warns) in [(None, false), (Some("Cyan"), false), (Some("Gold"), true)] {
+        if let Some(name) = spot_name {
+            d.swatches.retain(|w| w.name != name);
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+        }
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let (meshes, paths) = kinds(&import(&report.bytes).unwrap());
+        assert!(meshes == 0 && paths > 0, "the exported mesh is expanded into paths");
+        let warned = report.warnings.iter().any(|w| w.contains("exported without the spot ink there"));
+        assert_eq!(warned, warns, "{spot_name:?}: {:?}", report.warnings);
+    }
 }
 
 #[test]
@@ -363,6 +404,35 @@ fn mesh_ink_shadings_keep_their_corner_tints() {
             }
         });
         assert!(seen.iter().all(|&found| found), "all corners survived: {seen:?}");
+    }
+}
+
+/// A mesh of a spot ink, one named for a process plate and a process color is a shading in the spot
+/// ink and the process inks; one of the ink named for a plate alone is a shading in that plate's ink.
+#[test]
+fn a_mesh_with_an_ink_named_for_a_process_plate_keeps_the_other_plates() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    for (mixed, space) in [(true, "[/DeviceN[/Cyan/Magenta/Gold]"), (false, "[/DeviceN[/Cyan]")] {
+        let mut d = doc(|_, _| Color::WHITE, 1.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.swatches.retain(|w| w.name != "Cyan");
+        for name in ["Gold", "Cyan"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot: true });
+        }
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for (i, p) in m.points.iter_mut().enumerate() {
+            let name = if mixed && i % 2 == 0 { "Gold" } else { "Cyan" };
+            p.set_paint(&Paint::Solid { color: gold, swatch: Some(name.into()), tint: 1.0 });
+        }
+        if mixed {
+            m.points[0].set_paint(&Paint::solid(Color::cmyk(0.5, 0.25, 0.0, 0.0)));
+        }
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(text.contains("/ShadingType 6") && text.contains(space), "{space}: {text}");
+        assert!(!text.contains("[/Separation/Cyan"), "{space}: {text}");
     }
 }
 

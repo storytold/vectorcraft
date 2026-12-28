@@ -124,6 +124,155 @@ fn a_type_row_shadow_keeps_a_frame_that_paints_only_through_rasterize() {
     assert!(worst(&drawn, &expected) <= 4, "the frame and characters draw as their separate artwork");
 }
 
+/// Frames that snap type to whole pixels snap type with a Drop Shadow on its own fill as they snap it
+/// without one: the letters draw the same pixels, and the shadow falls below them.
+#[test]
+fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
+    let _fonts = fonts_steady();
+    for (scale, below) in [(1.0, false), (1.0, true), (1.3, false), (1.3, true)] {
+        let what = format!("scale {scale}, below the characters {below}");
+        let made = |effects: Vec<Effect>, anti_alias: AntiAlias| {
+            let mut d = Document::new(200.0, 200.0);
+            let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(effects)), below);
+            n.transform(Affine::translate((0.37, 0.61)), false);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+            Renderer::new().render(&d, 200, 200, Affine::scale(scale), &opts)
+        };
+        let (plain, shadowed, unsnapped) = with_fonts_unchanged(|| {
+            let shadow = vec![shadow(0.0, 50.0)];
+            (made(vec![], AntiAlias::Type), made(shadow.clone(), AntiAlias::Type), made(shadow, AntiAlias::Art))
+        });
+        // The rows of pixels down to 10 pt below the baseline: the letters without the shadow.
+        let letters = (90.0 * scale) as usize * 200 * 4;
+        let off = |a: &Rendered| a.pixels[..letters].iter().zip(&plain.pixels[..letters]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(blue(&shadowed) > 100, "{what}: the shadow draws");
+        assert!(off(&unsnapped) > 40, "{what}: snapping moves the letters");
+        assert!(off(&shadowed) <= 4, "{what}: a channel of the letters is {} off the type without a shadow", off(&shadowed));
+    }
+}
+
+/// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
+/// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
+/// shadow here is clear, so both images show the same letters.
+///
+/// At 39 pt the advance of an I in the bundled font is 10.257 pt, so the four letters start 0, 0.257,
+/// 0.514 and 0.771 of a pixel past a whole one from the first, at one pixel a point. Wherever the pixels
+/// start, one of the letters is then at least 0.37 of a pixel from a whole one. Moving its left edge that
+/// far changes a pixel's coverage by 0.18 or more, and its green channel by 47 or more.
+#[test]
+fn type_with_a_row_effect_snaps_to_the_pixels_of_an_image_that_a_transform_places() {
+    let _fonts = fonts_steady();
+    let made = |effects: Vec<Effect>, anti_alias: &str| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(effects)), false);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.runs[0].text = "IIII".into();
+        t.runs[0].style.size = 39.0;
+        let image = json!({"antiAlias": anti_alias, "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = vec![fx("rasterize", image), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        draw(d, n, Affine::IDENTITY)
+    };
+    let (plain, shadowed, unsnapped) = with_fonts_unchanged(|| {
+        let clear = fx("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0, "opacity": 0}));
+        (made(vec![], "type"), made(vec![clear.clone()], "type"), made(vec![clear], "art"))
+    });
+    assert!(worst(&unsnapped, &plain) > 40, "snapping moves the letters in the image");
+    let off = worst(&shadowed, &plain);
+    assert!(off <= 4, "a channel is {off} off the type without a shadow");
+}
+
+/// A black stroke of no weight with a Rasterize on `background`.
+fn weightless_stroke(background: &str) -> AppearanceItem {
+    let mut stroke = StrokeLayer::new(solid(0.0, 0.0, 0.0), 0.0);
+    stroke.effects.push(fx("rasterize", json!({"background": background, "clippingMask": false})));
+    AppearanceItem::Stroke(stroke)
+}
+
+/// `art` in `d` drawn on black.
+fn draw_on_black(mut d: Document, art: Node) -> Rendered {
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let opts = RenderOptions { background: Some([0, 0, 0, 255]), ..Default::default() };
+    Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+}
+
+/// How many pixels are white.
+fn white(img: &Rendered) -> usize {
+    img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count()
+}
+
+/// A stroke of no weight on type draws the white background of its Rasterize effect as one on a path
+/// of the type's outline does. A Rasterize without a background draws nothing there.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_draws_on_type_as_on_a_path() {
+    let _fonts = fonts_steady();
+    for (kind_name, kind) in kinds() {
+        for below in [false, true] {
+            let what = format!("{kind_name}, below the characters {below}");
+            let (drawn, expected) = with_fonts_unchanged(|| {
+                let mut d = Document::new(200.0, 200.0);
+                let n = type_with(&mut d, kind.clone(), Some(weightless_stroke("white")), below);
+                let paths = as_paths(&mut d, &n, below);
+                (draw_on_black(d.clone(), n), draw_on_black(d, paths))
+            });
+            assert!(white(&expected) > 200, "{what}: the image on the path is white: {} pixels", white(&expected));
+            let off = worst(&drawn, &expected);
+            assert!(off <= 4, "{what}: a channel is {off} off the same effect on a path");
+        }
+        let (clear, without) = with_fonts_unchanged(|| {
+            let made = |item: Option<AppearanceItem>| {
+                let mut d = Document::new(200.0, 200.0);
+                let n = type_with(&mut d, kind.clone(), item, false);
+                draw_on_black(d, n)
+            };
+            (made(Some(weightless_stroke("transparent"))), made(None))
+        });
+        assert_eq!((worst(&clear, &without), white(&clear)), (0, 0), "{kind_name}: an image without a background is clear");
+    }
+}
+
+/// Clipping type keeps the white background that a Rasterize paints on a stroke of no weight: behind
+/// the characters' clip for a stroke of its frame, and over it for one of its own.
+#[test]
+fn clipping_type_draws_a_white_rasterize_on_a_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    for on_frame in [true, false] {
+        let made = |background: &str, separate: bool| {
+            let mut d = Document::new(200.0, 200.0);
+            let own = (!on_frame).then(|| weightless_stroke(background));
+            let mut n = type_with(&mut d, kinds()[1].1.clone(), own, false);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+            t.type_path_paint = on_frame.then(|| Box::new(Appearance { items: vec![weightless_stroke(background)], ..Default::default() }));
+            let row = match (separate, on_frame) {
+                (false, _) => None,
+                (true, true) => n.type_path_shape().map(Arc::new),
+                (true, false) => as_paths(&mut d, &n, false).children().and_then(|c| c.last().cloned()),
+            };
+            if separate {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+                t.type_path_paint = None;
+                n.appearance = Appearance::default().into();
+            }
+            n.set_clipping_path(true);
+            let blue = Appearance::basic(solid(0.0, 0.0, 1.0), Paint::None, 0.0);
+            let inside = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), blue);
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { clip: true, children: vec![Arc::new(n), Arc::new(inside)] });
+            let art = match row {
+                None => clip,
+                Some(row) if on_frame => Node::group(d.alloc_id(), vec![row, Arc::new(clip)]),
+                Some(row) => Node::group(d.alloc_id(), vec![Arc::new(clip), row]),
+            };
+            draw_on_black(d, art)
+        };
+        let (drawn, expected, clear) = with_fonts_unchanged(|| (made("white", false), made("white", true), made("transparent", false)));
+        assert!(white(&expected) > 200, "frame {on_frame}: the image is white: {} pixels", white(&expected));
+        let off = worst(&drawn, &expected);
+        assert!(off <= 4, "frame {on_frame}: a channel is {off} off the clip and the image as separate art");
+        assert!(blue(&clear) > 50, "frame {on_frame}: the characters show the art inside them");
+        assert_eq!(white(&clear), 0, "frame {on_frame}: an image without a background is clear");
+    }
+}
+
 #[test]
 fn effects_on_types_own_fill_and_stroke_draw_as_on_a_path() {
     let _fonts = fonts_steady();
@@ -237,6 +386,58 @@ fn the_object_shadow_pass_omits_plain_paint_below_the_characters() {
     assert!(blue(&img) > 100, "the object's shadow paints");
     let red = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > p[1].saturating_add(80) && p[0] > p[2].saturating_add(80)).count();
     assert_eq!(red, 0, "ordinary paint is absent from the shadow pass");
+}
+
+/// A stroke of no weight that draws through a Rasterize on white is the lowest row of type: the shadow
+/// pass draws its shadow, and not that of the fill over it.
+#[test]
+fn the_shadow_pass_draws_the_shadow_of_a_lowest_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    let shadows = |fill_over: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut stroke = weightless_stroke("white");
+        stroke.effects_mut().push(shadow(20.0, 0.0));
+        let mut n = type_with(&mut d, TextKind::Point, Some(stroke), true);
+        if fill_over {
+            n.appearance.items.push(red_fill(vec![shadow(0.0, 80.0)]));
+            n.appearance.set_contents_at(2);
+        }
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let opts = RenderOptions { shadows_only: true, background: Some([0, 0, 0, 255]), ..Default::default() };
+        Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+    };
+    let (alone, under_fill) = with_fonts_unchanged(|| (shadows(false), shadows(true)));
+    assert!(blue(&alone) > 100, "the stroke's shadow paints: {} pixels", blue(&alone));
+    assert_eq!(white(&alone), 0, "its white image does not");
+    assert_eq!(worst(&under_fill, &alone), 0, "the fill over it adds no shadow");
+}
+
+/// Shadows alone hold that of a stroke of no weight below the characters whose Rasterize on white
+/// draws, and not those of the fills over it. A clear Rasterize draws nothing to cast one, so the
+/// shadow of the fill over it is the lowest.
+#[test]
+fn the_object_shadow_pass_holds_the_shadow_of_a_white_image_on_a_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    // The blue pixels that the shadow of the stroke, at the right, and that of the fill, below, leave.
+    let shadows = |background: &str, fill: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless_stroke(background);
+        row.effects_mut().push(shadow(20.0, 0.0));
+        let mut n = type_with(&mut d, TextKind::Point, Some(row), true);
+        n.appearance.items.push(red_fill(fill));
+        n.appearance.set_contents_at(2);
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let opts = RenderOptions { shadows_only: true, background: Some([255; 4]), ..Default::default() };
+        let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+        let (over, under) = img.pixels.split_at(img.pixels.len() / 2);
+        [over, under].map(|half| half.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(80) && p[2] > p[1].saturating_add(80)).count())
+    };
+    let [plain, white, clear] = with_fonts_unchanged(|| {
+        [shadows("white", vec![]), shadows("white", vec![shadow(0.0, 80.0)]), shadows("transparent", vec![shadow(0.0, 80.0)])]
+    });
+    assert!(plain[0] > 100, "the shadow of the white image paints: {plain:?}");
+    assert_eq!(white, plain, "the shadow of the fill over it is left out");
+    assert!(clear[0] == 0 && clear[1] > 100, "the shadow of the fill alone: {clear:?}");
 }
 
 /// The view holds the shadow and leaves the characters past its left edge.
@@ -370,6 +571,96 @@ fn a_transform_after_a_shadow_on_a_fill_of_type_with_an_inline_graphic_does_not_
         assert_eq!(held, whole);
         assert_eq!(worst(&with, &without), 0);
     }
+}
+
+/// The pixels that a blur, a Feather or a Rasterize effect makes of a Multiply fill or stroke
+/// multiply with the art under it, as an object with that blend mode does. A shadow of it keeps its
+/// own mode.
+#[test]
+fn a_fill_made_into_pixels_keeps_its_blend_mode() {
+    let blur = || fx("blur.gaussian", json!({"radius": 4}));
+    let stacks = [
+        vec![blur()],
+        vec![fx("stylize.feather", json!({"radius": 4}))],
+        vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}))],
+        vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), blur()],
+    ];
+    for effects in stacks {
+        let drawn = red_over_green(true, effects.clone(), vec![]);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{effects:?}: red multiplies with green"));
+        assert!(worst(&drawn, &red_over_green(false, effects.clone(), vec![])) <= 2, "{effects:?}: as an object that multiplies");
+    }
+    let shadowed = red_over_green(true, vec![blur(), shadow(75.0, 0.0)], vec![]);
+    assert_near(shadowed.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green");
+    assert_near(shadowed.pixel(180, 100), [0, 0, 255, 255], "the Normal shadow covers the green");
+}
+
+/// A red square with the effects `own`, whose fill has the effects `on_fill`, over green. The fill has
+/// the Multiply blend mode when `blend_row`, else the square does.
+fn red_over_green(blend_row: bool, on_fill: Vec<Effect>, own: Vec<Effect>) -> Rendered {
+    let mut d = Document::new(200.0, 200.0);
+    let rect = |d: &mut Document, r: Rect, item: AppearanceItem| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance { items: vec![item], ..Default::default() })
+    };
+    let green = AppearanceItem::Fill(FillLayer::new(solid(0.0, 1.0, 0.0)));
+    let under = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), green);
+    let mut over = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), red_fill(on_fill));
+    over.appearance.effects = own;
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    if blend_row {
+        let AppearanceItem::Fill(fill) = &mut over.appearance.items[0] else { panic!("a fill") };
+        fill.blend = multiply;
+    } else {
+        over.blend = multiply;
+    }
+    let art = Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over)]);
+    draw(d, art, Affine::IDENTITY)
+}
+
+/// `pixel` is `want`, but for the rounding of the pixels an effect makes.
+fn assert_near(pixel: [u8; 4], want: [u8; 4], what: &str) {
+    let off = pixel.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(off.is_some_and(|off| off <= 2), "{what}: {pixel:?}, not {want:?}");
+}
+
+/// The image that a Rasterize effect makes of a Multiply fill multiplies with the art under it where a
+/// Transform effect of the fill or of the object moves it. The shadow of the fill keeps its own mode,
+/// listed before or after that Transform effect.
+#[test]
+fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
+    let raster = || fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+    let moved = || fx("distort.transform", json!({"moveH": 10}));
+    let blur = || fx("blur.gaussian", json!({"radius": 4}));
+    for (on_fill, own) in [
+        (vec![raster(), moved()], vec![]),
+        (vec![raster()], vec![moved()]),
+        (vec![raster(), moved(), blur()], vec![]),
+        (vec![raster(), moved(), raster(), moved()], vec![]),
+    ] {
+        let drawn = red_over_green(true, on_fill.clone(), own.clone());
+        let what = format!("{on_fill:?}, {own:?}");
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &what);
+        assert_near(drawn.pixel(30, 100), [0, 255, 0, 255], &what);
+        assert!(worst(&drawn, &red_over_green(false, on_fill, own)) <= 2, "{what}: as an object that multiplies");
+    }
+    let cast = || shadow(75.0, 0.0);
+    let strokes_only = || fx("distort.transform", json!({"objects": false, "strokes": true, "scaleH": 200, "scaleV": 200}));
+    for (on_fill, own) in [
+        (vec![raster(), cast(), moved()], vec![]),
+        (vec![raster(), moved(), cast()], vec![]),
+        (vec![raster(), cast()], vec![moved()]),
+        (vec![raster(), moved(), cast(), strokes_only(), blur()], vec![]),
+    ] {
+        let what = format!("{on_fill:?}, {own:?}");
+        let drawn = red_over_green(true, on_fill, own);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{what}: red multiplies with green"));
+        assert_near(drawn.pixel(190, 100), [0, 0, 255, 255], &format!("{what}: the Normal shadow covers the green"));
+    }
+    // A blur after the Transform effect makes one image of the shadow and the fill.
+    let on_fill = vec![raster(), cast(), moved(), blur()];
+    let drawn = red_over_green(true, on_fill.clone(), vec![]);
+    assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green under the blur");
+    assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "the blurred image multiplies as one object");
 }
 
 /// The area of a compound shape takes no effect from the fills of the type in it.

@@ -14,7 +14,7 @@ pub enum DrawMode {
 
 /// Plug-ins & Scratch Disks › Plug-in Instruction Budget: the instructions an object filter's run
 /// may use ([`vectorcraft_plugins::Plugin::large_limits`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginBudget {
     /// The plug-in's own limits.
@@ -23,19 +23,6 @@ pub enum PluginBudget {
     /// At least [`vectorcraft_plugins::LARGE_FUEL`] instructions besides those for each byte of
     /// input; the time budget is unchanged.
     Large,
-}
-
-/// A saved Plug-in Instruction Budget: any value but `large`, of any type, reads as Normal, and the
-/// other preferences are read as they are.
-fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<PluginBudget, D::Error> {
-    let saved = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
-}
-
-/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
-fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    let saved = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(saved.as_bool().unwrap_or(false))
 }
 
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
@@ -48,6 +35,8 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
 
 /// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
 /// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
+/// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
+/// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Prefs {
@@ -177,6 +166,9 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Show Clipped Art in Isolation Mode (off by default): on the canvas, the art that
+    /// clipping paths hide of the isolated object shows dimmed, with the outlines of those paths.
+    pub show_clipped_art_in_isolation: bool,
     /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
     /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
     /// clipping paths, whole and selected;
@@ -312,6 +304,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Bend Segments Most Near the Pointer: the default of the
+    /// `nearPointer` param of the same commands. On, the handle nearer the grabbed point of a curved
+    /// segment moves more; Keep Handle Angles and Shift win over it. Off (the default), both move alike.
+    pub reshape_bends_near_pointer: bool,
     /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
@@ -327,7 +323,14 @@ pub struct Prefs {
     /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
     /// while the pointer is not on it.
     pub highlight_nearest_scissors_cut: bool,
+    /// Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (off by default):
+    /// off, only the direction handles of selected segments show and drag, and those of an anchor
+    /// selected on its own with the ones that face it.
     pub show_handles_multiple_anchors: bool,
+    /// Selection & Anchor Display › Hide Anchor Points with the Selection and Shape Tools (on by default): with the
+    /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
+    /// outline and bounding box without anchor points.
+    pub hide_anchors_with_selection_and_shape_tools: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -378,6 +381,13 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    /// Smaller Steps for X, Y, W and H in Large Units (VectorCraft's own, off by default): X, Y, W and H in the
+    /// Transform panel, the Properties panel, the Control bar and Crop Image step by 0.1 in Inches, Centimeters,
+    /// Feet, Feet & Inches, Yards and Meters. Off, they step by one whole unit.
+    /// The X and Y fields of selected ruler guides and the length fields in Artboard Options
+    /// use the displayed unit's step with this preference on or off. They step by 0.1 in Inches,
+    /// Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
+    pub transform_unit_steps: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
@@ -471,7 +481,6 @@ pub struct Prefs {
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
-    #[serde(deserialize_with = "plugin_budget")]
     pub plugin_instruction_budget: PluginBudget,
     pub scratch_primary: String,
     pub scratch_secondary: String,
@@ -587,13 +596,11 @@ pub struct Prefs {
     /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
     /// is run without that parameter. It has no row in the Preferences window: File › Export
     /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
-    #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     /// File Handling › Warn When Type Runs Over an Artboard's Edge: an export that crops to its
     /// pages or artboards (PDF, EPS and SVG of chosen artboards, EMF, HP-GL, the raster formats)
     /// warns about the type whose glyphs run over the edge of one, as the part past the edge isn't
     /// drawn, naming the objects (#3784). Off by default; off, no type is measured.
-    #[serde(deserialize_with = "saved_true")]
     pub warn_type_over_artboard_edge: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
@@ -620,7 +627,7 @@ pub struct Prefs {
     /// `smooth_bitmaps` applies, in Pixel Preview too.
     pub anti_aliased_bitmaps: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
-    /// larger than their pixels are smoothed (on by default); off, each of their pixels shows as a
+    /// larger than their pixels are smoothed; off, the default, each of their pixels shows as a
     /// hard-edged square (#10712). It applies whenever Pixel Preview does not draw its own pixel
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
@@ -733,7 +740,6 @@ pub struct Prefs {
     /// by default): File Explorer and the file dialogs show the app icon for native documents and
     /// templates instead of a picture of the first artboard. The desktop app carries it to the
     /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
-    #[serde(deserialize_with = "saved_true")]
     pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
@@ -797,6 +803,11 @@ pub struct Prefs {
     /// field: resetting the preferences keeps it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tool_settings_version: u32,
+    /// The version of the defaults these preferences were saved with: [`DEFAULTS_VERSION`], or 0
+    /// when they were saved without one. [`Prefs::migrate_defaults`] updates older ones once. Not a
+    /// Preferences dialog field: resetting the preferences keeps it.
+    #[serde(default)]
+    pub defaults_version: u32,
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
@@ -946,11 +957,109 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
+/// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
+pub const DEFAULTS_VERSION: u32 = 1;
+
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
+/// A saved preference that [`Prefs::from_saved`] could not read whole.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnreadPreference {
+    /// The preference's key.
+    pub key: String,
+    /// The entries left out of a list, a map or a group of options, which keeps its other entries, if
+    /// any: a list entry's `name`, or its place (`#2` is the second) when it has none, and the key of
+    /// any other entry. Empty when the saved value was replaced whole.
+    pub entries: Vec<String>,
+}
+
 impl Prefs {
+    /// The preferences saved as `saved`, and those whose value is not one the preference can hold
+    /// (text for a switch, say). A list, a map or a group of options keeps the entries that can be
+    /// read; any other such preference gets its default, and the others are read as they are. A
+    /// record of who chose a folder ([`cmd::prefscmds::CONFINED_FOLDERS`]) that can't be read
+    /// becomes one about no folder, so the folder saved with it is not read until it is set again.
+    /// A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read
+    /// is the current one, so no saved value is updated as if it were older.
+    pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<UnreadPreference>) {
+        if let Ok(prefs) = serde_json::from_value(Value::Object(saved.clone())) {
+            return (prefs, vec![]);
+        }
+        let mut unread = vec![];
+        let mut read = saved.clone();
+        read.retain(|key, value| {
+            if Self::can_read(key, value.clone()) {
+                return true;
+            }
+            let (instead, entries) = match key.as_str() {
+                "toolSettingsVersion" => (Some(serde_json::json!(TOOL_SETTINGS_VERSION)), vec![]),
+                "defaultsVersion" => (Some(serde_json::json!(DEFAULTS_VERSION)), vec![]),
+                record if cmd::prefscmds::CONFINED_FOLDERS.contains(&record) => (Some(serde_json::json!(ConfinedFolder::default())), vec![]),
+                _ => Self::readable_entries(key, value).map_or((None, vec![]), |(kept, left_out)| (Some(kept), left_out)),
+            };
+            unread.push(UnreadPreference { key: key.clone(), entries });
+            let Some(instead) = instead else { return false };
+            *value = instead;
+            true
+        });
+        (serde_json::from_value(Value::Object(read)).unwrap_or_default(), unread)
+    }
+
+    /// Whether the preference `key` can hold `value`.
+    fn can_read(key: &str, value: Value) -> bool {
+        serde_json::from_value::<Self>(Value::Object(serde_json::Map::from_iter([(key.to_string(), value)]))).is_ok()
+    }
+
+    /// The entries of `saved` that the preference `key` can hold, and the names of the others
+    /// ([`UnreadPreference::entries`]). Returns `None` if `saved` isn't the kind of container
+    /// `key` holds or if the remaining entries still can't be read. An empty container of the
+    /// kind `key` holds returns `Some`.
+    fn readable_entries(key: &str, saved: &Value) -> Option<(Value, Vec<String>)> {
+        // An options group would also take a list, as its fields in order, and a choice would take an
+        // object of one key: neither holds such entries.
+        let takes_object = Self::can_read(key, serde_json::json!({}));
+        let mut left_out = vec![];
+        let kept = match saved {
+            Value::Array(list) if !takes_object => {
+                let mut kept = vec![];
+                for (i, entry) in list.iter().enumerate() {
+                    if Self::can_read(key, serde_json::json!([entry])) {
+                        kept.push(entry.clone());
+                    } else {
+                        let name = entry.get("name").and_then(Value::as_str).filter(|name| !name.is_empty());
+                        left_out.push(name.map_or_else(|| format!("#{}", i + 1), str::to_string));
+                    }
+                }
+                Value::Array(kept)
+            }
+            Value::Object(map) if takes_object => {
+                let mut kept = map.clone();
+                kept.retain(|name, entry| {
+                    let read = Self::can_read(key, serde_json::json!({ (name.as_str()): entry }));
+                    if !read {
+                        left_out.push(name.clone());
+                    }
+                    read
+                });
+                Value::Object(kept)
+            }
+            _ => return None,
+        };
+        Self::can_read(key, kept.clone()).then_some((kept, left_out))
+    }
+
+    /// The rule of the Selection tool's box. A saved rule this version does not have means Touching.
+    pub fn marquee_mode(&self) -> vectorcraft_tools::MarqueeMode {
+        match self.marquee_selection.as_str() {
+            "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
+            "directional" => vectorcraft_tools::MarqueeMode::Directional,
+            _ => vectorcraft_tools::MarqueeMode::Touching,
+        }
+    }
+
     /// The screen checkerboard appearance for a document. Visibility is its own View setting.
     pub fn transparency_grid_appearance(&self, setup: &DocSetup) -> (GridSize, [Color; 2]) {
         if self.transparency_grid_override {
@@ -977,6 +1086,17 @@ impl Prefs {
             saved.insert("pickColorFrom".into(), Value::from("swatches"));
         }
         self.mark_tool_settings_current();
+    }
+
+    /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
+    /// Every preference is saved with its value, changed or not, so before version 1 a saved
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
+    /// this one is kept.
+    pub fn migrate_defaults(&mut self) {
+        if self.defaults_version < 1 {
+            self.smooth_bitmaps = false;
+        }
+        self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
 
     /// Record that [`Self::tool_settings`], when any is stored, is in this version's form.
@@ -1070,6 +1190,7 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            show_clipped_art_in_isolation: false,
             ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
@@ -1112,13 +1233,15 @@ impl Default for Prefs {
             arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
             alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
             highlight_nearest_scissors_cut: false,
-            show_handles_multiple_anchors: true,
+            show_handles_multiple_anchors: false,
+            hide_anchors_with_selection_and_shape_tools: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,
@@ -1148,6 +1271,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            transform_unit_steps: false,
             dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
@@ -1256,7 +1380,7 @@ impl Default for Prefs {
             pdf_import_embedded_fonts: true,
             svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
-            smooth_bitmaps: true,
+            smooth_bitmaps: false,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             pdf_text_as_for_ai: false,
@@ -1309,6 +1433,7 @@ impl Default for Prefs {
             show_on_shape_creation: false,
             tool_settings: Default::default(),
             tool_settings_version: 0,
+            defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),

@@ -5,7 +5,7 @@ use super::blobs::{
 use super::clock::now;
 use super::frame::{
     ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PlacedSlice, PtrMap,
-    SliceEntry, Slices, StrokeEntry,
+    SliceEntry, Slices, SnappedClipEntry, StrokeEntry,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
@@ -27,13 +27,14 @@ use super::{
 #[cfg(test)]
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
+mod clipped_art;
 mod images;
 pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline, view_cut_tolerance};
 mod text;
 pub(crate) use text::type_with_source_paints;
 
@@ -48,6 +49,8 @@ thread_local! {
     pub(crate) static SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Starting extra symbol work for exercising the Rasterize band limit.
     pub(crate) static BAND_EXTRA_SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Starting symbol work of repeated draws for exercising its limit.
+    pub(crate) static REPEAT_SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Paired ink passes retried at the current sampling phase on this thread.
     static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FRAME_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -131,6 +134,8 @@ impl Renderer {
             text_ids: PtrMap::default(),
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
+            snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
             geom: PtrMap::default(),
             outline_plain: PtrMap::default(),
@@ -148,7 +153,7 @@ impl Renderer {
             plugin_revision: 0,
             trim_key: 0,
             brush_library: None,
-            placed_reads: vectorcraft_doc::placed_document::reads_revision(),
+            placed_reads: vectorcraft_doc::placed_document::reads_state(),
             layout_fonts: vectorcraft_text::layout_inputs(),
             painting_plugins: false,
             paint_names: 0,
@@ -166,6 +171,7 @@ impl Renderer {
             fx_placed: None,
             fx_places: None,
             fx_stage_instance: None,
+            repeat_levels: 0,
             fx_reach: PtrMap::default(),
             fx_place: 0,
             stamp: 0,
@@ -197,6 +203,7 @@ impl Renderer {
             measuring: false,
             pass_bounds: PtrMap::default(),
             pass_pieces: PtrMap::default(),
+            pass_brushes: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             drawn_effects: PtrMap::default(),
@@ -229,6 +236,9 @@ impl Renderer {
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
             band_extra_stack_work: 0,
+            repeat_symbol_nodes: 0,
+            repeat_charge: Default::default(),
+            fx_casting: false,
             band_pixels: Default::default(),
             band_shared: Default::default(),
             twice_drawn: 0,
@@ -244,6 +254,7 @@ impl Renderer {
             dim_images: None,
             host_outline_images: None,
             in_warp_piece: false,
+            in_warp_run: false,
             inline_depth: 0,
             open_symbols: Vec::new(),
             raster: vello_cpu::RasterizerSettings::default(),
@@ -352,6 +363,7 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         let drawn = open_fills_hidden(doc);
         let doc = drawn.as_deref().unwrap_or(doc);
         // The supersampled render below makes these for itself, from the same document and options.
@@ -400,8 +412,8 @@ impl Renderer {
             self.mounted_proof_source_art = None;
         }
         let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
-        let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
-        let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
+        let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         self.measure_reaches_in(&[doc]);
@@ -424,7 +436,7 @@ impl Renderer {
             None if opts.rich_black => (Ink::RichBlack, None),
             None => (Ink::Display, None),
         };
-        let symbols = doc.symbol_boxes().quick();
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let display = matches!(output, FrameOutput::Display | FrameOutput::Sample(_));
         let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
         self.proof_plates.clone_from(&plates);
@@ -462,6 +474,7 @@ impl Renderer {
         let _crossed = self.cross_placed(&frame);
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
+        crate::contour::begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
         if let Some(m) = opts.mask_view.and_then(|id| doc.node(id)).and_then(|n| n.extras().mask.as_deref()) {
             let pixels = if matches!(output, FrameOutput::BlackCoverage) {
@@ -481,7 +494,7 @@ impl Renderer {
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
+        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
         let mut pixels = if matches!(output, FrameOutput::BlackCoverage) && !ink::needs_black_coverage(opts) {
             P::blank(usize::from(w) * usize::from(h))
         } else if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
@@ -501,7 +514,7 @@ impl Renderer {
             // Each ink pass starts with the same symbol, offscreen, and extra band allowances.
             // Banded frames also give each pass the same starting stack allowance and charge both passes.
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
             let mut k: Vec<u8> =
                 self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
@@ -514,20 +527,17 @@ impl Renderer {
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
                 decode_failures.restore();
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
                 self.ink_retry = false;
             }
-            // The K plane's stacks drawn image by image count too: the frame is not whole.
-            let deferred = self.stats.stacks_deferred;
-            self.stats = stats;
-            self.stats.stacks_deferred = deferred;
+            self.keep_pass_stats(stats);
             if matches!(output, FrameOutput::Inks) {
                 let pixels = ink::amounts(&cmy, &k);
                 drop((cmy, k));
@@ -569,13 +579,13 @@ impl Renderer {
                 // retain the original paint, alpha, and stacking order.
                 let stats = self.stats;
                 let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
+                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
                 let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
                 let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work;
                 self.stats = stats;
                 drawn
             });
@@ -624,18 +634,33 @@ impl Renderer {
     fn black_coverage(
         &mut self,
         budgets: (u64, u32, u64, u64, u64),
-        band_work: (u64, u64, fx::BandPixels),
+        band_work: (u64, u64, u64, fx::BandPixels),
         banded: bool,
         mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>,
     ) -> Vec<u8> {
         (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
+        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work;
         let stats = self.stats;
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
-        let deferred = self.stats.stacks_deferred;
-        self.stats = stats;
-        self.stats.stacks_deferred = deferred;
+        self.keep_pass_stats(stats);
         coverage
+    }
+
+    /// Go back to `first`, the stats before another ink pass of the frame, with what that pass drew
+    /// differently from a whole still frame: stacks drawn image by image, and drafts and larger cells
+    /// of contour gradients, whose pictures each pass keeps for itself.
+    pub(crate) fn keep_pass_stats(&mut self, first: FrameStats) {
+        let pass = std::mem::replace(&mut self.stats, first);
+        self.stats.stacks_deferred = pass.stacks_deferred;
+        self.stats.moved += pass.drafted - first.drafted;
+        self.stats.drafted = pass.drafted;
+        // Each pass draws the same art. Only what the first one did not already count matters.
+        if first.view_sized == 0 && pass.view_sized > 0 {
+            self.stats.view_sized = 1;
+        }
+        if first.contour_reduced == 0 && pass.contour_reduced > 0 {
+            self.stats.contour_reduced = 1;
+        }
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
@@ -685,18 +710,23 @@ impl Renderer {
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
+        self.repeat_levels = 0;
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
         self.band_extra_stack_work = 0;
+        self.repeat_symbol_nodes = 0;
+        self.repeat_charge = Default::default();
+        self.fx_casting = false;
         self.band_pixels = Default::default();
         self.band_shared.clear();
         #[cfg(test)]
         {
             self.symbol_nodes = SYMBOL_START.get();
             self.band_extra_symbol_nodes = BAND_EXTRA_SYMBOL_START.get();
+            self.repeat_symbol_nodes = REPEAT_SYMBOL_START.get();
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
@@ -806,6 +836,8 @@ impl Renderer {
         self.char_strokes.sweep(g);
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
+        self.snapped_clips.sweep(g);
+        self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
@@ -910,6 +942,7 @@ impl Renderer {
         } else {
             draw(self, ctx, f);
         }
+        self.draw_art_outside_clips(ctx, f);
     }
 
     /// The caller has charged the next raster effect image of `root` as one of `pixels`
@@ -1192,6 +1225,7 @@ impl Renderer {
             return pixels;
         }
         // All ink and coverage passes share one frame lifetime in `node_pass`.
+        crate::contour::begin_frame();
         let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None }, display);
         if inks {
             return pixels;
@@ -1221,7 +1255,7 @@ impl Renderer {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
-        let symbols = doc.symbol_boxes().quick();
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let hidden_inputs = Frame::hidden_inputs(opts);
         let frame = Frame {
@@ -1259,7 +1293,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
+        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
         let mut draw = |r: &mut Self, ink| {
             ctx.reset();
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -1277,7 +1311,7 @@ impl Renderer {
             let banded = crate::fx::draws_in_bands(opts);
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work.clone();
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work.clone();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
             let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {

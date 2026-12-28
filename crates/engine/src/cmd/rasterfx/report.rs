@@ -8,10 +8,13 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
-use super::{ShadowCache, Stored, Which};
+use super::placed_rasters::PlacedRasters;
+use super::{BlendLosses, ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the objects being walked are elements of a knockout group.
+    pub knocked_out: bool,
     pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
     /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
@@ -26,6 +29,11 @@ pub(super) struct FlattenReport {
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
+    /// The last images that Transform effects place, for copies of the same shape to share.
+    pub placed_rasters: PlacedRasters,
+    /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
+    /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
+    pub groups_live: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -35,6 +43,7 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    pub blends_lost: BlendLosses,
 }
 
 #[derive(Default)]
@@ -105,6 +114,7 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            knocked_out: false,
             // SVG has no CMYK images.
             stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
@@ -115,10 +125,13 @@ impl FlattenReport {
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
+            placed_rasters: Default::default(),
+            groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
             keeps_live: false,
+            blends_lost: Default::default(),
         }
     }
 
@@ -126,6 +139,7 @@ impl FlattenReport {
     /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
     /// that the source does not. The source definition reports resolution reductions.
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+        self.placed_rasters.clear();
         if !self.mask_definitions.contains(name) {
             return make(self);
         }
@@ -136,10 +150,14 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
-    /// canvas does.
+    /// canvas does. The mask is no element of a knockout group around the masked object.
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
+        let enclosing = std::mem::replace(&mut self.knocked_out, false);
+        let placed_rasters = std::mem::take(&mut self.placed_rasters);
         let made = make(self);
+        self.placed_rasters = placed_rasters;
+        self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
     }
@@ -151,8 +169,17 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        let Some(report) = &mut self.svg_previews else { return };
+        let track_blends = matches!(self.which, Which::Pixel { .. }) && !self.blends_lost.is_empty();
+        if self.svg_previews.is_none() && !track_blends {
+            return;
+        }
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
+        if track_blends && inputs.iter().any(|key| self.blends_lost.contains_key(key)) {
+            for image in images {
+                self.record_blend_loss(doc, image);
+            }
+        }
+        let Some(report) = &mut self.svg_previews else { return };
         let mut sources = PreviewSources {
             keys: fallbacks.images,
             limited: fallbacks.image_read_limit,
@@ -179,6 +206,16 @@ impl FlattenReport {
                 }
             });
         }
+    }
+
+    pub fn record_blend_loss(&mut self, doc: &Document, image: &Node) {
+        image.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && let Some(blob) = doc.image_blob(im)
+            {
+                self.blends_lost.insert(im.key.clone(), blob.bytes.clone());
+            }
+        });
     }
 
     /// Note that the images in `image` have the resolution their Rasterize effect asks for, so that
@@ -265,6 +302,7 @@ impl FlattenReport {
                 let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
+            .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
     }
 }

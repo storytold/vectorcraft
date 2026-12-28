@@ -1985,6 +1985,260 @@ fn approximate_predefined_cmap_misses_warn() {
     }
 }
 
+/// The fonts whose type may differ from the file's: what sets each, a code of it in hexadecimal, that
+/// code's last byte, and the warning when the document has the character. They are a CIDFont the file
+/// only names directly over a CMap read by a stand-in and over a CMap that extends it, and a CIDFont
+/// the file carries over CMaps that extend the same one and one whose CIDs VectorCraft doesn't have.
+fn unsure_fonts() -> [(String, &'static str, &'static str, &'static str); 4] {
+    let near = extending_cmap("Own-H", "78-RKSJ-H", "");
+    let unmapped = extending_cmap("Own-H", "GBT-H", "");
+    let carried = String::from_utf8(cid_font(true)).unwrap();
+    let set = "composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    [
+        (format!("/X /78-RKSJ-H [/Ryumin-Light] {set}"), "93fa", "fa", super::text::NEAR_CMAP),
+        (format!("{near}/X /Own-H [/NotInFile] {set}"), "93fa", "fa", super::text::NEAR_CMAP),
+        (format!("{carried}{near}/X /Own-H [/TestCID] {set}"), "41", "41", super::text::NEAR_CMAP),
+        (format!("{carried}{unmapped}/X /Own-H [/TestCID] {set}"), "2122", "22", super::text::UNMAPPED_CMAP),
+    ]
+}
+
+/// Characters that may differ from the file's give their own warning once the document has them:
+/// shown, also in `cshow` or after they are measured, or as outlines that are painted, clip or are
+/// given to the program.
+#[test]
+fn characters_in_a_cmap_vectorcraft_lacks_warn_when_the_document_has_them() {
+    for (set, hex, last, warning) in unsure_fonts() {
+        for used in [
+            format!("<{hex}> show"),
+            format!("<{hex}> stringwidth pop pop <{hex}> show"),
+            format!("{{pop pop pop <{last}> show}} <{hex}> cshow"),
+            format!("<{hex}> false charpath fill"),
+            format!("<{hex}> false charpath stroke"),
+            format!("<{hex}> false charpath strokepath fill"),
+            format!("gsave <{hex}> false charpath clip newpath 0 0 90 90 rectfill grestore"),
+            format!("gsave <{hex}> false charpath clip clippath initclip fill grestore"),
+            // A clip to a path with an open subpath, repeated with nothing drawn in it, is a path that
+            // nothing paints.
+            format!("gsave newpath 0 0 moveto 5 5 lineto 10 20 moveto <{hex}> false charpath clip clip grestore"),
+            // The second clip covers the page, so it isn't kept.
+            format!(
+                "gsave newpath -10 -10 moveto 200 200 lineto 10 20 moveto <{hex}> false charpath clip clippath initclip clip \
+                 newpath 0 0 90 90 rectfill grestore"
+            ),
+            format!("{{0 0 90 90 setbbox 10 20 moveto <{hex}> false charpath}} ufill"),
+            format!("<{hex}> false charpath {{pop pop}} {{pop pop}} {{pop pop pop pop pop pop}} {{}} pathforall newpath"),
+            format!("<{hex}> false charpath false upath pop newpath"),
+            format!("gsave nulldevice 10 20 moveto <{hex}> false charpath false upath grestore ufill"),
+        ] {
+            let r = super::tests::read(&format!("{set} {used}"));
+            assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{used}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// The same characters only measured, by `stringwidth`, by `cshow`, by the bounds of their outlines,
+/// on the null device or in the colorant `None`, which paints nothing, give a warning that is not a
+/// loss. A CMap VectorCraft has gives none.
+#[test]
+fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
+    let measured = |hex: &str| {
+        [
+            format!("<{hex}> stringwidth pop pop"),
+            format!("{{pop pop pop}} <{hex}> cshow"),
+            format!("<{hex}> false charpath pathbbox pop pop pop pop newpath"),
+            format!("<{hex}> false charpath newpath 5 5 moveto 9 9 lineto stroke"),
+            format!("gsave <{hex}> false charpath grestore fill"),
+            format!("gsave <{hex}> false charpath clip grestore"),
+            format!("gsave nulldevice 10 20 moveto <{hex}> show grestore"),
+            format!("gsave nulldevice 10 20 moveto <{hex}> false charpath clip fill grestore"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> show"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> false charpath fill"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> false charpath stroke"),
+        ]
+    };
+    for (set, hex, _, _) in unsure_fonts() {
+        // A repeated clip to outlines that are all closed is no path that nothing paints. The empty glyph
+        // of the font the file carries leaves the current point, an open subpath.
+        let closed = (hex == "93fa").then(|| format!("gsave <{hex}> false charpath clip clip grestore"));
+        for used in measured(hex).into_iter().chain(closed) {
+            let r = super::tests::read(&format!("{set} {used}"));
+            assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNSHOWN_CMAP], "{used}: {:?}", r.warnings);
+        }
+    }
+    for used in measured("93fa") {
+        let r = super::tests::read(&format!("/X /90ms-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto {used}"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), Vec::<&String>::new(), "{used}: {:?}", r.warnings);
+    }
+}
+
+/// Two clips to the same outline of characters warn for the characters of both once art is drawn in
+/// them, or once they are a path that nothing paints, which only a path with an open subpath is.
+#[test]
+fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
+    use super::text::{NEAR_CMAP, UNMAPPED_CMAP, UNSHOWN_CMAP};
+    // The same character of one font, over a CMap VectorCraft has and over one read by a stand-in.
+    let clip = |cmap: &str, font: &str, hex: &str| {
+        format!("/X /{cmap} [/{font}] composefont 20 scalefont setfont newpath 10 20 moveto <{hex}> false charpath clip")
+    };
+    let (exact, near) = (clip("90ms-RKSJ-H", "Ryumin-Light", "93fa"), clip("78-RKSJ-H", "Ryumin-Light", "93fa"));
+    // The empty glyph of a font the file carries, over CMaps that give each of the two warnings.
+    let carried = String::from_utf8(cid_font(true)).unwrap();
+    let cmaps = format!("{carried}{}{}", extending_cmap("Near-H", "78-RKSJ-H", ""), extending_cmap("Unmapped-H", "GBT-H", ""));
+    let (first, second) = (clip("Near-H", "TestCID", "41"), clip("Unmapped-H", "TestCID", "2122"));
+    let drawn = "newpath 0 0 90 90 rectfill";
+    let open = |clip: &str| clip.replacen("newpath", "newpath 0 0 moveto 5 5 lineto", 1);
+    let cases: [(String, &[&str]); 7] = [
+        (format!("gsave {exact} {near} {drawn} grestore"), &[NEAR_CMAP]),
+        (format!("gsave {exact} {near} grestore"), &[UNSHOWN_CMAP]),
+        (format!("gsave {near} {exact} grestore"), &[UNSHOWN_CMAP]),
+        (format!("gsave {} {} grestore", open(&exact), open(&near)), &[NEAR_CMAP]),
+        (format!("gsave {} {} grestore", open(&near), open(&exact)), &[NEAR_CMAP]),
+        (format!("{cmaps} gsave {first} {second} {drawn} grestore"), &[NEAR_CMAP, UNMAPPED_CMAP]),
+        // Another clip follows, and nothing is drawn in it.
+        (format!("gsave {exact} {near} 0 0 9 9 rectclip grestore"), &[UNSHOWN_CMAP]),
+    ];
+    for (body, warnings) in cases {
+        let r = super::tests::read(&format!("0 0 5 5 rectfill {body}"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{body}: {:?}", r.warnings);
+    }
+}
+
+/// A glyph clip nested too deep to be kept warns of the character differences at once.
+#[test]
+fn a_glyph_clip_past_the_nesting_limit_warns() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
+    let r = super::tests::read(&format!(
+        "{set} gsave {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
+        vectorcraft_doc::clipnest::MAX_NEST
+    ));
+    let deep = vectorcraft_doc::clipnest::deep_clips();
+    assert_eq!(super::tests::program_warnings(&r.warnings), [deep.as_str(), super::text::NEAR_CMAP], "{:?}", r.warnings);
+}
+
+/// Discarded glyph clips warn about character differences once the clip tracking limit is exceeded.
+#[test]
+fn discarded_glyph_clips_warn_past_the_tracking_limit() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for (count, warning) in [(4096, super::text::UNSHOWN_CMAP), (5000, super::text::NEAR_CMAP)] {
+        // Each restore discards the clip and keeps the glyph outline for the next iteration.
+        let r = super::tests::read(&format!("{set} <93fa> false charpath {count} {{ gsave clip grestore }} repeat"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{count} clips: {:?}", r.warnings);
+    }
+}
+
+/// A glyph clip past the tracking limit, made in a pattern's cell that is drawn again and not used,
+/// warns when a graphics state object keeps it: the program can still draw in it.
+#[test]
+fn an_untracked_glyph_clip_kept_from_a_cell_not_used_warns() {
+    let font = |size: f64| format!("/X /78-RKSJ-H [/Ryumin-Light] composefont {size} scalefont setfont");
+    for (keep, warns) in [("", false), ("userdict /GS gstate put", true)] {
+        let r = super::tests::read(&format!(
+            "/runs 0 def /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image \
+             runs 2 eq {{ {} newpath 0 0 moveto <93fa> false charpath clip newpath {keep} stop }} if }} >> def \
+             {} 10 20 moveto <93fa> false charpath 4096 {{ gsave clip grestore }} repeat newpath \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+            font(1.0),
+            font(20.0)
+        ));
+        assert_eq!(r.document.patterns.len(), 1, "the second cell isn't used: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w == super::text::NEAR_CMAP), warns, "{keep}: {:?}", r.warnings);
+    }
+}
+
+/// A mesh pattern paints fills. It paints no stroke and no type set in a font the file only names, so
+/// their characters are not in the document.
+#[test]
+fn characters_a_mesh_pattern_does_not_paint_are_only_measured() {
+    let mesh = "<< /PatternType 2 /Shading << /ShadingType 4 /ColorSpace /DeviceRGB \
+                /DataSource [0 0 0 1 0 0  0 90 0 0 1 0  0 0 90 0 0 1] >> >> matrix makepattern setpattern";
+    let named = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for (set, hex, _, warning) in unsure_fonts() {
+        for (used, painted) in [
+            (format!("<{hex}> false charpath stroke"), false),
+            (format!("{{0 0 90 90 setbbox 10 20 moveto <{hex}> false charpath}} ustroke"), false),
+            (format!("<{hex}> false charpath fill"), true),
+        ] {
+            let r = super::tests::read(&format!("{set} {mesh} {used}"));
+            let expected = if painted { warning } else { super::text::UNSHOWN_CMAP };
+            assert!(r.warnings.iter().any(|w| w == expected), "{used}: {:?}", r.warnings);
+            assert_eq!(r.warnings.iter().any(|w| w == warning), painted, "{used}: {:?}", r.warnings);
+        }
+    }
+    let r = super::tests::read(&format!("{named} {mesh} <93fa> show"));
+    assert_eq!(plain_texts(&r), Vec::<String>::new());
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNSHOWN_CMAP], "{:?}", r.warnings);
+}
+
+/// A space that the moves of a show put apart from the other characters is in no text object, so it
+/// gives no warning about them.
+#[test]
+fn a_space_left_out_of_placed_type_is_only_measured() {
+    let cmap = extending_cmap("Own-H", "78-RKSJ-H", "1 begincidchar <42> 3722 endcidchar");
+    let set = format!("{cmap}/X /Own-H [/NotInFile] composefont 20 scalefont setfont 10 20 moveto");
+    for (used, warning) in [("<2042> [5 5] yshow", super::text::UNSHOWN_CMAP), ("<2093fa> [5 5] yshow", super::text::NEAR_CMAP)] {
+        let r = super::tests::read(&format!("{set} {used}"));
+        assert_eq!(plain_texts(&r).len(), 1, "{used}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{used}: {:?}", r.warnings);
+    }
+}
+
+/// Spaces in a named CIDFont are measured and produce no text objects or outlines.
+#[test]
+fn spaces_in_a_cmap_vectorcraft_lacks_are_only_measured() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for used in ["<2020> show", "<2020> false charpath stroke", "{pop pop 0 0 3 3 rectfill} <2020> kshow"] {
+        let r = super::tests::read(&format!("{set} {used}"));
+        assert_eq!(plain_texts(&r), Vec::<String>::new(), "{used}");
+        assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNSHOWN_CMAP], "{used}: {:?}", r.warnings);
+    }
+}
+
+/// Showing a code the stand-in CMap leaves out warns of a lost character.
+#[test]
+fn codes_missing_from_the_stand_in_cmap_warn_when_shown() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for (used, warning) in [("<8540> show", super::text::NEAR_CMAP), ("<8540> stringwidth pop pop", super::text::UNSHOWN_CMAP)] {
+        let r = super::tests::read(&format!("{set} {used}"));
+        assert_eq!(plain_texts(&r), Vec::<String>::new(), "{used}");
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{used}: {:?}", r.warnings);
+    }
+}
+
+/// `cshow` over a string whose first code is read by a stand-in CMap (`<93fa>`) and whose second the
+/// file's CMap maps itself (`B`): the warning says the document has characters that may differ only
+/// when the procedure shows the first.
+#[test]
+fn cshow_warns_for_the_codes_its_procedure_shows() {
+    let cmap = extending_cmap("Own-H", "78-RKSJ-H", "1 begincidchar <42> 3722 endcidchar");
+    let set = format!("{cmap}/X /Own-H [/NotInFile] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto");
+    for (code, shown, text, warning) in [("16#fa", "<fa>", "日", super::text::NEAR_CMAP), ("16#42", "<42>", "本", super::text::UNSHOWN_CMAP)] {
+        let r = super::tests::read(&format!("{set} {{pop pop {code} eq {{{shown} show}} if}} <93fa42> cshow"));
+        assert_eq!(plain_texts(&r), [text], "{code}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{code}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn show_warns_for_a_space_from_a_stand_in_cmap() {
+    let cmap = extending_cmap("Own-H", "78-RKSJ-H", "1 begincidchar <42> 3722 endcidchar");
+    let r = shown_over(&cmap, "2042");
+    // The half-width space of the character collection is an en space.
+    assert_eq!(plain_texts(&r), ["\u{2002}本"]);
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NEAR_CMAP], "{:?}", r.warnings);
+}
+
+/// Saving over a file asks first when the document has characters that may differ from the file's,
+/// also those of an EPS file it places, and not when they were only measured.
+#[test]
+fn characters_in_a_cmap_vectorcraft_lacks_are_a_loss_in_the_document() {
+    for warning in [super::text::NEAR_CMAP, super::text::UNMAPPED_CMAP] {
+        assert!(crate::is_loss(warning), "{warning}");
+        assert!(crate::is_loss(&format!("a placed EPS file: {warning}")), "{warning}, in an EPS file it places");
+    }
+    assert!(!crate::is_loss(super::text::UNSHOWN_CMAP));
+}
+
 /// The CIDs a [`ParentCMap`](super::predefined_cmap::ParentCMap) gives the codes of a predefined
 /// CMap: a vertical one's glyph forms, also through its stand-in, those of the UTF-16 form of a
 /// Unicode code, and none for a code it doesn't map, for a CMap VectorCraft has no CIDs for, or for

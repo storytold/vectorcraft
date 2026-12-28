@@ -614,7 +614,7 @@ fn an_unfinished_drag_is_not_written() {
 fn a_file_the_window_is_reading_does_not_open_twice() {
     let mut w = Window::new();
     let path = w.folder.path().join("in/a.svg");
-    crate::opening::start(&mut w.app, &path.to_string_lossy(), SVG.into());
+    crate::opening::start(&mut w.app, &path.to_string_lossy(), SVG.as_bytes().to_vec());
     let file = w.file("in/a.svg");
     let error = w.ask(OPEN, vec![(codes::DIRECT, file)]).unwrap_err();
     assert!(error.message.contains("already opening"), "{error:?}");

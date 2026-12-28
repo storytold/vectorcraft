@@ -810,6 +810,17 @@ fn editable(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|a| a.iter().all(|i| d.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template())))
 }
 
+/// Whether Global Edit gives the paints that an edit of object `id` changes to the matching objects,
+/// as [`propagate`] does: `id` is one of them or is in one, which holds a selected object now or
+/// holds `id` selected after the edit (`selects`).
+pub(crate) fn shares_paints(st: &crate::DocState, id: NodeId, selects: bool) -> bool {
+    st.global_edit.as_ref().is_some_and(|ge| {
+        let holders = st.doc.ancestry(id).unwrap_or_default();
+        let selected = |m: NodeId| selects || st.doc.node(m).is_some_and(|n| holds(n, &st.selection.objects));
+        ge.members.iter().any(|(m, _)| holders.contains(m) && selected(*m))
+    })
+}
+
 /// After the document of `st` was put back to an earlier one (Undo, Redo, a cancelled interaction
 /// or undo group, a failed or panicked command, a preview starting again, Discard Empty Type): the
 /// members it lacks (or no longer supports) leave the Global Edit, so that an object made later
@@ -873,6 +884,7 @@ impl Changed {
             check_outline(n, &model)?;
             // The stored shape goes with the outline it draws.
             CustomShape::copy_stored(&model, n);
+            vectorcraft_doc::shape_data::copy_stored(&model, n);
             n.kind = model.kind;
             n.bbox_angle = model.bbox_angle;
         }
@@ -990,7 +1002,20 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, darkened: _, open: _ } = m;
+            let FillLayer {
+                paint,
+                opacity,
+                blend,
+                visible,
+                effects,
+                overprint,
+                source_inks: _,
+                mesh_inks: _,
+                plate_source: _,
+                darkened: _,
+                open: _,
+                part: _,
+            } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),

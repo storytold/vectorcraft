@@ -384,6 +384,8 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
     (crate::panels::FONTS_ID, "Fonts", "type"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (crate::panels::ARTCRAFT_LIBRARY_ID, "ArtCraft Library", "image"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
@@ -397,6 +399,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
+    (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -481,6 +484,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
     #[serde(default)]
     pub curvature_comb: bool,
+    /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
+    #[serde(default)]
+    pub font_metric_guides: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -515,6 +521,7 @@ impl Default for ViewFlags {
             gradient_annotator: true,
             live_paint_gaps: false,
             curvature_comb: false,
+            font_metric_guides: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -688,12 +695,9 @@ pub struct UiState {
     /// The name of the export that `font_import_error` comes from, in English; `None` for an import error.
     #[serde(skip)]
     pub(crate) font_import_error_export: Option<&'static str>,
-    /// A font collection picked for the Create Font window, awaiting explicit face selection.
+    /// The fonts added to Import Fonts in the Create Font window, with the glyphs chosen, before a drawing is made.
     #[serde(skip)]
-    pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
-    /// A picked font's immutable coverage browser, before any drawing is created.
-    #[serde(skip)]
-    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
+    pub(crate) font_import: Option<crate::font_studio::import_fonts::Import>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -874,6 +878,10 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// `status` and `status_sets` in the last frame with no work in progress, or `None` once a command failed since.
+    /// While work runs, the status bar shows only a message set since that frame. Not saved.
+    #[serde(skip)]
+    pub status_before_work: Option<(String, u64)>,
     /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
     /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
     #[serde(skip)]
@@ -932,6 +940,10 @@ pub struct UiState {
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
+    /// The status text of a failed font install and its error with the detail on a line of its own, kept for
+    /// localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_font_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
@@ -1133,6 +1145,10 @@ pub struct UiState {
     /// swatches) or "" (none) (`ui.colorGuideLimit`).
     #[serde(default)]
     pub color_guide_limit: String,
+    /// Color Guide panel: Show None, Black and White in its panel menu, which draws the three
+    /// swatches beside the harmony rule (`colorGuide.plain_colors`).
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub color_guide_plain_colors: bool,
     /// Color Guide panel: the base color, set by a color chosen in the Color panel, the Swatches
     /// panel or the Color Picker and by the panel's base chip (none: the current color). Not
     /// saved.
@@ -1850,8 +1866,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_error_export: None,
-            font_import_collection: None,
-            font_import_coverage: None,
+            font_import: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
@@ -1905,6 +1920,7 @@ impl Default for UiState {
             status: String::new(),
             palette_start_failed: None,
             status_sets: 0,
+            status_before_work: None,
             script_print_failures: 0,
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,
@@ -1919,6 +1935,7 @@ impl Default for UiState {
             status_command_warnings: None,
             status_print_parts: None,
             status_reveal_error: None,
+            status_font_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
             status_startup_note_text: Vec::new(),
@@ -1975,6 +1992,7 @@ impl Default for UiState {
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
+            color_guide_plain_colors: true,
             color_guide_base: None,
             color_guide_spot: None,
             align_to: Default::default(),

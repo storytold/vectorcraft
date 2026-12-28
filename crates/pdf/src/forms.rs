@@ -14,7 +14,6 @@ use std::io::Read;
 use craft::pdf::write::backend as krilla;
 use krilla::geom::PathBuilder;
 use krilla::graphic::Graphic;
-use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind};
 
@@ -44,20 +43,29 @@ pub(crate) struct PdfLayer<'a> {
     pub parent: Option<usize>,
 }
 
-/// The layers written as PDF layers: the top-level layers and their sublayers, but template layers
-/// (and what they hold), each before its sublayers, in paint order (bottom first).
+/// Collects layers before their sublayers, in paint order (bottom first). A clipping group directly
+/// inside a layer contributes its direct sublayers, unless it is hidden: its art is not written. Skips
+/// the first member of clipping groups and clipping layers because it has no layer form. Omits
+/// template layers and their contents.
 pub(crate) fn pdf_layers(doc: &Document) -> Vec<PdfLayer<'_>> {
-    fn add<'a>(nodes: &'a [Arc<Node>], parent: Option<usize>, out: &mut Vec<PdfLayer<'a>>) {
-        for n in nodes {
-            if let NodeKind::Layer { template: false, children, .. } = &n.kind {
-                let i = out.len();
-                out.push(PdfLayer { node: n, parent });
-                add(children, Some(i), out);
+    fn add<'a>(n: &'a Node, parent: Option<usize>, out: &mut Vec<PdfLayer<'a>>) {
+        let NodeKind::Layer { template: false, children, .. } = &n.kind else { return };
+        let i = out.len();
+        out.push(PdfLayer { node: n, parent });
+        for child in children.iter().skip(usize::from(n.clips())) {
+            if let NodeKind::Group { children, clip: true } = &child.kind {
+                for member in children.iter().skip(1).filter(|_| child.visible) {
+                    add(member, Some(i), out);
+                }
+            } else {
+                add(child, Some(i), out);
             }
         }
     }
     let mut out = vec![];
-    add(&doc.layers, None, &mut out);
+    for layer in &doc.layers {
+        add(layer, None, &mut out);
+    }
     out
 }
 
@@ -89,16 +97,27 @@ pub(crate) fn form(s: &mut Surface, mark: Mark, draw: impl FnOnce(&mut Surface))
 }
 
 /// Draw `draw` (the art of layer `i` of [`pdf_layers`]) as a form of its own, marked as the
-/// layer's. The mark's other two points are the corners of `paper` (the page's paper in the
-/// form's drawing space), rounded outwards to whole units: [`finish`] gives the form a box that
-/// covers the paper and the art.
-pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: craft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
-    // The art and its box move into page space together; keeping the old local paper here
-    // would clip layers on translated artboards or give the importer a spurious clipping group.
-    let paper = affine(s.group_transform()).transform_rect_bbox(paper);
-    let corner = |x: f64, y: f64| (x as f32, y as f32);
-    marked(s, Mark::Layer(i), [corner(paper.x0.floor(), paper.y0.floor()), corner(paper.x1.ceil(), paper.y1.ceil())], draw);
+/// layer's. The mark's other two points are the corners of the form's box, which [`finish`] writes:
+/// `area`, the part of the page that the layer paints in (in the drawing space of `s`), rounded
+/// outwards to whole units and at least one unit wide and high.
+pub(crate) fn layer_form(s: &mut Surface, i: usize, area: craft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
+    // The art and its box move into page space together.
+    let transform = affine(s.group_transform());
+    let [.., x, y] = transform.as_coeffs();
+    let rounding = x.abs().max(y.abs()) * f64::from(f32::EPSILON);
+    let grow = if rounding >= 0.01 { rounding } else { 0.0 };
+    // Its corners as the file writes them, where they are nearer.
+    let single = |v: f64| f64::from(v as f32);
+    let written = craft_geom::Rect::new(single(area.x0), single(area.y0), single(area.x1), single(area.y1));
+    let area = transform.transform_rect_bbox(area.union(written)).inflate(grow, grow);
+    let (x0, y0) = ((area.x0 + BOX_SLACK).floor(), (area.y0 + BOX_SLACK).floor());
+    let (x1, y1) = ((area.x1 - BOX_SLACK).ceil().max(x0 + 1.0), (area.y1 - BOX_SLACK).ceil().max(y0 + 1.0));
+    marked(s, Mark::Layer(i), [(x0 as f32, y0 as f32), (x1 as f32, y1 as f32)], draw);
 }
+
+/// How far past a whole unit the edge of a layer's box can lie and still be rounded to it: a rounding
+/// error of the measuring, far below the precision of the numbers in the file.
+const BOX_SLACK: f64 = 1e-6;
 
 /// Draw `draw` as a form of its own, marked `mark`: an empty clip from the mark's first point
 /// through `rest`.
@@ -222,8 +241,8 @@ impl Object<'_> {
         (matches!(mark, Mark::Layer(_)) || rest == [f64::from(x + 1.0), f64::from(y), f64::from(x + 1.0), f64::from(y + 1.0)]).then_some(mark)
     }
 
-    /// The paper a layer's form's mark gives ([`layer_form`]): its left, top, right and bottom.
-    fn paper(&self, pdf: &[u8]) -> Option<[i64; 4]> {
+    /// The box that the mark of a layer's form gives ([`layer_form`]), as a PDF rectangle.
+    fn layer_box(&self, pdf: &[u8]) -> Option<[i64; 4]> {
         let head = self.data(pdf, HEAD)?;
         let mut lx = Lexer::at(&head, 0);
         let mut word = || match lx.next() {
@@ -503,14 +522,16 @@ fn write_layers(
     Ok(rewritten)
 }
 
-/// A form's box as large as a page can be, for a layer's form whose mark gives no paper.
+/// A form's box as large as a page can be, for a layer's form whose mark gives no box.
 const UNBOXED: &[u8] = b"[-32767 -32767 32767 32767]";
 
-/// Give the layer's form `o` a box round its art and the paper its mark gives ([`layer_form`]):
-/// the box of a layer's form is only the bounds of its art, and a reader that makes a clipping
-/// group of a form's box (as importers do) would gather a layer's art and its sublayers' in one
-/// group, which no layer can hold. A box round the whole paper clips nothing, and its bounds stay
-/// those of the page and the art (#2181).
+/// The private entry that tells a layer's form in a file this app wrote from other forms: its box is
+/// the size of the layer on the page, and cuts none of the layer's art when the file opens here.
+pub(crate) const LAYER_FORM: &str = "VCLayer";
+
+/// Give the layer's form `o` the box its mark gives ([`layer_form`]): a program that places the layers
+/// of a file takes the box for the size of the layer (#2181, #15758). The writer's own box counts art
+/// that a clip or the page's edge hides, and can miss the ends of type.
 fn rebox(pdf: &[u8], o: &Object<'_>, patch: &mut Patch) -> Result<(), PdfError> {
     let Obj::Dict { start, end, .. } = o.dict else { return Err(bad("a layer's form has no dictionary")) };
     let dict = pdf.get(start..end).ok_or_else(|| bad("a layer's form can't be read"))?;
@@ -518,22 +539,7 @@ fn rebox(pdf: &[u8], o: &Object<'_>, patch: &mut Patch) -> Result<(), PdfError> 
     let at = dict.windows(5).position(|w| w == b"/BBox").ok_or_else(|| bad("a layer's form has no box"))? + 5;
     let open = at + dict.get(at..).and_then(|d| d.iter().position(|&c| c == b'[')).ok_or_else(|| bad("a layer's form box isn't an array"))?;
     let close = open + dict.get(open..).and_then(|d| d.iter().position(|&c| c == b']')).ok_or_else(|| bad("a layer's form box isn't an array"))? + 1;
-    let art: Vec<f64> = std::str::from_utf8(dict.get(open + 1..close - 1).unwrap_or_default())
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    let new = match (o.paper(pdf), art.as_slice()) {
-        (Some([x0, y0, x1, y1]), &[a0, b0, a1, b1]) if [a0, b0, a1, b1].iter().all(|v| v.is_finite()) => {
-            let (a0, a1, b0, b1) = (a0.min(a1), a0.max(a1), b0.min(b1), b0.max(b1));
-            // Whole units, outwards (the art's box is written to a few decimals).
-            let lo = |v: i64, a: f64| (v as f64).min(a.floor());
-            let hi = |v: i64, a: f64| (v as f64).max(a.ceil());
-            format!("[{} {} {} {}]", lo(x0, a0), lo(y0, b0), hi(x1, a1), hi(y1, b1)).into_bytes()
-        }
-        (Some([x0, y0, x1, y1]), _) => format!("[{x0} {y0} {x1} {y1}]").into_bytes(),
-        _ => UNBOXED.to_vec(),
-    };
+    let new = o.layer_box(pdf).map_or_else(|| UNBOXED.to_vec(), |[x0, y0, x1, y1]| format!("[{x0} {y0} {x1} {y1}]/{LAYER_FORM} true").into_bytes());
     patch.replace(start + open, start + close, new);
     Ok(())
 }

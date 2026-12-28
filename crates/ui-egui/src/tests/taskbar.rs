@@ -1085,9 +1085,19 @@ fn direct_selection_smooth_opens_the_smooth_slider() {
         if name != "Smooth" {
             continue;
         }
-        // Confirmed, the slider smooths the path as one undo step, which is not the anchor convert.
+        // Opening Smooth starts at level 0 (untouched), so confirming immediately records no undo step.
         on_canvas(&mut app, |rig| {
             rig.click(name);
+            rig.fx.key(Key::Enter, Modifiers::NONE);
+            rig.fx.settle();
+            assert!(!is_open(&rig.app(), name), "Enter closes the {name} slider");
+        });
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "confirming at level 0 records no undo step");
+        assert_eq!(anchors(&app, line), before, "opening and confirming at level 0 leaves the path untouched");
+        // After applying Auto-Smooth and confirming, the slider smooths the path as one undo step.
+        on_canvas(&mut app, |rig| {
+            rig.click(name);
+            rig.click("Auto-Smooth");
             rig.fx.key(Key::Enter, Modifiers::NONE);
             rig.fx.settle();
             assert!(!is_open(&rig.app(), name), "Enter keeps the {name} slider's result");

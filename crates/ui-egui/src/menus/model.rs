@@ -195,7 +195,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
     (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
-    (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
+    (v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
@@ -820,7 +821,10 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
     if in_use != *app.shortcut_overrides {
         app.shortcut_overrides = std::sync::Arc::new(in_use);
+        crate::shortcut_editor::clean_script_paths(&mut app.ui.shortcut_sets);
     }
+    // A script with a shortcut or a button has a row in the catalog before the first listing and while its file is away.
+    crate::scripts_menu::note_saved(app);
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.

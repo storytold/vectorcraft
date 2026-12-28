@@ -34,6 +34,24 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The job keeps a shared buffer with little spare room and trims excess capacity regardless of
+/// who holds the buffer.
+#[test]
+fn a_read_trims_excess_capacity_even_if_the_buffer_is_shared() {
+    let compact = Arc::new(b"<svg/>".to_vec());
+    assert!(Arc::ptr_eq(&trimmed(Arc::clone(&compact)), &compact));
+
+    let mut bytes = Vec::with_capacity(4096);
+    bytes.extend_from_slice(b"<svg/>");
+    let roomy = Arc::new(bytes);
+    let shared = trimmed(Arc::clone(&roomy));
+    assert_eq!(shared.as_slice(), roomy.as_slice());
+    assert_eq!(shared.capacity(), shared.len());
+    let alone = trimmed(roomy);
+    assert_eq!(alone.as_slice(), b"<svg/>");
+    assert_eq!(alone.capacity(), alone.len());
+}
+
 /// Files picked together and read off the UI thread are read one at a time, the next once the one
 /// before it has opened, so they open in the order picked (#11373).
 #[test]
@@ -759,20 +777,48 @@ fn a_pdf_being_opened_counts_its_pages_in_the_progress_window() {
     start(&mut app, "/art/Pages.pdf", pdf(&pages, None));
     // The file has been read; its result waits for the next poll, so the window still shows it.
     wait_read(&mut app);
-    assert_eq!(app.opening.pending[0].pages.counts(), Some((4, 4)), "the report after the last page");
+    assert_eq!(app.opening.pending[0].pages.step().map(|s| (s.done, s.total)), Some((4, 4)), "the report after the last page");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Pages.pdf…") && texts.contains("Page 4 of 4"), "{texts}");
+    // The steps of a second reading: the bar goes on from the last page of the first one.
+    let report = PageCount::sink(&app.opening.pending[0].pages);
+    report(3, 4, vectorcraft_pdf::PAGE_STEP);
+    assert_eq!(shown(&mut app).and_then(|s| s.fraction), Some(0.75));
+    for (done, fraction, line) in
+        [(12, 0.75, "Second reading: page 1 of 4"), (14, 0.875, "Second reading: page 3 of 4"), (16, 1.0, "Second reading: page 4 of 4")]
+    {
+        report(done, 16, vectorcraft_pdf::PAGE_AGAIN_STEP);
+        assert_eq!(shown(&mut app).and_then(|s| s.fraction), Some(fraction));
+        let texts = progress(&mut app, &ctx);
+        assert!(texts.contains(line), "{line}: {texts}");
+    }
     open_ready(&mut app);
     assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 4);
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     wait_read(&mut app);
-    assert_eq!(app.opening.pending[0].pages.counts(), None, "a VectorCraft document reports no pages");
+    assert!(app.opening.pending[0].pages.step().is_none(), "a VectorCraft document reports no pages");
     age(&mut app);
     progress(&mut app, &ctx);
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && !texts.contains("Page "), "{texts}");
+    open_ready(&mut app);
+}
+
+/// A file read in parts fills the bar as its bytes are read. Once they all are, the bar moves until the
+/// document made of them is ready.
+#[test]
+fn a_file_read_in_parts_fills_the_bar_of_the_progress_window() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    wait_read(&mut app);
+    let report = PageCount::sink(&app.opening.pending[0].pages);
+    report(256, 1024, READ_STEP);
+    let window = shown(&mut app).unwrap();
+    assert_eq!((window.fraction, window.counts), (Some(0.25), None));
+    report(1024, 1024, READ_STEP);
+    assert_eq!(shown(&mut app).unwrap().fraction, None);
     open_ready(&mut app);
 }
 

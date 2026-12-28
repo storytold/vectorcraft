@@ -976,7 +976,8 @@ fn a_see_through_stroke_over_letter_spaced_type_reads_no_more_spaces() {
 
 /// See-through strokes at one opacity that touch across a glyph without one are one object, so neither
 /// shows through the other: it has the text of the line, with paint where the file strokes it. Apart,
-/// each has the text it goes over alone, also where a mitered corner could reach the other.
+/// each has the text it goes over alone, also where a mitered corner within the miter limit could reach
+/// the other but doesn't.
 #[test]
 fn see_through_strokes_that_touch_across_a_glyph_are_one_object() {
     const HALF: f32 = 128.0 / 255.0;
@@ -987,6 +988,23 @@ fn see_through_strokes_that_touch_across_a_glyph_are_one_object() {
     ] {
         let content = in_span("AiB", &format!("/G gs {width} w 2 Tr (A) Tj 0 Tr (i) Tj 2 Tr (B) Tj"));
         let want: Vec<_> = std::iter::once((1.0, vec![drawn("AiB", true, None)])).chain(over).collect();
+        assert_eq!(drawn_types(&with_states("/G << /ca 1 /CA 0.5 >>", &content)), want, "{content}");
+    }
+}
+
+/// The mitered corners at the feet of two `A`s, about 14 points past the glyphs for a stroke 20 points
+/// wide, meet where the glyphs are about 22 points apart, so the two see-through strokes are one object
+/// there. About 38 points apart, they are one each.
+#[test]
+fn see_through_strokes_whose_mitered_corners_meet_are_one_object() {
+    const HALF: f32 = 128.0 / 255.0;
+    let stroke = |text: &str| drawn(text, false, Some((false, 20.0)));
+    for (x, over) in [
+        (73.5, vec![(HALF, vec![stroke("A"), drawn("i", false, None), stroke("A")])]),
+        (90.0, vec![(HALF, vec![stroke("A")]), (HALF, vec![stroke("A")])]),
+    ] {
+        let content = in_span("AiA", &format!("/G gs 20 w 2 Tr (A) Tj 0 Tr (i) Tj 2 Tr 1 0 0 1 {x} 80 Tm (A) Tj"));
+        let want: Vec<_> = std::iter::once((1.0, vec![drawn("AiA", true, None)])).chain(over).collect();
         assert_eq!(drawn_types(&with_states("/G << /ca 1 /CA 0.5 >>", &content)), want, "{content}");
     }
 }
@@ -1008,8 +1026,8 @@ fn strokes_over_part_of_a_line_leave_the_paragraph_after_it_whole() {
 fn many_see_through_strokes_on_a_line_have_the_text_of_their_glyphs() {
     const PAIRS: usize = 150;
     let show = "2 Tr (A) Tj 0 Tr (B) Tj ".repeat(PAIRS);
-    // Thin enough that no stroke touches the next one.
-    let content = format!("/G gs 0.5 w BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
+    // Thin enough that no stroke touches the next one, its mitered corners included.
+    let content = format!("/G gs 0.2 w BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
     let types = type_looks(&with_states("/G << /ca 1 /CA 0.5 >>", &content));
     let texts: Vec<&str> = types.iter().map(|look| look.0.as_str()).collect();
     let line = "AB".repeat(PAIRS);
@@ -1101,6 +1119,319 @@ fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
     assert_eq!(type_looks(&with_states("", &content)), [look((true, true))], "{content}");
 }
 
+/// The blend mode, kind of paint and color of an outline ([`outlines`]).
+type Outline = (BlendMode, &'static str, Option<Color>);
+
+/// The paths of `d`, bottom first, by their blend mode and the paint drawn first.
+fn outlines(d: &Document) -> Vec<Outline> {
+    let mut found = vec![];
+    d.walk(|n| {
+        if n.path_data().is_some() {
+            found.extend(n.appearance.items.first().map(|i| {
+                let kind = if matches!(i, AppearanceItem::Fill(_)) { "fill" } else { "stroke" };
+                (n.blend, kind, i.paint().color())
+            }));
+        }
+    });
+    found
+}
+
+/// A page with `shows` in turn at one place, all in a span with the replacement text `one`: in one text
+/// object, or in one each where `apart`.
+fn shown_at_one_place(shows: &[&str], apart: bool) -> Document {
+    report_at_one_place(shows, apart).document
+}
+
+/// [`shown_at_one_place`] with the warnings.
+fn report_at_one_place(shows: &[&str], apart: bool) -> ImportReport {
+    let between = if apart { "ET BT" } else { "" };
+    let shown: Vec<String> = shows.iter().map(|show| format!("/F1 48 Tf 1 0 0 1 100 80 Tm {show} (i) Tj")).collect();
+    let content = format!("BT /Span << /ActualText (one) >> BDC {} EMC 0 Tr ET", shown.join(&format!(" {between} ")));
+    let states = "/M << /BM /Multiply >> /S << /BM /Screen >> /D << /BM /Darken >> /N << /BM /Normal >> \
+                  /G << /ca 0.5 /CA 0.5 >> /K << /ca 0.5 /CA 0.5 /TK false >>";
+    report_with_states(states, &content)
+}
+
+/// The objects of each knockout group of `d`, bottom first.
+fn knocked_out(d: &Document) -> Vec<Vec<&'static str>> {
+    let mut groups = vec![];
+    d.walk(|n| {
+        if n.knockout == vectorcraft_doc::Knockout::On {
+            let kind = |n: &std::sync::Arc<Node>| if matches!(n.kind, NodeKind::Text(_)) { "type" } else { "outline" };
+            groups.push(n.children().into_iter().flatten().map(kind).collect());
+        }
+    });
+    groups
+}
+
+/// A see-through or blended glyph of a span drawn over one of its text object is in a knockout group with
+/// the type of that one, so that it replaces it (ISO 32000-1, 9.3.8), and so is each one after it. An
+/// opaque one hides what is below it without a group. With text knockout off, and in another text object,
+/// a see-through one shows the glyph below it.
+#[test]
+fn a_see_through_glyph_over_one_of_its_text_object_in_a_span_replaces_it() {
+    let (stroke, fill) = ("/G gs 1 0 0 RG 1 Tr", "/G gs 1 0 0 rg 0 Tr");
+    let (one, two) = (vec!["type", "outline"], vec!["type", "outline", "outline"]);
+    for (shows, apart, want) in [
+        (vec!["2 Tr", stroke], false, vec![one.clone()]),
+        (vec!["0 Tr", fill], false, vec![one]),
+        (vec!["2 Tr", "/G gs 1 0 0 rg 0 1 0 RG 2 Tr"], false, vec![two.clone()]),
+        (vec!["2 Tr", stroke, "0 1 0 RG 1 Tr"], false, vec![two.clone()]),
+        (vec!["2 Tr", "/S gs 1 0 0 RG 1 Tr", "/D gs 0 1 0 RG 1 Tr"], false, vec![two.clone()]),
+        (vec!["2 Tr", "1 0 0 rg 0 Tr", "/G gs 0 0 1 rg 0 Tr"], false, vec![two]),
+        (vec!["2 Tr", "1 0 0 rg 0 Tr"], false, vec![]),
+        (vec!["2 Tr", stroke], true, vec![]),
+        (vec!["0 Tr", fill], true, vec![]),
+        (vec!["2 Tr", "/K gs 1 0 0 RG 1 Tr"], false, vec![]),
+        (vec!["/K gs 0 Tr", "1 0 0 rg 0 Tr"], false, vec![]),
+    ] {
+        let report = report_at_one_place(&shows, apart);
+        assert_eq!(knocked_out(&report.document), want, "{shows:?}, in text objects of their own: {apart}");
+        let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
+        assert_eq!(text, ["one"], "{shows:?}, in text objects of their own: {apart}");
+        assert!(!report.warnings.iter().any(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW), "{shows:?}: {:?}", report.warnings);
+    }
+}
+
+/// Type with glyphs of two text objects can't go in a knockout group with a glyph that replaces one of
+/// them: a warning tells that the glyph shows it. There is none for an opaque glyph.
+#[test]
+fn a_see_through_glyph_over_type_of_two_text_objects_is_told_with_a_warning() {
+    let b = "1 0 0 1 60 80 Tm (B) Tj";
+    for (state, told) in [("/G gs", true), ("", false)] {
+        let content =
+            format!("/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} {state} 1 0 0 rg {b} ET EMC");
+        let report = report_with_states("/G << /ca 0.5 >>", &content);
+        let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
+        assert_eq!(text, ["AB"], "{content}");
+        assert_eq!(knocked_out(&report.document), Vec::<Vec<&str>>::new(), "{content}");
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
+        assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
+    }
+}
+
+/// Two redraws of a glyph form a knockout group even when the line below them has glyphs from two text objects.
+#[test]
+fn redraws_over_type_of_two_text_objects_form_a_group_with_a_warning() {
+    let b = "1 0 0 1 60 80 Tm (B) Tj";
+    let content =
+        format!("/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} 1 0 0 rg {b} /M gs 0 0 1 rg {b} ET EMC");
+    let report = report_with_states("/M << /BM /Multiply >>", &content);
+    let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
+    assert_eq!(text, ["AB"], "{content}");
+    assert_eq!(knocked_out(&report.document), vec![vec!["outline", "outline"]], "{content}");
+    let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
+    assert_eq!(warnings, 1, "{content}: {:?}", report.warnings);
+}
+
+/// A redraw can join another redraw even when intervening art separates both from the type.
+#[test]
+fn redraws_separated_from_their_type_by_art_warn() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let glyph_id = first_extra(1);
+    let glyph = crate::tests_import_fidelity::stream("", "600 0 0 0 600 700 d1 0 0 600 700 re f");
+    let resources = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 <<
+            /Type /Font /Subtype /Type3 /FontBBox [0 0 600 700] /FontMatrix [0.001 0 0 0.001 0 0]
+            /CharProcs << /A {glyph_id} 0 R >> /Encoding << /Type /Encoding /Differences [65 /A] >>
+            /FirstChar 65 /LastChar 65 /Widths [600] /Resources << >> >> >>
+         /ExtGState << /Off << /TK false >> /On << /TK true >> /M << /BM /Multiply >> >>"
+    );
+    let b = "/F1 48 Tf 1 0 0 1 60 80 Tm (B) Tj";
+    let a = "1 0 0 1 200 80 Tm (A) Tj";
+    let content = format!(
+        "BT /Span << /ActualText (BA) >> BDC {b}
+         /Off gs /T3 48 Tf {a} 0 1 0 rg {a}
+         /On gs 1 0 0 rg {b} /M gs 0 0 1 rg {b} EMC ET"
+    );
+    let page = PdfPage { resources, ..PdfPage::new(300.0, 200.0, &content) };
+    let options = ImportOptions { text_as: TextAs::Text, ..Default::default() };
+    let report = import_with_report(&pdf_with(&[page], &[&glyph], None), &options).unwrap();
+    let text: String = type_looks(&report.document).into_iter().map(|look| look.0).collect();
+    assert_eq!(text, "BA");
+    assert_eq!(knocked_out(&report.document), vec![vec!["outline", "outline"]]);
+    assert!(report.warnings.iter().any(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW), "{:?}", report.warnings);
+}
+
+/// A glyph of a span filled and stroked twice alike after a change of blend mode, over one from before it,
+/// comes in as the outline of its fill and that of its stroke, once: opaque ones hide those below them, and
+/// see-through ones of one text object replace them. See-through ones of two text objects show each other,
+/// so all of them come in.
+#[test]
+fn a_glyph_filled_and_stroked_twice_after_its_span_was_placed_comes_in_once() {
+    for (state, apart, want) in [("", false, 2), ("", true, 2), ("/G gs", false, 2), ("/G gs", true, 4)] {
+        let again = format!("/N gs {state} 2 Tr");
+        let shows = ["/M gs 2 Tr", again.as_str(), "2 Tr"];
+        let d = shown_at_one_place(&shows, apart);
+        let kinds: Vec<&str> = outlines(&d).iter().map(|outline| outline.1).collect();
+        assert_eq!(kinds, ["fill", "stroke"].repeat(want / 2), "{shows:?}, in text objects of their own: {apart}");
+    }
+}
+
+/// An operator that fills and strokes a glyph of a span again and a new one after it: the new one is type
+/// filled and stroked, with its part of the text once, and the other one's fill and stroke are outlines.
+#[test]
+fn a_new_glyph_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
+    let [blue, red] = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]].map(|[r, g, b]| Some(Color::rgb(r, g, b)));
+    for state in ["", "/G gs"] {
+        let show = format!("2 Tr (A) Tj {state} 0 0 1 rg 1 0 0 RG 1 0 0 1 20 80 Tm (AB) Tj");
+        let content = in_span("AB", &show);
+        let d = with_states("/G << /ca 0.5 /CA 0.5 >>", &content);
+        let types: Vec<(String, (bool, bool))> = type_looks(&d).into_iter().map(|look| (look.0, look.2)).collect();
+        assert_eq!(types, [("A".to_string(), (true, true)), ("B".to_string(), (true, true))], "{content}");
+        assert_eq!(outlines(&d), [(BlendMode::Normal, "fill", blue), (BlendMode::Normal, "stroke", red)], "{content}");
+    }
+}
+
+/// An operator that fills and strokes a glyph of a span again and a new one, before or after it, where the
+/// replacement text can't be divided: the text of the first glyph draws the new one too, and its stroke in
+/// another color stays on the page as an outline.
+#[test]
+fn a_new_glyph_without_text_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // Each glyph is 12 points wide, so both are at the same places in the two operators.
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 105 /LastChar 108
+        /Widths [250 250 250 250] >> >>";
+    let yellow = (BlendMode::Normal, "fill", Some(Color::rgb(1.0, 1.0, 0.0)));
+    let blue = (BlendMode::Normal, "stroke", Some(Color::rgb(0.0, 0.0, 1.0)));
+    // The new glyph is before the one drawn again, at 20, or after it, at 32.
+    for (first, both) in [("1 0 0 1 32 80 Tm (i) Tj", "(li) Tj"), ("1 0 0 1 20 80 Tm (i) Tj", "(il) Tj")] {
+        let show = format!("0 0 0 RG 1 1 0 rg 1 w 2 Tr {first} 0 0 1 RG 1 0 0 1 20 80 Tm {both}");
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (one) >> BDC {show} EMC 0 Tr ET");
+        let page = PdfPage { resources: resources.to_string(), ..PdfPage::new(300.0, 200.0, &content) };
+        let d = import_with_report(&pdf(&[page], None), &ImportOptions::default()).unwrap().document;
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{both}");
+        let mut paints = outlines(&d);
+        paints.dedup();
+        assert_eq!(paints, [yellow, blue], "{both}");
+        // The strokes are round both glyphs.
+        let mut span: Option<craft_geom::Rect> = None;
+        d.walk(|n| {
+            let stroked = n.appearance.items.first().is_some_and(|i| matches!(i, AppearanceItem::Stroke(_)));
+            if let Some(bounds) = n.path_data().filter(|_| stroked).and_then(|p| p.bounds()) {
+                span = Some(span.map_or(bounds, |span| span.union(bounds)));
+            }
+        });
+        assert!(span.is_some_and(|span| span.x0 < 31.0 && span.x1 > 34.0), "{both}: {span:?}");
+    }
+}
+
+/// Each further stroke over a filled glyph of a span stays on the page over the ones before it, with its
+/// own color and blend mode, and the replacement text is not repeated: as an outline, or, where it is
+/// opaque and right after type of that glyph alone, as the stroke of the type object itself. One drawn as
+/// the one before it adds nothing.
+#[test]
+fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_kept() {
+    let look = |characters, own: &[(&'static str, f32)]| -> TypeLook { ("one".to_string(), 1.0, characters, own.to_vec()) };
+    let (fill, stroke, both) = (look((true, false), &[]), look((false, true), &[]), look((true, true), &[]));
+    let own = look((true, true), &[("stroke", 1.0)]);
+    let (multiply, screen, darken) = ("/M gs 0 0 1 RG 1 Tr", "/S gs 1 0 0 RG 1 Tr", "/D gs 0 1 0 RG 1 Tr");
+    let red = (BlendMode::Screen, "stroke", Some(Color::rgb(1.0, 0.0, 0.0)));
+    let green = |blend| (blend, "stroke", Some(Color::rgb(0.0, 1.0, 0.0)));
+    for (shows, apart, types, strokes) in [
+        (vec!["0 Tr", multiply, screen], false, vec![fill.clone(), stroke.clone()], vec![red]),
+        (vec!["0 Tr", multiply, screen], true, vec![fill.clone(), stroke.clone()], vec![red]),
+        (vec!["0 Tr", multiply, screen, darken], false, vec![fill.clone(), stroke.clone()], vec![red, green(BlendMode::Darken)]),
+        (vec!["0 Tr", "0 Tr", multiply, screen], false, vec![fill, stroke.clone()], vec![red]),
+        (vec!["2 Tr", screen], false, vec![both.clone()], vec![red]),
+        (vec!["2 Tr", "1 0 0 RG 1 Tr"], false, vec![own.clone()], vec![]),
+        (vec!["1 Tr", "1 0 0 RG 1 Tr"], false, vec![look((false, true), &[("stroke", 1.0)])], vec![]),
+        (vec!["2 Tr", "1 0 0 RG 1 Tr", "0 1 0 RG 1 Tr"], false, vec![own], vec![green(BlendMode::Normal)]),
+        (vec!["2 Tr", "1 Tr"], false, vec![both.clone()], vec![]),
+        (vec!["2 Tr", "2 Tr"], true, vec![both.clone()], vec![]),
+        (vec!["0 Tr", "0 Tr", "1 Tr"], false, vec![both], vec![]),
+        (vec!["1 Tr", "1 Tr"], false, vec![stroke], vec![]),
+    ] {
+        let d = shown_at_one_place(&shows, apart);
+        assert_eq!(type_looks(&d), types, "{shows:?}, in text objects of their own: {apart}");
+        assert_eq!(outlines(&d), strokes, "{shows:?}, in text objects of their own: {apart}");
+    }
+}
+
+/// The stroke of its own that type takes from a further stroke has the color of that stroke, and its
+/// weight in the file, also past the most the characters of type have.
+#[test]
+fn a_further_stroke_on_the_type_of_a_span_keeps_its_color_and_weight() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let place = "1 0 0 1 100 80 Tm";
+    for (weight, width) in [(6_000_000, 6_000_000.0), (2, 2.0)] {
+        let strokes = format!("5000000 w {place} 2 Tr (i) Tj {weight} w 1 0 0 RG {place} 1 Tr (i) Tj");
+        let content = format!("0 0 0 RG 1 1 0 rg BT /F1 48 Tf /Span << /ActualText (one) >> BDC {strokes} EMC 0 Tr ET");
+        let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".to_string();
+        let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+        let opts = ImportOptions { strokes_in_range: false, ..Default::default() };
+        let d = import_with_report(&bytes, &opts).unwrap().document;
+        let mut own = vec![];
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                own.extend(n.appearance.items.iter().filter_map(|i| {
+                    let AppearanceItem::Stroke(s) = i else { return None };
+                    Some((s.width, s.paint.color()))
+                }));
+            }
+        });
+        assert_eq!(own, [(width, Some(Color::rgb(1.0, 0.0, 0.0)))], "{content}");
+    }
+}
+
+/// A glyph of a span filled where the span drew it before comes in as an outline, with the strokes over
+/// it, where the fill is over a stroke or is drawn unlike the one before it: in another color, after a
+/// change of blend mode, or see-through in another text object. The type keeps what was drawn first.
+#[test]
+fn a_glyph_of_an_actual_text_span_filled_over_itself_is_an_outline() {
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    let black = Some(Color::rgb(0.0, 0.0, 0.0));
+    let (normal, screen) = (BlendMode::Normal, BlendMode::Screen);
+    for (shows, characters, want) in [
+        (["0 Tr", "1 0 0 rg 0 Tr"], (true, false), vec![(normal, "fill", red)]),
+        (["1 Tr", "1 0 0 rg 0 Tr"], (false, true), vec![(normal, "fill", red)]),
+        (["1 0 0 rg 2 Tr", "0 Tr"], (true, true), vec![(normal, "fill", red)]),
+        (["1 0 0 rg 0 0 1 RG 2 Tr", "0 0 0 RG 2 Tr"], (true, true), vec![(normal, "fill", red), (normal, "stroke", black)]),
+        (["1 0 0 rg 0 Tr", "/S gs 0 Tr"], (true, false), vec![(screen, "fill", red)]),
+    ] {
+        let d = shown_at_one_place(&shows, false);
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, characters, vec![])], "{shows:?}");
+        assert_eq!(outlines(&d), want, "{shows:?}");
+    }
+    // A see-through one drawn alike replaces the one before it in one text object, and shows it in another.
+    for (apart, paths) in [(false, 0), (true, 2)] {
+        let d = shown_at_one_place(&["/G gs 2 Tr", "2 Tr"], apart);
+        assert_eq!(outlines(&d).len(), paths, "in text objects of their own: {apart}");
+    }
+}
+
+/// A glyph of a span drawn again just as before comes in as an outline where another glyph of the span
+/// drawn between the two is over it, and adds nothing where that one is clear of it. Nor does a word
+/// filled and stroked again as a whole, whose strokes reach the letters next to them.
+#[test]
+fn a_glyph_of_an_actual_text_span_drawn_again_over_another_one_is_an_outline() {
+    let a = "1 0 0 rg 1 0 0 1 20 80 Tm (A) Tj";
+    let red = (BlendMode::Normal, "fill", Some(Color::rgb(1.0, 0.0, 0.0)));
+    for (x, want) in [(35, vec![red]), (90, vec![])] {
+        let content = in_span("AB", &format!("0 Tr {a} 0 0 1 rg 1 0 0 1 {x} 80 Tm (B) Tj {a}"));
+        assert_eq!(outlines(&with_states("", &content)), want, "{content}");
+    }
+    for opacity in ["1", "0.5"] {
+        let content = format!("/G gs {}", in_span("AB", "2 Tr (AB) Tj 1 0 0 1 20 80 Tm (AB) Tj"));
+        let d = with_states(&format!("/G << /ca {opacity} /CA {opacity} >>"), &content);
+        assert_eq!(outlines(&d).len(), 0, "{opacity}: {content}");
+        assert_eq!(type_looks(&d).iter().map(|look| look.0.as_str()).collect::<Vec<_>>(), ["AB"], "{opacity}: {content}");
+    }
+}
+
+/// The glyphs of a span after one stroked again keep the characters they draw, on type over the outline.
+#[test]
+fn the_glyphs_after_a_further_stroke_of_an_actual_text_span_keep_their_text() {
+    let a = "1 0 0 1 20 80 Tm (A) Tj";
+    let again = format!("1 Tr 0 1 0 RG {a} 1 0 0 RG {a}");
+    let content = in_span("AB", &format!("2 Tr {a} {again} 2 Tr 0 0 0 RG 1 0 0 1 60 80 Tm (B) Tj"));
+    let d = with_states("", &content);
+    let look = |text: &str, own| -> TypeLook { (text.to_string(), 1.0, (true, true), own) };
+    assert_eq!(type_looks(&d), [look("A", vec![("stroke", 1.0)]), look("B", vec![])], "{content}");
+    assert_eq!(outlines(&d), [(BlendMode::Normal, "stroke", Some(Color::rgb(1.0, 0.0, 0.0)))], "{content}");
+}
+
 /// A stroke over the second glyph of a span's one line, after a change of blend mode, has no text of
 /// its own: the first glyph took all of it. It comes in as an outline, not left out, and so does a
 /// stroke over the first glyph after it, which would draw the whole text. Once the first glyph is
@@ -1131,6 +1462,158 @@ fn a_stroke_over_a_later_glyph_of_an_actual_text_span_comes_in_as_an_outline() {
         // Where the leftmost outline starts, as glyph `A` or `B` does.
         let starts = left.map(|x| ink.is_some_and(|(from, to)| (from..to).contains(&x)));
         assert_eq!(starts, ink.map(|_| true), "{content}: the outlines start at {left:?}");
+    }
+}
+
+/// A stroke over the second glyph of a span, whose text went to the first one, is an outline where it is
+/// unlike the stroke over the first glyph, or where that one has none. One like it is drawn by the type.
+/// So it is on one line with a text that can't be divided. After a change of blend mode the two strokes are
+/// type of their own where they are alike, and both are outlines where they aren't: the text of the type
+/// would show the first stroke on the second glyph too.
+#[test]
+fn a_stroke_over_another_glyph_of_an_actual_text_span_unlike_that_of_its_type_is_an_outline() {
+    let [black, blue] = [0.0, 1.0].map(|b| Some(Color::rgb(0.0, 0.0, b)));
+    let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
+    let after = |own: &str| in_span("AB", &format!("0 Tr {a} {b} /M gs 1 Tr {a} {own} {b}"));
+    let (fill, stroke) = ((1.0, vec![drawn("AB", true, None)]), (1.0, vec![drawn("AB", false, Some((false, 3.0)))]));
+    for (own, types, want) in [
+        ("", vec![fill.clone(), stroke], vec![]),
+        ("0 0 1 RG", vec![fill.clone()], vec![black, blue]),
+        ("1 w", vec![fill.clone()], vec![black, black]),
+        ("/S gs", vec![fill], vec![black, black]),
+    ] {
+        let content = after(own);
+        let d = with_states("/M << /BM /Multiply >> /S << /BM /Screen >>", &content);
+        assert_eq!(drawn_types(&d), types, "{content}");
+        let want: Vec<_> = want.into_iter().map(|color| ("stroke", color)).collect();
+        let strokes: Vec<_> = outlines(&d).into_iter().map(|(_, kind, color)| (kind, color)).collect();
+        assert_eq!(strokes, want, "{content}");
+        // The blend modes of the objects over the fill, a knockout group of outlines among them.
+        let mut blends = vec![];
+        d.walk(|n| blends.extend((n.blend != BlendMode::Normal).then_some(n.blend)));
+        blends.dedup();
+        let modes: &[BlendMode] = if own == "/S gs" { &[BlendMode::Multiply, BlendMode::Screen] } else { &[BlendMode::Multiply] };
+        assert_eq!(blends, modes, "{content}");
+    }
+    let stroked = Some((false, 3.0));
+    for (show, stroke, want) in [
+        ("2 Tr (A) Tj (B) Tj", stroked, None),
+        ("2 Tr (A) Tj 0 0 1 RG (B) Tj", stroked, Some(blue)),
+        ("2 Tr (A) Tj 1 w (B) Tj", stroked, Some(black)),
+        ("0 Tr (AB) Tj 1 Tr 1 0 0 1 20 80 Tm (A) Tj 0 0 1 RG (B) Tj", stroked, Some(blue)),
+        ("0 Tr (A) Tj 2 Tr (B) Tj", None, Some(black)),
+    ] {
+        let content = in_span("one", show);
+        let d = with_states("", &content);
+        assert_eq!(drawn_types(&d), [(1.0, vec![drawn("one", true, stroke)])], "{content}");
+        let want: Vec<Outline> = want.into_iter().map(|color| (BlendMode::Normal, "stroke", color)).collect();
+        assert_eq!(outlines(&d), want, "{content}");
+    }
+}
+
+/// Strokes over two of the four glyphs of a span, after a change of blend mode or other art, are outlines
+/// of those two over the filled type: the text comes in once, and no other glyph gets a stroke.
+#[test]
+fn strokes_over_some_glyphs_of_an_actual_text_span_apart_from_their_fills_are_outlines() {
+    let show = |mode: u8, glyphs: &str| format!("BT {mode} Tr /F1 48 Tf 1 0 0 1 20 80 Tm ({glyphs}) Tj 0 Tr ET");
+    for between in ["/M gs", "100 20 m 150 20 l S"] {
+        let content = format!("/Span << /ActualText (ABCD) >> BDC {} {between} {} EMC", show(0, "ABCD"), show(1, "AB"));
+        let d = with_states("/M << /BM /Multiply >>", &content);
+        assert_eq!(drawn_types(&d), [(1.0, vec![drawn("ABCD", true, None)])], "{content}");
+        let mut ink: Option<craft_geom::Rect> = None;
+        d.walk(|n| {
+            // The other art is below the type.
+            if let Some(bounds) = n.path_data().and_then(|p| p.bounds()).filter(|b| b.y1 < 150.0) {
+                ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+            }
+        });
+        // `A` starts at 20, and `B` is from 52 to 84.
+        assert!(ink.is_some_and(|ink| ink.x0 > 15.0 && ink.x0 < 25.0 && ink.x1 > 70.0 && ink.x1 < 86.0), "{content}: {ink:?}");
+    }
+}
+
+/// A glyph without text of its own keeps its stroke where its line has the text of another baseline, and
+/// where its line has no text. The text comes in once.
+#[test]
+fn a_stroke_over_a_glyph_whose_text_is_on_an_earlier_line_of_the_span_is_an_outline() {
+    let [red, blue, black] = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]].map(|[r, g, b]| Some(Color::rgb(r, g, b)));
+    let (a, c, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (C) Tj", "1 0 0 1 20 30 Tm (B) Tj");
+    let over = (BlendMode::Normal, "fill", red);
+    let line = |text: &str, stroked: bool| (1.0, vec![drawn(text, true, stroked.then_some((true, 3.0)))]);
+    // `A` is drawn again in red and ends its line. The text of the next baseline goes to `B`.
+    let fills = format!("0 Tr {a} 1 0 0 rg {a} {c} {b} 0 0 1 RG 1 Tr");
+    for (show, types, want) in [
+        (format!("{fills} {c}"), vec![line("A", false), line("B", false)], vec![over, (BlendMode::Normal, "stroke", blue)]),
+        (format!("{fills} {c} {b}"), vec![line("A", false), line("B", true)], vec![over, (BlendMode::Normal, "stroke", blue)]),
+        // A change of blend mode waits with the glyphs: each takes its part of the text.
+        (format!("0 0 1 RG 2 Tr {a} /M gs 0 0 0 RG {c}"), vec![line("A", true), (1.0, vec![drawn("B", true, Some((false, 3.0)))])], vec![]),
+        // The text went to `A` before the path was drawn.
+        (
+            format!("0 0 1 RG 2 Tr {a} ET 0 0 1 1 re f BT /M gs 0 0 0 RG {c}"),
+            vec![line("AB", true)],
+            vec![(BlendMode::Normal, "fill", Some(Color::rgb(1.0, 1.0, 0.8))), (BlendMode::Multiply, "stroke", black)],
+        ),
+    ] {
+        let content = in_span("AB", &show);
+        let d = with_states("/M << /BM /Multiply >>", &content);
+        assert_eq!(drawn_types(&d), types, "{content}");
+        assert_eq!(outlines(&d), want, "{content}");
+    }
+}
+
+/// The replacement text goes to a visible glyph of the span where there is one, not to an invisible one
+/// before it.
+#[test]
+fn the_text_of_an_invisible_glyph_of_a_span_goes_to_the_visible_one_after_it() {
+    let at = "1 0 0 1 20 80 Tm";
+    for (text, show) in [
+        ("A", format!("3 Tr (A) Tj 0 Tr {at} (A) Tj")),
+        ("AB", format!("3 Tr (AB) Tj 0 Tr {at} (AB) Tj")),
+        ("one", "3 Tr (A) Tj 0 Tr 1 0 0 1 60 80 Tm (B) Tj".to_string()),
+    ] {
+        let content = in_span(text, &show);
+        let d = with_states("", &content);
+        assert_eq!(drawn_types(&d), [(1.0, vec![drawn(text, true, None)])], "{content}");
+        assert_eq!(outlines(&d).len(), 0, "{content}");
+    }
+}
+
+/// A glyph of a span drawn after a path, when an invisible one has the text, is an outline at the place of
+/// that one or at another. The invisible type stays, and the text comes in once. After a change of blend
+/// mode alone the visible glyph takes the text.
+#[test]
+fn a_visible_glyph_after_the_text_of_a_span_went_to_an_invisible_one_is_an_outline() {
+    for x in [20, 60] {
+        for (mode, want) in [(0, vec!["fill"]), (1, vec!["stroke"]), (2, vec!["fill", "stroke"])] {
+            let shown = format!("/M gs {mode} Tr 1 0 0 1 {x} 80 Tm (A) Tj");
+            let content = in_span("A", &format!("3 Tr (A) Tj ET 0 0 1 1 re f BT {shown}"));
+            let d = with_states("/M << /BM /Multiply >>", &content);
+            assert_eq!(drawn_types(&d), [(1.0, vec![drawn("A", false, None)])], "{content}");
+            let kinds: Vec<&str> = outlines(&d).into_iter().map(|(_, kind, _)| kind).collect();
+            // The path between the glyphs is first.
+            assert_eq!(kinds.split_first(), Some((&"fill", want.as_slice())), "{content}");
+
+            let content = in_span("A", &format!("3 Tr (A) Tj {shown}"));
+            let d = with_states("/M << /BM /Multiply >>", &content);
+            let stroke = want.contains(&"stroke").then_some((false, 3.0));
+            assert_eq!(drawn_types(&d), [(1.0, vec![drawn("A", want.contains(&"fill"), stroke)])], "{content}");
+            assert_eq!(outlines(&d).len(), 0, "{content}");
+        }
+    }
+}
+
+/// Those outlines are over the whole text. A warning tells it where a later letter covers them in the
+/// file, and none does where the letters are clear of each other.
+#[test]
+fn a_stroke_outlined_over_a_later_letter_of_an_actual_text_span_is_told_with_a_warning() {
+    let show = |x: usize| format!("1 0 0 1 {x} 80 Tm (A) Tj");
+    for (x, told) in [(75, true), (100, false)] {
+        // Three glyphs for a text of one character, which stays whole.
+        let content = in_span("A", &format!("2 Tr {} 0 0 1 RG {} 0 Tr {}", show(20), show(60), show(x)));
+        let report = report_with_states("", &content);
+        assert_eq!(outlines(&report.document), [(BlendMode::Normal, "stroke", Some(Color::rgb(0.0, 0.0, 1.0)))], "{content}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("replacement text")).count();
+        assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
     }
 }
 
@@ -1166,6 +1649,17 @@ fn a_stroke_of_another_glyph_at_the_origin_of_a_fill_comes_in_as_an_outline() {
         d.walk(|n| paths |= n.path_data().and_then(|p| p.bounds()).is_some());
         assert_eq!(paths, outlined, "{content}: an outline of the stroke");
     }
+}
+
+/// A stroked letter of a span, in another blend mode than a space filled before it at its origin and
+/// turned another way, is no stroke of the space: it is type of its own with the text.
+#[test]
+fn a_stroked_letter_at_the_origin_of_a_space_is_type_of_its_own() {
+    let content = "BT /F1 48 Tf /Span << /ActualText (A) >> BDC 0 Tr 1 0 0 1 100 80 Tm ( ) Tj \
+         /M gs 1 Tr 0 1 -1 0 100 80 Tm (A) Tj EMC 0 Tr ET";
+    let mut looks = type_looks(&with_states("/M << /BM /Multiply >>", content));
+    looks.retain(|look| !look.0.trim().is_empty());
+    assert_eq!(looks, [("A".to_string(), 1.0, (false, true), vec![])]);
 }
 
 /// The letters stroked at each opacity ([`letters_stroked`]).
@@ -1280,12 +1774,14 @@ fn overlapping_spans_whose_strokes_alone_are_see_through_stay_type_with_a_warnin
     let (touching, apart) = (letter(20) + &letter(35), letter(20) + &letter(90));
     let (two, beside) = (span("A", &letter(20)) + &span("A", &letter(35)), span("A", &letter(20)) + &letter(35));
     let strokes = "/G << /ca 1 /CA 0.5 /TK false >>";
+    let see_through = "/G << /ca 0.5 /CA 0.25 /TK false >>";
     for (states, shown, stays, warning) in [
         (strokes, format!("/G gs {}", span("AA", &touching)), true, Some("replacement text")),
         (strokes, format!("/G gs {}", span("AA", &apart)), true, None),
         (strokes, format!("/G gs {two}"), true, None),
         (strokes, format!("/G gs {beside}"), true, None),
-        ("/G << /ca 0.5 /CA 0.25 /TK false >>", format!("/G gs {}", span("AA", &touching)), false, Some(OVERLAPPING_GLYPHS_NOTE)),
+        (see_through, format!("/G gs {two}"), true, None),
+        (see_through, format!("/G gs {}", span("AA", &touching)), false, Some(OVERLAPPING_GLYPHS_NOTE)),
         (states.as_str(), span(&"A".repeat(10), &ten), false, Some(OVERLAPPING_GLYPHS_NOTE)),
     ] {
         let report = report_with_states(states, &format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET"));
@@ -1299,6 +1795,39 @@ fn overlapping_spans_whose_strokes_alone_are_see_through_stay_type_with_a_warnin
         let told: Vec<&String> = report.warnings.iter().filter(|w| w.contains("replacement text") || *w == OVERLAPPING_GLYPHS_NOTE).collect();
         assert_eq!(told.len(), usize::from(warning.is_some()), "{shown}: {told:?}");
         assert!(warning.is_none_or(|w| told[0].contains(w)), "{shown}: {told:?}");
+    }
+}
+
+/// With text knockout on, a glyph covers the strokes of the earlier ones of its text object. The type of a
+/// span whose strokes come off its line stays type, and a warning tells that they are over its fills when
+/// one is over a later letter, also where one operator shows both letters, which the file fills and
+/// strokes one at a time. There is none for letters apart, for a stroke over an earlier letter only, for
+/// strokes at the opacity of the fills, and for letters of two spans, whose second one starts a line over
+/// the stroke.
+#[test]
+fn strokes_over_later_letters_of_their_text_object_are_told_with_a_warning() {
+    let show = |mode: u8, x: usize| format!("{mode} Tr 1 0 0 1 {x} 80 Tm (A) Tj ");
+    let span = |text: &str, shown: &str| format!("/Span << /ActualText ({text}) >> BDC {shown}EMC ");
+    let touching = span("AA", &(show(2, 20) + &show(2, 35)));
+    let one_operator = |kern: i32| span("AA", &format!("2 Tr 1 0 0 1 20 80 Tm [(A) {kern} (A)] TJ "));
+    let see_through = "/ca 1 /CA 0.5";
+    for (state, shown, told) in [
+        (see_through, touching.clone(), true),
+        (see_through, one_operator(300), true),
+        (see_through, one_operator(-300), false),
+        ("/ca 0.5 /CA 0.25", touching.clone(), true),
+        ("/ca 0.5 /CA 1", touching.clone(), true),
+        (see_through, span("AA", &(show(2, 20) + &show(2, 90))), false),
+        (see_through, span("AA", &(show(0, 20) + &show(2, 35))), false),
+        ("/ca 0.5 /CA 0.5", touching, false),
+        (see_through, span("A", &show(2, 20)) + &span("A", &show(2, 35)), false),
+    ] {
+        let report = report_with_states(&format!("/G << {state} >>"), &format!("1 j /G gs BT /F1 48 Tf {shown} 0 Tr ET"));
+        assert_eq!(outlines(&report.document).len(), 0, "{state} {shown}: {:?}", report.warnings);
+        let letters: usize = type_looks(&report.document).iter().map(|(text, ..)| text.matches('A').count()).sum();
+        assert!(letters > 1, "{state} {shown}: {letters}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("replacement text")).count();
+        assert_eq!(warnings, usize::from(told), "{state} {shown}: {:?}", report.warnings);
     }
 }
 

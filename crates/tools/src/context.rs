@@ -1,3 +1,5 @@
+use craft_geom::Rect;
+
 use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
@@ -15,6 +17,9 @@ pub enum MarqueeMode {
 pub struct PaintDefaults {
     pub fill: Paint,
     pub stroke: Paint,
+    /// The shape that the swatches chosen as `fill` and `stroke` give their gradients, and whether
+    /// they are pattern swatches ([`PaintDefaults::swatch_place`]).
+    pub places: super::SwatchPlaces,
     pub stroke_width: f64,
     /// The appearance new art takes (stroke options, more fills and strokes, effects), its top
     /// fill and stroke repainted with `fill`, `stroke` and `stroke_width`; `None`: one plain fill
@@ -238,6 +243,10 @@ pub struct ToolContext<'a> {
     /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
     /// began with, without the guides and slices locked or hidden since. None while none is open.
     pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
+    /// The bounds Fit to Selected Art fits an artboard to for one object, with its brush art and
+    /// effects: what a click of the Artboard tool on it fits. Without it the tool goes by the
+    /// object's visual bounds.
+    pub fit_bounds: Option<&'a dyn Fn(NodeId) -> Option<Rect>>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -431,7 +440,8 @@ pub struct ToolContext<'a> {
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
-    /// Selection shows and drags handles only while a single anchor is selected.
+    /// Selection shows and drags the handles of selected segments, and an anchor's only while no
+    /// other point is selected.
     pub handles_multiple: bool,
     /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its

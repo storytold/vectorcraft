@@ -311,12 +311,12 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
 fn painted_result_arc(doc: &Document, n: &Arc<Node>) -> Arc<Node> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
         || n.clips()
-        || n.appearance.items.iter().any(crate::effects::paints)
+        || n.appearance.items.iter().any(crate::effects::draws)
         || needs_result_source(n)
     {
         return n.clone();
     }
-    let evaluated = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), n));
+    let evaluated = crate::effects::measuring_three_d_members(|| crate::effects::drawn_container(Some(doc), n));
     let source = evaluated.as_ref().unwrap_or(n);
     let skip = usize::from(source.extras().shaper.is_some());
     let Some(children) = source.children() else { return n.clone() };
@@ -369,7 +369,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
         // Bake those effects while their reference geometry is intact, before pruning descendants.
         if (in_result || operations.contains(&art.id))
             && crate::effects::has_geometry(&art.appearance.effects)
-            && let Some(evaluated) = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), art))
+            && let Some(evaluated) = crate::effects::measuring_three_d_members(|| crate::effects::drawn_container(Some(doc), art))
         {
             *art = evaluated;
             if needs_result_source(art) {
@@ -380,7 +380,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
         let result = (in_result || operations.contains(&art.id))
             && !crate::effects::has_pathfinder(art)
             && !art.clips()
-            && !art.appearance.items.iter().any(crate::effects::paints);
+            && !art.appearance.items.iter().any(crate::effects::draws);
         let preserved = usize::from(!art.clips() && art.extras().shaper.is_some());
         let clip = art.clipping_path_index();
         let Some(children) = art.children_mut() else { return };

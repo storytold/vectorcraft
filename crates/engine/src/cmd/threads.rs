@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type", "Threaded Text"],
             None,
             "{} thread the selected area type and type on a path (and closed paths, which become area frames) in stacking order; a frame with Dynamic Text has it turned off and keeps the sizes it was drawn at → {ids, dynamicTextOff?: [id…] (the frames it was turned off on; left out when none)}",
-            has_multi,
+            has_threadable_selection,
             create
         ),
         cmd!(
@@ -1074,12 +1074,17 @@ fn take_overflow(d: &mut Document, to: NodeId, from: &TextObject) {
     }
 }
 
+/// The path `n` holds when it is a closed one, which Create makes an area-type frame.
+fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
+    match &n.kind {
+        NodeKind::Path { path, .. } if path.subpaths.first().is_some_and(|s| s.closed) => Some(path),
+        _ => None,
+    }
+}
+
 /// A closed path converted to an empty area-type frame with `style`.
 fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
-    let NodeKind::Path { path, .. } = &n.kind else { return None };
-    if !path.subpaths.first().is_some_and(|s| s.closed) {
-        return None;
-    }
+    let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
     t.kind = TextKind::Area { frame: path.clone() };
     t.xf = craft_geom::Affine::IDENTITY;
@@ -1088,16 +1093,32 @@ fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: b
     Some(Node::new(n.id, NodeKind::Text(Box::new(t))))
 }
 
+/// Whether Create can thread the objects `ids`: at least two, all of them frames or closed paths,
+/// and a frame among them.
+fn can_thread(d: &Document, ids: &[NodeId]) -> bool {
+    let ok = |i: &NodeId| is_frame(d, *i) || d.node(*i).is_some_and(|n| closed_path(n).is_some());
+    ids.len() >= 2 && ids.iter().any(|i| is_frame(d, *i)) && ids.iter().all(ok)
+}
+
+/// Why Create is off, or refused, for objects it cannot thread.
+const NOT_THREADABLE: &str = "select area type and closed paths (at least one area type object)";
+
+/// Create is enabled for a selection it can thread ([`can_thread`]).
+fn has_threadable_selection(s: &Session) -> std::result::Result<(), String> {
+    has_multi(s)?;
+    let ids = selected_roots(s).map_err(|e| e.to_string())?;
+    let st = s.active().ok_or("no document open")?;
+    if can_thread(&st.doc, &ids) { Ok(()) } else { Err(NOT_THREADABLE.into()) }
+}
+
 fn create(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "text.thread.create";
     let ids = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let style = ids.iter().find_map(|i| text_of(d, *i)).map(|t| t.first_style()).unwrap_or_default();
-    let system = d.setup.system_layout;
-    let ok = ids.iter().all(|i| text_of(d, *i).is_some() || d.node(*i).is_some_and(|n| frame_from_path(n, style.clone(), system).is_some()));
-    if ids.len() < 2 || !ok || !ids.iter().any(|i| text_of(d, *i).is_some()) {
-        return Err(bad(C, "select area type and closed paths (at least one area type object)"));
+    if !can_thread(d, &ids) {
+        return Err(bad(C, NOT_THREADABLE));
     }
+    let style = ids.iter().find_map(|i| text_of(d, *i)).map(|t| t.first_style()).unwrap_or_default();
     let out = ids.clone();
     // The frames that lose Dynamic Text: those of the new thread and the threads it takes in.
     let off: Vec<u64> = with_threads(d, &ids).into_iter().filter(|i| text_of(d, *i).is_some_and(|t| t.dynamic_text)).map(|i| i.0).collect();
@@ -1248,6 +1269,7 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    t.fitted = None;
     // Paint is stored in document coordinates even though the frame is in text space.
     let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
     t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());

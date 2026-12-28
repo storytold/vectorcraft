@@ -12,7 +12,9 @@ use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
+use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
+use super::reader::{Native, Read, Reading, Source};
 use super::{Encoded, Format, FormatOption, Note};
 
 /// The options `document.save` and the native encoder read.
@@ -118,7 +120,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; in a CMYK document, 16 and 15, as the newer one, also write a stroke with an Art brush in Tints or in Tints and Shades as the brush's art where its RGB or Lab colors would mix to other colors in CMYK; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art, type with a stroke of its own whose dashes are aligned to corners as its outlines, such strokes on paths and compound paths as filled outlines and gradient meshes with see-through points as their drawn look; in a CMYK document, 16 and 15, as the newer one, also write a stroke with an Art brush in Tints or in Tints and Shades as the brush's art where its RGB or Lab colors would mix to other colors in CMYK; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",
@@ -156,6 +158,19 @@ struct NativeOptions {
 pub(super) struct Extras {
     preview: bool,
     pdf: bool,
+}
+
+/// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
+pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
+    super::wait_for_native_type_fonts(&doc);
+    warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+    let native = Native {
+        pdf_compatible: info.pdf_compatible,
+        has_preview: info.has_preview,
+        old: info.is_old() || super::extension(reading.name) == vectorcraft_format::LEGACY_EXTENSION,
+    };
+    Ok(Read { doc, warnings, native: Some(native) })
 }
 
 /// The options in `p` for saving `doc`, checked, with the profiles to embed (the preview and PDF
@@ -208,23 +223,37 @@ fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
 /// (and with Include Linked Files the linked images) of which it holds only the previews, and for
-/// each kind of effect setting that its version can't hold.
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+/// each kind of effect setting that its version can't hold. The document's links are looked for from
+/// `base`.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let mut out = Vec::new();
-    let warnings = encode_to(cmd, f, doc, p, &mut out)?;
+    let warnings = encode_to(cmd, f, doc, p, base, &mut out)?;
     Ok(Encoded::one_with_notes(out, warnings.into_iter().map(Note::loss).collect()))
+}
+
+/// `doc` as a file in the native format `f` holds it: without its edit modes, and for a template
+/// flagged so that opening it starts a new untitled document.
+fn document_for<'a>(doc: &'a Document, f: &Format) -> Cow<'a, Document> {
+    let doc = doc.without_edit_modes();
+    if f.id != "template" {
+        return doc;
+    }
+    let mut template = doc.into_owned();
+    template.template = true;
+    Cow::Owned(template)
 }
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer) → its warnings.
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<String>> {
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<String>> {
+    let doc = &*document_for(doc, f);
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.
     let (full, mut warnings) = if so.version < vectorcraft_format::PLACED_SINCE {
-        crate::cmd::place::document::editable_documents(doc, so.include_linked)
+        crate::cmd::place::document::editable_documents(doc, base, so.include_linked)
     } else if so.include_linked {
-        crate::cmd::place::document::full_documents(doc)
+        crate::cmd::place::document::full_documents(doc, base)
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
@@ -241,7 +270,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
         // Every artboard as PDF pages (no editing data: the file is the native document), dated by
         // the document's File Info, so the same document and dates give the same bytes.
         let at = drawn.metadata.modified.or(drawn.metadata.created);
-        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), at)?.0);
+        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), base, at)?.0);
     }
     drop(drawn);
     let native = match full {
@@ -340,10 +369,11 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
 }
 
 /// The original native document carried by an AI file, with validated save options → its bytes and
-/// a warning for the linked files that Include Linked Files can't include.
-pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions) -> Result<(Vec<u8>, Vec<String>)> {
+/// a warning for the linked files that Include Linked Files can't include. The files it includes are
+/// looked for from `base`.
+pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<String>)> {
     let (native, warnings) = if so.include_linked {
-        match crate::cmd::place::document::full_documents(doc) {
+        match crate::cmd::place::document::full_documents(doc, base) {
             (Cow::Borrowed(d), warnings) => (Cow::Borrowed(d), warnings),
             (Cow::Owned(full), warnings) => {
                 // Include available files, retaining placed objects even when their files

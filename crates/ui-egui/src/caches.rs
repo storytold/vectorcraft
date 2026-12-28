@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
+pub use vectorcraft_ui_dialogs::caches::ArtboardThumbsCache;
 
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::Value;
@@ -64,6 +65,8 @@ pub(crate) struct HoverOutlineKey {
     pub object: NodeId,
     pub templates_hidden: bool,
     pub guides_hidden: bool,
+    /// The outline of type has the baselines of all its lines, as the Type tools show it.
+    pub baselines: bool,
 }
 
 /// The current hover target's geometry, including when it is too large to outline.
@@ -91,6 +94,10 @@ impl HoverOutlineCache {
 pub struct CanvasCache {
     /// A contour drawn with its first stop in the most recent full canvas frame.
     pub(crate) contour_fallback: bool,
+    /// A contour gradient drawn at a lower resolution than the view's
+    /// ([`vectorcraft_render::FrameStats::contour_reduced`]) in the most recent full canvas frame that
+    /// was not a frame of an interaction, or in one since.
+    pub(crate) contour_reduced: bool,
     pub renderer: vectorcraft_render::Renderer,
     pub texture: Option<egui::TextureHandle>,
     pub key: Option<CacheKey>,
@@ -152,6 +159,10 @@ pub struct CanvasCache {
     pub(crate) print_ppd_watch: crate::print::PpdWatch,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
+    /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
+    pub metric_guides: Option<MetricGuidesCache>,
+    /// Why documents on screen show no font metric guides, one reason for each, the last one given at the end.
+    pub(crate) guide_errors: Vec<GuideError>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -253,9 +264,14 @@ pub struct CanvasCache {
     /// Art this gesture carried off the canvas has shown a copy, which Alt-Drag Keeps the Copy When Alt Is Released
     /// First keeps: its drop on another view of its document copies with Alt up too (`canvas::drops`).
     pub(crate) kept_copy: bool,
+    /// Backquote was held with the Selection tool at the running gesture's last drag or release, so its move shifts the
+    /// patterns and leaves the objects in place: it takes no art to another document or app (`canvas::drops`).
+    pub(crate) moves_patterns: bool,
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The press that can take art out of the app's windows, and the system's drag of it (`canvas::drag_out`).
+    pub(crate) drag_out: canvas::drag_out::DragOutState,
     /// Where a library text held over the canvas goes into the type under it (`canvas::drops`).
     pub(crate) type_places: vectorcraft_tools::text::TypePlaces,
     /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
@@ -412,6 +428,9 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+    /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
+    /// so each opening reads the options again.
+    pub(crate) palette_options: Option<craft::tracked::Revision>,
 }
 
 #[derive(Default)]
@@ -434,8 +453,8 @@ pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Opt
 /// still being read) and the `document.info` result fetched for them.
 pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
-/// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
-pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
+/// [`CanvasCache::map_surfaces`]: the surface list or sweep error, with its cache key.
+pub type MapSurfacesCache = (MapSurfacesKey, Result<Arc<Vec<vectorcraft_effects::MapSurface>>, String>);
 
 /// What the Map Art surfaces depend on: the document's version, the 3D object and the appearance
 /// item, the effect and its parameters, and stroke trimming. Compared with `==`, never hashed.
@@ -518,6 +537,30 @@ pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>
 /// uid, revision).
 pub type LivePaintGapsCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_tools::Overlay>>);
 
+/// [`CanvasCache::metric_guides`]: the font metric guides of a document.
+pub struct MetricGuidesCache {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// The settings that Create Font showed for the document; `None` when its saved settings placed the guides.
+    pub settings: Option<vectorcraft_engine::font_metric_guides::GuideSettings<'static>>,
+    /// The guides are empty when there is an error.
+    pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
+    /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
+    pub error: Option<String>,
+}
+
+/// One of [`CanvasCache::guide_errors`]: the message, which leaves the status bar with its document's guides.
+#[derive(Debug)]
+pub(crate) struct GuideError {
+    /// The document's uid.
+    pub(crate) doc: u64,
+    pub(crate) message: String,
+    /// [`crate::state::UiState::status_sets`] after the status bar last got this message from here.
+    pub(crate) sets: u64,
+    /// Whether a canvas of this pass asked for the document's guides and the message still holds.
+    pub(crate) current: bool,
+}
+
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).
 #[derive(Clone, Debug)]
@@ -583,9 +626,6 @@ pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), 
 /// of shape).
 pub type ShapeAngleCache = ((u64, u64, std::mem::Discriminant<vectorcraft_doc::LiveShape>), Option<f64>);
 
-/// [`CanvasCache::artboard_thumbs`]: thumbnails keyed by document UID, revision, and stroke trimming key.
-pub type ArtboardThumbsCache = ((u64, u64, u64), Vec<Option<egui::TextureHandle>>);
-
 /// [`CanvasCache::recently_added`]: the font generation, when it was asked, the families and the
 /// newest install time among them.
 pub type RecentlyAddedCache = (u64, SystemTime, Arc<[String]>, Option<SystemTime>);
@@ -640,6 +680,10 @@ pub struct CacheKey {
     /// other documents hold leave it as it is, unless more bitmaps were made since the last check
     /// than are recorded and the document shows a placed document.
     pub placed: u64,
+    /// Counts one redraw per background reading that brings at least one placed file between collections
+    /// ([`crate::panels::separations::reads`]). A file can add a plate or define an ink that other files use.
+    /// Zero unless Separations Preview is on and the document has images.
+    pub placed_inks: u64,
     /// The plug-in revision ([`vectorcraft_render::effects::plugin_revision`]) of the last plug-in
     /// install or removal, or of the last time deferred plug-in effect stages gave results, after
     /// which the document drew a plug-in effect ([`vectorcraft_render::draws_plugin_effects`]): a
@@ -663,6 +707,9 @@ pub struct CacheKey {
     pub smooth_images: bool,
     /// Isolation mode's group or layer ([`vectorcraft_render::RenderOptions::isolated`]).
     pub isolated: Option<u64>,
+    /// General › Show Clipped Art in Isolation Mode, while something is isolated
+    /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
+    pub clipped_art: bool,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

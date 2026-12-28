@@ -67,6 +67,17 @@ impl OverprintBlack {
         }
     }
 
+    /// Whether [`Self::fill`] or [`Self::stroke`] covers `it` and its paint is [`Self::black`]. A
+    /// piece of a gradient mesh that mixes one of the spot swatches `spots`
+    /// ([`crate::FillLayer::mesh_inks`]) counts as linked to it.
+    fn black_item(&self, it: &crate::AppearanceItem, spots: &[String]) -> bool {
+        let linked = |n: &str| spots.iter().any(|s| s == n);
+        let mixes_spot = |f: &crate::FillLayer| f.mesh_inks.as_ref().is_some_and(|m| m.of(&f.paint).is_some() && m.links(linked));
+        (if it.is_fill() { self.fill } else { self.stroke })
+            && self.black(it.paint(), spots)
+            && (self.spot || !matches!(it, crate::AppearanceItem::Fill(f) if mixes_spot(f)))
+    }
+
     /// Set (or clear) the overprint of `n`'s own black fills and strokes, its characters' and,
     /// for a colorized image, its color's.
     /// `spots`: the document's spot swatch names ([`Document::spot_names`]). Returns whether
@@ -79,7 +90,7 @@ impl OverprintBlack {
             *flag = on;
         };
         for it in &mut n.appearance.items {
-            if (if it.is_fill() { self.fill } else { self.stroke }) && self.black(it.paint(), spots) {
+            if self.black_item(it, spots) {
                 set(it.overprint_mut());
             }
         }
@@ -141,9 +152,7 @@ impl OverprintBlack {
     /// Whether [`Self::apply`] changes a fill, stroke or character of `n` itself.
     fn changes(&self, n: &Node, spots: &[String]) -> bool {
         let on = !self.remove;
-        let item = |it: &crate::AppearanceItem| {
-            it.overprint() != on && (if it.is_fill() { self.fill } else { self.stroke }) && self.black(it.paint(), spots)
-        };
+        let item = |it: &crate::AppearanceItem| it.overprint() != on && self.black_item(it, spots);
         let run = |r: &crate::TextRun| {
             (self.fill && r.style.overprint_fill != on && self.black(&r.style.fill, spots))
                 || (self.stroke && r.style.overprint_stroke != on && self.black(&r.style.stroke, spots))

@@ -498,7 +498,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             app.run("flattener.presets.save", json!({ "options": app.ui.flattener_preview.options })).map(|r| {
                 let name = r["name"].as_str().unwrap_or_default().to_string();
                 app.ui.flattener_preview.preset = name.clone();
-                let _ = app.run("ui.flattenerPresetsDialog", json!({ "selected": name }));
+                super::run_or_report(app, "ui.flattenerPresetsDialog", json!({ "selected": name }));
                 Value::Null
             })
         }

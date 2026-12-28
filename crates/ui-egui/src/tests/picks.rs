@@ -17,6 +17,7 @@ use egui::{Pos2, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access;
 
+use crate::dialogs::confirm::REPLACE_FILES;
 use crate::{VectorcraftApp, file_asks};
 
 /// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
@@ -277,6 +278,30 @@ fn a_replace_files_question_runs_its_command_under_the_access_it_was_asked_with(
     answer_replace(&mut app, true);
     assert!(app.ui.status.contains("outside the read root"), "the file outside the folder is refused: {}", app.ui.status);
     assert_eq!(app.session.documents().len(), 1, "nothing else opened");
+}
+
+/// A question about replacing files goes with its window's graphics context, and another document's question opens in the
+/// new one: the answer reaches only the save that asked it, and nothing waits for the lost question.
+#[test]
+fn a_replace_files_answer_reaches_only_the_save_that_asked() {
+    for proceed in [true, false] {
+        let mut app = app();
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        for name in ["lost", "open"] {
+            // A window with a new graphics context has a new dialog host.
+            app.ui_ctx = Some(crate::testing::ui_context());
+            app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+            let doc = app.session.active().unwrap().uid;
+            let there = [format!("/art/{name}.svg")];
+            crate::dialogs::confirm::ask_replace_files_noting(&mut app, doc, &there, &[], "", Box::new(|_| Ok(json!({}))));
+            let answers = answers.clone();
+            crate::io::save::follow(&mut app, doc, &json!({"pending": REPLACE_FILES}), move |_, _| answers.borrow_mut().push(name)).unwrap();
+        }
+        answer_replace(&mut app, proceed);
+        assert_eq!(*answers.borrow(), if proceed { vec!["open"] } else { vec![] }, "proceed {proceed}");
+        // Cancel names its own question too: neither save waits any more, before another frame.
+        assert!(!crate::io::save::followed(&app), "proceed {proceed}: nothing waits for a save");
+    }
 }
 
 /// A confirmation automation asked while confined to a folder: OK runs its command as automation's,

@@ -128,7 +128,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.reopenClosed",
         "Reopen Closed Document",
         "",
-        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
+        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. A document opened from a library item no longer saves to it when the item was deleted since the close or another document has it open for editing or saved to it since, and `warnings` says so. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
     ),
     ("file.reopenClosed1", "Reopen Closed Document 1", "", "{} bring back the document closed last (file.reopenClosed)"),
     ("file.reopenClosed2", "Reopen Closed Document 2", "", "{} bring back the document closed second to last (file.reopenClosed)"),
@@ -139,7 +139,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
+        "{} opens Create Font. Import outlines from TTF, OTF, WOFF, WOFF2 or UFO into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     (
         "type.addSelectionAsCharacters",
@@ -243,6 +243,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{id: command id or tool:<id>, shortcut?: \"Cmd+Shift+K\" | \"\" (none) | null (default), hold?: a character key alone or with Alt, Shift or both (\"X\", \"Shift+X\", \"Alt+X\", \".\") | \"\" | null (none), force?} → {id, shortcut, hold, removedFrom}; `hold` alone leaves the shortcut as it is; a command listed only with a shortcut takes a hold only with one and loses it with the shortcut; a hold shortcut acts while the holdShortcuts preference is on",
     ),
+    (
+        "ui.preferences.toggle",
+        "Toggle Preference",
+        "",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+    ),
+    (
+        "ui.whileHeld",
+        "Invert While Held",
+        "",
+        "{command: a view command | preference: an on/off preference} invert a setting until the shortcut key is released. Requires a key press",
+    ),
     ("shortcuts.list", "List Keyboard Shortcuts", "", "{query?} → [{id, label, group, shortcut, hold, default, overridden}]"),
     ("shortcuts.conflicts", "Keyboard Shortcut Conflicts", "", "{} → [{shortcut, ids}]"),
     ("shortcuts.reset", "Reset Keyboard Shortcuts", "", "{}"),
@@ -307,6 +319,78 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Keep Bounding Box Square to the Page (the preference `boundingBoxStaysSquare`): the bounding box, its handles and the tools that follow it go by the bounds on the page after a rotation, and objects keep their angle; not an undo step → true when on",
     ),
     (
+        "selectionOptions.boxTouching",
+        "Selection Box: Touching",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Touching: the Selection tool's box selects every object it touches → \"touching\"",
+    ),
+    (
+        "selectionOptions.boxEnclosed",
+        "Selection Box: Fully Enclosed",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Fully Enclosed: the Selection tool's box selects only the objects fully inside it → \"enclosed\"",
+    ),
+    (
+        "selectionOptions.boxDirectional",
+        "Selection Box: Drag Direction",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Drag Direction: a box dragged to the right selects only the objects fully inside it, and one dragged to the left every object it touches → \"directional\"",
+    ),
+    (
+        "selectionOptions.objectByPathOnly",
+        "Object Selection by Path Only",
+        "",
+        "{} toggle Selection & Anchor Display › Object Selection by Path Only: a click selects a filled object only on its path → true when on",
+    ),
+    (
+        "selectionOptions.typeByPathOnly",
+        "Type Object Selection by Path Only",
+        "",
+        "{} toggle Type › Type Object Selection by Path Only: a click selects type only on its baseline, its area's frame or its path → true when on",
+    ),
+    (
+        "selectionOptions.insideUnfilledShapes",
+        "Select Inside Unfilled Shapes",
+        "",
+        "{} toggle Selection & Anchor Display › Select Inside Unfilled Shapes: a click inside a closed shape with no fill selects it when nothing else is there, except while Object Selection by Path Only is on or in Outline view → true when on",
+    ),
+    (
+        "selectionOptions.blendsAndEnvelopesByArt",
+        "Select Blends and Envelopes by Artwork",
+        "",
+        "{} toggle Selection & Anchor Display › Select Blends and Envelopes by Artwork: a click selects a blend or an envelope only on the artwork it draws → true when on",
+    ),
+    (
+        "selectionOptions.doubleClickToIsolate",
+        "Double-Click to Isolate",
+        "",
+        "{} toggle General › Double-Click to Isolate: a double-click on a group, path or image with the Selection tool opens it in isolation mode → true when on",
+    ),
+    (
+        "newTypeOptions.placeholderText",
+        "Fill New Type Objects With Placeholder Text",
+        "",
+        "{} toggle Type › Fill New Type Objects With Placeholder Text: type made with a Type tool starts with placeholder text, selected → true when on",
+    ),
+    (
+        "newTypeOptions.autoSizeAreaType",
+        "Auto Size New Area Type",
+        "",
+        "{} toggle Type › Auto Size New Area Type: new area type starts with Auto Size on, so a rectangular frame of horizontal type fits its height to its text → true when on",
+    ),
+    (
+        "newTypeOptions.typedLists",
+        "Start Lists From Typed Markers",
+        "",
+        "{} toggle Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a paragraph make it a list → true when on",
+    ),
+    (
+        "newTypeOptions.characterAlternates",
+        "Show Character Alternates",
+        "",
+        "{} toggle Type › Show Character Alternates: the canvas shows the alternate glyphs of the one character selected with a Type tool beside it → true when on",
+    ),
+    (
         "ui.gradient.contourType",
         "Show Contour Gradient Type",
         "",
@@ -364,7 +448,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "pointOptions.showHandles",
         "Show Handles When Multiple Anchors Are Selected",
         "",
-        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected: off, Direct Selection, the Anchor Point tool and the Pen with Alt show direction handles only while a single anchor is selected → true when on",
+        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (showHandlesMultipleAnchors, false by default): off, Direct Selection, the Anchor Point tool and the Pen with Alt show only the direction handles of selected segments, and those of an anchor selected on its own with the ones that face it → true when on",
     ),
     (
         "pointOptions.deleteKeepsPathsJoined",
@@ -439,6 +523,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Show Curvature Comb",
         "",
         "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, each as long as the curvature there (a radius of 100 screen points gives a 20-point tooth at any zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, fewer per segment on a large selection; a view setting, not saved in the document and not an undo step → true when on",
+    ),
+    (
+        "view.fontMetricGuides",
+        "Show Font Metric Guides",
+        "",
+        "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "type.hiddenCharacters",
@@ -903,6 +993,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
     ),
     ("window.control", "Control", "", "{}"),
+    ("window.statusBar", "Status Bar", "", "{} toggle the status bar at the bottom of the window; returns the new visibility"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
         "window.documentBar",
@@ -1267,7 +1358,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.find",
         "Find Matching Fonts",
         "",
-        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text or lettering in readable placed images, compared and ranked as type.retypeFonts does, in the script retype.setScript set (up to 96 loaded fonts, those of the document's live type first, then, for outlines unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten for the group of words in one font that has the largest border, ranked by all of its words, opening the scan mode that retype.scan describes, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no searchable outline or readable placed image selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
+        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text or lettering in readable placed images, compared and ranked as type.retypeFonts does, in the script retype.setScript set (up to 96 loaded fonts, those of the document's live type first, then, unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten for the group of words in one font that has the largest border, ranked by all of its words, opening the scan mode that retype.scan describes, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no searchable outline or readable placed image selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
     ),
     (
         "retype.scan",
@@ -1279,7 +1370,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.pick",
         "Pick Word in Retype Scan",
         "",
-        "{at: [x, y]} | {area: [x0, y0, x1, y1], installed?: bool} (document points) in the scan mode (retype.scan), at picks the word whose border is around the point, the smallest of several, as a click on the canvas does: every word in its font is marked and the panel lists that font's matches; area searches the shapes of the selection whose middle lies in a marquee by themselves, and the part of a placed image in it, as a drag on the canvas does, and reads the installed fonts too for outlines unless installed is false, where a drag does as the search that opened the mode did; an error, with the list as it was, outside the scan mode, for both or neither, for a point no border is around, for an area that is not x0 < x1 and y0 < y1 and for installed with at; an area without a shape in it lists no fonts; the document does not change; returns what retype.list returns",
+        "{at: [x, y]} | {area: [x0, y0, x1, y1], installed?: bool} (document points) in the scan mode (retype.scan), at picks the word whose border is around the point, the smallest of several, as a click on the canvas does: every word in its font is marked and the panel lists that font's matches; area searches the shapes of the selection whose middle lies in a marquee by themselves, and the part of a placed image in it, as a drag on the canvas does, and reads the installed fonts too unless installed is false, where a drag does as the search that opened the mode did; an error, with the list as it was, outside the scan mode, for both or neither, for a point no border is around, for an area that is not x0 < x1 and y0 < y1 and for installed with at; an area without a shape in it lists no fonts; the document does not change; returns what retype.list returns",
     ),
     (
         "retype.exitScan",
@@ -1291,7 +1382,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.list",
         "List Matching Fonts",
         "",
-        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (the shapes its fonts were compared with: those of the words or the marquee picked in the scan mode, or all the last search compared when it found no word), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), script: all|roman|japanese (what the next search compares), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every one of those shapes and the last search was not limited to Japanese: up to ten fonts that look like them and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
+        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (the shapes its fonts were compared with: those of the words or the marquee picked in the scan mode, or all the last search compared when it found no word), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), installedSkipped (how many installed fonts the search this list comes from, of the selection or of the marquee, did not fully compare, being past its limits), script: all|roman|japanese (what the next search compares), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every one of those shapes and the last search was not limited to Japanese: up to ten fonts that look like them and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
     ),
     (
         "retype.downloadFont",
@@ -2028,7 +2119,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.menuDialog",
         "Menu Dialog",
         "",
-        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
+        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|type.compositeFonts.set|type.kinsokuSets.set|type.mojikumiSets.set|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `compositeFonts` for type.compositeFonts.set, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
     ),
     (
         "ui.widthPointEdit",
@@ -2052,7 +2143,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.smoothAuto",
         "Auto-Smooth",
         "",
-        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at the level object.path.smooth {auto: true} picks, previewed on the canvas until Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
+        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at 0 (untouched), previewed on the canvas until Enter, Close, or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the adaptive level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
     ),
     (
         "ui.simplifyMoreOptions",
@@ -2200,7 +2291,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelSave",
         "Cancel Save",
         "",
-        "{} stop every save running in the background (Background Save) before it replaces its file: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
+        "{} stop every save running in the background (Background Save) before it replaces its file, and any that still compares its file meanwhile: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
     ),
     (
         "file.saveInBackground",
@@ -2236,13 +2327,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.editOriginal",
         "Edit Original",
         "",
-        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path}; edits saved elsewhere show after links.update",
+        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path} (where the file was found); edits saved elsewhere show after links.update",
     ),
     (
         "links.reveal",
         "Show in Folder",
         "",
-        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path}",
+        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path} (where the file was found)",
     ),
     (
         "links.copyInfo",
@@ -2284,7 +2375,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.packageDialog",
         "Package…",
         "Cmd+Alt+Shift+P",
-        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
+        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file, when the save would replace files beside the document or when replacing the document's file loses what opening it left out (the package follows the save that the answer goes on with, and Cancel makes none), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
     ),
     (
         crate::panels::actions::RENAME_ACTION,
@@ -2615,7 +2706,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::scripts_menu::COMMAND,
         "Run Script",
         "",
-        "{path: a script's path as script.listInstalled gives it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
+        "{path: a script's path as script.listInstalled gives it | script: its path below the Scripts folder with / between the folders, as its menu item, its shortcut and its toolbar button give it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
     ),
     (
         "ui.checkScript",

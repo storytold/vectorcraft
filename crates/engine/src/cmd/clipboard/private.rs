@@ -6,7 +6,7 @@
 //! All numbers are little-endian. The lengths let a read ignore the zero bytes a Windows read may
 //! return past the data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -18,9 +18,11 @@ use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, SymbolVariant, TypeFr
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
+use super::{Clipboard, NormalType, SourceLayer, SourceSettings, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
+use crate::cmd::repeater::stored_art_has_wrap;
+use crate::cmd::textwrap::{refresh_stored_alone_after_measurement, track_rewrapped_designs};
 use crate::cmd::{Result, bad};
 
 /// The private flavour's MIME type.
@@ -65,9 +67,12 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
-    /// RGB in a copy from a version that did not write it.
+    /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
-    source_color_mode: vectorcraft_doc::ColorMode,
+    source_settings: SourceSettings,
+    /// Graph designs whose instances need to redraw on paste.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rewrapped_designs: BTreeSet<String>,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -97,7 +102,7 @@ impl Write for ClipboardWriter {
 }
 
 impl Clipboard {
-    /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
+    /// The clipboard as the private flavour's bytes ([`PRIVATE`]); none when it holds more than a read takes.
     pub fn to_private(&self) -> Vec<u8> {
         self.private_from(super::process_tag())
     }
@@ -107,12 +112,29 @@ impl Clipboard {
         self.private_with_limit(process, usize::MAX).unwrap_or_default()
     }
 
-    /// Encodes the private clipboard flavour up to the system clipboard's byte limit.
+    /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
+    /// for a copy that holds more than [`Self::from_private`] takes.
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
 
     fn private_with_limit(&self, process: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut profiles = self.source_settings.carried_profiles();
+        // A read takes the images and the profiles together up to a limit.
+        let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);
+        if unpacked > MAX_DOCUMENT {
+            profiles.clear();
+        }
+        let carries = !profiles.is_empty();
+        let limits = (max_bytes, MAX_DOCUMENT);
+        let bytes = self.private_with_profiles(process, limits, profiles);
+        // Without room for the profiles, the copy goes without them.
+        if bytes.is_none() && carries { self.private_with_profiles(process, limits, BTreeMap::new()) } else { bytes }
+    }
+
+    /// The private flavour in at most `max_bytes` bytes, with `profiles`. `max_document`: the most the
+    /// document's JSON, and the images and profiles after it, may each unpack to.
+    fn private_with_profiles(&self, process: u64, (max_bytes, max_document): (usize, u64), profiles: BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -134,19 +156,24 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
-            source_color_mode: self.source_color_mode,
+            source_settings: self.source_settings.clone(),
+            rewrapped_designs: self.rewrapped_designs.clone(),
         };
-        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
+        // A read takes a side record up to a limit of its own.
+        let max_side = usize::try_from(MAX_SIDE).map_or(usize::MAX, |side| side.saturating_add(HEADER));
+        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes: max_bytes.min(max_side) };
         out.write_all(&[0; HEADER]).ok()?;
         serde_json::to_writer(&mut out, &side).ok()?;
         let side_len = out.bytes.len() - HEADER;
+        out.max_bytes = max_bytes;
         let options = vectorcraft_format::SaveOptions {
             compress: true,
             include_linked: true,
             version: vectorcraft_format::version_for(&d),
+            profiles,
             ..Default::default()
         };
-        vectorcraft_format::save_to(&d, &options, &mut out).ok()?;
+        vectorcraft_format::save_to_capped(&d, &options, max_document, &mut out).ok()?;
         let doc_len = out.bytes.len() - HEADER - side_len;
         let header = &mut out.bytes[..HEADER];
         let mut header_writer = header;
@@ -180,18 +207,25 @@ impl Clipboard {
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
         let fonts = crate::cmd::fonts::generation();
         let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
+        let mut source_settings = side.source_settings.within_limits();
+        source_settings.adopt_profiles(&file.profiles);
         let mut d = file.doc;
         // An Auto Size frame grows within the limit of the canvas it was copied from.
         if side.source_canvas == CanvasKind::Infinite {
             d.canvas = CanvasKind::Infinite;
         }
-        // The copy stores no bounds for its type, which a paste centers on. The type keeps its wrap
-        // shapes: the copy holds objects of several layers in one.
-        {
+        // The copy stores no bounds for its type, which a paste centers on. The objects' own type keeps
+        // its wrap shapes: the copy holds objects of several layers in one. Symbols, graph designs,
+        // patterns and opacity masks are copied whole, so the type in them wraps in the fonts now.
+        let mut rewrapped_designs = side.rewrapped_designs;
+        let kept_shapes = {
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
             let own = d.composite_fonts.clone();
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+            let before = stored_art_has_wrap(&d).then(|| d.clone());
             crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
-        }
+            before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
+        };
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
@@ -211,8 +245,10 @@ impl Clipboard {
             type_range: side.type_range.map(Arc::new),
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
+            rewrapped_designs,
             source_canvas: side.source_canvas,
-            source_color_mode: side.source_color_mode,
+            source_settings,
+            read_warnings: kept_shapes.into_iter().map(str::to_string).collect(),
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -301,7 +337,13 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
-            source_color_mode: vectorcraft_doc::ColorMode::Cmyk,
+            source_settings: SourceSettings {
+                color_mode: vectorcraft_doc::ColorMode::Cmyk,
+                color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
+                raster_effects: vectorcraft_doc::RasterEffectsSettings { add_around: 12.0, ..Default::default() },
+                raster_effects_ppi: 150.0,
+                ..Default::default()
+            },
             ..Clipboard::default()
         }
     }
@@ -316,6 +358,31 @@ mod tests {
         assert!(clip.to_private_bounded(full.len() - 1).is_none());
     }
 
+    /// A copy is encoded only when its document fits the limit a read has. Profiles add to that document,
+    /// so a copy with no room for them there is encoded without them.
+    #[test]
+    fn a_copy_counts_its_document_against_the_limit_of_a_read() {
+        let clip = copy();
+        let made = |limit: u64, profiles: BTreeMap<String, Vec<u8>>| clip.private_with_profiles(1, (usize::MAX, limit), profiles);
+        let (mut refused, mut taken) = (0, 1 << 20);
+        while taken - refused > 1 {
+            let limit = (refused + taken) / 2;
+            if made(limit, BTreeMap::new()).is_some() {
+                taken = limit;
+            } else {
+                refused = limit;
+            }
+        }
+        let bytes = made(taken, BTreeMap::new()).expect("the copy fits");
+        let side: [u8; 8] = bytes[MAGIC.len() + 4..][..8].try_into().unwrap();
+        let document = &bytes[HEADER + usize::try_from(u64::from_le_bytes(side)).unwrap()..];
+        assert!(vectorcraft_format::load_file_capped(document, taken).is_ok(), "{taken}");
+        assert!(vectorcraft_format::load_file_capped(document, refused).is_err(), "{refused}");
+        let profile = BTreeMap::from([("Carried".to_string(), vec![7; 8])]);
+        assert!(made(1 << 20, profile.clone()).is_some());
+        assert!(made(taken, profile).is_none());
+    }
+
     #[test]
     fn a_copy_round_trips_through_the_private_flavour() {
         let clip = copy();
@@ -323,6 +390,18 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy's raster effects settings are held to the limits a document's file is.
+    #[test]
+    fn a_copys_raster_effects_settings_are_kept_within_limits() {
+        for ((ppi, around), want) in [((1e300, 1e9), (2400.0, 1000.0)), ((-300.0, -5.0), (1.0, 0.0))] {
+            let mut clip = copy();
+            clip.source_settings.raster_effects_ppi = ppi;
+            clip.source_settings.raster_effects.add_around = around;
+            let back = Clipboard::from_private(&clip.to_private()).unwrap().source_settings;
+            assert_eq!((back.raster_effects_ppi, back.raster_effects.add_around), want);
+        }
     }
 
     /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;

@@ -365,6 +365,15 @@ fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(
     Some((si, ai))
 }
 
+/// The anchor a drag is adding to `id`'s subpath. None while the preview that adds it is not applied
+/// (Real-time Drawing and Editing off, or an edit refused): the last anchor is then the one the new
+/// segment starts from, as the document held it when the drag began.
+pub(crate) fn placed_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(NodeId, usize, usize)> {
+    let (si, ai) = last_anchor(cx, id, subpath)?;
+    let before = cx.interaction_doc?.node(id)?.path_data()?.subpaths.get(si)?;
+    (ai >= before.anchors.len()).then_some((id, si, ai))
+}
+
 /// Return the endpoint if the Pen selected it when appending an anchor.
 fn appended_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<AnchorRef> {
     let (path, anchor) = cx.selection.pen_endpoint.0?;
@@ -548,7 +557,7 @@ impl Tool for PenTool {
                     {
                         self.stop();
                         let end = if at_first { "first" } else { "last" };
-                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end]});
+                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end], "drawing": true});
                         params["subpaths"] = json!([si, other_si]);
                         let reselect =
                             self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id, appended_anchor(cx, id, Some(si))));
@@ -777,6 +786,16 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
+        // The anchor a drag shapes: the first one closing the path, else the last one.
+        let shaped = match (self.handle, self.drag) {
+            (Some((id, si, ai, _)), _) => Some((id, si, ai)),
+            (None, Some(Place { path: Some(id), subpath: Some(si), closing: true, .. })) => Some((id, si, 0)),
+            (None, Some(Place { path: Some(id), subpath, closing: false, .. })) => placed_anchor(cx, id, subpath),
+            _ => None,
+        };
+        if let Some((id, si, ai)) = shaped.filter(|_| self.dragged) {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, ai);
+        }
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()

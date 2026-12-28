@@ -184,6 +184,67 @@ fn a_warped_image_is_written_once_for_all_its_pieces() {
     }
 }
 
+/// The pieces of a warped image reach far enough past their triangles that a viewer that draws the
+/// file at a pixel a point shows no page between them: an opaque image stays opaque, and a half
+/// transparent one keeps its alpha but for a little on the pieces' antialiased edges, and does not
+/// get darker where the pieces overlap.
+#[test]
+fn a_warped_images_pieces_are_drawn_without_seams() {
+    for masked in [false, true] {
+        for (alpha, darkest, lightest) in [(255, 0, 24), (128, 120, 150)] {
+            let mut d = Document::new(100.0, 100.0);
+            let black = image::RgbaImage::from_pixel(80, 80, image::Rgba([0, 0, 0, alpha]));
+            place_image(&mut d, "img", ImageBlob::png(encoded(black.into(), ImageFormat::Png)), (80, 80));
+            let mut n = (*d.layers[0].children().unwrap()[0]).clone();
+            let NodeKind::Image(im) = &mut n.kind else { panic!("the image") };
+            // Cells of 5 pt that meet in the middle of pixels.
+            im.xf = Affine::translate((10.5, 10.5));
+            let im = im.clone();
+            *d.node_mut(n.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&n, &im, &|p| p, 16, false, masked);
+            let back = crate::import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            let drawn = vectorcraft_testkit::raster::render_artboard(&back);
+            let mut off = vec![];
+            for y in 12..88 {
+                for x in 12..88 {
+                    let [r, ..] = drawn.over_white(x, y);
+                    if !(darkest..=lightest).contains(&r) && off.len() < 8 {
+                        off.push((x, y, r));
+                    }
+                }
+            }
+            assert_eq!(off, vec![], "masked {masked}, alpha {alpha}");
+        }
+    }
+}
+
+/// Printed at a tenth of its size, a warped image's pieces still reach half a point past their
+/// triangles on the paper.
+#[test]
+fn a_warped_images_pieces_overlap_as_far_on_a_sheet_printed_smaller() {
+    let mut d = Document::new(1000.0, 1000.0);
+    let black = image::RgbImage::from_pixel(80, 80, image::Rgb([0, 0, 0]));
+    place_image(&mut d, "img", ImageBlob::png(encoded(black.into(), ImageFormat::Png)), (80, 80));
+    let mut n = (*d.layers[0].children().unwrap()[0]).clone();
+    let NodeKind::Image(im) = &mut n.kind else { panic!("the image") };
+    im.xf = Affine::translate((100.0, 100.0)) * Affine::scale(10.0);
+    let im = im.clone();
+    *d.node_mut(n.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&n, &im, &|p| p, 16, false, false);
+    let settings = serde_json::from_value(json!({"scaling": "custom", "scale": {"width": 10, "height": 10}})).unwrap();
+    let sheet = print(&d, &PrintOptions { settings, created: Some(0), ..Default::default() }).unwrap();
+    // The cells are 5 pt on the paper: a piece inside the image is 6 pt wide with its overlap.
+    let mut wide = 0;
+    crate::import(&sheet.bytes).unwrap().walk(|n| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let Some(b) = children.first().and_then(|c| c.geometric_bounds())
+            && b.width() > 5.9
+            && b.width() < 6.3
+        {
+            wide += 1;
+        }
+    });
+    assert_eq!(wide, 2 * 14 * 16, "the pieces that are not at the image's left and right edges");
+}
+
 /// An image changed by Perspective Distort is written as the pieces of its mesh, placed so that
 /// its pixel rectangle's corners land on its corners: read back, each corner of the quad is a
 /// corner of one of the pieces' images.
@@ -359,13 +420,12 @@ fn declared_png(w: u32, h: u32) -> Vec<u8> {
 /// pixels is refused before they are allocated, as an opacity mask and when recoded.
 #[test]
 fn images_declaring_more_than_the_allowance_are_not_decoded() {
-    let png = declared_png(60_000, 60_000);
-    let blob = ImageBlob::new("image/png", png.clone());
+    let blob = ImageBlob::new("image/png", declared_png(60_000, 60_000));
     assert_eq!(crate::images::mask_alpha(&blob, 60_000, 60_000, false), None);
     assert_eq!(crate::images::mask_alpha(&blob, 2, 2, false), None, "another size is not decoded at all");
     let c: CompressionSettings = serde_json::from_value(json!({"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}})).unwrap();
     let r = crate::images::recode(
-        &png,
+        &blob.bytes,
         (10.0, 10.0),
         &c,
         false,
@@ -888,7 +948,7 @@ fn gray_jpeg_classification_reserves_only_the_selected_encoding_path() {
     let settings: PdfSettings = serde_json::from_value(settings).unwrap();
     let old_budget = crate::images::TEST_RECODE_BYTES.replace(18_000);
     let result = crate::images::recode(
-        &broken,
+        &broken.into(),
         (64.0, 64.0),
         &settings.compression,
         false,
@@ -1637,6 +1697,7 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
         ("grey declaring more than the allowance", declared_png(60_000, 60_000), false),
     ];
     for (what, bytes, unconverted) in cases {
+        let bytes: std::sync::Arc<Vec<u8>> = bytes.into();
         let r = crate::images::recode(
             &bytes,
             (72.0, 72.0),
@@ -2245,8 +2306,9 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
     let srgb_out = Some(crate::images::ToSrgb { intent: Intent::RelativeColorimetric, sixteen_bit: true, then: None, grey: true });
     for (what, png) in [("RGB", declared(&colour(), &p3)), ("gray", declared(&colour().grayscale(), &gray))] {
         let keep = crate::images::SourceProfiles::Keep;
+        let bytes: std::sync::Arc<Vec<u8>> = png.clone().into();
         let r = crate::images::recode(
-            &png,
+            &bytes,
             (100.0, 100.0),
             &c,
             false,
@@ -2255,7 +2317,7 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
         );
         assert!(r.image.is_none() && r.warning.is_some_and(|w| w.contains("not converted to sRGB")), "{what}: {:?}", r.warning);
         let r = crate::images::recode(
-            &png,
+            &bytes,
             (100.0, 100.0),
             &c,
             false,

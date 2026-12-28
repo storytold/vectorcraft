@@ -65,6 +65,14 @@ pub fn svg_gradients(n: usize) -> Vec<u8> {
     svg(&format!("<defs>{gradients}</defs>{rects}"))
 }
 
+/// `n` patterns, each filling a rectangle of its own.
+pub fn svg_patterns(n: usize) -> Vec<u8> {
+    let tile = "width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"2\" height=\"2\"/>";
+    let patterns = list(n, |i| format!("<pattern id=\"p{i}\" {tile}</pattern>"));
+    let rects = list(n, |i| format!("<rect x=\"{}\" width=\"5\" height=\"5\" fill=\"url(#p{i})\"/>", at(i).0));
+    svg(&format!("<defs>{patterns}</defs>{rects}"))
+}
+
 /// One text object of `n` spans, each with its own size.
 pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))
@@ -74,6 +82,24 @@ pub fn svg_text_spans(n: usize) -> Vec<u8> {
 pub fn svg_long_names(n: usize) -> Vec<u8> {
     let name = "n".repeat(200);
     svg(&list(n, |i| format!("<g id=\"{name}{i}\"><rect width=\"5\" height=\"5\"/></g>")))
+}
+
+/// The most rectangles of [`svg_style_rules`].
+pub const STYLED_RECTS: usize = 20;
+
+/// A style sheet of `n` rules, each for a class of its own. A rectangle for every 100 rules, up to
+/// [`STYLED_RECTS`], takes one of the last of them. Each rule is tested against each element, so with
+/// a rectangle for every rule the tests would grow with the square of `n`, up to the reader's limit.
+pub fn svg_style_rules(n: usize) -> Vec<u8> {
+    let rules = list(n, |i| format!(".c{i}{{fill:#{:06x}}}", i & 0xff_ffff));
+    let rects = list((n / 100).clamp(1, STYLED_RECTS), |i| format!("<rect class=\"c{}\" x=\"{i}\" width=\"5\" height=\"5\"/>", n - 1 - i));
+    svg(&format!("<style>{rules}</style>{rects}"))
+}
+
+/// A style sheet of one rule, which gives a rectangle a stroke of `n` dashes and gaps.
+pub fn svg_long_style(n: usize) -> Vec<u8> {
+    let dashes = list(n, |i| format!("{} ", i % 9 + 1));
+    svg(&format!("<style>rect{{stroke:red;stroke-dasharray:{dashes}}}</style><rect width=\"5\" height=\"5\"/>"))
 }
 
 pub fn svgz_paths(n: usize) -> Vec<u8> {
@@ -246,6 +272,40 @@ pub fn pdf_pages(n: usize) -> Vec<u8> {
     let head = ["<< /Type /Catalog /Pages 2 0 R >>".into(), format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"), stream("", "0 0 5 5 re f")];
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 90 90] /Contents 3 0 R >>";
     pdf_of(&head.into_iter().chain((0..n).map(|_| page.to_string())).collect::<Vec<String>>())
+}
+
+// ---------- one image ----------
+
+/// The 8-bit RGB samples of an image `side` pixels wide and high, noise that doesn't compress.
+pub fn noise(side: u32) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let len = side as usize * side as usize * 3;
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(len.div_ceil(8)).flatten().take(len).collect()
+}
+
+/// An uncompressed TIFF at 300 ppi of the [`noise`] `samples`, `side` pixels wide and high.
+pub fn tiff_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let mut img = Image::from_raw(side, side, ChannelLayout::Rgb, SampleType::U8, samples.to_vec()).unwrap();
+    img.meta.dpi = Some((300.0, 300.0));
+    craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap()
+}
+
+/// A page that draws the [`noise`] `samples`, `side` pixels wide and high, as one uncompressed image.
+pub fn pdf_image(side: u32, samples: &[u8]) -> Vec<u8> {
+    let entries = format!("/Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceRGB /BitsPerComponent 8");
+    let blank = " ".repeat(samples.len());
+    let mut file = pdf_page("200 0 0 200 0 0 cm /I Do", "/XObject << /I 5 0 R >>", vec![stream(&entries, &blank)]);
+    // The objects are text, so the samples take the place of the spaces afterwards. The image is the
+    // last stream.
+    let end = file.windows(10).rposition(|w| w == b"\nendstream").unwrap();
+    file[end - samples.len()..end].copy_from_slice(samples);
+    file
 }
 
 // ---------- editing data and PostScript ----------

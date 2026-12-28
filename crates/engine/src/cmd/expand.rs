@@ -9,23 +9,34 @@
 //! Expand changes becomes a plain group of that art, except one selected with art it measures,
 //! which Expand leaves as it is.
 
+mod own_paint;
+
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
-use vectorcraft_doc::live::GradientMesh;
+use vectorcraft_doc::live::{GradientMesh, is_live};
+use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, keeps_open, parts};
+use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextObject};
-pub(super) use vectorcraft_flatten::expand::bake_seeded;
-use vectorcraft_flatten::expand::{drop_live, expand_patterns_where, expand_pieces, fill_effects, pattern_fill, unexpanded_copy};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
+pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
+use vectorcraft_flatten::expand::{
+    drop_live, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill, placing_images,
+    unexpanded_copy, with_path,
+};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
+use vectorcraft_flatten::outline::stand_in;
+use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
+use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::effectcmd::{
@@ -39,6 +50,10 @@ use super::place::document::Passes;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
+use own_paint::{Kept, Step};
+pub(super) use vectorcraft_flatten::own_paint::{PaintScope, before_steps};
+use vectorcraft_flatten::own_paint::{holds_live_effect, is_clipped_repeater, paints_members};
+use vectorcraft_render::effects::PlacedImage;
 pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
 
 const C: &str = "object.expand";
@@ -60,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances, and so does an instance that is a clipping path or in one, where it adds nothing to the region: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay linked), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches, graph designs and images joining the document (in a clipping path, clipped to their frames, by which the path keeps clipping; a blend that holds placed documents → its steps first, so each step is a copy placed as the canvas draws it, the strokes, effects, pattern tiles and opacity masks in the art of its symbols included. A symbol whose art changes for the copies' sizes, turns or places joins as several definitions; Expand fails and changes nothing past 4,096 of them (1024 when all the copies have one place, turn and size, and for the copies outside the art of symbol instances when those do) besides one for each symbol of the file, or past the size limits for placing a file's symbols). Expand fails and changes nothing if that, or the tiles of a pattern fill, puts an object that object.intertwine.make refuses in an Intertwine group that stays one (the repeats and Intertwine groups in the art of placed documents and symbol instances become plain groups first). With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline, or when its tiles would hold more than 10,000,000 objects, path and mesh points and bytes of text, with the art of their opacity masks. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes. A path in a compound shape keeps them too: the compound shape does not paint them. A fill that Don't Fill Open Paths hides stays a fill, on a path of the open subpaths when the path has closed ones too), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. The art looks as before: where the fills and strokes of a group or layer would paint other shapes once Object expands what it holds, they become paths among its members first; when they can't (the group is not selected, or its effects reshape its members), those objects stay live, listed in `leftLive`, and Expand fails when nothing else changes → {ids, linkedSampledSymbols?, leftLive?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, sampled symbol copies stayed linked, the art of a placed document nested too deep and was merged or left out, objects stayed live, or the new art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings in order)}",
             has_selection,
             expand
         ),
@@ -69,14 +84,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands: true when only their art holds it, which Fill and Stroke reach only with Object on)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
-                let e = Expandable::of(&super::dimension::without_kept(&s.doc()?.doc, &roots), &roots);
+                let d = super::dimension::without_kept(&s.doc()?.doc, &roots);
+                let mut e = Expandable::of(&d, &roots);
+                e.add_group_paint(&d, &roots);
                 let mut info =
                     json!({"object": e.object(), "fill": e.fill, "stroke": e.stroke, "gradient": e.gradient, "appearance": has_appearance(s)});
-                if e.symbols {
+                if e.symbols || e.symbol_art.contains(&true) {
                     let [fill, stroke, gradient] = e.symbol_art;
                     info["symbolArt"] = json!({"fill": fill, "stroke": stroke, "gradient": gradient});
                 }
@@ -94,7 +111,8 @@ pub fn has_appearance(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
-    roots.iter().any(|r| super::effectcmd::expandable_at(&st.doc, *r, &kept))
+    let drawn = super::effectcmd::DrawnFills::of(&st.doc);
+    roots.iter().any(|r| super::effectcmd::expandable_in(&drawn, *r, &kept))
 }
 
 /// The error when `object.expand` changes nothing and left nothing as it was because of a stroke, a
@@ -123,7 +141,10 @@ pub fn has_expandable(s: &Session) -> bool {
 /// the steps between placed documents are placed as the canvas draws them. Adds the ids of those
 /// groups to `expanded_blends`. The objects of the blends and the copies of placed documents in
 /// all groups in `expanded_blends` are taken from `left` ([`super::live::expand_blends`]). The
-/// limits on fitting the symbols of a file are for all the calls with `passes` together.
+/// limits on fitting the symbols of a file are for all the calls with `passes` together. When
+/// `passes` discards paint, a painted group around a placed document, in the steps too, is an error.
+/// Otherwise such paint in the steps becomes art, and the blends and placed documents that `passes`
+/// keeps stay as they are, with those in the steps that have to ([`own_paint::before_placed`]).
 /// Returns the symbol instances in the blends this call expands, which stay instances as those
 /// of other blends do.
 pub(crate) fn expand_placed_under(
@@ -133,16 +154,21 @@ pub(crate) fn expand_placed_under(
     expanded_blends: &mut HashSet<NodeId>,
     passes: &mut Passes,
 ) -> Result<HashSet<NodeId>> {
-    let is_placed = |n: &Node| matches!(n.kind, NodeKind::PlacedDocument(_));
-    let placed_in = |n: &Node| ids_in(n, is_placed);
-    let blends = super::live::expand_blends(d, roots, left, |n| !placed_in(n).is_empty())?;
+    let placed_in = |n: &Node| ids_in(n, own_paint::is_placed);
+    let kept = (!passes.discard_paint).then_some(&passes.kept);
+    let blends = super::live::expand_blends(d, roots, left, kept, |n| !placed_in(n).is_empty())?;
     expanded_blends.extend(blends.iter().copied());
     if !blends.is_empty() {
         // The next lookup caches the places of all the steps together.
         d.drop_lookup_cache();
+        if !passes.discard_paint {
+            passes.kept = own_paint::before_placed(d, roots, left)?;
+        }
     }
+    refuse_painted(passes.discard_paint && paints_around_placed(d, roots))?;
     let in_blends: HashSet<NodeId> = expanded_blends.iter().filter_map(|id| d.node(*id)).flat_map(placed_in).collect();
-    let ids: Vec<NodeId> = roots.iter().filter_map(|r| d.node(*r)).flat_map(placed_in).collect();
+    let mut ids: Vec<NodeId> = roots.iter().filter_map(|r| d.node(*r)).flat_map(placed_in).collect();
+    ids.retain(|id| !passes.kept.contains(id));
     super::place::document::expand_all(d, &ids, passes, C, |id, added| {
         // The placed document and its mask are counted with its blend.
         if in_blends.contains(&id) {
@@ -210,32 +236,36 @@ struct Expandable {
     meshes: bool,
     /// Symbol instances (Object expands them into their art, as Break Link to Symbol does).
     symbols: bool,
-    /// Fill, stroke and gradient that only the art of those symbol instances holds: Fill and Stroke
-    /// reach them only when Object expands the instances.
+    /// Fill, stroke and gradient that only the art of those symbol instances holds, or a group's own
+    /// paint around an object that Object expands ([`Self::add_group_paint`]): Fill and Stroke reach
+    /// them only with Object on.
     symbol_art: [bool; 3],
 }
 
 impl Expandable {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
         let mut e = Self::default();
+        let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {
-            e.add(d, n);
-            e.effects |= super::effectcmd::clipping_expandable_at(d, n.id);
+            e.add(d, &drawn, n, only_shapes(d, n));
+            e.effects |= super::effectcmd::clipping_expandable_at(&drawn, n.id);
         }
         let own = [e.fill, e.stroke, e.gradient];
         // The Fill and Stroke options also reach the art of the symbol instances that Object
-        // expands: a dynamic instance's art with its own changes, and each other symbol's art once.
+        // expands: a dynamic instance's art with its own changes, and each other symbol's art
+        // once per compound membership state.
         let instances = super::brushsym::expandable_instances(d, roots);
         e.symbols = !instances.is_empty();
         let mut seen = std::collections::HashSet::new();
         for inst in instances.iter().filter_map(|id| d.node(*id)) {
             let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { continue };
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
+            let inside = only_shapes(d, inst);
             let mut a = Self::default();
             if !inst.extras().symbol_overrides.is_empty() {
-                a.add(d, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst));
-            } else if seen.insert(symbol.clone()) {
-                a.add(d, &sym.art);
+                a.add(d, &drawn, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), inside);
+            } else if seen.insert((symbol, inside)) {
+                a.add(d, &drawn, &sym.art, inside);
             }
             e.fill |= a.fill;
             e.gradient |= a.gradient;
@@ -245,14 +275,34 @@ impl Expandable {
         e
     }
 
-    /// Adds what `n` and the nodes under it hold.
-    fn add(&mut self, d: &Document, n: &Node) {
+    /// Adds what `n` and the nodes under it hold. `drawn` is of `d`. `inside`: a compound path or shape
+    /// around `n` paints its area ([`only_shapes`]).
+    fn add(&mut self, d: &Document, drawn: &super::effectcmd::DrawnFills, n: &Node, inside: bool) {
         let e = self;
+        let mut members = HashSet::new();
+        n.walk(&mut |c| {
+            if vectorcraft_doc::owns_members_appearance(c) && !members.contains(&c.id) {
+                c.children().into_iter().flatten().for_each(|m| m.walk(&mut |m| _ = members.insert(m.id)));
+            }
+        });
+        // The members that a Pathfinder operation joins fill their open paths. A symbol's art is not
+        // in the document's layers, so they are found from `n`.
+        let mut joined = HashSet::new();
+        if d.setup.dont_fill_open_paths {
+            n.walk(&mut |g| {
+                if joins_members(g) {
+                    g.walk(&mut |m| {
+                        joined.insert(m.id);
+                    });
+                }
+            });
+        }
+        let left = super::effectcmd::left_unseen(drawn, n);
         n.walk(&mut |c| {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
             e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. }) || c.extras().flare.is_some() || c.extras().generated.is_some();
-            e.effects |= !c.appearance.effects.is_empty() || super::effectcmd::clipping_child_expandable(c);
+            e.effects |= !left.contains(&c.id) && (!c.appearance.effects.is_empty() || super::effectcmd::clipping_child_expandable(c));
             e.envelope |= matches!(c.kind, NodeKind::Envelope { .. });
             e.blends |= matches!(c.kind, NodeKind::Blend { .. });
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
@@ -263,8 +313,9 @@ impl Expandable {
             // takes the type object's own fills and strokes (see `type.createOutlines`).
             // Any stroke Outline Stroke outlines, not only the topmost one.
             let own_stroke = c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
-            let own_pattern = c.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-            let own_gradient = c.appearance.items.iter().any(|i| gradient_fill(i).is_some());
+            let drawn = if joined.contains(&c.id) { Cow::Borrowed(c) } else { d.leaf_with_open_fills_hidden(c) };
+            let own_pattern = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
+            let own_gradient = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
             // Type without an outline (empty, or only spaces) gets no path for its own fills and strokes.
             let whole = match &c.kind {
                 NodeKind::Text(t) if own_stroke || own_pattern || own_gradient => text_whole_outline(t),
@@ -274,6 +325,14 @@ impl Expandable {
                 NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
                 _ => shape && own_stroke,
             };
+            if inside || members.contains(&c.id) {
+                return;
+            }
+            // Expand Appearance makes a path with the shape's own fills of a compound shape with effects.
+            if c.is_compound_shape() && c.appearance.effects.iter().any(|e| e.visible) {
+                e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
+                e.fill |= own_pattern;
+            }
             // Once one is found, the next path is not measured.
             e.gradient = e.gradient
                 || match &c.kind {
@@ -281,7 +340,7 @@ impl Expandable {
                         text_gradient_expands(d, t)
                             || (own_gradient && whole.as_ref().is_some_and(|(path, tb)| text_object_gradient_expands(d, c, path, *tb)))
                     }
-                    _ => shape && gradient_expands(d, c),
+                    _ => shape && gradient_expands(d, &drawn),
                 };
             e.fill |= e.gradient;
             e.fill |= match &c.kind {
@@ -292,6 +351,45 @@ impl Expandable {
                 _ => shape && own_pattern,
             };
         });
+    }
+
+    /// Adds the fills and strokes that groups have of their own and that Object turns into paths
+    /// ([`own_paint::paint_to_art`]). Fill and Stroke reach them only with Object on.
+    fn add_group_paint(&mut self, d: &Document, roots: &[NodeId]) {
+        for item in own_paint::paint_to_art(d, roots) {
+            let gradient = gradient_fill(item).is_some();
+            let fill = gradient || pattern_fill(d, item).is_some();
+            let stroke = matches!(item, AppearanceItem::Stroke(st) if outlinable(st));
+            self.symbol_art[0] |= fill && !self.fill;
+            self.symbol_art[1] |= stroke && !self.stroke;
+            self.symbol_art[2] |= gradient && !self.gradient;
+            self.fill |= fill;
+            self.stroke |= stroke;
+            self.gradient |= gradient;
+        }
+    }
+
+    /// Leave out the placed documents, blends, Repeats and Intertwine groups in `kept`. A placed
+    /// document in a blend that expands counts, since its steps are looked at again.
+    fn leave(&mut self, d: &Document, roots: &[NodeId], kept: &HashSet<NodeId>) {
+        let mut left = Self::default();
+        for n in roots.iter().filter_map(|id| d.node(*id)) {
+            n.walk(&mut |c| match c.kind {
+                _ if kept.contains(&c.id) => {}
+                NodeKind::PlacedDocument(_) => left.placed = true,
+                NodeKind::Blend { .. } => {
+                    left.blends = true;
+                    left.placed |= !ids_in(c, own_paint::is_placed).is_empty();
+                }
+                NodeKind::Repeat(_) => left.repeats = true,
+                NodeKind::Intertwine { .. } => left.intertwines = true,
+                _ => {}
+            });
+        }
+        self.placed &= left.placed;
+        self.blends &= left.blends;
+        self.repeats &= left.repeats;
+        self.intertwines &= left.intertwines;
     }
 
     fn object(&self) -> bool {
@@ -306,6 +404,21 @@ impl Expandable {
             || self.meshes
             || self.symbols
     }
+}
+
+/// Whether Expand Appearance produces a path with a gradient fill that Fill expands.
+fn compound_gradient_expands(d: &Document, n: &Node) -> bool {
+    use vectorcraft_render::effects::{drawing_three_d_members, evaluate_container, try_whole_effects};
+
+    try_whole_effects(|| {
+        let Some(art) = drawing_three_d_members(false, || evaluate_container(Some(d), n)) else { return false };
+        let mut any = false;
+        art.walk(&mut |c| {
+            any = any || (matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !c.is_ruler_guide() && gradient_expands(d, c));
+        });
+        any
+    })
+    .unwrap_or(false)
 }
 
 /// The gradient of a visible gradient fill.
@@ -346,8 +459,10 @@ fn gradient_expands(d: &Document, l: &Node) -> bool {
 /// paths `type.createOutlines` makes of its glyphs, ruby glyphs and underline and strikethrough
 /// bars, each painted as its run with its unplaced gradients fitted to the layout's bounds, or the
 /// path filled with its run's stroke under a transform that is not a similarity, has one
-/// ([`gradient_expands`] on that path). Inline graphics and color glyphs become other art. Leaves
-/// the document as it is and stops at the first such path.
+/// ([`gradient_expands`] on that path). A stroked glyph whose contours overlap is measured with all
+/// its contours: they cover the same area as its outside, which `type.createOutlines` makes. Inline
+/// graphics and color glyphs become other art. Leaves the document as it is and stops at the first
+/// such path.
 fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
     let gradient =
         |st: &vectorcraft_doc::CharStyle| matches!(st.fill, Paint::Gradient(_)) || (st.has_stroke() && matches!(st.stroke, Paint::Gradient(_)));
@@ -376,8 +491,9 @@ fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
 }
 
 /// The path of type `t`'s whole outline in the document (glyphs, ruby glyphs and underline and
-/// strikethrough bars), which `type.createOutlines` paints with the type object's own fills and
-/// strokes, and the layout's bounds there; `None` when the type has no outline.
+/// strikethrough bars), and the layout's bounds there; `None` when the type has no outline. It has
+/// the bounds of the path that `type.createOutlines` paints with the type object's own fills and
+/// strokes, and holds all contours of a stroked glyph whose contours overlap.
 fn text_whole_outline(t: &TextObject) -> Option<(PathData, Rect)> {
     let db = vectorcraft_text::FontDb::global();
     let lay = vectorcraft_text::layout(db, t);
@@ -416,7 +532,327 @@ fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     })
 }
 
+/// What `expand_painting` runs on a selected object of the document that holds a group with fills or
+/// strokes of its own.
+pub(crate) type PaintGroups<'a> = dyn FnMut(&mut Document, NodeId) -> Result<()> + 'a;
+
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    expand_with(s, p, None)
+}
+
+/// Object › Expand that lets `paint` make art of the fills and strokes that groups have of their own.
+/// It runs each time placed documents, symbol instances, Intertwine groups, blends and repeats have
+/// become the art they show, while the members of the groups in that art are still live: those fills
+/// and strokes paint the shapes of the members, and neither the outlines of their strokes nor the art
+/// of symbol instances. Expansion fails if replacing a symbol instance or placed document changes
+/// what a group paints. Blends become steps while their keys are still live. Live objects discard
+/// their own unused paint only when their effects cannot read it.
+#[cfg(feature = "craft-objects")]
+pub(crate) fn expand_painting(s: &mut Session, p: &Value, paint: &mut PaintGroups<'_>) -> Result<Value> {
+    expand_with(s, p, Some(paint))
+}
+
+/// Does `n` hold, in groups and layers without effects, one with fills or strokes of its own or a
+/// compound shape? Clipping paths and masks are left out.
+fn holds_group_paint(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && n.appearance.effects.is_empty()
+        && (n.is_compound_shape()
+            || n.appearance.items.iter().any(vectorcraft_render::effects::paints)
+            || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_group_paint(c)))
+}
+
+/// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends, each with whether
+/// it is drawn. `shown`: what holds `n` is.
+fn unused_paint_ids(n: &Node, shown: bool, ids: &mut Vec<(NodeId, bool)>) {
+    let shown = shown && n.visible;
+    if matches!(n.kind, NodeKind::Intertwine { .. } | NodeKind::Repeat(_))
+        && (!n.appearance.items.is_empty() || n.appearance.contents_index.is_some())
+    {
+        ids.push((n.id, shown));
+    }
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        for child in n.children().into_iter().flatten() {
+            unused_paint_ids(child, shown, ids);
+        }
+    }
+}
+
+/// Discard unused paint before conversion to groups. Blends and placed documents discard it
+/// during expansion. Blend keys keep their paint for interpolation.
+fn discard_unused_paint(s: &mut Session, roots: &[NodeId], painting: bool) -> Result<()> {
+    if !painting {
+        return Ok(());
+    }
+    let doc = &s.doc()?.doc;
+    let mut ids = vec![];
+    for n in roots.iter().filter_map(|id| doc.node(*id)) {
+        unused_paint_ids(n, true, &mut ids);
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    s.edit("Expand", |d, _| {
+        for (id, shown) in ids {
+            let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+            if shown {
+                discard_own_paint(n)?;
+            } else {
+                clear_own_paint(n);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Run `paint`, if any, on the selected objects that hold a group for it ([`holds_group_paint`]), and
+/// look again at what the selection holds, `e`.
+fn paint_selected(s: &mut Session, paint: Option<&mut PaintGroups<'_>>, e: &mut Expandable) -> Result<()> {
+    let Some(paint) = paint else { return Ok(()) };
+    let mut roots = selected_roots(s)?;
+    discard_unused_paint(s, &roots, true)?;
+    let doc = &s.doc()?.doc;
+    roots.retain(|id| doc.node(*id).is_some_and(holds_group_paint));
+    if roots.is_empty() {
+        return Ok(());
+    }
+    s.edit("Expand", |d, _| roots.iter().try_for_each(|id| paint(d, *id)))?;
+    *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    Ok(())
+}
+
+/// [`expand_placed_under`] for the selection, after which `paint`, if any, runs and `e` holds what the
+/// selection holds. `kept` gets the placed documents and blends that stay as they are.
+fn expand_selected_placed(
+    s: &mut Session,
+    paint: Option<&mut PaintGroups<'_>>,
+    e: &mut Expandable,
+    left: &mut usize,
+    expanded_blends: &mut HashSet<NodeId>,
+    passes: &mut Passes,
+    kept: &mut Kept,
+) -> Result<HashSet<NodeId>> {
+    kept.before(s, Step::PlacedDocuments, e)?;
+    if !e.placed {
+        return Ok(HashSet::new());
+    }
+    passes.kept.clone_from(&kept.now);
+    let roots = selected_roots(s)?;
+    let in_blends = s.edit("Expand", |d, _| expand_placed_under(d, &roots, left, expanded_blends, passes))?;
+    kept.note(&passes.kept);
+    paint_selected(s, paint, e)?;
+    *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    Ok(in_blends)
+}
+
+/// When there is `paint`, or a blend in the selection has keys that can't expand before it does
+/// ([`Kept::in_blend_keys`]), make groups of the steps of every blend in the selection, whose keys are
+/// still live, and run `paint` on the groups in the steps. Adds the ids of the blends to
+/// `expanded_blends`, and takes the objects from `left`, as [`expand_placed_under`] does. Looks again at
+/// what the selection holds, `e`, and at what stays as it is, `kept`.
+fn blends_to_painted_steps(
+    s: &mut Session,
+    paint: Option<&mut PaintGroups<'_>>,
+    e: &mut Expandable,
+    left: &mut usize,
+    expanded_blends: &mut HashSet<NodeId>,
+    kept: &mut Kept,
+) -> Result<()> {
+    kept.before(s, Step::LiveObjects, e)?;
+    let roots = selected_roots(s)?;
+    if !e.blends || (paint.is_none() && !kept.in_blend_keys(&s.doc()?.doc, &roots)) {
+        return Ok(());
+    }
+    s.edit("Expand", |d, _| {
+        expanded_blends.extend(super::live::expand_blends(d, &roots, left, kept.listed(), |_| true)?);
+        Ok(())
+    })?;
+    *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+    kept.before(s, Step::LiveObjects, e)?;
+    paint_selected(s, paint, e)
+}
+
+/// Expand Repeats in the selection and record the copies that stay live and the instances that
+/// stay linked. In Object › Expand, the copies' group paint can add strokes and fills to expand.
+fn expand_selected_repeats(
+    s: &mut Session,
+    painting: bool,
+    e: &mut Expandable,
+    stays: &mut Kept,
+    arrivals: &mut Vec<Arrivals>,
+) -> Result<Vec<NodeId>> {
+    let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    refuse_painted(painting && paints_around_samples(d, &roots))?;
+    refuse_painted(painting && paints_effects_under(d, &roots))?;
+    arrivals.push(Arrivals::instances_in_repeats(d, &roots));
+    let mut kept_copies = stays.now.clone();
+    let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
+        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies))
+    })?;
+    stays.note(&kept_copies);
+    if !painting {
+        let d = &s.doc()?.doc;
+        *e = Expandable::of(d, &roots);
+        e.leave(d, &roots, &kept_copies);
+    }
+    Ok(linked)
+}
+
+/// Is an object in `n` that `pick` holds for among the members whose shapes a group's own fills and
+/// strokes paint? `painted`: a group around `n` has some. Clipping boundaries shield their contents
+/// from ancestor paint. Hidden art is skipped.
+fn in_group_paint(n: &Node, painted: bool, pick: &impl Fn(&Node) -> bool) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if pick(n) {
+        return painted;
+    }
+    let painted = (painted || paints_members(n)) && !matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
+    let clips = n.clips();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| in_group_paint(c, painted && !(clips && i > 0), pick))
+}
+
+/// Whether, in or at `n`, a group with fills or strokes of its own paints a live object in which another
+/// live object has an effect that is not a raster one. The group paints what that effect makes while both
+/// are live, and the shapes without it once Expand makes a group of one of them
+/// ([`vectorcraft_render::effects::member_shapes`]). `painted` is as in [`in_group_paint`].
+pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
+    if !n.visible {
+        return false;
+    }
+    let clipped = matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
+    if painted && is_live(n) && !clipped {
+        return n.children().into_iter().flatten().any(|c| holds_live_effect(c));
+    }
+    // A compound shape becomes the area of the same shapes.
+    let painted = !clipped && (painted || paints_members(n) || n.is_compound_shape());
+    let clips = n.clips();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && !(clips && i > 0)))
+}
+
+/// Whether [`paints_around_effects`] holds for one of `roots`.
+pub(super) fn paints_effects_under(d: &Document, roots: &[NodeId]) -> bool {
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| paints_around_effects(n, false))
+}
+
+/// Whether a group under `roots` that still has its own fills or strokes holds a placed document.
+fn paints_around_placed(d: &Document, roots: &[NodeId]) -> bool {
+    let pick = |c: &Node| matches!(c.kind, NodeKind::PlacedDocument(_));
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| in_group_paint(n, false, &pick))
+}
+
+/// Whether a group under `roots` that still has its own fills or strokes holds a symbol instance that
+/// Expand replaces with its art: all of [`super::brushsym::expandable_instances`] but those in `kept`.
+fn paints_around_instances(d: &Document, roots: &[NodeId], kept: &HashSet<NodeId>) -> bool {
+    let ids: HashSet<NodeId> = super::brushsym::expandable_instances(d, roots).into_iter().filter(|id| !kept.contains(id)).collect();
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| in_group_paint(n, false, &|c: &Node| ids.contains(&c.id)))
+}
+
+/// Whether a group that still has its own fills or strokes holds a symbol instance that a Repeat under
+/// `roots` may replace with its art, which it does to give the copies sampled colors. The group can be
+/// in the art of such an instance. Also true when there is too much art to look through.
+pub(super) fn paints_around_samples(d: &Document, roots: &[NodeId]) -> bool {
+    let mut check = SampledPaint { doc: d, checked: HashSet::new(), active: HashSet::new(), left: MAX_EXPAND_NODES as u64 };
+    roots.iter().filter_map(|id| d.node(*id)).any(|n| {
+        let scope = SampleScope { clip: InstanceClip::of(d, n.id), ..SampleScope::default() };
+        check.in_art(n, n.visible, scope, 0)
+    })
+}
+
+/// Where an object that [`SampledPaint`] looks at is.
+#[derive(Clone, Copy, Default)]
+struct SampleScope {
+    clip: InstanceClip,
+    /// In a group whose own fills or strokes paint it.
+    painted: bool,
+    /// Inside a Repeat, whether one around the object samples colors.
+    repeat: Option<bool>,
+}
+
+/// Tracks the scan budget, checked definitions by clipping context, and the current symbol path.
+struct SampledPaint<'d> {
+    doc: &'d Document,
+    checked: HashSet<(&'d str, InstanceClip)>,
+    active: HashSet<&'d str>,
+    left: u64,
+}
+
+impl<'d> SampledPaint<'d> {
+    /// Take room for `nodes` objects from the budget. Returns whether none is left.
+    fn exhausted_by(&mut self, nodes: u64) -> bool {
+        self.left = self.left.saturating_sub(nodes);
+        self.left == 0
+    }
+
+    /// Whether a group with fills or strokes of its own, in or around `n`, holds an instance that becomes
+    /// its art. `visible`: `n` is drawn. `depth` counts from the outer Repeat and is at most the depth
+    /// that Expand counts, which fails past the same limit.
+    fn in_art(&mut self, n: &Node, visible: bool, scope: SampleScope, depth: usize) -> bool {
+        if self.exhausted_by(1) {
+            return true;
+        }
+        if !visible {
+            return false;
+        }
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return true;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let doc = self.doc;
+                !scope.clip.adds_nothing
+                    && scope.repeat.is_some_and(|samples| super::brushsym::sampling_makes_art(n, samples))
+                    && doc.symbol(symbol).is_some_and(|def| scope.painted || self.in_symbol(def, n, scope.clip, depth + 1))
+            }
+            NodeKind::Repeat(spec) => {
+                let clipped = is_clipped_repeater(spec);
+                let copies = SampleScope {
+                    clip: if clipped { scope.clip.clipped_child(1) } else { scope.clip },
+                    painted: scope.painted && !clipped,
+                    repeat: Some(scope.repeat == Some(true) || spec.samples_colors()),
+                };
+                spec.drawn_art(Some(self.doc)).iter().any(|c| self.in_art(c, c.visible, copies, depth + 1))
+            }
+            _ => {
+                let painted = scope.painted || paints_members(n);
+                let clips = n.clips();
+                let mut members = n.children().into_iter().flatten().enumerate();
+                let child_depth = depth + usize::from(scope.repeat.is_some());
+                members.any(|(i, c)| {
+                    let child = SampleScope { clip: scope.clip.child(n, i), painted: painted && !(clips && i > 0), ..scope };
+                    self.in_art(c, c.visible, child, child_depth)
+                })
+            }
+        }
+    }
+
+    /// Checks the symbol art with a visible root and refuses cycles.
+    fn in_symbol(&mut self, def: &'d Symbol, inst: &Node, clip: InstanceClip, depth: usize) -> bool {
+        let name = def.name.as_str();
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || self.active.contains(name) {
+            return true;
+        }
+        let overrides = !inst.extras().symbol_overrides.is_empty();
+        if !overrides && !self.checked.insert((name, clip)) {
+            return false;
+        }
+        if overrides && self.exhausted_by(def.art.count_with_masks() as u64) {
+            return true;
+        }
+        self.active.insert(name);
+        let mut art = if overrides { vectorcraft_doc::symbol_overrides::instance_art(&def.art, inst) } else { Node::clone(&def.art) };
+        art.visible = true;
+        let scope = SampleScope { clip, painted: false, repeat: Some(true) };
+        // The Repeats in the art become groups with it.
+        let painted = paints_around_effects(&art, false) || self.in_art(&art, true, scope, depth);
+        self.active.remove(name);
+        painted
+    }
+}
+
+fn expand_with(s: &mut Session, p: &Value, paint: Option<&mut PaintGroups<'_>>) -> Result<Value> {
     let mut reply = with_trim_param(s, p, C, |s| {
         // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
         // document and selection it started from while that interaction is still open, and the
@@ -431,7 +867,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
             (h.redo.clone(), std::mem::replace(&mut h.limit, usize::MAX), std::mem::replace(&mut h.byte_budget, usize::MAX))
         });
         // Each step notes the text wrap options it drops: the reply warns once for all of them.
-        let result = with_dropped(|| expand_steps(s, p)).map(|(mut reply, wrap_dropped)| {
+        let result = with_dropped(|| expand_steps(s, p, paint)).map(|(mut reply, wrap_dropped)| {
             warn_dropped(&mut reply, wrap_dropped);
             reply
         });
@@ -472,7 +908,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
+fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'_>>) -> Result<Value> {
     let object = switch_or(p, "object", true, C)?;
     let fill = switch_or(p, "fill", true, C)?;
     let stroke = switch_or(p, "stroke", true, C)?;
@@ -484,6 +920,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // A dimension selected with the art it measures keeps its own lines and label: it is out of the
     // document while the art expands, so no step below reaches it.
     let roots = selected_roots(s)?;
+    discard_unused_paint(s, &roots, paint.is_some())?;
     let mut lifted = vec![];
     if !super::dimension::with_their_art(&before, &roots).is_empty() {
         lifted = s.edit("Expand", |d, _| Ok(super::dimension::lift(d, &roots)))?;
@@ -502,20 +939,23 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     // expands below.
     let mut in_blends = HashSet::new();
     let mut expanded_blends = HashSet::new();
-    let mut passes = Passes::default();
+    let mut passes = Passes::new(paint.is_some());
+    // What stays as it is so that the look of the art does.
+    let mut stays = Kept::new(paint.is_none());
     if object && e.placed {
-        let roots = selected_roots(s)?;
-        in_blends = s.edit("Expand", |d, _| expand_placed_under(d, &roots, &mut left, &mut expanded_blends, &mut passes))?;
+        in_blends = expand_selected_placed(s, paint.as_deref_mut(), &mut e, &mut left, &mut expanded_blends, &mut passes, &mut stays)?;
         let (doc, roots) = (&s.doc()?.doc, selected_roots(s)?);
-        e = Expandable::of(doc, &roots);
         e.symbols = super::brushsym::expandable_instances(doc, &roots).iter().any(|id| !in_blends.contains(id));
     }
     // Then the symbol instances, those in the placed documents' art included: their art expands
     // below, and the instances it holds stay instances.
     if object && e.symbols {
+        stays.before(s, Step::Instances(&in_blends), &mut e)?;
         let roots = selected_roots(s)?;
-        // An edit that expands no instance (too many objects to make) is undone, and the
-        // instances stay as they are.
+        refuse_painted(paint.is_some() && paints_around_instances(&s.doc()?.doc, &roots, &in_blends))?;
+        in_blends.extend(&stays.now);
+        // An edit that expands no instance (too many objects to make, or all of them stay) is undone,
+        // and the instances stay as they are.
         let mut expanded = None;
         let r = s.edit("Expand", |d, _| {
             let any = super::brushsym::expand_instances_under(d, &roots, &in_blends)?;
@@ -524,36 +964,37 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         });
         if !matches!((&r, expanded), (Err(_), Some(false))) {
             r?;
+            paint_selected(s, paint.as_deref_mut(), &mut e)?;
         }
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
         // The placed documents in the instances' art too.
         if e.placed {
-            let roots = selected_roots(s)?;
-            s.edit("Expand", |d, _| expand_placed_under(d, &roots, &mut left, &mut expanded_blends, &mut passes))?;
-            e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
+            expand_selected_placed(s, paint.as_deref_mut(), &mut e, &mut left, &mut expanded_blends, &mut passes, &mut stays)?;
         }
     }
     // Before the steps below copy what the groups hold, copies whose ids are new too.
     let mut arrivals = vec![Arrivals::placed(&s.doc()?.doc, &selected_roots(s)?, &refused_before)];
+    if object {
+        blends_to_painted_steps(s, paint.as_deref_mut(), &mut e, &mut left, &mut expanded_blends, &mut stays)?;
+    }
     // Intertwine groups before what they hold: their objects, and the copies of the parts drawn
     // over the others, expand below.
     if object && e.intertwines {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::intertwine::expand_intertwines(d, &roots, &expanded_blends, &mut left).map(|_| ()))?;
+        refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
+        s.edit("Expand", |d, _| super::intertwine::expand_intertwines(d, &roots, &stays.now, &expanded_blends, &mut left).map(|_| ()))?;
+        stays.before(s, Step::LiveObjects, &mut e)?;
     }
     // The other blends, including blends in generated steps. Other art in their steps expands below.
     if object && e.blends {
         let roots = selected_roots(s)?;
-        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots, &mut left, |_| true))?;
+        s.edit("Expand", |d, _| super::live::expand_blends(d, &roots, &mut left, stays.listed(), |_| true))?;
+        stays.before(s, Step::LiveObjects, &mut e)?;
     }
+    paint_selected(s, paint.as_deref_mut(), &mut e)?;
     // Repeats too: their instances are copies of art that expands below.
-    let mut linked = if object && e.repeats {
-        let roots = selected_roots(s)?;
-        arrivals.push(Arrivals::instances_in_repeats(&s.doc()?.doc, &roots));
-        s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
-    } else {
-        Vec::new()
-    };
+    let mut linked = if object && e.repeats { expand_selected_repeats(s, paint.is_some(), &mut e, &mut stays, &mut arrivals)? } else { Vec::new() };
+    paint_selected(s, paint, &mut e)?;
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
@@ -633,7 +1074,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let mut contour = false;
         for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
             root.walk(&mut |n| {
-                contour |= n.appearance.items.iter().any(|i| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some()));
+                let holds = |i: &AppearanceItem| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some());
+                contour = contour || (doc.leaf_with_open_fills_hidden(n).appearance.items.iter().any(holds) && !only_shapes(doc, n));
             });
         }
         if contour {
@@ -644,8 +1086,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = with_dropped(|| expand_pattern_fills(s, &mut fills_left));
         brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
     }
+    let left_live = stays.left(s)?;
     if s.doc()?.revision == rev0 {
-        return Err(appearance.no_change_error(fills_left));
+        return Err(own_paint::no_change_error(appearance.no_change_error(fills_left), &left_live));
     }
     if !ended.is_empty() || !lifted.is_empty() {
         s.edit("Expand", |d, sel| {
@@ -664,7 +1107,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
-            return Err(appearance.no_change_error(fills_left));
+            return Err(own_paint::no_change_error(appearance.no_change_error(fills_left), &left_live));
         }
     }
     if expanded_meshes {
@@ -685,11 +1128,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         add_fills_warning(&mut reply);
     }
     for note in &passes.warnings {
-        reply["warning"] = match reply.get("warning").and_then(Value::as_str) {
-            Some(before) => json!(format!("{before}; {note}")),
-            None => json!(note),
-        };
+        append_warning(&mut reply, note);
     }
+    own_paint::report_left(&mut reply, &left_live);
     Ok(reply)
 }
 
@@ -834,15 +1275,20 @@ fn with_whole_effects(left: &mut bool, own_fill: bool, expand: impl FnOnce() -> 
 }
 
 /// Replace every gradient fill of the selected paths by art (see [`expand_fills`]). A path whose
-/// geometry effects could not be applied in full stays as it is, and `left` is set.
+/// geometry effects could not be applied in full stays as it is, and `left` is set. So does one in
+/// a compound shape ([`only_shapes`]).
 fn expand_gradient_fills(s: &mut Session, to: GradientTo, left: &mut bool) -> Result<()> {
     let roots = selected_roots(s)?;
     s.edit("Expand", |d, sel| {
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
-                let own_fill = l.appearance.items.iter().any(|i| gradient_fill(i).is_some());
-                Ok(with_whole_effects(left, own_fill, || expand_fills(d, l, to)))
+                let drawn = d.leaf_with_open_fills_hidden(l);
+                let own_fill = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
+                if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
+                    return Ok(None);
+                }
+                Ok(with_whole_effects(left, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
             changed += n;
@@ -853,6 +1299,154 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, left: &mut bool) -> Re
         sel.set(ids);
         Ok(())
     })
+}
+
+/// Give each fill on the plain copies in `art` that paints only the closed subpaths of its path a path
+/// of those, in the place it has among the other fills and strokes.
+fn split_closed_fills(d: &mut Document, art: &mut Node) {
+    let Some(children) = art.children_mut() else { return };
+    let mut out = Vec::with_capacity(children.len());
+    for mut c in std::mem::take(children) {
+        let closed = |i: &AppearanceItem| i.is_fill() && i.effects().iter().any(|e| e.id == CLOSED_PARTS);
+        let path = node_path(&c).and_then(|(path, _)| Some((path.bounds()?, path)));
+        let Some((bounds, path)) = path.filter(|_| c.appearance.items.iter().any(closed)) else {
+            if matches!(c.kind, NodeKind::Group { .. }) {
+                split_closed_fills(d, Arc::make_mut(&mut c));
+            }
+            out.push(c);
+            continue;
+        };
+        let mut rest = vec![];
+        for item in &c.appearance.items {
+            if !closed(item) {
+                rest.push(item.clone());
+                continue;
+            }
+            if !rest.is_empty() {
+                out.push(Arc::new(styled_copy(d, &c, std::mem::take(&mut rest))));
+            }
+            let Some((shape, _, _, mut fill)) = fill_shape(d, &c, item, &path, bounds) else { continue };
+            if let AppearanceItem::Fill(f) = &mut fill {
+                f.effects = fill_effects(&c, f);
+            }
+            out.push(Arc::new(styled_copy(d, &shape, vec![fill])));
+        }
+        if !rest.is_empty() {
+            out.push(Arc::new(styled_copy(d, &c, rest)));
+        }
+    }
+    if let Some(children) = art.children_mut() {
+        *children = out;
+    }
+}
+
+/// `art`, which fills of path `l` became. When Don't Fill Open Paths draws `l` as `drawn`, the fills
+/// painted its closed subpaths only: the open ones go below the art as a path with all the fills, which
+/// the setting still hides. A fill with geometry effects of its own goes on a path that has them in its
+/// outline ([`baked_open_fill`]).
+fn with_open_parts(d: &mut Document, l: &Node, drawn: &Node, mut art: Node) -> Node {
+    if std::ptr::eq(l, drawn) {
+        return art;
+    }
+    split_closed_fills(d, &mut art);
+    clear_open_fills(&mut art);
+    let open_parts = |n: &Node| parts(OPEN_PARTS, &node_path(n)?.0).filter(|p| !p.is_empty());
+    let from = reshaped(d, l).filter(|n| open_parts(n).is_some()).or_else(|| {
+        // Without the effects that close the open subpaths, the others still put them in their place.
+        let mut opened = l.clone();
+        opened.appearance.effects.retain(|e| !(e.visible && vectorcraft_render::effects::is_geometry(&e.id)) || keeps_open(&e.id));
+        reshaped(d, &opened)
+    });
+    let from = from.as_ref().unwrap_or(l);
+    let Some(path) = open_parts(from) else { return art };
+    let mut look = Appearance { items: from.appearance.items.clone(), ..Default::default() };
+    if let Some(b) = from.geometric_bounds() {
+        look.pin_gradients(b);
+    }
+    let fills: Vec<_> = look.items.iter().enumerate().filter(|(_, i)| i.is_fill() && i.visible() && !i.paint().is_none()).collect();
+    if fills.is_empty() {
+        return art;
+    }
+    let open = with_path(from, path);
+    let mut below = vec![];
+    for fills in fills.chunk_by(|(_, a), (_, b)| !shapes_fill(a) && !shapes_fill(b)) {
+        if let [(index, _)] = fills
+            && let Some(baked) = baked_open_fill(d, from, &look.items, *index)
+        {
+            below.push(baked);
+            continue;
+        }
+        // The copy gets an id of its own, and Random goes by the id.
+        let mut open = styled_copy(d, &open, fills.iter().map(|(_, fill)| (*fill).clone()).collect());
+        let id = std::mem::replace(&mut open.id, from.id);
+        settle_own(&mut open);
+        open.id = id;
+        open.set_clipping_path(false);
+        below.push(open);
+    }
+    // The transparency, opacity mask, effects and states of `l`, which `assemble` gave the art, go on
+    // the group of both.
+    let mut group = Node::group(d.alloc_id(), vec![]);
+    (group.name, group.visible, group.locked, group.knockout_shape) = (art.name.take(), art.visible, art.locked, art.knockout_shape);
+    (art.visible, art.locked, art.knockout_shape) = (true, false, false);
+    if l.opacity < 1.0 || l.blend != BlendMode::Normal {
+        (group.opacity, group.blend) = (l.opacity, l.blend);
+        (art.opacity, art.blend) = (1.0, BlendMode::Normal);
+    }
+    group.extras_mut().mask = art.extras_mut().mask.take();
+    group.appearance.effects = std::mem::take(&mut art.appearance.effects);
+    if let Some(children) = group.children_mut() {
+        children.extend(below.into_iter().chain([art]).map(Arc::new));
+    }
+    group
+}
+
+/// Has `item` a visible geometry effect?
+fn shapes_fill(item: &AppearanceItem) -> bool {
+    vectorcraft_render::effects::has_geometry(item.effects())
+}
+
+/// The open subpaths of path `from`, which has the fills and strokes `items`, as fill `index` of them
+/// paints them, with the geometry effects of the fill, which measure all of `from`, in their outline.
+/// `None` when it has none, when one of them closes an open subpath, as the setting does not hide the
+/// fill of a closed path, or when one could not be applied in full.
+fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], index: usize) -> Option<Node> {
+    // A live-effect plug-in is given all the fills and strokes, and told which one it is on. This
+    // hidden effect tells the art of the fill from that of the others.
+    const MARK: &str = "expand.openFill";
+    let mut items = items.to_vec();
+    let fill = items.get_mut(index).filter(|item| shapes_fill(item))?.effects_mut();
+    fill.insert(0, vectorcraft_doc::Effect { id: OPEN_PARTS.into(), params: Value::Null, visible: true });
+    fill.push(vectorcraft_doc::Effect { id: MARK.into(), params: Value::Null, visible: false });
+    let plain = with_path(from, node_path(from)?.0);
+    let mut own = styled_copy(d, &plain, items);
+    own.set_clipping_path(false);
+    // The effects go by the id of the path.
+    own.id = from.id;
+    let mut baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_type_appearance(Some(&*d), &own)).ok()??;
+    fn keep_marked(n: &mut Node) -> bool {
+        if !matches!(n.kind, NodeKind::Compound { .. })
+            && let Some(children) = n.children_mut()
+        {
+            children.retain_mut(|c| keep_marked(Arc::make_mut(c)));
+            return !children.is_empty();
+        }
+        n.appearance.items.retain(|i| i.effects().iter().any(|e| e.id == MARK));
+        for item in &mut n.appearance.items {
+            item.effects_mut().retain(|e| e.id != MARK);
+        }
+        !n.appearance.items.is_empty()
+    }
+    if !keep_marked(&mut baked) {
+        return None;
+    }
+    let mut outlines = vec![];
+    baked.walk(&mut |n| outlines.extend(node_path(n).map(|(path, _)| path)));
+    if outlines.is_empty() || outlines.iter().flat_map(|path| &path.subpaths).any(|sp| sp.closed) {
+        return None;
+    }
+    clear_open_fills(&mut baked);
+    Some(d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }))
 }
 
 /// Path `l` with each gradient fill turned into art, in appearance order: the other items stay
@@ -872,28 +1466,38 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     if !matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !l.appearance.items.iter().any(|i| gradient_fill(i).is_some()) {
         return None;
     }
+    if let Some(image) = PlacedImage::of(l) {
+        let placed = expanded_image(d, &image, usize::MAX, |d, art| expand_piece_fills(d, art, to))?;
+        return Some(stand_in(d, l, placed));
+    }
+    let images = item_images(l, |i| gradient_fill(i).is_some());
     let reshaped = reshaped(d, l);
+    let placing = reshaped.as_ref().and_then(|_| placing_images(d, l));
     let l = reshaped.as_ref().unwrap_or(l);
     let (path, _) = node_path(l)?;
     let bounds = path.bounds()?;
     let mut parts = vec![];
     let mut rest = vec![];
     let mut expanded = false;
-    for item in &l.appearance.items {
+    for (at, item) in l.appearance.items.iter().enumerate() {
         // Items that paint nothing go; a gradient that can't be expanded stays.
-        let art = gradient_fill(item).and_then(|_| {
-            let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
-            let (f, g) = gradient_fill(&moved)?;
-            gradient_art(d, &fl, &path, bounds, f, g, to)
-        });
+        let art = if let Some(image) = image_at(&images, at) {
+            expanded_image(d, image, usize::MAX, |d, art| expand_piece_fills(d, art, to))
+        } else {
+            gradient_fill(item).and_then(|_| {
+                let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;
+                let (f, g) = gradient_fill(&moved)?;
+                gradient_art(d, &fl, &path, bounds, f, g, to)
+            })
+        };
         let Some(art) = art else {
             if item.visible() && !item.paint().is_none() {
-                rest.push(item.clone());
+                rest.push(at);
             }
             continue;
         };
         if !rest.is_empty() {
-            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, placing.as_ref(), &std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -902,7 +1506,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         return None;
     }
     if !rest.is_empty() {
-        parts.push(unexpanded_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, placing.as_ref(), &rest));
     }
     assemble(d, l, parts)
 }
@@ -947,15 +1551,20 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 }
 
 /// Replace every pattern fill of the selected paths by the tiles it paints (see [`expand_patterns`]).
-/// A path whose geometry effects could not be applied in full stays as it is, and `left` is set.
+/// A path whose geometry effects could not be applied in full stays as it is, and `left` is set. So
+/// does one in a compound shape ([`only_shapes`]).
 fn expand_pattern_fills(s: &mut Session, left: &mut bool) -> Result<()> {
     let roots = selected_roots(s)?;
     s.edit("Expand", |d, sel| {
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
-                let own_fill = l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-                Ok(with_whole_effects(left, own_fill, || expand_patterns(d, l)))
+                let drawn = d.leaf_with_open_fills_hidden(l);
+                let own_fill = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
+                if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
+                    return Ok(None);
+                }
+                Ok(with_whole_effects(left, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
             changed += n;

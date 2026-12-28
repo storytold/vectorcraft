@@ -463,10 +463,11 @@ pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
 }
 
 /// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
-/// it is written, as wide once it is read back? Type that no stroke paints is read back without a
-/// stroke weight, so the change gives its characters 1 pt in the space it is read back in
-/// ([`read_space`]), while the canvas gives them their own weight, or 1 pt without one, in the type's
-/// space. A stroke without a weight that is painted gets 1 pt in both.
+/// it is written, as wide once it is read back? Type that no stroke paints is read back without its
+/// stroke weight where it turns a stroke of its styles off, so the change gives its characters 1 pt
+/// in the space it is read back in ([`read_space`]), while the canvas gives them their own weight, or
+/// 1 pt without one, in the type's space. A stroke without a weight that is painted gets 1 pt in
+/// both.
 pub(super) fn keeps_given_stroke(t: &TextObject, xf: Affine) -> bool {
     let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
     let kept = |width: f64| (width * a.hypot(b) - 1.0).abs() < 1e-9 && (width * c.hypot(d) - 1.0).abs() < 1e-9;
@@ -546,7 +547,8 @@ type Entries = Vec<(u32, V)>;
 /// on, whose justification options are not among them. The keys of an attribute are left out where the
 /// run's sheet in `styles` (the character and the paragraph styles written) sets it, and the run
 /// writes only the sheet's values and those of type without it: without the keys of these the run
-/// would have the sheet's.
+/// would have the sheet's. A key that the sheet of a paragraph the run is in gives its type
+/// ([`Sheets::under`]) is left out too.
 fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &mut dyn FnMut(&mut Entries, &[u32])) {
     // Manual kerning, in the story's text.
     if let Some(V::Dict(model)) = story.at(&[0]) {
@@ -557,6 +559,9 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
     let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19] }];
     let char: [&[u32]; 1] = [&[38]];
     let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
+    // The paragraphs the next runs are in, the last first: the characters left of each and the place
+    // of its sheet.
+    let mut paragraphs = if chars.under.is_empty() { vec![] } else { paragraph_places(story) };
     for (key, attributes, based_on, sheets, unset) in [(5, &para[..], 6, paras, &para_unset), (6, &char[..], 5, chars, &char_unset)] {
         let Some(V::List(runs)) = story.at(&[0, key, 0]) else { continue };
         for run in runs {
@@ -564,15 +569,51 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
                 Some(V::Int(i)) => usize::try_from(*i).unwrap_or(0),
                 _ => 0,
             };
+            // Only the sheets of character runs have others under them.
+            let under = if sheets.under.is_empty() { HashSet::new() } else { under_run(run, &sheets.under, &mut paragraphs) };
             if let Some(V::Dict(features)) = run.at(&[0, 0, key]) {
                 let over_style = |(k, v): &(u32, V)| sheets.sets(at, *k) && unset.iter().any(|(u, d)| u == k && same(d, v));
-                let needed = |entry: &(u32, V)| !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
+                let needed = |entry: &(u32, V)| !under.contains(&entry.0) && !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
                 let own = |keys: &&&[u32]| features.iter().any(|entry| keys.contains(&entry.0) && needed(entry));
                 let options: Vec<u32> = attributes.iter().filter(own).flat_map(|keys| keys.iter().copied()).collect();
                 f(features, &options);
             }
         }
     }
+}
+
+/// The whole number at the keys `path` of `v`, 0 where there is none.
+fn count_at(v: &mut V, path: &[u32]) -> usize {
+    match v.at(path) {
+        Some(V::Int(n)) => usize::try_from(*n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The characters of each paragraph of the written story `story` and the place of its style's sheet,
+/// the last paragraph first.
+fn paragraph_places(story: &mut V) -> Vec<(usize, usize)> {
+    let Some(V::List(runs)) = story.at(&[0, 5, 0]) else { return vec![] };
+    runs.iter_mut().rev().map(|run| (count_at(run, &[1]), count_at(run, &[0, 0, 6]))).collect()
+}
+
+/// The keys that the paragraphs of the written character run `run` give type, each once, `under` those
+/// of each paragraph style's sheet by its place. The run's characters are taken off the end of
+/// `paragraphs` ([`paragraph_places`]).
+fn under_run(run: &mut V, under: &[Vec<u32>], paragraphs: &mut Vec<(usize, usize)>) -> HashSet<u32> {
+    let mut keys = HashSet::new();
+    let mut chars = count_at(run, &[1]);
+    while chars > 0
+        && let Some((left, place)) = paragraphs.last_mut()
+    {
+        let taken = chars.min(*left);
+        keys.extend(under.get(*place).into_iter().flatten().copied());
+        (chars, *left) = (chars - taken, *left - taken);
+        if *left == 0 {
+            paragraphs.pop();
+        }
+    }
+    keys
 }
 
 /// Takes the attributes it can do without ([`story_options`]) out of the written story `story`, whose
@@ -676,6 +717,12 @@ fn shape(t: &TextObject) -> Option<PathData> {
 pub(super) fn plain(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
         && !n.appearance.effects.iter().any(|e| e.visible)
+}
+
+/// Has text object `n` a hidden fill or stroke of its own with a paint? The text document doesn't hold
+/// it, so without an art style only the type's outlines, with their warning, say that it is lost.
+pub(super) fn hides_paint(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| !i.visible() && !i.paint().is_none())
 }
 
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
@@ -888,10 +935,44 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut
 }
 
 /// Is the end bracket of type on an open path so near the path's end that the reader reads it as
-/// no bracket (`Story::node`: within 0.02 of a segment)?
+/// no bracket (`Story::node`: within 0.02 of a segment), at its place in the four decimals written?
 fn end_read_as_none(t: &TextObject) -> bool {
     let (Some((_, end)), Some(segs)) = (t.kind.path_span(), shape(t).as_ref().and_then(segments)) else { return false };
-    !closed(&segs) && end < 1.0 - 1e-9 && place_on(&segs, end) >= segs.len() as f64 - 0.02
+    !closed(&segs) && end < 1.0 - 1e-9 && place_held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
+}
+
+/// The number `v`, a place on a path (a segment's index plus the place in it) or a point's coordinate
+/// on the canvas, as the text document holds it: to four decimals.
+fn place_held(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+/// Move the points of `path` to where the text document holds them, to four decimals on the canvas,
+/// `placed` taking the path there; or to where the art has them, `placed` taking the path to art space.
+pub(super) fn points_as_written(path: &mut PathData, placed: Affine) {
+    let back = placed.inverse();
+    let held = |p: &mut Point| {
+        let at = placed * *p;
+        *p = back * Point::new(place_held(at.x), place_held(at.y));
+    };
+    for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+        [&mut a.p, &mut a.h_in, &mut a.h_out].into_iter().for_each(held);
+    }
+}
+
+/// The places on `segments`, the path of type on a path of kind `kind`, where its start and end
+/// brackets are. Round a closed path the end is the start plus the run, past the last segment when
+/// the run passes the path's start.
+fn brackets(kind: &TextKind, segments: &[[f64; 8]]) -> [f64; 2] {
+    let (start, end) = kind.path_span().unwrap_or((0.0, 1.0));
+    let s = place_on(segments, start);
+    let e = if closed(segments) {
+        let run = (end - start).clamp(0.0, 1.0);
+        if run >= 1.0 - 1e-9 { s + segments.len() as f64 } else { place_on(segments, end.rem_euclid(1.0)) }
+    } else {
+        place_on(segments, end)
+    };
+    [s, e]
 }
 
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
@@ -905,6 +986,11 @@ fn end_read_as_none(t: &TextObject) -> bool {
 /// and where the path is straight or bends both ways between the brackets, as the
 /// number would space each bend by another share of it ([`crate::import::spacing_share`]).
 fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> {
+    spacing_held(t, scale, canvas_scale).map(|(number, _)| number)
+}
+
+/// [`spacing_number`], with the share of it that the reader spaces the type by.
+fn spacing_held(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<(i64, f64)> {
     /// The furthest a whole number may move the spacing, in document points: the most rounding moves
     /// it off a large canvas, where it opens the glyphs up.
     const MAX_MOVE: f64 = 0.25;
@@ -912,7 +998,7 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     // Below what makes a whole number (an imported file's spacing is measured to a few hundredths),
     // and what the layout takes as none.
     if !spacing.is_finite() || (spacing * canvas_scale / crate::import::spacing_share(true)).abs() < 0.5 {
-        return Some(0);
+        return Some((0, 0.0));
     }
     let shown = match t.path_align {
         PathAlign::Baseline => spacing > 0.0,
@@ -933,7 +1019,15 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     if (number * share - spacing).abs() * canvas_scale > MAX_MOVE + 1e-9 {
         return None;
     }
-    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
+    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some((number as i64, share))
+}
+
+/// The share of `number` that the reader's `Story::space_on_path` spaces type `t` by, between the
+/// brackets it has: none where its path doesn't turn there.
+fn share_read(t: &TextObject, number: i64) -> f64 {
+    let (Some(path), Some((from, to))) = (shape(t), t.kind.path_span()) else { return 0.0 };
+    let turn = crate::import::turn_under(&path.to_bezpath(), from, to);
+    if turn.abs() <= crate::import::STRAIGHT_TURN { 0.0 } else { crate::import::spacing_share(turn * number as f64 > 0.0) }
 }
 
 /// Does `path` bend both ways between `from` and `to` (as [`TextKind::path_span`] gives them): one
@@ -1210,7 +1304,7 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
 /// and in the character style `style_name`: every other attribute at its default. A run holds all its
 /// kerning besides ([`loses`]). `scripts` are the proportions the text settings hold.
 fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
-    drawn(CharStyle {
+    CharStyle {
         font_family: s.font_family.clone(),
         font_style: s.font_style.clone(),
         // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
@@ -1251,7 +1345,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         aki_left: held_aki(s.aki_left),
         aki_right: held_aki(s.aki_right),
         ..CharStyle::default()
-    })
+    }
 }
 
 /// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
@@ -1658,8 +1752,10 @@ pub(in crate::ai_editing) struct TextMark {
     at: (usize, usize, usize, usize, usize, usize),
     values: usize,
     lost: bool,
-    /// How many frames of threads had a story ([`TextDoc::threaded`]).
-    threaded: usize,
+    /// How many threads had a story ([`TextDoc::plans`]).
+    planned: usize,
+    /// How many threads were looked at ([`TextDoc::looked`]).
+    looked: usize,
     options: (usize, usize),
     options_dropped: bool,
     kept_tabs: usize,
@@ -1675,10 +1771,14 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
+    /// The frames of those threads, in the order their stories were written.
+    plans: Vec<Vec<NodeId>>,
     /// Whether each thread looked at (by its first frame) is written as one story
     /// ([`super::Writer::plan_thread`]), one answer for all its frames: without one, every frame is
     /// written as its outlines.
     threads_held: HashMap<NodeId, bool>,
+    /// The first frames of those threads, in the order looked at.
+    looked: Vec<NodeId>,
     /// How many times the story of each thread (by its first frame) was taken out again, as the frame
     /// it was written for was left out ([`Self::thread_back`]).
     threads_cut: HashMap<NodeId, u32>,
@@ -1732,7 +1832,8 @@ pub(in crate::ai_editing) struct TextDoc {
     para_sheets: ParaSheets,
     /// The character styles type is written in ([`Self::set_char_styles`]).
     char_sheets: CharSheets,
-    /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
+    /// Points of the document to a point of the space type is written in: 10 on a large canvas, else
+    /// 1, as in a symbol's art ([`super::Writer::define_symbol`]).
     pub(super) canvas_scale: f64,
 }
 
@@ -1815,6 +1916,35 @@ impl TextDoc {
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
+    /// Type `t` as the reader places and spaces it on its path: the path with its points as written
+    /// on the canvas, to four decimals, `canvas` taking the document there, its brackets at the
+    /// places written ([`place_held`]), and spaced by the whole number the text document holds for
+    /// its spacing ([`spacing_number`]). Area type has its frame's points as written. Point type, and
+    /// brackets or spacing that aren't held, are as they are.
+    pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject, canvas: Affine) -> TextObject {
+        let mut read = t.clone();
+        let placed = shape(t).as_ref().and_then(segments);
+        if let (Some(_), TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = (&placed, &mut read.kind) {
+            points_as_written(path, canvas * t.xf);
+        }
+        let segs = shape(&read).as_ref().and_then(segments);
+        if let TextKind::OnPath { start, end, .. } = &mut read.kind {
+            if let (Some(placed), Some(segs)) = (placed, segs) {
+                // Round a closed path a place past the last segment is one on the first turn.
+                let turn = |v: f64| if closed(&segs) { v.rem_euclid(segs.len() as f64) } else { v };
+                let at = |v| crate::import::length_fraction(&segs, turn(place_held(v)), (0.0, 0.0), Affine::IDENTITY);
+                let [from, to] = brackets(&t.kind, &placed).map(at);
+                *start = from;
+                *end = end.map(|_| to);
+            }
+            let scale = story_scale(t);
+            if let Some((number, _)) = spacing_held(t, scale, self.canvas_scale) {
+                read.path_spacing = number as f64 * share_read(&read, number) * scale;
+            }
+        }
+        read
+    }
+
     /// The character and the paragraph styles written.
     fn styles(&self) -> [&Sheets; 2] {
         [&self.char_sheets.sheets, &self.para_sheets.0]
@@ -1853,21 +1983,30 @@ impl TextDoc {
     /// Record whether `thread` is written as one story: all its frames are written as type or all as
     /// outlines.
     pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
-        if let Some(first) = thread.first() {
-            self.threads_held.insert(*first, held);
+        if let Some(first) = thread.first()
+            && self.threads_held.insert(*first, held).is_none()
+        {
+            self.looked.push(*first);
+        }
+    }
+
+    /// The art written since `m` is taken out again: the threads in it are looked at again when one of
+    /// their frames is next written, as there may be room for their patterns then
+    /// ([`Self::set_link`]).
+    pub(in crate::ai_editing) fn look_again(&mut self, m: TextMark) {
+        for first in self.looked.drain(m.looked.min(self.looked.len())..) {
+            self.threads_held.remove(&first);
         }
     }
 
     /// Take the story of `thread`, written since `m` for a frame that was left out, out again
-    /// ([`Self::take_back`]): `thread` is looked at again for its next frame.
+    /// ([`Self::take_back`]): `thread`, first looked at since `m`, is looked at again for its next
+    /// frame.
     pub(in crate::ai_editing) fn thread_back(&mut self, thread: &[NodeId], m: TextMark) {
-        for id in thread {
-            self.threaded.remove(id);
-        }
         if let Some(first) = thread.first() {
-            self.threads_held.remove(first);
             *self.threads_cut.entry(*first).or_default() += 1;
         }
+        self.look_again(m);
         self.take_back(m);
     }
 
@@ -1876,7 +2015,7 @@ impl TextDoc {
         thread.first().and_then(|first| self.threads_cut.get(first)).copied().unwrap_or_default()
     }
 
-    /// The art styles the stories written name for their runs' paints (key 5 of a paint).
+    /// The art styles the stories and style sheets written name for their paints (key 5 of a paint).
     pub(in crate::ai_editing) fn named_styles(&self) -> HashSet<&str> {
         fn walk<'v>(v: &'v V, out: &mut HashSet<&'v str>) {
             match v {
@@ -1894,7 +2033,8 @@ impl TextDoc {
             }
         }
         let mut out = HashSet::new();
-        self.stories.iter().chain(self.char_sheets.sheets.values()).for_each(|v| walk(v, &mut out));
+        let sheets = self.styles().into_iter().flat_map(Sheets::values);
+        self.stories.iter().chain(sheets).for_each(|v| walk(v, &mut out));
         out
     }
 
@@ -1999,19 +2139,18 @@ impl TextDoc {
         if st.overprint_fill {
             d.push((59, V::Bool(true)));
         }
-        if stroke.is_some() {
-            // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
-            // style sets one ([`char_sheets::unset`]).
-            if st.overprint_stroke {
-                d.push((60, V::Bool(true)));
-            }
-            d.extend([
-                (61, V::Int(cap_code(st.stroke_cap))),
-                (62, V::Int(join_code(st.stroke_join))),
-                (63, V::Small(st.stroke_width / scale)),
-                (64, real(miter_limit(st.stroke_miter_limit))),
-            ]);
+        // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's style
+        // sets one ([`char_sheets::unset`]). Type without a stroke writes those that differ from what
+        // it has without them ([`char_sheets::CharSheets::run`]).
+        if st.overprint_stroke {
+            d.push((60, V::Bool(true)));
         }
+        d.extend([
+            (61, V::Int(cap_code(st.stroke_cap))),
+            (62, V::Int(join_code(st.stroke_join))),
+            (63, V::Small(st.stroke_width / scale)),
+            (64, real(miter_limit(st.stroke_miter_limit))),
+        ]);
         dict(d)
     }
 
@@ -2096,15 +2235,42 @@ impl TextDoc {
         dict(d)
     }
 
+    /// The characters of `piece`, a run of type `t` as the story has it, as stretches in paragraphs
+    /// of one paragraph style's sheet: how many each has and the place of the sheet. `para` is the
+    /// paragraph the piece starts in and is moved to the one it ends in. Where no paragraph style
+    /// gives type character attributes, the piece is one stretch.
+    fn paragraph_stretches(&self, t: &TextObject, piece: &str, para: &mut usize) -> Vec<(usize, usize)> {
+        if piece.is_empty() {
+            return vec![];
+        }
+        if !self.char_sheets.under_paragraphs() {
+            return vec![(piece.chars().count(), 0)];
+        }
+        let mut stretches: Vec<(usize, usize)> = vec![];
+        for line in piece.split_inclusive('\r') {
+            let (n, sheet) = (line.chars().count(), self.para_sheets.place(t.para_at(*para)));
+            match stretches.last_mut() {
+                Some((chars, last)) if *last == sheet => *chars += n,
+                _ => stretches.push((n, sheet)),
+            }
+            *para += usize::from(line.ends_with('\r'));
+        }
+        stretches
+    }
+
     /// The story of type `t`, its patterns placed in the document ([`placed_run`]): its characters,
     /// runs and the frames `frames` (indices into the frame set). `scale`: document points to a unit
     /// of the text document. `bare`: without the attributes it can do without ([`drop_options`]), which
     /// is a loss when it has any.
     fn story(&mut self, t: &TextObject, frames: &[usize], scale: f64, bare: bool) -> usize {
         let mut text = String::new();
-        let mut char_runs = vec![];
-        for r in &t.runs {
-            let piece: String = r
+        // Each run's attributes with the place of its sheet, and its characters.
+        let mut char_runs: Vec<((V, usize), usize)> = vec![];
+        // The paragraph the next characters are in.
+        let mut para = 0;
+        let last = t.runs.iter().rposition(|r| !r.text.is_empty());
+        for (at, r) in t.runs.iter().enumerate() {
+            let mut piece: String = r
                 .text
                 .chars()
                 .map(|c| match c {
@@ -2113,26 +2279,31 @@ impl TextDoc {
                     c => c,
                 })
                 .collect();
-            let n = piece.chars().count();
-            if n == 0 {
-                continue;
+            // Every paragraph ends in `\r`, the last one too. The last run takes it, in the last
+            // paragraph, which is empty where the run ends in a line's end.
+            if last == Some(at) {
+                piece.push('\r');
             }
             text.push_str(&piece);
-            let features = self.char_features(&r.style, scale);
-            char_runs.push((self.char_sheets.run(r.style.style_name.as_deref(), features), n));
-        }
-        // Every paragraph ends in `\r`, the last one too; the last run takes it.
-        text.push('\r');
-        match char_runs.last_mut() {
-            Some(last) => last.1 += 1,
-            // Without characters, it has the style of the first run, which the reader gives the empty
-            // type. The reader takes manual kerning only from characters.
-            None => {
-                let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
-                self.lost |= held_kerning(&style).is_some();
-                let features = self.char_features(&style, scale);
-                char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features), 1));
+            for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
+                let features = self.char_features(&r.style, scale);
+                let run = self.char_sheets.run(r.style.style_name.as_deref(), features, sheet);
+                match char_runs.last_mut() {
+                    // One run where it keeps the same attributes in both paragraphs.
+                    Some((last, chars)) if i > 0 && last.1 == run.1 && same(&last.0, &run.0) => *chars += n,
+                    _ => char_runs.push((run, n)),
+                }
             }
+        }
+        // Type without characters has that `\r` alone, in the style of the first run, which the reader
+        // gives the empty type. The reader takes manual kerning only from characters.
+        if last.is_none() {
+            text.push('\r');
+            let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
+            self.lost |= held_kerning(&style).is_some();
+            let features = self.char_features(&style, scale);
+            let sheet = self.para_sheets.place(t.para_at(0));
+            char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features, sheet), 1));
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
         // its paragraphs with stops have those of their styles. A bare one leaves out its own below, and
@@ -2251,18 +2422,7 @@ impl TextDoc {
                 f.push((1, dict(vec![(0, reals(&segs(&path)))])));
                 data.push((0, V::Int(2)));
                 data.extend(vertical);
-                let (start, end) = t.kind.path_span().unwrap_or((0.0, 1.0));
-                let n = doc_segs.len() as f64;
-                let s = place_on(&doc_segs, start);
-                // Round a closed path the end is the start plus the run, past the last segment when
-                // the run passes the path's start.
-                let e = if closed(&doc_segs) {
-                    let run = (end - start).clamp(0.0, 1.0);
-                    if run >= 1.0 - 1e-9 { s + n } else { place_on(&doc_segs, end.rem_euclid(1.0)) }
-                } else {
-                    place_on(&doc_segs, end)
-                };
-                data.push((6, reals(&[s, e])));
+                data.push((6, reals(&brackets(&t.kind, &doc_segs))));
                 data.extend(path_options(t, scale, self.canvas_scale).map(|o| (11, o)));
             }
         }
@@ -2430,8 +2590,8 @@ impl TextDoc {
     /// Write the story of `thread` (its frames in order: `members`, `None` when the document lacks
     /// one), each frame its own frame of that one story ([`Self::threaded`]). False, writing
     /// nothing, when the thread can't be written as one story of area type: every frame must be type
-    /// the document holds, without fills, strokes or effects of its own unless an art style holds
-    /// them (`styled`, the style of each such frame); `writable` says which frames are written where
+    /// the document holds, without fills, strokes or effects of its own, hidden paint too, unless an
+    /// art style holds them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
     /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
@@ -2439,15 +2599,19 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
     /// it keeps ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
     ) -> bool {
+        // Its story stayed when a group written with an art style, which held it, was taken out again.
+        if styled.is_empty() && thread.iter().all(|id| self.threaded.contains_key(id)) {
+            return true;
+        }
         let Some(members) = members else { return false };
         // The first frame holds the story; the others hold no text of their own.
         // The frames of a story share one orientation (the reader reads no other).
@@ -2464,7 +2628,7 @@ impl TextDoc {
                     && writable(n.id)
                     // The text document doesn't hold wrap shapes (see `holds`).
                     && (t.wrap.is_empty() || wraps_held.contains(&n.id))
-                    && (plain(n) || styled.contains_key(&n.id))
+                    && ((plain(n) && !hides_paint(n)) || styled.contains_key(&n.id))
                     && t.ruby.is_empty()
                     && !t.stacks_warichu()
                     && runs_held(t)
@@ -2502,6 +2666,7 @@ impl TextDoc {
         for (k, i) in thread.iter().enumerate() {
             self.threaded.insert(*i, (story, k));
         }
+        self.plans.push(thread.to_vec());
         true
     }
 
@@ -2511,7 +2676,8 @@ impl TextDoc {
             at: self.mark(),
             values: self.doc_values,
             lost: self.lost,
-            threaded: self.threaded.len(),
+            planned: self.plans.len(),
+            looked: self.looked.len(),
             options: self.options,
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
@@ -2536,11 +2702,12 @@ impl TextDoc {
         }
     }
 
-    /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was written since, its frames name its story, so nothing is taken out.
+    /// Take the frames, stories and fonts added since `m` out again, with what they counted. The
+    /// text objects written since are taken out too, so the frames of a thread written since have no
+    /// story until it is written again.
     pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
-        if self.threaded.len() != m.threaded {
-            return;
+        for id in self.plans.drain(m.planned.min(self.plans.len())..).flatten() {
+            self.threaded.remove(&id);
         }
         let (frames, stories, bytes, text, fonts, tab_stops) = m.at;
         self.tab_stops = tab_stops;
@@ -2784,7 +2951,7 @@ mod tests {
         let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
         let plain = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops)) };
         let points = |x: f64| Freeform { points: vec![FreeformPoint::new(Point::new(x, 0.0), Color::BLACK)], ..Freeform::default() };
-        let contour = |direction| Some(ContourGradient { distance: 12.0, direction });
+        let contour = |direction| Some(ContourGradient { distance: 12.0, direction, ..Default::default() });
         let at = |g: GradientGeom| GradientPaint { geom: Some(g), ..plain.clone() };
         let paints = [
             plain.clone(),
@@ -2843,6 +3010,105 @@ mod tests {
         // A gradient that no style holds is looked at once.
         assert_eq!(doc.unlooked_links(&[&t]).len(), 1);
         assert!(!doc.places_held(&[&t]));
+    }
+
+    /// [`TextDoc::spaced_as_read`] puts type on a path between its brackets at the places written: here
+    /// a fraction of the path is its place on the one even segment, held to four decimals.
+    #[test]
+    fn type_on_a_path_is_compared_between_the_brackets_written() {
+        let line = kurbo::PathEl::CurveTo((60.0, 50.0).into(), (100.0, 50.0).into(), (140.0, 50.0).into());
+        let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), line]));
+        let mut t = TextObject::point(Point::ZERO, "Level", CharStyle::default());
+        t.kind = TextKind::OnPath { path, start: 0.100_04, end: Some(0.500_06) };
+        t.xf = Affine::IDENTITY;
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+        let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
+        assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
+        // The path has its points as written on the canvas, here turned up and a tenth of the size.
+        let mut off = t.clone();
+        off.xf = Affine::translate((0.000_4, 0.0));
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&off, Affine::scale_non_uniform(0.1, -0.1));
+        let TextKind::OnPath { path, .. } = held.kind else { panic!("{:?}", held.kind) };
+        let first = off.xf * path.subpaths[0].anchors[0].p;
+        assert!((first.x - 20.0).abs() < 1e-9 && (first.y - 50.0).abs() < 1e-9, "{first:?}");
+        // Between brackets, the number is read by the way the path turns there.
+        let bent = |far: f64| {
+            let mut t = t.clone();
+            let curve = kurbo::PathEl::CurveTo((20.0, far).into(), (140.0, far).into(), (140.0, 50.0).into());
+            let path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo((20.0, 50.0).into()), curve]));
+            t.kind = TextKind::OnPath { path, start: 0.1, end: Some(0.9) };
+            share_read(&t, 10)
+        };
+        let (over, under, level) = (bent(10.0), bent(90.0), bent(50.0));
+        assert!((over - under).abs() > 0.1 && over > 0.0 && under > 0.0 && level == 0.0, "{over} {under} {level}");
+        // A full turn round a closed path, its end bracket at its start, stays one.
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
+        t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+        let (from, to) = held.kind.path_span().unwrap();
+        assert!((from - 0.999_95).abs() < 1e-3 && to - from > 0.999, "{from} {to}");
+    }
+
+    /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
+    /// spacing as a whole number, at the type's own scale. With dashes aligned to corners, the writer
+    /// compares the type at that spacing: it is written as its outlines, with a warning, where that
+    /// moves its letters off its look (the tight curve they open up inside), and without the warning it
+    /// opens as one text object that has the stroke, with no look beside it. Type spaced by a whole
+    /// number already opens so on every curve.
+    #[test]
+    fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
+        use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
+        // A curve from left to right: over its ends, the letters outside it, or under them (`inside`),
+        // the letters inside it.
+        let curve = |radius: f64, inside: bool| {
+            let (left, right, far) = (150.0 - radius, 150.0 + radius, if inside { 150.0 + radius } else { 150.0 - radius });
+            PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+                kurbo::PathEl::MoveTo((left, 150.0).into()),
+                kurbo::PathEl::CurveTo((left, far).into(), (right, far).into(), (right, 150.0).into()),
+            ]))
+        };
+        // The objects read back, and whether the save warned that type is written as its outlines.
+        let saved = |t: &TextObject, appearance: Appearance| {
+            let mut doc = Document::new(300.0, 200.0);
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+            n.appearance = appearance.into();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+            let out = crate::ai_editing::export_ai_editing(&doc, &Default::default()).unwrap();
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            (back.layers[0].children().unwrap().to_vec(), out.warnings.iter().any(|w| w == super::super::TYPE))
+        };
+        // Is `read` one text object whose one stroke has dashes aligned to corners?
+        let live = |read: &[std::sync::Arc<Node>]| {
+            let [n] = read else { return false };
+            let [AppearanceItem::Stroke(s)] = n.appearance.items.as_slice() else { return false };
+            matches!(n.kind, NodeKind::Text(_)) && s.dash.as_ref().is_some_and(|d| d.align_corners)
+        };
+        let dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true });
+        let stroke = StrokeLayer { dash, ..StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), 1.5) };
+        let dashed = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        for (radius, inside, spacing, scale) in
+            [(100.0, false, 5.25, 1.0), (100.0, false, 5.3, 1.0), (45.0, false, 5.3, 1.0), (100.0, false, 5.25, 0.5), (48.0, true, 20.25, 1.0)]
+        {
+            let what = format!("{spacing} on a curve of {radius} at {scale}, inside it: {inside}");
+            let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 12.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: curve(radius, inside), start: 0.1, end: Some(0.9) };
+            (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
+            let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
+            assert!((held.path_spacing - spacing).abs() > 0.01, "{what}: a whole number moves it: {}", held.path_spacing);
+            let (read, _) = saved(&t, Appearance::default());
+            let [NodeKind::Text(read)] = read.iter().map(|n| &n.kind).collect::<Vec<_>>()[..] else { panic!("{what}: type: {read:?}") };
+            let read = read.path_spacing * read.xf.determinant().abs().sqrt();
+            assert!((read - held.path_spacing * scale).abs() < 1e-3, "{what}: {read} for {}", held.path_spacing);
+            let (read, outlined) = saved(&t, dashed.clone());
+            assert_eq!(live(&read), !outlined, "{what}: {read:?}");
+            assert_eq!(read.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), !outlined, "{what}: {read:?}");
+            // Inside the tight curve, the letters after the first are read about half a point further
+            // along it, a third of the stroke's width.
+            assert!(outlined || !inside, "{what}: compared at the spacing it is read with");
+            let (read, outlined) = saved(&held, dashed.clone());
+            assert!(live(&read) && !outlined, "{what}, at the spacing it is read with: {read:?}");
+        }
     }
 
     /// The path segments of area type's frame count towards the text limit with its text, and so do the
@@ -2940,7 +3206,7 @@ mod tests {
     /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
     fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
         let members = ids.iter().map(|id| doc.node(*id)).collect();
-        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+        w.thread(ids, members, &HashMap::<NodeId, ()>::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
     }
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
@@ -2948,6 +3214,43 @@ mod tests {
         assert!(add_thread(w, doc, ids), "written as a story");
         assert_eq!(w.threaded(ids[0]), Some((0, 0)), "the first story, its first frame");
         w.take_lost()
+    }
+
+    /// Writes the thread `ids` of `doc`, its frames in `styled` with an art style; the story and frame
+    /// of its first frame, `None` when it isn't written as one story.
+    fn place_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId], styled: &HashMap<NodeId, String>) -> Option<(usize, usize)> {
+        let members = ids.iter().map(|id| doc.node(*id)).collect();
+        let written = w.thread(ids, members, styled, Affine::IDENTITY, &|_| true, &HashSet::new());
+        assert_eq!(w.threaded(ids[0]).is_some(), written);
+        w.threaded(ids[0])
+    }
+
+    /// A thread with a frame that has a stroke of its own is written only with all the attributes of
+    /// its story, which the frame's drawn look shows, and keeps them when a later story takes the
+    /// room; without room for them nothing of it is left behind.
+    #[test]
+    fn a_thread_with_a_styled_frame_keeps_its_options_or_isnt_written() {
+        let run = |text: &str| vec![TextRun::new(text, CharStyle { kerning: Some(-40.0), ..CharStyle::default() })];
+        let (mut doc, ids) = threaded(vec![area(0.0, run("One "), ParaStyle::default()), area(100.0, run("two"), ParaStyle::default())]);
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        doc.node_mut(ids[1]).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+        let styled = HashMap::from([(ids[1], "Style".to_owned())]);
+        assert_eq!(place_thread(&mut TextDoc::default(), &doc, &ids, &HashMap::new()), None, "no style holds the stroke");
+
+        let mut whole = TextDoc::default();
+        assert_eq!(place_thread(&mut whole, &doc, &ids, &styled), Some((0, 0)));
+        assert!(!whole.take_lost());
+        assert!(story_text(&whole, 0).contains(" /8 <<"));
+        // The room its options take isn't there for a story after it.
+        assert_eq!(whole.options, (0, 0));
+        assert!(whole.kept.contains(&0));
+
+        let room = crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - whole.doc_values;
+        let mut full = TextDoc { doc_values: room + 1, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut full, &doc, &ids, &styled), None, "no room for its kerning");
+        assert_eq!((full.doc_values, full.stories.len(), full.frames.len(), full.text_bytes, full.take_lost()), (room + 1, 0, 0, 0, false));
+        let mut exact = TextDoc { doc_values: room, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut exact, &doc, &ids, &styled), Some((0, 0)));
     }
 
     /// Type with more runs of manual kerning than the reader reads of a story is written as a story
@@ -3392,9 +3695,36 @@ mod tests {
         }
     }
 
+    /// Type keeps a language of its own where its paragraph style gives another, also where the stories
+    /// are written without their options: without the key it would have the paragraph style's.
+    #[test]
+    fn type_without_its_options_keeps_its_language_over_its_paragraph_style() {
+        use vectorcraft_doc::TextStyleDef;
+        let mut def = TextStyleDef::new("Body", serde_json::Map::new());
+        def.char_attrs.insert("language".into(), "de".into());
+        let mut doc = Document::new(400.0, 200.0);
+        doc.para_styles = vec![def].into();
+        for (language, written) in [("fr", [1, 0]), ("de", [0, 0])] {
+            let mut w = TextDoc::for_document(&doc);
+            w.set_para_styles(&doc, 1.0);
+            w.set_char_styles(&doc);
+            assert!(!w.set_para_characters(&doc), "nothing is lost");
+            w.options_dropped = true;
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle { language: Some(language.into()), ..CharStyle::default() });
+            t.set_all_paras(ParaStyle { style_name: Some("Body".into()), ..ParaStyle::default() });
+            assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(0), false), "{language}");
+            let story = story_text(&w, 0);
+            assert_eq!(["/38 2 ", "/38 4 "].map(|key| story.matches(key).count()), written, "{language}: {story}");
+            // In a paragraph whose style gives no language, it is an option like others.
+            t.set_all_paras(ParaStyle::default());
+            assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(1), true), "{language}");
+            assert!(!story_text(&w, 1).contains("/38 "), "{language}: {}", story_text(&w, 1));
+        }
+    }
+
     /// Type is taken back past a thread that can't be written as a story, so the story before it has
-    /// its options and tab stops again. Past a thread that is written, whose frames name its story,
-    /// nothing is taken back.
+    /// its options and tab stops again. A thread that is written is taken back with its story, which it
+    /// gets again when its frames are next written.
     #[test]
     fn type_is_taken_back_past_a_thread_that_is_not_written() {
         let tabs = vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }];
@@ -3429,7 +3759,29 @@ mod tests {
         let mark = w.written();
         write_thread(&mut w, &doc, &ids);
         w.take_back(mark);
+        assert_eq!((w.stories.len(), w.frames.len()), (0, 0));
+        write_thread(&mut w, &doc, &ids);
         assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
+    }
+
+    /// Whether a thread's patterns are held is forgotten with the art it was found for, so they are
+    /// looked at again when the thread is next written; that of a thread looked at before stays.
+    #[test]
+    fn a_threads_patterns_are_looked_at_again_once_its_art_is_taken_out() {
+        // GUARDS: a thread whose patterns had no room beside its drawn look stayed outlines without it.
+        let mut w = TextDoc::default();
+        let [before, since] = [[NodeId(1), NodeId(2)], [NodeId(3), NodeId(4)]];
+        w.set_thread_held(&before, false);
+        let mark = w.written();
+        w.set_thread_held(&since, false);
+        w.set_thread_held(&before, false);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), Some(false)));
+        w.look_again(mark);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), None));
+        w.set_thread_held(&since, true);
+        assert_eq!(w.thread_held(&since), Some(true));
+        w.look_again(mark);
+        assert_eq!(w.thread_held(&since), None);
     }
 
     /// A thread without characters has the size, paint and paragraph settings of its first frame, and

@@ -84,6 +84,9 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 
 #[test]
 fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    if !super::in_own_process("tests::recovery::a_recovered_document_uses_fonts_beside_its_original_file") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
     let folder = dir.join("Fonts");
     std::fs::create_dir(&folder).unwrap();
@@ -99,6 +102,7 @@ fn a_recovered_document_uses_fonts_beside_its_original_file() {
     drop(s);
 
     let mut s = relaunch(&store);
+    crate::tests::stop_font_search_clock();
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
     assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
@@ -463,6 +467,7 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     let (mut s, store) = session();
     s.doc_mut().unwrap().path = Some("/art/Poster.eps".into());
     s.doc_mut().unwrap().imported_from = Some("/art/Poster.eps".into());
+    s.doc_mut().unwrap().also_imported_from = vec!["/art/Second.ttf".into()];
     s.doc_mut().unwrap().import_losses = vec!["hidden layers have art this can't read".into()];
     s.execute("file.recovery.save", &json!({})).unwrap();
     drop(s);
@@ -471,6 +476,7 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     s.execute("file.recovery.restore", &json!({})).unwrap();
     let st = s.doc().unwrap();
     assert_eq!(st.imported_from.as_deref(), Some("/art/Poster.eps"));
+    assert_eq!(st.also_imported_from, ["/art/Second.ttf"]);
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
 }
 
@@ -517,9 +523,10 @@ fn a_document_of_a_file_replaced_as_it_opened_does_not_stand_for_it() {
     let stamp = SourceFile::stamp_of(&name);
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
-    let file = cmd::fileio::read_for_open(&name, &read, Some(name.clone()), &json!(null), false, false).unwrap();
+    let from = cmd::fileio::ReadFrom { path: Some(name.clone()), stamp };
+    let file = cmd::fileio::read_stamped_for_open(&name, (&read).into(), from, &json!(null), false, false, false).unwrap();
     let mut s = Session::new();
-    cmd::fileio::open_read(&mut s, file.read_when(stamp)).unwrap();
+    cmd::fileio::open_read(&mut s, file).unwrap();
     assert_eq!(s.index_of_file(|file| file == name, true), None);
     std::fs::remove_file(&path).unwrap();
 }
@@ -562,6 +569,42 @@ fn a_converted_file_is_told_from_one_of_its_size_by_its_exact_time() {
         assert_eq!(found(&s), same, "restored, {read:?}, now {now:?}");
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// A copy keeps every file the document was read from; one that names only the first, as copies
+/// without `other_losses` do, restores that one.
+#[test]
+fn a_restored_copy_asks_about_each_file_it_was_read_from() {
+    use vectorcraft_engine::cmd::fileio::overwrite_losses;
+
+    let (mut s, store) = session();
+    let st = s.doc_mut().unwrap();
+    st.path = Some("/art/Poster.svg".into());
+    st.imported_from = Some("/art/Poster.eps".into());
+    st.import_losses = vec!["hidden layers".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": "/art/Poster.svg", "losses": ["a filter"]}]})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let lost = |s: &Session, file: &str| overwrite_losses(s.doc().unwrap(), file, &json!({})).map(<[String]>::to_vec);
+
+    let entry = |extension: &str| store.list().unwrap().into_iter().find(|name| name.ends_with(extension)).unwrap();
+    let (details, copy) = (entry(".json"), entry(".vectorcraft"));
+    let mut meta: serde_json::Value = serde_json::from_slice(&store.read(&details).unwrap()).unwrap();
+    let bytes = store.read(&copy).unwrap();
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(lost(&s, "/art/Poster.eps"), Some(vec!["hidden layers".to_string()]));
+    assert_eq!(lost(&s, "/art/Poster.svg"), Some(vec!["a filter".to_string()]));
+    assert_eq!(lost(&s, "/art/Other.svg"), None);
+
+    assert!(meta.as_object_mut().unwrap().remove("other_losses").is_some(), "{meta}");
+    let store = Arc::new(MemoryStore::default());
+    store.write(&details, &serde_json::to_vec(&meta).unwrap()).unwrap();
+    store.write(&copy, &bytes).unwrap();
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(lost(&s, "/art/Poster.eps"), Some(vec!["hidden layers".to_string()]));
+    assert_eq!(lost(&s, "/art/Poster.svg"), None);
 }
 
 /// A restored copy of a PDF opened with its text as outlines reverts to the PDF that way.

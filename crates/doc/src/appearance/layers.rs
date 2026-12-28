@@ -23,6 +23,11 @@ impl Effect {
                     && self.params.get("background").and_then(serde_json::Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("white"))))
     }
 
+    /// Whether this is a visible Rasterize effect with Create Clipping Mask.
+    pub(crate) fn clips_to_outline(&self) -> bool {
+        self.visible && self.id == "rasterize" && crate::random_transform::flag(&self.params, "clippingMask", false)
+    }
+
     /// Whether this effect gives an image's fill or stroke a shape to paint: it is a visible
     /// Convert to Shape or Outline Object.
     pub fn gives_image_shape(&self) -> bool {
@@ -35,9 +40,10 @@ impl Effect {
 
     /// Whether the group of an object's art carries this effect of the object, for an object that is
     /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
-    /// effect does nothing on such an object, but would combine the pieces of its art in the group,
-    /// so it stays off it. With a 3D effect it combines the faces of any object but a symbol instance,
-    /// and the group carries it ([`crate::Node::effects_as_group`]).
+    /// effect would combine the pieces of the art in the group, so it stays off it: it does nothing on
+    /// such an object, and the outlines of type are already what it makes of the letters
+    /// ([`crate::Node::combines_letters`]). With a 3D effect it combines the faces of any object but a
+    /// symbol instance, and the group carries it ([`crate::Node::effects_as_group`]).
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
@@ -61,6 +67,10 @@ pub struct FillLayer {
     /// independently of object ids; serialization and paint evaluation leave it out.
     #[serde(skip)]
     pub source_inks: super::PaintSources,
+    /// The inks of a piece of a gradient mesh that one swatch link can't hold, kept while a
+    /// separation is prepared ([`super::with_mesh_inks`]). Never saved.
+    #[serde(skip)]
+    pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -81,6 +91,9 @@ pub struct FillLayer {
     /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
     #[serde(skip)]
     pub open: crate::open_fills::OpenFill,
+    /// The subpaths that this fill paints, where its path no longer tells them. Never saved.
+    #[serde(skip)]
+    pub part: Option<std::sync::Arc<crate::open_fills::FillPart>>,
 }
 
 impl FillLayer {
@@ -96,6 +109,7 @@ impl FillLayer {
             paint,
             plate_source: None,
             source_inks: None,
+            mesh_inks: None,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,
@@ -103,6 +117,7 @@ impl FillLayer {
             overprint: false,
             darkened: false,
             open: Default::default(),
+            part: None,
         }
     }
 }
@@ -156,7 +171,9 @@ pub struct StrokeLayer {
     pub brush: Option<String>,
     /// This stroke's own brush settings (the Brushes panel's Options of Selected Object): brush
     /// definition fields, by their `brush.options` names, that replace the brush's values on this
-    /// stroke only. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads them.
+    /// stroke only, and an Art brush's `art_scale`, the scale and guides a path of a `.ai` file has
+    /// apart from its brush's. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads
+    /// them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub brush_options: serde_json::Map<String, serde_json::Value>,
     /// Whether a supporting brush uses the stroke's width profile as its size source.

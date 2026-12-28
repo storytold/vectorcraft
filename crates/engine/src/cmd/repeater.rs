@@ -27,7 +27,7 @@ use vectorcraft_doc::repeater::{
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
 use vectorcraft_render::effects::{
     appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
@@ -35,7 +35,7 @@ use vectorcraft_render::effects::{
 
 use super::textwrap::WrapRefreshBudget;
 
-use super::patterncmds::{is_repeater, roots, selected_repeats};
+use super::patterncmds::{is_repeater, readable_roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, given, has_doc, has_selection, id_param, number_or, switch_or};
 
 pub(crate) mod last;
@@ -624,6 +624,23 @@ fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
     doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
 }
 
+/// Whether any object in the art that [`refresh_stored_inline_wrap`] resolves has text wrap options.
+pub(crate) fn stored_art_has_wrap(doc: &Document) -> bool {
+    let mut found = false;
+    let mut look = |n: &Node| found |= n.extras().wrap.is_some();
+    for root in definition_roots(doc).chain(stored_patterns(doc).flat_map(|tile| tile.art.iter())) {
+        walk_with_masks(root, &mut look);
+    }
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                walk_with_masks(&mask.art, &mut look);
+            }
+        });
+    }
+    found
+}
+
 /// Inline measurement updates placed text children without resolving the text that wraps
 /// around them. Return whether stored art changed and whether resolving its wrap changed any
 /// more art, so another inline measurement is needed only after a layout actually changes.
@@ -1183,7 +1200,7 @@ fn first_choice(s: &Session, p: &Value, cmd: &str) -> Result<Option<bool>> {
 /// An error gives the reason it cannot make a Repeater.
 fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGrid, Option<RepeaterGrid>)> {
     const C: &str = "object.repeater.make";
-    let mut roots = roots(s, p, C)?;
+    let mut roots = readable_roots(s, p, C)?;
     if let Some(template) = template_id(p, C)? {
         roots.retain(|id| *id != template);
     }
@@ -1193,9 +1210,17 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     let start = last::start(s, p, C)?;
     let st = s.doc()?;
     let doc = &st.doc;
+    let root_ids: HashSet<_> = roots.iter().copied().collect();
+    let ids: HashSet<_> = super::ids_param(p, "ids", C)?.unwrap_or_default().into_iter().collect();
+    let boundary_id = id_param(p, "boundary");
+    // Check a member when it supplies a compound root or names that root as the boundary.
+    let checked = ids.iter().copied().chain(boundary_id).filter(|id| {
+        let compound = super::path::compound_or_self(doc, *id);
+        compound != *id && root_ids.contains(&compound) && (Some(*id) == boundary_id || !ids.contains(&compound))
+    });
     let all_editable = {
         let editable = doc.editable();
-        roots.iter().all(|id| editable(*id))
+        checked.chain(roots.iter().copied()).all(editable)
     };
     if !all_editable {
         return Err(bad(C, "each object must be editable"));
@@ -1217,10 +1242,12 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
         }
         Some(v) => {
             let id = id_param(p, "boundary").ok_or_else(|| bad(C, format!("`boundary` must be an object id, not {v}")))?;
-            if !roots.contains(&id) {
+            // A path of a compound path stands for the compound path, as it does among the objects.
+            let object = super::path::compound_or_self(doc, id);
+            if !root_ids.contains(&object) {
                 return Err(bad(C, format!("the boundary {} is not one of the objects", id.0)));
             }
-            id
+            object
         }
     };
     if !doc.node(boundary).is_some_and(boundary_kind) {

@@ -1,4 +1,4 @@
-use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::entries::{Drawn, Inputs, LettersGrid, Made, raster_bytes};
 use super::work::RasterCharge;
 use super::{
     Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) use vectorcraft_doc::appearance::MAX_RASTERIZE;
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -53,10 +55,6 @@ pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
     px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
 }
 
-/// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
-/// draws the content again inside the one after it.
-pub(super) const MAX_RASTERIZE: usize = 16;
-
 /// The columns and rows of the image Rasterize `r` makes over `rect` (whole pixels of the image,
 /// `line` points wide at the document's raster effects resolution). `None` when the image would
 /// hold more than [`PIXEL_BUDGET`] pixels or be wider or taller than [`crate::MAX_RASTER_SIDE`].
@@ -65,6 +63,18 @@ pub(super) fn image_size(r: &effects::Rasterize, rect: Rect, line: f64) -> Optio
     let (cols, rows) = ((rect.width() / cell).round(), (rect.height() / cell).round());
     let side = f64::from(crate::MAX_RASTER_SIDE);
     (cols >= 1.0 && rows >= 1.0 && cols <= side && rows <= side && cols * rows <= rasterize_budget()).then_some((cols as u16, rows as u16))
+}
+
+/// The view and the edge smoothing that the image Rasterize `r` makes over `rect` draws its art with
+/// (`line` points a row at the document's raster effects resolution): the effect's own
+/// anti-aliasing, whatever the view or the export draws with.
+pub(super) fn image_grid(r: &effects::Rasterize, rect: Rect, line: f64) -> LettersGrid {
+    let anti_alias = match (r.anti_alias, r.hinted) {
+        (false, _) => crate::AntiAlias::None,
+        (true, true) => crate::AntiAlias::Type,
+        (true, false) => crate::AntiAlias::Art,
+    };
+    (r.to_pixels(rect, line), anti_alias)
 }
 
 #[cfg(test)]
@@ -1103,20 +1113,37 @@ pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
 /// document's raster grid lines `line` apart; `None` when anywhere in the object.
+/// The distance excludes pixel-size adjustments such as [`RasterFx::narrow_step_extra`]. A Drop
+/// Shadow's is around the place its offset takes the content from; [`RasterFx::carries`] counts both.
 pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
+        RasterFx::Feather { radius: blur }
+        | RasterFx::GaussianBlur { radius: blur, .. }
+        | RasterFx::DropShadow { blur, .. }
+        | RasterFx::OuterGlow { blur, .. }
+        | RasterFx::InnerGlow { blur, .. } => Some(1.5 * blur + fx.silhouette_growth(line)),
         RasterFx::Pixel(p) => p.reach(line),
         RasterFx::Rasterize(r) => Some(r.reach()),
-        _ => Some(0.0),
+    }
+}
+
+/// Does what `fx` draws depend on the pixels of the content before it? Not for a shadow or glow at
+/// zero opacity, nor for an Inner Glow cast by the outline of paths (`from_outline`).
+pub(super) fn shows_pixels(fx: &RasterFx, from_outline: bool) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
+        RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0 && !from_outline,
+        _ => true,
     }
 }
 
 /// How far (device pixels, `px` document units wide) around a view of `size` device pixels the
 /// raster [`Renderer::pixel_content`] crops to it holds what `effects` look at, with raster grid
-/// lines `line` apart, and how many device pixels wide that raster's pixels get at most (1 when no
-/// effect looks across pixels whatever their size). `None` when an effect looks anywhere in the
-/// object, or when no raster within `budget` pixels holds all the pixels the effects look across.
+/// lines `line` apart. The margin includes two spare device pixels, and a whole pixel of the raster
+/// for each step of an effect ([`RasterFx::neighbor_steps`]) narrower than that pixel. Also returns the
+/// raster's maximum pixel width in device pixels (1 when no effect looks across pixels whatever
+/// their size and no step is narrower than them). `None` when an effect looks anywhere in the object,
+/// or when no raster within `budget` holds the pixels the effects look across.
 pub(super) fn view_margin<'a>(
     effects: impl IntoIterator<Item = &'a RasterFx>,
     line: f64,
@@ -1125,15 +1152,31 @@ pub(super) fn view_margin<'a>(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let (mut margin, mut pixels) = (2.0, 0.0);
+    // How far each step of each effect looks, and how much of that the margin holds, in device pixels.
+    let mut steps = Vec::new();
     for fx in effects {
-        margin += looks_around(fx, line)? / px;
+        let looks = looks_around(fx, line)? / px;
+        margin += looks;
         pixels += fx.pixels_around();
+        steps.extend(fx.neighbor_steps(line).into_iter().map(|step| (step / px, looks.min(step / px))));
+    }
+    let widest = |margin: f64, pixels: f64| widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget);
+    let Some(mut wide) = widest(margin, pixels) else { return (pixels <= 0.0).then_some((margin, 1.0)) };
+    // A step narrower than a pixel reads one pixel instead of its reach. Holding that pixel can make
+    // the pixels wider than the next step's reach too, so the narrowest steps come first.
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (reach, held) in steps {
+        if wide <= reach {
+            break;
+        }
+        margin -= held;
+        pixels += 1.0;
+        wide = widest(margin, pixels)?;
     }
     if pixels <= 0.0 {
         return Some((margin, 1.0));
     }
-    let widest = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget)?;
-    Some((margin + pixels * widest, widest))
+    Some((margin + pixels * wide, wide))
 }
 
 /// The view size and the pixels that [`view_margin`] and [`split_window`] take for a raster cropped
@@ -1169,8 +1212,9 @@ pub(super) fn widest_pixel((w, h): (f64, f64), pixels: f64, budget: f64) -> Opti
 /// what they look at around that, or all of the content, which lies in `whole`, when one of them
 /// looks anywhere in the object.
 pub(super) fn carried_window(visible: Rect, whole: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
+    let grid = effects::PixelGrid { px, line };
     let window = after.iter().try_fold(visible, |w, fx| {
-        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.pixels_around() * px;
+        let o = fx.carries(w).max(looks_around(fx, line)?) + fx.narrow_step_extra(grid) + fx.pixels_around() * px;
         Some(w.inflate(o, o))
     });
     window.unwrap_or(whole)
@@ -1225,8 +1269,15 @@ pub(crate) struct PixelEntry {
     /// Whether the frame that made this raster was exact ([`Frame::exact_pans`]). Such a raster is
     /// drawn again after whole-pixel pans only, never resampled at a fractional offset.
     pub(super) exact_pans: bool,
-    /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
-    /// the view, sampling phase and rect they were made for, and their top-left against the
+    /// The part of a pixel that its type was put on whole pixels for ([`Frame::type_phase`]): the
+    /// raster is made again at another one. A raster with [`Self::pan`] draws resampled there
+    /// instead, and holds the part of the last frame that drew it, as its view copy does.
+    pub(super) phase: Option<[i64; 2]>,
+    /// The grid that its type was drawn on, when effects clip to that type
+    /// ([`super::entries::Letters::seen`]). It lies in the document, so a pan leaves it as it is.
+    pub(super) drawn: Option<LettersGrid>,
+    /// For a raster with [`Self::pan`], its pixels resampled to the device pixels of the last frame
+    /// that drew it, the view, sampling phase and rect they were made for, and their top-left against the
     /// anchor's view position: a frame they serve copies them ([`Renderer::draw_kept`]). Copies
     /// that alone exceed the cache budget are not made. When the cache exceeds its budget,
     /// [`Renderer::trim_fx_rasters`] goes through the frames least recently drawn first, and
@@ -1259,7 +1310,8 @@ pub(crate) struct PixelEntry {
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
-    pub(super) contour_fallbacks: usize,
+    /// The contour gradients in the content, which each draw of this raster counts again.
+    pub(super) contours: crate::contour::ContourCounts,
     pub(crate) stamp: u64,
 }
 

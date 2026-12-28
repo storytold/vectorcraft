@@ -1025,6 +1025,34 @@ fn a_large_filter_region_keeps_the_object_drawn_over_it() {
 }
 
 #[test]
+fn input_only_primitives_keep_clear_input_clear() {
+    let w = 8;
+    for primitives in [
+        r#"<feOffset in="SourceGraphic" dx="1"/>"#,
+        r#"<feGaussianBlur in="SourceAlpha" stdDeviation="1"/>"#,
+        r#"<feOffset in="FillPaint"/>"#,
+        r#"<feMerge><feMergeNode in="BackgroundImage"/></feMerge>"#,
+        r#"<feOffset in="unknown"/><feOffset in="unknown"/>"#,
+        r#"<feOffset result="shifted"/><feMerge><feMergeNode in="shifted"/><feMergeNode/></feMerge>"#,
+        r#"<feMorphology operator="erode" radius="1"/>"#,
+        r#"<feTile/>"#,
+        r#"<feDropShadow flood-color="red"/>"#,
+        r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
+        r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
+    ] {
+        let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(f.needs_input(), "{primitives}");
+        let mut pixels = vec![0; w * w * 4];
+        f.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
+        assert_eq!(pixels, vec![0; w * w * 4], "{primitives}");
+    }
+    let flood = filter(json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
+    assert!(!flood.needs_input());
+    let blended = filter(json!({"xml": r#"<filter id="f"><feFlood/><feBlend in2="SourceGraphic"/></filter>"#}));
+    assert!(!blended.needs_input());
+}
+
+#[test]
 fn draws_nothing_new_without_content_or_a_readable_filter() {
     let w = 8;
     let mut empty = vec![0; w * w * 4];
@@ -1496,6 +1524,31 @@ fn an_image_is_written_with_an_xlink_reference() {
     assert_eq!(out, format!(r#"<filter id="i"><feImage xlink:href="{data}"/></filter>"#));
     assert!(f.writes_as_svg11());
     assert_eq!(check(&out), Ok("i".into()), "the written form reads back");
+}
+
+/// Tabs and line breaks in an image's URL mean nothing, in its scheme and type too. The filter as
+/// it is drawn and written has none, since XML would read them back as spaces.
+#[test]
+fn an_images_url_is_read_without_its_tabs_and_line_breaks() {
+    let body = base64(&png_claiming(2, 2));
+    let (start, end) = body.split_at(8);
+    for (prefix, read) in [("da&#9;ta:image/png", "data:image/png"), ("DA&#13;&#10;TA:ima&#10;ge/p&#9;ng", "DATA:image/png")] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="i"><feImage href="{prefix};base64,{start}&#10;{end}"/></filter>"#) }));
+        let url = format!("{read};base64,{body}");
+        assert_eq!(f.xml(), format!(r#"<filter id="i"><feImage href="{url}"/></filter>"#), "{prefix}");
+        assert_eq!(f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)), Some(format!(r#"<filter id="i"><feImage xlink:href="{url}"/></filter>"#)));
+    }
+    for refused in [
+        "java&#9;script:x()",
+        "fi&#10;le:///photo.png",
+        "da&#9;ta:image/svg+xml;base64,PHN2Zy8+",
+        "da&#9;ta:;base64,AAAA",
+        "da ta:image/png;base64,AAAA",
+        "da&#9;ta:image/png",
+    ] {
+        let e = check(&format!(r#"<filter id="i"><feImage href="{refused}"/></filter>"#)).expect_err(refused);
+        assert!(e.contains("WebP data: URLs"), "{refused}: {e}");
+    }
 }
 
 /// SVG 1.1 has no `feDropShadow`: it is written as the primitives Filter Effects gives as its

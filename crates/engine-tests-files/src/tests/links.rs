@@ -3237,8 +3237,8 @@ fn confined_editing_copies_check_the_images_of_placed_documents() {
 }
 
 /// Export for Screens rows of one document that hold the art of its placed documents are each
-/// checked: a native file of a version without placed documents leaves out the art of a placed file's
-/// brush, which a `.ai` file holds.
+/// checked: a native file that keeps the placed document names no image of that file's brush, which a
+/// `.ai` file and a native file of a version without placed documents hold.
 #[test]
 fn confined_screens_rows_each_check_the_art_of_placed_documents() {
     use crate::file_access::{AutomationRoots, confine};
@@ -3251,12 +3251,15 @@ fn confined_screens_rows_each_check_the_art_of_placed_documents() {
     photo_brush_source(&src, &photo, false, true);
     let mut s = session();
     place(&mut s, &src);
-    let native = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
+    let native = json!({"format": "vectorcraft"});
+    let older = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
     let mut export = |rows: Value| confine(roots.as_ref(), || s.execute("document.exportForScreens", &json!({"zip": true, "formats": rows})));
     let r = export(json!([native]));
     assert!(r.is_ok(), "the native file names no image: {:?}", r.err());
-    let e = export(json!([native, {"format": "ai"}])).expect_err("the .ai file names the brush's image").to_string();
-    assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+    for (what, row) in [("the .ai file", json!({"format": "ai"})), ("the older native file", older)] {
+        let e = export(json!([native, row])).expect_err(what).to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{what}: {e}");
+    }
 }
 
 /// A confined caller's native file of a version without placed documents: the relative path kept of
@@ -3449,6 +3452,185 @@ fn confined_svg_output_checks_the_images_drawn_for_pixel_effects() {
     assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects.is_empty());
     let e = confine(roots.as_ref(), || s.execute("document.serialize", &json!({"format": "svg"}))).unwrap_err().to_string();
     assert!(e.contains("a linked image file is outside the read roots"), "{e}");
+}
+
+/// How many notes about a linked image written as its preview `document.serialize` gives for `p`.
+fn preview_notes(s: &mut Session, p: &Value) -> usize {
+    let r = s.execute("document.serialize", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+    notes.iter().filter(|w| w.as_str().unwrap().contains("1 linked image output as its preview")).count()
+}
+
+/// A document moved to another folder with its linked photo: every export finds the photo by its
+/// relative path from the document.
+#[test]
+fn exports_find_a_moved_photo_by_its_relative_path() {
+    let dir = Folder::new("export-relative-link");
+    let (photo, saved) = (dir.file("before/photo.png"), dir.file("before/art.vectorcraft"));
+    let (moved_photo, moved) = (dir.file("after/photo.png"), dir.file("after/art.vectorcraft"));
+    let bytes = png(320, 160, RED);
+    write(&photo, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    save(&mut s, &saved);
+    write(&moved, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &moved);
+    assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy());
+    let formats = [
+        json!({"format": "svg", "images": "embed"}),
+        json!({"format": "pdf"}),
+        json!({"format": "eps"}),
+        json!({"format": "ai"}),
+        json!({"format": "ai", "aiVersion": "7"}),
+        json!({"format": "png"}),
+        json!({"format": "psd"}),
+        json!({"format": "emf"}),
+    ];
+    for found in [false, true] {
+        if found {
+            write(&moved_photo, &bytes);
+        }
+        for p in &formats {
+            assert_eq!(preview_notes(&mut s, p), usize::from(!found), "{p}, found {found}");
+        }
+    }
+    // A native file for another folder has its links relative to that one, and includes the photo.
+    let copy = dir.file("copy.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": copy, "includeLinked": true})).unwrap();
+    std::fs::remove_file(&moved_photo).unwrap();
+    open(&mut s, &copy);
+    assert!(!s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy(), "the copy holds the photo");
+}
+
+/// Native exports, which go into their file as they are encoded, include a photo found by its
+/// relative path from the document, also a selection that its caller writes later.
+#[test]
+fn native_exports_include_a_moved_photo() {
+    let dir = Folder::new("export-native-relative-link");
+    let (photo, saved) = (dir.file("before/photo.png"), dir.file("before/art.vectorcraft"));
+    let (moved_photo, moved) = (dir.file("after/photo.png"), dir.file("after/art.vectorcraft"));
+    let bytes = png(320, 160, RED);
+    write(&photo, &bytes);
+    let mut s = session();
+    place(&mut s, &photo);
+    save(&mut s, &saved);
+    write(&moved, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &moved);
+    write(&moved_photo, &bytes);
+    s.execute("select.all", &json!({})).unwrap();
+    let params = json!({"format": "vectorcraft", "includeLinked": true});
+    let [all, selection, streamed, prepared] = ["all", "selection", "streamed", "prepared"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    for (command, path) in [("document.export", &all), ("document.exportSelection", &selection)] {
+        s.execute(command, &json!({"path": path, "format": "vectorcraft", "includeLinked": true})).unwrap();
+    }
+    let (_, file) = s.export_native_selection(&params, || Ok(Vec::new())).unwrap();
+    write(&streamed, &file.unwrap());
+    let (_, waiting) = s.prepare_native_selection(&params).unwrap();
+    let mut stream = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        let mut file = Vec::new();
+        fill(&mut file).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))?;
+        write(path, &file);
+        Ok(())
+    };
+    waiting.unwrap().write_with(&prepared, &mut stream, &|| Ok(())).unwrap();
+    std::fs::remove_file(&moved_photo).unwrap();
+    for path in [&all, &selection, &streamed, &prepared] {
+        open(&mut s, path);
+        let previews: Vec<bool> = s.doc().unwrap().doc.images.values().map(|i| i.is_proxy()).collect();
+        assert_eq!(previews, [false], "{path} holds the photo");
+    }
+}
+
+/// The notes count the previews a file draws: a linked image without its file that is hidden, or on
+/// a template layer that the format leaves out, gives none, and the same image shown gives one.
+#[test]
+fn exports_note_a_missing_image_only_when_it_shows() {
+    let dir = Folder::new("export-hidden-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    write(&photo, &png(330, 160, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    let formats = [
+        json!({"format": "svg", "images": "embed"}),
+        json!({"format": "pdf", "preserveEditing": false}),
+        json!({"format": "eps"}),
+        json!({"format": "png"}),
+        json!({"format": "emf"}),
+    ];
+    for p in &formats {
+        assert_eq!(preview_notes(&mut s, p), 1, "{p}, shown");
+    }
+    // A file that keeps hidden art, or the editing copy of all the art, holds the preview.
+    let kept = [
+        json!({"format": "svg", "images": "embed", "hiddenLayers": true}),
+        json!({"format": "eps", "editableEps": true}),
+        json!({"format": "ai"}),
+        json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "layer"}),
+    ];
+    s.execute("object.hide", &json!({"ids": [id.0]})).unwrap();
+    let left_out = json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"});
+    for p in formats.iter().chain([&left_out]) {
+        assert_eq!(preview_notes(&mut s, p), 0, "{p}, hidden");
+    }
+    for p in &kept {
+        assert_eq!(preview_notes(&mut s, p), 1, "{p}, hidden");
+    }
+    s.execute("object.showAll", &json!({})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.setProps", &json!({"ids": [layer.0], "template": true})).unwrap();
+    for p in &formats[..2] {
+        assert_eq!(preview_notes(&mut s, p), 0, "{p}, on a template layer");
+    }
+    assert_eq!(preview_notes(&mut s, &json!({"format": "ai", "aiVersion": "7"})), 1, "a legacy .ai file holds template layers");
+}
+
+/// A PSD layer record holds the pixels of an object at no opacity, so an image without its file that is a
+/// layer of its own gives its note. In the pixels of the layer it is on, and in a flat file, it doesn't show.
+#[test]
+fn a_psd_notes_a_missing_image_at_no_opacity_in_a_layer_of_its_own() {
+    let dir = Folder::new("export-psd-opacity-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    write(&photo, &png(350, 160, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().opacity, 0.0);
+    for (p, noted) in
+        [(json!({"format": "psd", "maxEditability": true}), 1), (json!({"format": "psd"}), 0), (json!({"format": "psd", "layers": false}), 0)]
+    {
+        assert_eq!(preview_notes(&mut s, &p), noted, "{p}");
+    }
+}
+
+/// A linked image without its file gives no note in the export of an artboard it is not on.
+#[test]
+fn an_export_of_one_artboard_notes_no_missing_image_of_another() {
+    let dir = Folder::new("export-artboard-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    write(&photo, &png(340, 160, RED));
+    let mut s = session();
+    place(&mut s, &photo);
+    s.execute("artboard.new", &json!({"x": 3000, "y": 0, "width": 400, "height": 400})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 3010, "y": 10, "width": 50, "height": 20})).unwrap();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    for (range, noted) in [("1", 1), ("2", 0)] {
+        for format in ["svg", "pdf", "eps", "png", "psd", "emf"] {
+            let p = json!({"format": format, "images": "embed", "range": range});
+            assert_eq!(preview_notes(&mut s, &p), noted, "{p}");
+        }
+    }
 }
 
 #[test]

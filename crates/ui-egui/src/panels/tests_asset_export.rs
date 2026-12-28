@@ -11,10 +11,11 @@ use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states, thumb_image};
+use super::asset_export::{menu_rows, menu_states};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
+use vectorcraft_ui_dialogs::panels::asset_export::testing::thumb_image;
 
 include!("../tests/support/panels/tests_asset_export.rs");
 

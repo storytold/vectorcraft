@@ -12,6 +12,10 @@ pub(super) const TYPE_LEFT_OUT: &str = "text objects of kinds VectorCraft doesn'
 
 pub(super) const ART_LEFT_OUT: &str = "hidden layers have art this can't read";
 
+/// Symbols with type that isn't made, or that is to come in as outlines, and those that hold an instance
+/// of one, left out. Their names follow.
+pub(crate) const SYMBOLS_LEFT_OUT: &str = "symbols with type that wasn't made from the file's text document are left out";
+
 /// The page's type that no text object takes, left out.
 pub(super) const PAGE_TYPE_LEFT_OUT: &str = "some of the page's type has no text object in the layers, so it is left out";
 
@@ -19,7 +23,7 @@ pub(super) const PAGE_TYPE_LEFT_OUT: &str = "some of the page's type has no text
 pub(super) const PAGE_TYPE_UNCHECKED: &str =
     "the page's type wasn't checked against the text objects, as there is too much of it: some of it may have no text object";
 
-pub(super) const LAYERS_UNREAD: &str = "the file's layers weren't read";
+pub(crate) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 
 /// Objects of the layers replaced with the page's art where they drew differently from it,
 /// followed by the layers they are on.
@@ -27,7 +31,8 @@ pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from th
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
 /// layers that could not be read, the look of type whose art style wasn't read, glyphs of a font it
-/// carries that aren't drawn, or the page's type that no text object takes or may not take)?
+/// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
+/// in the document, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -36,12 +41,16 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
-        || note == ai::TYPE_STYLE_UNREAD
+        || note.contains(SYMBOLS_LEFT_OUT)
+        || note.ends_with(ai::TYPE_STYLE_UNREAD)
+        || note.ends_with(ai::NESTED_MASK_LEFT_OUT)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(crate::import::text::TOO_MANY_TABLES)
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
+        || note.ends_with(crate::import::text::NEAR_CMAP)
+        || note.ends_with(crate::import::text::UNMAPPED_CMAP)
         || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))

@@ -5,6 +5,7 @@
 //! skewed user space), its object bounding box is the box of the drawn pixels, and it runs at the
 //! Document Raster Effects resolution when the view shows the object at a finer one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -15,6 +16,7 @@ use serde_json::Value;
 use usvg::roxmltree;
 use vectorcraft_doc::SvgFilter;
 
+use crate::dataurl::{is_raster_data_url, without_breaks};
 use crate::pixel::PixelSpace;
 use crate::util::{num, text};
 
@@ -182,15 +184,9 @@ const STYLE_PROPERTIES: [&str; 5] = ["color", "color-interpolation-filters", "fl
 /// The `image-rendering` values a filter keeps.
 const IMAGE_RENDERING: [&str; 7] = ["auto", "optimizeQuality", "optimizeSpeed", "smooth", "high-quality", "crisp-edges", "pixelated"];
 
-/// The image types a filter's `data:` URLs may hold.
-const IMAGE_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
-
-/// Is `v` a `data:` URL of a PNG, JPEG, GIF or WebP image, by its media type?
-fn image_data_url(v: &str) -> bool {
-    let v = v.trim_start();
-    let Some(rest) = v.get(..5).filter(|s| s.eq_ignore_ascii_case("data:")).and_then(|_| v.get(5..)) else { return false };
-    let media = rest.split([';', ',']).next().unwrap_or_default().trim().to_ascii_lowercase();
-    IMAGE_TYPES.contains(&media.as_str())
+/// The value of attribute `a` as a rebuilt filter holds it: a link without tabs and line breaks.
+fn rebuilt_value(a: roxmltree::Attribute) -> String {
+    if a.name() == "href" { without_breaks(a.value()) } else { a.value().to_string() }
 }
 
 /// `v` written as an XML attribute value.
@@ -211,11 +207,12 @@ fn rebuilt(f: roxmltree::Node) -> String {
 fn write_rebuilt(n: roxmltree::Node, out: &mut String) {
     let name = n.tag_name().name();
     let mut attrs: Vec<(&str, String)> = vec![];
+    let mut taken = HashSet::new();
     // An attribute without a prefix comes first, as usvg takes it.
     for ns in [None, Some(SVG_NS), Some(XLINK_NS)] {
         for a in n.attributes().filter(|a| a.namespace() == ns && (ns != Some(XLINK_NS) || a.name() == "href")) {
-            if FILTER_ATTRIBUTES.contains(&a.name()) && !attrs.iter().any(|(k, _)| *k == a.name()) {
-                attrs.push((a.name(), a.value().to_string()));
+            if FILTER_ATTRIBUTES.contains(&a.name()) && taken.insert(a.name()) {
+                attrs.push((a.name(), rebuilt_value(a)));
             }
         }
     }
@@ -460,6 +457,12 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
         }
     }
     drawn
+}
+
+/// Whether every primitive preserves transparency. Inputs read the source or earlier results,
+/// with unknown names reading the previous result or the source on the first primitive.
+fn needs_input(f: roxmltree::Node) -> bool {
+    primitives_of(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
 }
 
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
@@ -770,7 +773,7 @@ fn checked_form(xml: &str) -> Result<(String, String), String> {
         if let Some(a) = n.attributes().find(|a| a.name().get(..2).is_some_and(|on| on.eq_ignore_ascii_case("on"))) {
             return Err(format!("an SVG filter has no event attributes such as {}", a.name()));
         }
-        if n.attributes().any(|a| a.name() == "href" && !image_data_url(a.value())) {
+        if n.attributes().any(|a| a.name() == "href" && !is_raster_data_url(a.value())) {
             return Err("an SVG filter's images are PNG, JPEG, GIF or WebP data: URLs".into());
         }
     }
@@ -1614,6 +1617,7 @@ pub struct SvgFilterFx {
     box_units: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
+    needs_input: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
     /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
     /// is drawn over its result at the raster's own pixels.
@@ -1854,7 +1858,8 @@ impl SvgFilterFx {
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, under, cut })
+        let needs_input = needs_input(f);
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, under, cut })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1971,6 +1976,10 @@ impl SvgFilterFx {
     /// document's (`scale` 1, no `axes`)?
     pub fn moves_only(&self) -> bool {
         self.scale == 1.0 && self.axes == Affine::IDENTITY
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.needs_input
     }
 
     /// Can SVG import store the filter's user space ([`Self::to_doc`]) again ([`user_space`])? Its

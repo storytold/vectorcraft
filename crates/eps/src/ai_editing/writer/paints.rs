@@ -2,7 +2,7 @@
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, unit};
+use crate::ai_ops::{self, average, tile_flip, unit, written_places};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -108,8 +108,10 @@ thread_local! {
     static TILE_COPY_LIMITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((MAX_TILE_COPIED, MAX_TILE_POINTS)) };
     /// How many pieces of brushes have been made on this thread to check whether tiles hold them.
     static PIECES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many definitions [`GradientDefs::truncate`] has marked unused on this thread.
+    /// How many definitions [`GradientDefs::unuse`] has marked unused on this thread.
     pub(in crate::ai_editing) static GRADIENTS_UNDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Writer::define_pattern`] has written a tile's art on this thread.
+    pub(in crate::ai_editing) static TILES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Are gradients `a` and `b` the same?
@@ -132,6 +134,9 @@ pub(super) struct GradientDefs {
     /// The places in `list` of the definitions the art uses, each once, in the order they were
     /// first used.
     used: Vec<usize>,
+    /// The places in `list` of the definitions made for styles whose objects may be left out
+    /// ([`Self::hold`]): not written unless the art or the palette uses them.
+    held: HashSet<usize>,
 }
 
 /// The state of the gradient definitions that [`Writer::gradient_rollback`] goes back to: how many
@@ -172,6 +177,13 @@ impl GradientDefs {
             .or_else(|| self.ramps.get(&gradient_key(g))?.iter().copied().find(|i| held(i, false)))
     }
 
+    /// Are placed gradients `a` and `b` written with one definition ([`Writer::define_gradient`]): the
+    /// same stops, by the name of the same swatch or of none?
+    pub(super) fn one_definition(&self, a: &GradientPaint, b: &GradientPaint, doc: &Document) -> bool {
+        let (x, y) = (curve_as_stops(&a.gradient, doc), curve_as_stops(&b.gradient, doc));
+        x == y && (a.swatch == b.swatch || self.find(&x, a.swatch.as_deref()) == self.find(&y, b.swatch.as_deref()))
+    }
+
     /// Add `d`, whose name no definition has.
     fn push(&mut self, d: GradientDef) {
         let i = self.list.len();
@@ -185,29 +197,51 @@ impl GradientDefs {
         self.list.push(d);
     }
 
-    /// The name of the definition at place `i`, which the art uses when `used`.
+    /// The name of the definition at place `i`, which the art uses when `used`, else the palette.
     fn name_at(&mut self, i: usize, used: bool) -> Option<String> {
         let d = self.list.get_mut(i)?;
-        if used && !d.used {
+        if !used {
+            self.held.remove(&i);
+        } else if !d.used {
             d.used = true;
             self.used.push(i);
         }
         Some(d.name.clone())
     }
 
-    /// Keep the first `len` definitions, the first `used` of those the art uses as used; the names of
-    /// those removed are free again. Only the definitions used or added since are visited.
-    fn truncate(&mut self, len: usize, used: usize) {
-        for i in self.used.drain(used.min(self.used.len())..) {
-            #[cfg(test)]
-            GRADIENTS_UNDONE.with(|c| c.set(c.get() + 1));
-            if let Some(d) = self.list.get_mut(i) {
+    /// Mark the definitions first used after the first `used` as unused again: their places.
+    fn unuse(&mut self, used: usize) -> Vec<usize> {
+        let places = self.used.split_off(used.min(self.used.len()));
+        #[cfg(test)]
+        GRADIENTS_UNDONE.with(|c| c.set(c.get() + places.len()));
+        for i in &places {
+            if let Some(d) = self.list.get_mut(*i) {
                 d.used = false;
             }
         }
+        places
+    }
+
+    /// Mark the definitions first used after the first `used` as unused until they are used again,
+    /// and hold those added after the first `len`: their places, for [`Writer::use_gradients`].
+    fn hold(&mut self, len: usize, used: usize) -> Vec<usize> {
+        self.held.extend(len..self.list.len());
+        self.unuse(used)
+    }
+
+    /// The definitions written: those the art uses, and the others that aren't held.
+    fn written(&self) -> (Vec<&GradientDef>, Vec<&GradientDef>) {
+        self.list.iter().enumerate().filter(|(i, d)| d.used || !self.held.contains(i)).map(|(_, d)| d).partition(|d| d.used)
+    }
+
+    /// Keep the first `len` definitions, the first `used` of those the art uses as used; the names of
+    /// those removed are free again. Only the definitions used or added since are visited.
+    fn truncate(&mut self, len: usize, used: usize) {
+        self.unuse(used);
         while self.list.len() > len {
             let Some(d) = self.list.pop() else { break };
             self.names.remove(&d.name);
+            self.held.remove(&self.list.len());
             if !d.swatch {
                 // Places are added in order, so the removed definition's is the last of its key's.
                 let key = gradient_key(&d.gradient);
@@ -230,6 +264,14 @@ pub(super) struct PatternDefs {
     names: HashMap<String, usize>,
     /// The names the definitions are written under (no two share one).
     written: HashSet<String>,
+    /// The patterns without a definition because their tiles didn't fit within the object limit, each
+    /// with the number of objects written when its tile was tried last.
+    past_limit: HashMap<String, usize>,
+    /// How many objects each definition written took, those taken back included.
+    sizes: HashMap<String, usize>,
+    /// The places in `list` of the definitions that the art uses and that were written before it did
+    /// (for the palette), each once.
+    used: Vec<usize>,
 }
 
 impl PatternDefs {
@@ -276,9 +318,44 @@ impl PatternDefs {
         self.list.push(p);
     }
 
-    /// Keep the first `len` definitions; the names of those removed are free again. The text of those
-    /// removed.
-    fn truncate(&mut self, len: usize) -> String {
+    /// Are the definitions of the patterns `names`, those without one defined next, among those the
+    /// reader reads, the first [`crate::import::MAX_PATTERNS`]? And do the tiles to define fit, as far
+    /// as their sizes are known from tries before, when `objects` of at most `max` objects are written?
+    fn fit(&self, names: &BTreeSet<&str>, objects: usize, max: usize) -> bool {
+        let (mut last, mut total) = (self.list.len(), objects);
+        for name in names {
+            if let Some(i) = self.find(name) {
+                if i >= crate::import::MAX_PATTERNS {
+                    return false;
+                }
+                continue;
+            }
+            last += 1;
+            // A tile that didn't fit takes more than the room there was.
+            let past = self.past_limit.get(*name).map(|&at| max.saturating_sub(at) + 1);
+            total = total.saturating_add(past.or_else(|| self.sizes.get(*name).copied()).unwrap_or(0));
+        }
+        total <= max && (last == self.list.len() || last <= crate::import::MAX_PATTERNS)
+    }
+
+    /// Is there a definition of pattern `name`? The art uses it when `used`.
+    fn use_defined(&mut self, name: &str, used: bool) -> bool {
+        let Some((i, p)) = self.find(name).and_then(|i| self.list.get_mut(i).map(|p| (i, p))) else { return false };
+        if used && !p.used {
+            p.used = true;
+            self.used.push(i);
+        }
+        true
+    }
+
+    /// Keep the first `len` definitions, and the first `used` of those the art used later as used;
+    /// the names of those removed are free again. Returns the text of those removed.
+    fn truncate(&mut self, len: usize, used: usize) -> String {
+        for i in self.used.drain(used.min(self.used.len())..) {
+            if let Some(p) = self.list.get_mut(i) {
+                p.used = false;
+            }
+        }
         let mut text = String::new();
         for p in self.list.drain(len.min(self.list.len())..) {
             self.names.remove(&p.name);
@@ -289,19 +366,30 @@ impl PatternDefs {
     }
 }
 
-/// The definitions written, and what was counted for them, when a graphic style started
+/// The patterns an art style paints with ([`Writer::style_patterns`]): the names their definitions
+/// are written under, by the document's, the tiles of those definitions, by the names they are written
+/// under, and what takes art space to the document.
+pub(super) struct StylePatterns {
+    pub(super) names: HashMap<String, String>,
+    pub(super) tiles: HashMap<String, Rect>,
+    pub(super) space: Affine,
+}
+
+/// The definitions written, and what was counted for them, when an art style or a graphic style started
 /// ([`Writer::definitions_mark`]).
 pub(super) struct DefinitionsMark {
     gradients: GradientMark,
-    patterns: usize,
+    /// How many pattern definitions there are, and how many of the palette's the art uses.
+    patterns: (usize, usize),
     charges: Charges,
     bound: usize,
     assets: usize,
-    checks_left: usize,
-    styles: usize,
+    styles: (usize, u64),
     /// The stories of type written, and how many definitions hold some.
     texts: (TextMark, usize),
     warnings: usize,
+    /// Whether an image was left out for lack of room ([`Writer::image`]).
+    image_left_out: bool,
 }
 
 pub(in crate::ai_editing) const DIAMOND: &str =
@@ -368,6 +456,17 @@ pub(super) fn midpoints_read(g: &Gradient) -> bool {
 pub(super) fn written_tile(tile: Rect) -> Rect {
     let t = Affine::FLIP_Y.transform_rect_bbox(tile);
     Rect::new(ps::written(t.x0), ps::written(t.y0), ps::written(t.x1), ps::written(t.y1))
+}
+
+/// Does the reader read a definition of the tile `tile`? It needs positive area and coordinates within
+/// its limit.
+fn tile_reads(tile: Rect) -> bool {
+    let t = written_tile(tile);
+    [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && has_area(t)
+}
+
+fn has_area(t: Rect) -> bool {
+    t.x1 > t.x0 && t.y1 > t.y0
 }
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
@@ -471,41 +570,84 @@ impl Writer<'_> {
     pub(super) fn definitions_mark(&self) -> DefinitionsMark {
         DefinitionsMark {
             gradients: self.gradient_mark(),
-            patterns: self.patterns.list.len(),
+            patterns: (self.patterns.list.len(), self.patterns.used.len()),
             charges: self.charges(),
             bound: self.bound.len(),
             assets: self.asset_order.len(),
-            checks_left: self.checks_left,
             styles: self.styles.written(),
             texts: (self.texts.written(), self.typed_definitions),
             warnings: self.warnings.len(),
+            image_left_out: self.image_left_out,
+        }
+    }
+
+    /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]), for a
+    /// graphic style of the panel that isn't written: those written since are taken back
+    /// ([`Self::definitions_back`]) with the warnings given since, apart from those of the limits art was
+    /// left out for ([`SAVE_LIMITS`]). A tile's art defines no symbol here. Styles with pattern fills are
+    /// written after [`Self::symbols`], which tried every symbol, and one that found no room then finds
+    /// none now.
+    pub(super) fn panel_definitions_rollback(&mut self, mark: DefinitionsMark) {
+        let warnings = mark.warnings;
+        let limits = SAVE_LIMITS.map(|limit| self.warnings.iter().skip(warnings).any(|w| w == limit).then_some(limit));
+        self.definitions_back(mark);
+        self.warnings.truncate(warnings);
+        for limit in limits.into_iter().flatten() {
+            self.warn(limit);
         }
     }
 
     /// The gradient and pattern definitions as they were at `mark` ([`Self::definitions_mark`]): those
     /// written since are taken back with the objects counted for them, the stories of the type in
-    /// their tiles, the art styles their tiles' masks name and the warnings given since, apart from
-    /// those of the limits art was left out for ([`SAVE_LIMITS`]).
+    /// their tiles, the art styles written since and the warnings given since. A definition that didn't
+    /// fit is no art left out: what is written in its place counts what it leaves out.
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
-        let limits = SAVE_LIMITS.map(|limit| self.warnings.iter().skip(mark.warnings).any(|w| w == limit).then_some(limit));
-        let removed = self.patterns.truncate(mark.patterns);
-        // No definition written since `mark` stays: nothing it was charged is kept. A tile's art
-        // defines no symbol here. Styles with pattern fills are written after [`Self::symbols`], which
-        // tried every symbol, and one that found no room then finds none now.
+        self.forget_left_out(mark.charges);
+        self.image_left_out = mark.image_left_out;
+        let warnings = mark.warnings;
+        self.definitions_back(mark);
+        self.warnings.truncate(warnings);
+    }
+
+    /// [`Self::definitions_rollback`] for art that was cut short after its definitions were written:
+    /// what it left out still counts as [`Self::replaced_since`] has it, and the warnings stay.
+    pub(super) fn definitions_back(&mut self, mark: DefinitionsMark) {
+        let removed = self.patterns.truncate(mark.patterns.0, mark.patterns.1);
+        // No definition written since `mark` stays: nothing it was charged is kept.
         self.forget_definitions(&mark.charges);
         self.give_back(mark.charges, &removed);
         self.image_effects_short = mark.charges.image_effects_short;
         self.effects_left_out = mark.charges.effects_left_out;
         self.bound.truncate(mark.bound);
         self.assets_back(mark.assets);
-        self.checks_left = mark.checks_left;
-        self.styles.truncate(mark.styles);
+        self.styles.forget(mark.styles);
         self.texts.take_back(mark.texts.0);
         self.typed_definitions = mark.texts.1;
         self.gradient_rollback(mark.gradients);
-        self.warnings.truncate(mark.warnings);
-        for limit in limits.into_iter().flatten() {
-            self.warn(limit);
+    }
+
+    /// The gradient definitions first used since `mark`, for a style whose object may still be left
+    /// out: they are unused, and those made since are left out of the file, until something uses
+    /// them ([`Self::use_gradients`] when the object is written). With them the warnings given since,
+    /// taken out until then. None of either when a pattern was defined since: its tile may use the
+    /// gradients and be what the warnings are about, and is written whether or not the object is, unless
+    /// the caller takes it back ([`Self::patterns_since`]).
+    pub(super) fn hold_gradients(&mut self, mark: &DefinitionsMark) -> (Vec<usize>, Vec<String>) {
+        if self.patterns.list.len() > mark.patterns.0 {
+            return (Vec::new(), Vec::new());
+        }
+        (self.gradients.hold(mark.gradients.defs, mark.gradients.used), self.warnings.split_off(mark.warnings.min(self.warnings.len())))
+    }
+
+    /// Was a pattern defined, or one of the palette's first used by the art, since `mark`?
+    pub(super) fn patterns_since(&self, mark: &DefinitionsMark) -> bool {
+        self.patterns.list.len() > mark.patterns.0 || self.patterns.used.len() > mark.patterns.1
+    }
+
+    /// The art uses the gradient definitions at `places` ([`Self::hold_gradients`]).
+    pub(super) fn use_gradients(&mut self, places: &[usize]) {
+        for i in places {
+            self.gradients.name_at(*i, true);
         }
     }
 
@@ -885,7 +1027,7 @@ impl Writer<'_> {
     /// What pattern `name`'s definition holds and how deep its tiles nest ([`tile_levels`]); `None`
     /// when neither its tile nor one period of its tiling can be the definition's. Worked out once
     /// for each pattern.
-    fn tile_form(&self, name: &str) -> NestedForm {
+    pub(super) fn tile_form(&self, name: &str) -> NestedForm {
         let mut forms = self.pattern_forms.borrow_mut();
         if let Some(&form) = forms.get(name) {
             return form;
@@ -900,49 +1042,66 @@ impl Writer<'_> {
         form
     }
 
+    /// Warn when a pattern defined in the data has a path in its tile, or in an opacity mask of a tile
+    /// written as one repeat of its tiling ([`Fold`]), that loses its Warp
+    /// ([`Writer::warped_patterns`]). A pattern that nothing uses and no swatch holds isn't defined.
+    /// A warning while the tile is written would leave out a brush whose art first uses it.
+    pub(in crate::ai_editing) fn warn_warped_patterns(&mut self) {
+        if self.warped_patterns.iter().any(|name| self.patterns.find(name).is_some()) {
+            self.warn(super::WARPED_PATHS);
+        }
+    }
+
     /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
     /// `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, y up), the tile's box (an
     /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art
     /// on `%_` lines, `E`, `%AI3_EndPattern`. The definition's tiles make a grid and its box cuts
     /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
     /// its tiling ([`Fold`]), with a warning.
-    /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
+    /// Returns a warning when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
     /// more room than there was for it, or another definition has been written since
     /// ([`Self::still_short`]).
-    pub(super) fn define_pattern(&mut self, name: &str) -> bool {
+    pub(super) fn define_pattern(&mut self, name: &str) -> Result<(), &'static str> {
         if !self.pattern_writable(name) {
-            return false;
+            return Err(super::PATTERNS);
         }
         let used = !self.in_palette;
-        if let Some(p) = self.patterns.find(name).and_then(|i| self.patterns.list.get_mut(i)) {
-            p.used |= used;
-            return true;
+        if self.patterns.use_defined(name, used) {
+            return Ok(());
         }
         // Art that didn't fit is written again only when it may fit now.
         let short = self.short_patterns.get(name).copied();
         if self.still_short(short) {
-            return false;
+            return Err(super::PATTERNS);
         }
+        #[cfg(test)]
+        TILES_WRITTEN.set(TILES_WRITTEN.get() + 1);
         // The reader scales the layers of a large canvas, not the definitions.
         let doc = self.symbol_doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let Some(def) = doc.pattern(name) else { return false };
+        let Some(def) = doc.pattern(name) else { return Err(super::PATTERNS) };
         let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
+        // Checked before the art of a period is gathered, which takes long for a large pattern.
+        // A tile without area as written has none to show, though its period has.
+        if period && !(has_area(written_tile(def.tile)) && tile_reads(def.swatch_bounds())) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
         let fold = if period { Fold::of(def, doc) } else { None };
+        let cell = fold.as_ref().map_or(def.tile, |fold| fold.cell);
+        if !tile_reads(cell) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
         // The anchors of the copies of its art in one period, which count as copies made.
         let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
         if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
         let page_doc = std::mem::replace(&mut self.doc, doc);
-        let (cell, folded) = match &fold {
-            Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
-            None => (def.tile, None),
-        };
+        let folded = fold.as_ref().map(|fold| self.folded_art(def, fold));
         self.doc = page_doc;
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
@@ -951,7 +1110,7 @@ impl Writer<'_> {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
-            return false;
+            return Err(super::PATTERNS);
         }
         #[cfg(test)]
         super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
@@ -993,9 +1152,13 @@ impl Writer<'_> {
         let rebound = self.on_path.rebound;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
         let page_doc = std::mem::replace(&mut self.doc, doc);
+        // A tile is read back on its own, not inside the object that uses it. The reader may put its
+        // art in a clipping group.
+        let depth = std::mem::replace(&mut self.depth, 1);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
+        self.depth = depth;
         self.doc = page_doc;
         self.flat_gradients = flat;
         (self.in_look, self.copied) = used_in;
@@ -1022,14 +1185,22 @@ impl Writer<'_> {
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.texts_back(texts, typed);
+            if self.left_out_objects() > before.left_out - before.left_out_anchors {
+                self.patterns.past_limit.insert(name.to_string(), before.objects);
+            }
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
         self.keep_since(before);
         self.typed_definitions += usize::from(self.texts.added_since(texts));
+        self.patterns.sizes.insert(name.to_string(), self.objects - before.objects);
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
+            if super::styles::copy_loses_warp(self.pattern_styled.get(name)) {
+                self.warped_patterns.insert(name.to_string());
+            }
+            self.lost_folded_styles(name);
         }
         let whole = self.symbols_left_out == before.symbols_left_out;
         let tile = written_tile(cell);
@@ -1049,7 +1220,20 @@ impl Writer<'_> {
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
         self.patterns.push(PatternOut { name: name.to_string(), written, text, tile, used, whole });
-        true
+        Ok(())
+    }
+
+    /// Whether a graph series can read its pattern at `xf`. Definitions used by art come first,
+    /// with any dependencies before the patterns that use them. Graph designs and palette-only
+    /// patterns follow ([`Self::definitions`]).
+    pub(super) fn graph_pattern_placed(&self, name: &str, xf: Affine) -> bool {
+        self.patterns
+            .list
+            .iter()
+            .filter(|p| p.used)
+            .take(crate::import::MAX_PATTERNS)
+            .find(|p| p.name == name)
+            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.tile.height())))
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -1075,26 +1259,67 @@ impl Writer<'_> {
     /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name its definition is written
     /// under). The warning to give when the pattern can't be defined or placed.
     pub(super) fn pattern_line(&mut self, name: &str, xf: Affine, stroke: bool) -> Result<String, &'static str> {
-        if !self.define_pattern(name) {
-            return Err(super::PATTERNS);
-        }
+        self.define_pattern(name)?;
         let m = self.pattern_matrix(name, xf).ok_or(super::PATTERN_PLACEMENT)?;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        Ok(format!("{written} 0 0 1 1 0 0 0 0 0 {} {}\n", super::images::matrix(m), if stroke { 'P' } else { 'p' }))
+        Ok(ai_ops::pattern_paint(self.patterns.written_name(name).unwrap_or(name), m, stroke))
     }
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
-    /// (y up, the tile's lower left corner its origin) to the art's. `None` for a pattern the document
-    /// doesn't have, and for a matrix that is flat, or not finite, as it is written. The reader takes
-    /// the tile's height from its definition's header, so the height as written places it. Before the
-    /// definition is written, the height of the pattern's own tile takes its place.
+    /// (y up, the lower left corner of its definition's box its origin) to the art's. `None` for a
+    /// pattern that no definition holds, and for a matrix that is flat, or not finite, as it is written.
+    /// The reader takes the box's height from the definition's header, so the height as written places
+    /// it. Before the definition is written, the height its box will have takes its place.
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
-        let tile = self.patterns.tile(name).or_else(|| self.doc.pattern(name).map(|def| written_tile(def.tile)));
-        let h = tile?.height();
+        let h = self.patterns.tile(name).or_else(|| self.pattern_cell(name))?.height();
         let m = self.to_art * xf * tile_flip(h);
         // Keep a definition's reference readable after serialization; a singular or rounded-flat
         // paint must not make the reader discard the entire symbol that contains it.
         written_places(m).then_some(m)
+    }
+
+    /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]): its tile or one
+    /// period of its tiling ([`Self::tile_form`]).
+    fn pattern_cell(&self, name: &str) -> Option<Rect> {
+        let def = self.symbol_doc.pattern(name)?;
+        let (form, _) = self.tile_form(name)?;
+        Some(written_tile(match form {
+            TileForm::Tile => def.tile,
+            TileForm::Period => def.swatch_bounds(),
+        }))
+    }
+
+    /// Can the patterns of `ap`'s fills and strokes paint those of an art style: each can be defined
+    /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`]), and the definitions fit
+    /// ([`PatternDefs::fit`]), none having fallen short with no more room now ([`Self::stays_short`])?
+    /// Defines nothing.
+    pub(super) fn style_patterns_fit(&self, ap: &vectorcraft_doc::Appearance) -> bool {
+        let mut names = BTreeSet::new();
+        for item in &ap.items {
+            if let Paint::Pattern { pattern, xf } = item.paint() {
+                if !self.pattern_writable(pattern) || self.pattern_matrix(pattern, *xf).is_none() {
+                    return false;
+                }
+                names.insert(pattern.as_str());
+            }
+        }
+        let short = |name: &&str| self.patterns.find(name).is_none() && self.short_patterns.get(*name).is_some_and(|short| self.stays_short(*short));
+        !names.iter().any(short) && self.patterns.fit(&names, self.objects, self.max_objects)
+    }
+
+    /// The patterns that the fills and strokes of `ap` paint with, as an art style names them, for the
+    /// reader's check of the style.
+    pub(super) fn style_patterns(&self, ap: &vectorcraft_doc::Appearance) -> StylePatterns {
+        let mut out = StylePatterns { names: HashMap::new(), tiles: HashMap::new(), space: self.to_art.inverse() };
+        for item in &ap.items {
+            if let Paint::Pattern { pattern, .. } = item.paint()
+                && let Some(cell) = self.pattern_cell(pattern)
+                && let Some(written) = self.patterns.written_name(pattern)
+            {
+                out.names.insert(pattern.clone(), written.to_owned());
+                out.tiles.insert(written.to_owned(), cell);
+            }
+        }
+        out
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -1103,7 +1328,7 @@ impl Writer<'_> {
     /// uses). The graph designs graphs use come after the patterns the art uses.
     pub(in crate::ai_editing) fn definitions(&mut self, s: &mut String) {
         let defs = std::mem::take(&mut self.gradients);
-        let (used, unused): (Vec<&GradientDef>, Vec<&GradientDef>) = defs.list.iter().partition(|d| d.used);
+        let (used, unused) = defs.written();
         let _ = writeln!(s, "{} Bn", used.len());
         for d in &used {
             self.gradient_def(s, d);
@@ -1147,7 +1372,7 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))
+        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1163,34 +1388,19 @@ impl Writer<'_> {
                 s.push_str(instance.as_deref().unwrap_or_default());
                 instance.is_some()
             }
-            Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
+            Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
                 let mut placed = flip * *xf * flip;
                 if !written_places(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }
-                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
-                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 {} p", super::images::matrix(placed));
+                s.push_str(&ai_ops::pattern_paint(self.patterns.written_name(pattern).unwrap_or(pattern), placed, false));
                 true
             }
             _ => false,
         }
     }
-}
-
-/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
-/// space with y down from the tile's upper left corner, and back: it is its own inverse.
-fn tile_flip(height: f64) -> Affine {
-    Affine::translate((0.0, height)) * Affine::FLIP_Y
-}
-
-/// Does a pattern placed by `m` still place once `m` is written ([`super::images::matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
-fn written_places(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// Where `Bg` places a gradient: its `x y angle length` operands, its matrix, and a radial
@@ -1222,7 +1432,8 @@ impl Placement {
 ///
 /// A linear gradient is written with the identity, a radial one with the matrix that takes the
 /// unit circle onto its extent ellipse at the origin (so that its circle there is the unit circle).
-/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none.
+/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none, with the focal point
+/// of a radial one, which doesn't depend on the path's extent.
 fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) -> Placement {
     let s = canvas * geom.start;
     let u = canvas * geom.end - s;
@@ -1252,11 +1463,11 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     let c = back * s;
     let (dx, dy) = (b.x1 - c.x, b.y1 - c.y);
     let unit = ((dx * dx + dy * dy) / 2.0).sqrt();
-    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
-        return Placement::UNMOVED;
-    }
     let off = geom.focal.map_or(Vec2::ZERO, |f| back * (canvas * f) - c);
     let focal = if off.hypot() > 1e-9 { ((-off.y).atan2(off.x).to_degrees(), off.hypot()) } else { (0.0, 0.0) };
+    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
+        return Placement { focal, ..Placement::UNMOVED };
+    }
     let bg = [(c.x - b.center().x) / b.width(), (c.y - b.center().y) / b.height(), 0.0, 1.0 / unit];
     Placement { bg, transform: m, focal }
 }
@@ -1377,7 +1588,7 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
 /// Is `art`, a pattern's, something and within `tile`, measured as [`tile_holds_art`] says?
 pub(super) fn art_within(art: &[Arc<Node>], tile: Rect, doc: &Document) -> bool {
     let symbols = doc.symbol_boxes();
-    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let check = TileCheck {
         doc,
         symbols: &symbols,
@@ -1419,7 +1630,7 @@ impl TileCheck<'_, '_> {
                     Some(k) if *clip => &children[k..=k],
                     _ => &children[..],
                 };
-                fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
+                fits(vectorcraft_brush::reach(self.symbols, n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
@@ -1461,7 +1672,8 @@ impl TileCheck<'_, '_> {
                 })
             }
             _ => {
-                if !fits(vectorcraft_brush::reach_within(n)) || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
+                if !fits(vectorcraft_brush::reach_within(self.symbols, n))
+                    || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
                 {
                     return false;
                 }
@@ -1596,6 +1808,52 @@ mod tests {
         assert_eq!(defs.name_at(3, true), None);
     }
 
+    /// A held definition is written only once something uses it: the art, a later object with the same
+    /// gradient, or the palette. One that was there before is written either way, and a removed one's
+    /// place isn't held for the next definition there.
+    #[test]
+    fn held_definitions_are_written_when_something_uses_them() {
+        let names = |defs: &GradientDefs| {
+            let (used, unused) = defs.written();
+            [used, unused].map(|list| list.iter().map(|d| d.name.clone()).collect::<Vec<_>>())
+        };
+        let mut defs = GradientDefs::default();
+        defs.push(GradientDef { used: false, ..def("Ramp", two(0.0, Color::BLACK), true) });
+        defs.name_at(0, true);
+        for name in ["Gradient", "Gradient 2", "Gradient 3"] {
+            defs.push(def(name, two(0.0, Color::WHITE), false));
+        }
+        assert_eq!(defs.hold(1, 0), [0, 1, 2, 3]);
+        assert_eq!(names(&defs), [vec![], vec!["Ramp"]]);
+        defs.name_at(1, true);
+        defs.name_at(2, false);
+        assert_eq!(names(&defs), [vec!["Gradient"], vec!["Ramp", "Gradient 2"]]);
+        defs.truncate(3, 1);
+        defs.push(GradientDef { used: false, ..def("Gradient 3", two(0.0, Color::WHITE), false) });
+        assert_eq!(names(&defs), [vec!["Gradient"], vec!["Ramp", "Gradient 2", "Gradient 3"]]);
+    }
+
+    /// A group with a brushed stroke of its own stays within the tile only when the room its brush
+    /// takes does: the 100 pt it has to each side hold a 3 pt nib, and not a 300 pt one.
+    #[test]
+    fn a_tile_holds_a_group_only_when_the_room_for_its_brush_fits() {
+        for (size, holds) in [(3.0, true), (300.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+            let brush = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+            vectorcraft_brush::store(&mut d, &[brush]);
+            let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 110.0, 110.0));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let member = Node::path(d.alloc_id(), square, look);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(member)]);
+            group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            group.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+            let mut def = PatternDef::new("Tile", vec![std::sync::Arc::new(group)]);
+            def.tile = Rect::new(0.0, 0.0, 210.0, 210.0);
+            assert_eq!(tile_holds_art(&def, &d), holds, "a {size} pt nib");
+        }
+    }
+
     /// A pattern's definition is found by its name.
     #[test]
     fn pattern_definitions_are_found_by_name() {
@@ -1606,6 +1864,54 @@ mod tests {
             defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), tile, used: false, whole: true });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
+    }
+
+    /// The patterns of a style fit when all their definitions are among those the reader reads, and
+    /// when the tiles known from tries before have room together.
+    #[test]
+    fn a_styles_patterns_fit_together() {
+        let limit = crate::import::MAX_PATTERNS;
+        let mut defs = PatternDefs::default();
+        let push = |defs: &mut PatternDefs, name: String| {
+            let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            defs.push(PatternOut { written: name.clone(), name, text: String::new(), tile, used: false, whole: true });
+        };
+        for i in 0..limit - 1 {
+            push(&mut defs, format!("p{i}"));
+        }
+        assert!(defs.fit(&BTreeSet::from(["p0", "A"]), 0, 100));
+        assert!(!defs.fit(&BTreeSet::from(["A", "B"]), 0, 100), "B has no place among the definitions read");
+        push(&mut defs, "A".into());
+        push(&mut defs, "B".into());
+        assert!(defs.fit(&BTreeSet::from(["p0", "A"]), 0, 100));
+        assert!(!defs.fit(&BTreeSet::from(["B"]), 0, 100));
+        // `A` took 30 objects, and `B` didn't fit with 40 of 100 written.
+        let defs =
+            PatternDefs { sizes: HashMap::from([("A".to_owned(), 30)]), past_limit: HashMap::from([("B".to_owned(), 40)]), ..PatternDefs::default() };
+        assert!(defs.fit(&BTreeSet::from(["A"]), 70, 100) && !defs.fit(&BTreeSet::from(["A"]), 71, 100));
+        assert!(defs.fit(&BTreeSet::from(["B"]), 39, 100) && !defs.fit(&BTreeSet::from(["B"]), 40, 100));
+        assert!(defs.fit(&BTreeSet::from(["A", "B"]), 9, 100) && !defs.fit(&BTreeSet::from(["A", "B"]), 10, 100));
+    }
+
+    /// Pattern definitions taken back leave their names free, and those the art used since are unused
+    /// again; one that the art used before stays used.
+    #[test]
+    fn pattern_definitions_are_taken_back() {
+        let mut defs = PatternDefs::default();
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let out =
+            |name: &str| PatternOut { name: name.into(), written: format!("{name} 2"), text: format!("({name})"), tile, used: false, whole: true };
+        defs.push(out("Dots"));
+        defs.push(out("Checks"));
+        assert!(defs.use_defined("Dots", true) && !defs.use_defined("Stripes", true));
+        let (len, used) = (defs.list.len(), defs.used.len());
+        assert_eq!((len, used), (2, 1));
+        defs.push(out("Stripes"));
+        assert!(defs.use_defined("Dots", true) && defs.use_defined("Checks", true) && defs.use_defined("Stripes", true));
+        assert_eq!(defs.truncate(len, used), "(Stripes)");
+        assert_eq!(defs.list.iter().map(|p| (p.name.as_str(), p.used)).collect::<Vec<_>>(), [("Dots", true), ("Checks", false)]);
+        assert!(!defs.has_written("Stripes 2") && defs.has_written("Checks 2"));
+        assert_eq!((defs.find("Stripes"), defs.used.len()), (None, 1));
     }
 
     /// A tile that shows a placed document nests as deep as the patterns of that file take it.
@@ -1755,7 +2061,7 @@ mod tests {
         // GUARDS: every stroke of the tile walked the art of each symbol again.
         let (mut doc, def) = marked_tile(Node::group(NodeId(0), vec![Arc::new(dot()), Arc::new(again())]), 2);
         doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
-        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art());
+        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach));
         let check = TileCheck {
             doc: &doc,
             symbols: &symbols,
@@ -1810,6 +2116,28 @@ mod tests {
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all + 1), (true, all));
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all), (false, all));
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 20), (false, 5));
+        }
+    }
+
+    /// A definition taken back gives back the room that the tiles in its art took, so that writing it
+    /// again has as much.
+    #[test]
+    fn a_definition_taken_back_gives_back_the_room_for_its_tiles() {
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let dots = PatternDef { tile, ..PatternDef::new("Dots", vec![Arc::new(dot())]) };
+        let fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let panel = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(fill, Paint::None, 0.0));
+        let panels = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Panels", vec![Arc::new(panel)]) };
+        doc.patterns.extend([dots, panels]);
+        let mut w = Writer::new(&doc, Affine::FLIP_Y, (0.0, 0.0));
+        let room = w.tile_work.left();
+        for _ in 0..2 {
+            let mark = w.definitions_mark();
+            assert_eq!(w.define_pattern("Panels"), Ok(()));
+            assert!(w.tile_work.left() < room);
+            w.definitions_rollback(mark);
+            assert_eq!(w.tile_work.left(), room);
         }
     }
 

@@ -3,6 +3,9 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::i18n::LangExt;
+use egui::Color32;
+use std::sync::Arc;
+use vectorcraft_doc::NodeKind;
 // PLAN: assumed paths for the framework and keymap types the table tests build events from.
 use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, SelectionChange};
 use craft::keymap::Mods;
@@ -815,7 +818,7 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     // With nothing targeted, the full layers' target circles show as targeted too.
     let app = panel.app();
     let st = app.session.active().unwrap();
-    let tree = DocLayers::new(&app, st);
+    let tree = DocLayers::new(&*app, st);
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
 }
 
@@ -957,7 +960,7 @@ fn label_color_sets_the_layer_color() {
     app.run("select.none", json!({})).unwrap();
     let info = |panel: &Panel, id: NodeId| {
         let app = panel.app();
-        DocLayers::new(&app, app.session.active().unwrap()).info(&RowId::Node(id))
+        DocLayers::new(&*app, app.session.active().unwrap()).info(&RowId::Node(id))
     };
 
     let mut panel = Panel::new(app, show);
@@ -1038,7 +1041,7 @@ fn row_menu_locate_object_finds_the_canvas_selection() {
     panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
     let (command, params, enabled) = {
         let app = panel.app();
-        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let tree = DocLayers::new(&*app, app.session.active().unwrap());
         let menu = controls::row_menu(&tree, &MenuTarget::new(Some(LayerRowKey::Layer(RowId::Guide(0)))));
         menu.iter()
             .find_map(|r| match r {
@@ -1106,7 +1109,8 @@ fn panel_menu_on(app: &VectorcraftApp, prefix: &str) -> Vec<bool> {
 
 /// Both Release to Layers entries are on for layers and groups with objects to release. They are off for
 /// individual objects, empty layers, a group that serves as a clipping path, and a layer holding only its clipping path.
-/// Merge Selected is on for a row and another layer, and off when the row is that clipping path or no layer is highlighted.
+/// Merge Selected is on for a row and another layer, and off when the row is that clipping path or in it, or no layer is
+/// highlighted. Collect in New Layer is off for that clipping path and the art in it.
 /// Reverse Order is on for two objects of one layer, and off when they are in different layers or one is that clipping path.
 #[test]
 fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
@@ -1142,9 +1146,13 @@ fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
         highlight(&mut app, &[row]);
         assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
     }
-    for (rows, on) in [([g, top], false), ([a, top], true)] {
+    for (rows, on) in [([g, top], false), ([b, top], false), ([a, top], true)] {
         highlight(&mut app, &rows);
         assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    for (row, on) in [(g, false), (b, false), (a, true)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.collectInNew"), [on], "{row:?}");
     }
     highlight(&mut app, &[a, g]);
     assert_eq!(panel_menu_on(&app, "layer.reverse"), [false]);
@@ -1260,7 +1268,7 @@ fn row_menu_collect_for_export_shows_the_new_asset() {
     let empty = NodeId(panel.app().run("layer.new", json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap());
     let collect_entries = |row: NodeId| {
         let app = panel.app();
-        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let tree = DocLayers::new(&*app, app.session.active().unwrap());
         let menu = controls::row_menu(&tree, &craft::layers::ui::panel::MenuTarget::new(Some(layer_key(row))));
         let entries = menu.iter().find_map(|r| match r {
             craft::ui::menu::MenuRow::Submenu(label, entries) if label.as_str() == tl!("Collect for Export") => Some(entries.clone()),
@@ -1296,7 +1304,7 @@ fn row_menu_collect_for_export_shows_the_new_asset() {
     // The panel menu's entries follow the same rule for the highlighted rows.
     let panel_entry = |panel: &Panel, ids: &[NodeId]| {
         let mut states = craft::ui::runtime::commands::CommandStates::default();
-        controls::menu_states(&panel.app(), &mut states);
+        controls::menu_states(&*panel.app(), &mut states);
         let row = CommandRef::with_params("ui.collectForExport", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "multiple": false}));
         states.get(&row).map(craft::ui::runtime::commands::CommandState::is_enabled)
     };
@@ -1379,7 +1387,7 @@ fn a_selection_change_keeps_the_display_order() {
     assert_eq!(calls() - before, 0, "a selection change asks no row for its rows");
     assert!(panel.shows("A") && panel.shows("B"), "the rows stay");
 
-    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
+    expand(&mut *panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
     let before = calls();
     panel.frame();
     panel.frame();
@@ -1397,7 +1405,7 @@ fn a_selection_change_keeps_the_display_order() {
     panel.frame();
     assert!(panel.shows("Sub") && !panel.shows("C"), "isolation mode lists only the isolated sublayer");
     panel.app().session.execute("object.exitIsolation", &json!({})).unwrap();
-    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
+    expand(&mut *panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
     let made = panel.app().session.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
     let d = NodeId(made["id"].as_u64().unwrap());
     name_row(&mut panel.app(), d, "D");

@@ -1,17 +1,23 @@
 //! The wrapper of a prompt that gives a family of questions a dialog type of its own ([`wrapped_dialog`]).
 
+use crate::VectorcraftApp;
+
 /// Writes the `StackDialog` impl of a wrapper around `$inner` that forwards everything to it and
 /// answers `$key` as its id and key. `StandardPrompt` derives its id from the kind of question and
 /// the host keeps results per type, so each family of questions is a type of its own: taking one
-/// family's answer never takes another's.
+/// family's answer never takes another's. With `|dialog| id` after the key, the id is that one.
 #[macro_export]
 macro_rules! wrapped_dialog {
     ($wrapper:ident, $inner:ty, $key:expr) => {
+        $crate::confirm::wrapped_dialog!($wrapper, $inner, $key, |_dialog| ::craft::ui::dialog::dialog_id($key));
+    };
+    ($wrapper:ident, $inner:ty, $key:expr, |$dialog:ident| $id:expr) => {
         impl ::craft::ui::dialog::StackDialog for $wrapper {
             type Result = <$inner as ::craft::ui::dialog::StackDialog>::Result;
 
             fn id(&self) -> ::craft::ui::dialog::DialogId {
-                ::craft::ui::dialog::dialog_id($key)
+                let $dialog = self;
+                $id
             }
 
             fn instance(&self) -> Option<::craft::ui::dialog::DialogId> {
@@ -62,3 +68,17 @@ macro_rules! wrapped_dialog {
 }
 
 pub use wrapped_dialog;
+
+/// Ask `message` (with an optional `detail` line), both in the UI language; OK runs `command`
+/// with `params`.
+pub(crate) fn ask(app: &mut VectorcraftApp, message: &str, detail: &str, command: &str, params: serde_json::Value) {
+    app.confirm_ask(message, detail, command, params)
+}
+
+/// Tell the user `message` (with an optional `detail` line), both in the UI language, in a dialog
+/// they close. While another dialog is open (the message comes from work in the background) it
+/// waits its turn instead of replacing it: neither what the user was doing there nor the message
+/// is lost.
+pub(crate) fn tell(app: &mut VectorcraftApp, message: &str, detail: &str) {
+    app.confirm_tell(message, detail)
+}

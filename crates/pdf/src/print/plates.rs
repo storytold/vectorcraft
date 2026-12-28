@@ -22,8 +22,8 @@ use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE,
+    SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::depth::{drawn_inline_symbols, drawn_nodes};
@@ -55,6 +55,19 @@ pub(super) fn converted_spots(doc: &Document, set: &PrintSettings) -> BTreeSet<S
     }
     let options = ink_options(set);
     spots.into_iter().filter(|name| options.get(name.as_str()).is_some_and(|o| o.convert_to_process)).collect()
+}
+
+/// Run `run` with the gradient mesh pieces that it makes keeping the inks of a separation of `doc`
+/// with `set` ([`vectorcraft_doc::with_mesh_inks`]): Registration and the inks that don't convert to
+/// process, those of placed documents included, whose swatches `doc` doesn't have yet. A process
+/// swatch of a placed document is left out when the plates are made ([`PlateColors::has_plate`]).
+pub(super) fn with_mesh_plates<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
+    let spots = doc.spot_ink_names();
+    let process = doc.swatches_iter().map(|s| s.name.as_str()).filter(|name| !spots.contains(*name));
+    let converted = ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name);
+    let without_plates: HashSet<String> = process.chain(converted).map(str::to_string).collect();
+    let spots_to_process = set.output.spots_to_process;
+    vectorcraft_doc::with_mesh_inks(move |name| name == REGISTRATION || (!spots_to_process && !without_plates.contains(name)), run)
 }
 
 /// The inks of a separation of `doc`: the process inks, then one per spot swatch (none for a spot
@@ -246,6 +259,10 @@ fn swatch_document(doc: &Document) -> Document {
     d
 }
 
+/// The corners that the pieces of a mesh patch share and the ink a plate has at each, or `None` when
+/// no corner has a plate of its own.
+type PatchInks = (Arc<[MeshCorner; 4]>, Option<[f32; 4]>);
+
 /// The color conversion shared by stored artwork and brush pieces generated while drawing.
 struct PlateColors {
     cms: Arc<Cms>,
@@ -301,6 +318,38 @@ impl PlateColors {
         };
         let spot = spot_color(doc, name).map_or(0.0, |s| self.ink(doc, plate, &s.tinted(*tint), None));
         1.0 - (1.0 - own.cmyk[i]) * (1.0 - spot)
+    }
+
+    /// Whether a color linked to swatch `name` prints on the plate of a spot ink, or on every plate.
+    fn has_plate(&self, doc: &Document, name: &str) -> bool {
+        name == REGISTRATION || (!self.converts(name) && doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()))
+    }
+
+    /// Paint the mesh pieces of `n` that mix a color with a plate of its own
+    /// ([`vectorcraft_doc::FillLayer::mesh_inks`]) with the amount of ink `plate` that their corners
+    /// mix to, as a tint of Registration, which prints that amount on any plate. `last` holds the
+    /// corners of the last piece.
+    fn mesh_pieces(&self, doc: &Document, plate: &str, n: &mut Node, last: &mut Option<PatchInks>) {
+        for item in &mut n.appearance.items {
+            let AppearanceItem::Fill(fill) = item else { continue };
+            let Some(inks) = fill.mesh_inks.take() else { continue };
+            let Some((corners, weights)) = inks.of(&fill.paint) else { continue };
+            let amounts = match last {
+                Some((patch, amounts)) if Arc::ptr_eq(patch, corners) => *amounts,
+                _ => {
+                    let ink = |(c, name, tint): &MeshCorner| self.stop_ink(doc, plate, c, name.as_deref().map(|name| (name, *tint)), None);
+                    let amounts = inks.links(|name| self.has_plate(doc, name)).then(|| corners.each_ref().map(ink));
+                    *last = Some((Arc::clone(corners), amounts));
+                    amounts
+                }
+            };
+            let Some(amounts) = amounts else { continue };
+            let tint = amounts.iter().zip(weights).map(|(a, w)| a * w).sum::<f32>().clamp(0.0, 1.0);
+            fill.paint = Paint::Solid { color: Color::Gray { k: 1.0 }, swatch: Some(REGISTRATION.to_string()), tint };
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.mesh_pieces(doc, plate, Arc::make_mut(c), last);
+        }
     }
 
     /// Recolour the artwork to the gray of each color's coverage. Mask luminance stays in source colors.
@@ -1141,6 +1190,7 @@ impl<'a> Separator<'a> {
                 });
             }
             keep_brush_paints(Arc::make_mut(n), false);
+            self.colors.mesh_pieces(source, plate, Arc::make_mut(n), &mut None);
             self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
             if !self.postscript {
                 darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
@@ -4370,7 +4420,7 @@ mod mask_tests {
         }
         // The nested read uses a qualified key. Teach the loader about the fixture bytes so the
         // export can read them under that key instead of relying on the locally primed read.
-        vectorcraft_doc::placed_document::set_loader(|_, bytes| (bytes == b"scatter-tip").then(tip_art));
+        vectorcraft_doc::placed_document::set_loader(|_, bytes| (bytes.as_slice() == b"scatter-tip").then(tip_art));
         let mut linked = Document::new(100.0, 100.0);
         let tip = place_brush_file(&mut linked, "scatter-tip", Affine::IDENTITY, tip_art());
         let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art: tip, spacing: (160.0, 160.0), ..Default::default() }) };

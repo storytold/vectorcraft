@@ -14,7 +14,7 @@ use super::{
     is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::is_format_control;
-use crate::shape::{keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
+use crate::shape::{hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
 use std::cell::Cell;
 
 mod mojikumi;
@@ -269,7 +269,8 @@ pub(super) fn source_breaks(
         if forced {
             sim.queued.clear();
         }
-        let hyphen = if hyphenated { sg.get(end - 1).map(hyphen_glyph) } else { None };
+        // A soft hyphen that no face has a hyphen for ends its line without one.
+        let hyphen = if hyphenated { sg.get(end - 1).map(hyphen_glyph).filter(|h| h.gid != 0) } else { None };
         let last = trimmed.checked_sub(1).filter(|&k| k >= from).and_then(|k| sg.get(k));
         let end_trim = trim.map_or(0.0, |(_, trim)| trim);
         // The mark that may hang past the line's end, as `prepare_line_geometry` hangs it.
@@ -297,7 +298,10 @@ pub(super) fn source_breaks(
         // The tracking after its last character, which an aligned line is set without.
         let tail = sg.get(trimmed..end).unwrap_or_default();
         let aligned = matches!(para.justify, Justify::Center | Justify::Right | Justify::JustifyCenter | Justify::JustifyRight) && !justified;
-        let trailing = last
+        let trailing = shown_end(sg, from..trimmed, tail.is_empty() && end < sg.len())
+            .checked_sub(1)
+            .filter(|&k| k >= from)
+            .and_then(|k| sg.get(k))
             .filter(|g| aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
             .filter(|_| ends_as_drawn(tail, end < sg.len()))
             .map_or(0.0, |g| g.tracking);
@@ -346,6 +350,16 @@ fn ends_as_drawn(tail: &[SGlyph], goes_on: bool) -> bool {
         Some((last, before)) if last.ch == '\u{2028}' => before.is_empty(),
         Some(_) => goes_on,
     }
+}
+
+/// The end of what glyphs `line` of `sg` show: a soft hyphen the line wraps at (`wraps`) without a
+/// drawn hyphen is not its last character.
+fn shown_end(sg: &[SGlyph], line: Range<usize>, wraps: bool) -> usize {
+    let (start, end) = (line.start, line.end);
+    if !wraps {
+        return end;
+    }
+    sg.get(line).and_then(|line| line.iter().rposition(|g| !g.is_soft_hyphen())).map_or(end, |k| start + k + 1)
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
@@ -484,6 +498,10 @@ fn prepare_paragraph<'a, 'text>(
     if para.hyphenate {
         let ends = t.polytonic_ends;
         cx.mark_polytonic(&pr, (pi == 0 && ends.first) || (pr.end == text.len() && ends.last), &mut sg);
+    }
+    // The lines of area type alone break inside words.
+    if regions.is_some() {
+        cx.find_hyphens(para.hyphenate, &mut sg);
     }
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
@@ -958,7 +976,8 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             hanging: t.optical_margin || paragraph.para.roman_hanging,
         };
         let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
-        hyphen_run = if position.hyph && position.end > index { hyphen_run + 1 } else { 0 };
+        hyphen_run =
+            if position.hyph && position.end > index && hyphen_source(&paragraph.sg[position.end - 1]).is_some() { hyphen_run + 1 } else { 0 };
         pen.pending = 0.0;
         let geometry = prepare_line_geometry(cx, t, &mut paragraph, position, index);
         let justification = justify_flow_line(cx, &paragraph, &geometry);
@@ -1023,12 +1042,14 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     while trimmed > index && (sg[trimmed - 1].is_space() || sg[trimmed - 1].ch == '\u{2028}') {
         trimmed -= 1;
     }
-    let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
+    // A soft hyphen that no face has a hyphen for ends its line without one.
+    let hyphenated = position.hyph && position.end > index;
+    let hyphen = hyphenated.then(|| hyphen_glyph(&sg[position.end - 1])).filter(|h| h.gid != 0);
     let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
     let last = trimmed.checked_sub(1).filter(|&k| k >= index);
     let mut end_trim = last.map_or(0.0, |k| {
         if paragraph.custom_pairs.is_some() {
-            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphen.is_some())
+            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphenated)
         } else if rules.trims_line_end() {
             line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical)
         } else {
@@ -1159,7 +1180,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     // last character hangs, and vertical and right-to-left lines keep the tracking.
     let tail = sg.get(trimmed..position.end).unwrap_or_default();
     let ends_drawn = ends_as_drawn(tail, position.end < n);
-    let aligned_end = trimmed
+    let aligned_end = shown_end(sg, index..trimmed, tail.is_empty() && position.end < n)
         .checked_sub(1)
         .and_then(|k| sg.get(k))
         .filter(|g| trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0);

@@ -6,12 +6,19 @@
 //! each other, and the finished tiling then overprints what is below the fill. Objects that all
 //! overprint would mix their inks where they overlap in the tile. A non-isolated knockout group around
 //! them gives the canvas's result: each object overprints what is below the fill, and the topmost one
-//! shows.
+//! shows. Tiles that can't be a tiling pattern are drawn one by one in the content that holds the fill,
+//! in a group of the same kind. The opacity of an overprinting fill is a mask, since a group at that
+//! opacity is isolated and holds nothing to overprint (ISO 32000-1, 11.4.5).
 
 use vectorcraft_doc::PatternDef;
+// Objects are compared over the tile instances that reach into one cell. Tiles with more knock out.
+use vectorcraft_doc::pattern::{
+    MAX_COMPARED_TILE_OBJECTS as MAX_PAINTED, MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED,
+    TOUCHING_TILE_OBJECTS as TOUCHING, touching_tile_objects,
+};
 
 use super::nodes::opaque_paint;
-use super::paint::{may_move_object, tile_origin, writes_tiling};
+use super::paint::{may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect};
 
 /// The warning for an overprinting pattern whose tiles knock out.
@@ -20,16 +27,9 @@ pub(crate) const TILES_KNOCK_OUT: &str = concat!(
     "or contain painted text paths or frames, images, rasterized gradients, live art, effects or brushes"
 );
 
-/// The most objects a pattern's tiles are compared by, over the tile instances that reach into one
-/// cell. Tiles with more knock out.
-const MAX_PAINTED: usize = 512;
-/// The most objects looked at in a pattern's art, those in its symbols included.
-const MAX_VISITED: usize = 1 << 14;
-/// The deepest groups and symbols are looked into.
-const MAX_LEVELS: usize = 32;
-/// How far the boxes of two objects reach into each other before the objects overlap: more than
-/// rounding moves the shared side of two boxes. A pattern can be placed at a large scale.
-const TOUCHING: f64 = 1e-9;
+/// The most fills, strokes and objects of a brush stroke or of tiles that are compared to find a
+/// gradient that covers another.
+const MAX_PIECES: usize = 2048;
 
 /// How the objects in a pattern's tiles overlap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,33 @@ pub(super) enum TileInks {
     Covered,
     /// Neither, or not known.
     Mixed,
+}
+
+/// Where the instances of a pattern's tile are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TilePlace {
+    /// In the cell of a tiling pattern.
+    Cell,
+    /// One by one in the content that holds the fill. `moved` is whether the placement of the pattern may
+    /// have all of them drawn already placed ([`may_move_tiles`]). `touching` is the bits of what
+    /// [`touching_tile_objects`] gives for it.
+    Content { moved: bool, touching: u64 },
+}
+
+impl TilePlace {
+    /// One by one, placed by `at`.
+    fn content(at: Affine) -> Self {
+        let touching = touching_tile_objects(vectorcraft_doc::image_quad::max_stretch(at)).to_bits();
+        Self::Content { moved: may_move_tiles(at), touching }
+    }
+
+    /// How far the boxes of two objects reach into each other before the objects overlap.
+    fn touching(self) -> f64 {
+        match self {
+            Self::Cell => TOUCHING,
+            Self::Content { touching, .. } => f64::from_bits(touching),
+        }
+    }
 }
 
 /// What a fill, a stroke or a type object in a tile paints.
@@ -87,21 +114,28 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && width && !i.paint().is_none()
 }
 
-/// A translucent pattern may be isolated by the writer. Path gradient slices and separate stroke
-/// outlines for the line and its arrowheads can also take their opacity in an isolated group.
-fn may_isolate_row(i: &AppearanceItem) -> bool {
-    i.opacity() < 1.0
-        && (matches!(i.paint(), Paint::Pattern { .. })
-            || matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() || st.start_arrow.is_some() || st.end_arrow.is_some()))
+/// Whether a row below full opacity may use an isolated group. Patterns, path gradient slices, and
+/// strokes with arrowheads may need a group when the file cannot hold masks. Path gradients with
+/// translucent stops always apply the row opacity in a group.
+fn may_isolate_row(i: &AppearanceItem, holds_groups: bool) -> bool {
+    if i.opacity() >= 1.0 {
+        return false;
+    }
+    if holds_groups {
+        return matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() && !opaque_paint(&st.paint));
+    }
+    matches!(i.paint(), Paint::Pattern { .. })
+        || matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() || st.start_arrow.is_some() || st.end_arrow.is_some())
 }
 
-/// The overlap of `painted`, in paint order.
-fn overlap(painted: &[Painted]) -> TileInks {
+/// The overlap of `painted`, in paint order. Objects that reach no more than `touching` into each other
+/// lie side by side.
+fn overlap(painted: &[Painted], touching: f64) -> TileInks {
     let (mut covers, mut mixes) = (false, false);
     for (i, above) in painted.iter().enumerate() {
         for below in painted.iter().take(i) {
             let shared = above.area.intersect(below.area);
-            if shared.width() <= TOUCHING || shared.height() <= TOUCHING {
+            if shared.width() <= touching || shared.height() <= touching {
                 continue;
             }
             if above.overprint {
@@ -120,7 +154,107 @@ fn overlap(painted: &[Painted]) -> TileInks {
     }
 }
 
+/// A fill, a stroke or an object of brush art or pattern tiles that are drawn in one overprinting
+/// form.
+#[derive(Clone, Copy)]
+struct Piece {
+    /// The box of the object.
+    area: Rect,
+    /// Whether it can hold a gradient that does not overprint on its own.
+    gradient: bool,
+}
+
+/// Whether a gradient of `pieces`, in paint order, reaches over an earlier piece.
+fn gradient_covers(pieces: &[Piece]) -> bool {
+    pieces.iter().enumerate().any(|(i, above)| {
+        above.gradient
+            && pieces.iter().take(i).any(|below| {
+                let shared = above.area.intersect(below.area);
+                shared.width() > TOUCHING && shared.height() > TOUCHING
+            })
+    })
+}
+
 impl Exporter<'_> {
+    /// Whether a gradient in the `pieces` of one brush stroke covers art drawn before it in that stroke, by
+    /// the boxes of the objects. Also true when the art can't be compared: it holds type, live art, effects
+    /// or too many objects. In an overprinting form, a gradient written in only its own inks would mix with
+    /// that art.
+    #[inline(never)]
+    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> bool {
+        let (mut found, mut drawn) = (Found::default(), vec![]);
+        pieces.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) || gradient_covers(&drawn)
+    }
+
+    /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into one
+    /// period.
+    #[inline(never)]
+    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> bool {
+        let (mut found, mut drawn) = (Found::default(), vec![]);
+        if def.art.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) {
+            return true;
+        }
+        if !drawn.iter().any(|p| p.gradient) {
+            return false;
+        }
+        let (width, height) = def.period();
+        let cell = Rect::new(0.0, 0.0, width, height);
+        let offsets = def.offsets_covering(cell);
+        if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {
+            return true;
+        }
+        let mut placed = vec![];
+        for o in offsets {
+            let shift = def.instance_xf(o).translation();
+            placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..*p }));
+        }
+        gradient_covers(&placed)
+    }
+
+    /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
+    /// of its objects, and past the limits.
+    #[inline(never)]
+    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize) -> Option<()> {
+        found.visit(1)?;
+        if !n.visible || n.is_template() || n.is_guide() {
+            return Some(());
+        }
+        if level > MAX_LEVELS || !n.appearance.effects.is_empty() {
+            return None;
+        }
+        let painted = n.appearance.items.iter().any(paints);
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                let Some(area) = self.painted_box(n).filter(|_| painted) else { return Some(()) };
+                for i in n.appearance.items.iter().filter(|i| paints(i)) {
+                    if !i.effects().is_empty() {
+                        return None;
+                    }
+                    let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
+                    let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
+                    drawn.push(Piece { area, gradient: !solid && !self.overprints(i.overprint(), i.paint()) });
+                }
+            }
+            NodeKind::Mesh(_) | NodeKind::Image(_) if !painted => {
+                let Some(area) = self.painted_box(n) else { return Some(()) };
+                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)) });
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !painted => {
+                // A clipping path's stroke is painted over the art it clips.
+                if n.clips() && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) {
+                    return None;
+                }
+                children.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = self.instance(n, symbol, *xf, found)?;
+                self.find_pieces(&art, (found, &mut *drawn), level + 1)?;
+            }
+            _ => return None,
+        }
+        (drawn.len() <= MAX_PIECES).then_some(())
+    }
+
     /// How the tiles of pattern `name`, placed by `at`, are written to overprint in a fill at `opacity`
     /// and `mode`. `None` when they knock out: the fill doesn't overprint or blends, or the file can't
     /// hold what the tiles need. Also `None` when they aren't written as a tiling pattern.
@@ -130,11 +264,8 @@ impl Exporter<'_> {
         }
         let doc = self.doc;
         let def = doc.pattern(name).filter(|def| writes_tiling(def, at))?;
-        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth);
-        let known = self.tile_inks.get(&key).copied();
-        let inks = known.unwrap_or_else(|| self.inks_of_tiles(def));
-        self.tile_inks.insert(key, inks);
-        let groups = !self.pdf13 && !self.flattened;
+        let inks = self.known_inks(def, TilePlace::Cell);
+        let groups = self.holds_groups();
         let held = match inks {
             TileInks::Apart => groups || opacity >= 1.0,
             TileInks::Covered => groups,
@@ -146,25 +277,118 @@ impl Exporter<'_> {
         held.then_some(inks)
     }
 
-    /// The overlap of the objects that the instances of `def`'s tile paint in one cell.
+    /// How the instances of `def`'s tile, placed by `at` and drawn one by one in the content that holds
+    /// the fill, are written in a fill at `opacity` and `mode`. [`TileInks::Apart`] draws them in the
+    /// graphics state of the fill, as those of a fill that knocks out are drawn. `None` when they knock
+    /// out: the overprinting fill blends, the file or the tiles' own objects can't hold the overprint, or
+    /// blending in the tiles of a see-through fill would reach the art below it.
+    pub(super) fn instance_inks(&mut self, def: &PatternDef, at: Affine, (opacity, mode): (f32, BlendMode), area: Rect) -> Option<TileInks> {
+        if !(self.tiles_overprint && self.overprint) {
+            return Some(TileInks::Apart);
+        }
+        if mode != BlendMode::Normal {
+            return None;
+        }
+        let place = TilePlace::content(at);
+        let mut inks = self.known_inks(def, place);
+        let groups = self.holds_groups();
+        if inks == TileInks::Mixed || (inks == TileInks::Covered && !groups) {
+            let area = at.inverse().transform_rect_bbox(area);
+            if self.inks_of_tiles(def, place, Some(area)) == TileInks::Apart {
+                inks = TileInks::Apart;
+            }
+        }
+        let see_through = opacity < 1.0;
+        let held = match inks {
+            TileInks::Apart => groups || !see_through,
+            TileInks::Covered => groups,
+            TileInks::Mixed => false,
+        };
+        let held = held && !(see_through && self.tiles_blend(def, place));
+        if !held {
+            self.warn(TILES_KNOCK_OUT);
+        }
+        held.then_some(inks)
+    }
+
+    /// Whether tiles drawn one by one as `inks` says ([`Self::instance_inks`]), in a fill at `opacity`,
+    /// need that opacity as a mask around them: a group at the fill's opacity is isolated, and nothing is
+    /// left to overprint in it.
+    pub(super) fn masks_instances(&self, inks: Option<TileInks>, opacity: f32) -> bool {
+        self.tiles_overprint && self.overprint && inks.is_some() && opacity < 1.0
+    }
+
+    /// Whether blending in the instances of `def`'s tile reaches the art below a fill that doesn't
+    /// isolate them, found once for each key of [`BlendingTiles`]. The patterns in the tiles can blend.
+    fn tiles_blend(&mut self, def: &PatternDef, place: TilePlace) -> bool {
+        let moved = matches!(place, TilePlace::Content { moved: true, .. });
+        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, self.inline_depth, moved);
+        if let Some(blends) = self.blending_tiles.get(&key) {
+            return *blends;
+        }
+        let blends = self.instances_blend(def, moved);
+        self.blending_tiles.insert(key, blends);
+        blends
+    }
+
+    /// Whether the file can hold transparency groups.
+    pub(super) fn holds_groups(&self) -> bool {
+        !self.pdf13 && !self.flattened
+    }
+
+    /// [`Self::inks_of_tiles`], found once per pattern, nesting level, tile placement, and transparency group support.
+    fn known_inks(&mut self, def: &PatternDef, place: TilePlace) -> TileInks {
+        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, place, self.holds_groups());
+        if let Some(inks) = self.tile_inks.get(&key) {
+            return *inks;
+        }
+        let inks = self.inks_of_tiles(def, place, None);
+        self.tile_inks.insert(key, inks);
+        inks
+    }
+
+    /// The overlap of the objects that the instances of `def`'s tile paint in one period of the tiling,
+    /// or in the fill's bounds in pattern space when `area` is given.
     #[inline(never)]
-    fn inks_of_tiles(&mut self, def: &PatternDef) -> TileInks {
+    fn inks_of_tiles(&mut self, def: &PatternDef, place: TilePlace, area: Option<Rect>) -> TileInks {
         let mut found = Found::default();
         for n in &def.art {
             let origin = tile_origin(def.tile, n, &self.symbols);
-            found.paint_frame = (!may_move_object(def, n, origin, true, &self.symbols)).then(|| Affine::translate(-origin));
+            let all_move = matches!(place, TilePlace::Content { moved: true, .. });
+            let moved = all_move || may_move_object(def, n, origin, place == TilePlace::Cell, &self.symbols);
+            found.paint_frame = (!moved).then(|| Affine::translate(-origin));
             if self.find_painted(n, &mut found, 0).is_none() {
                 return TileInks::Mixed;
             }
         }
         let (width, height) = def.period();
-        let cell = Rect::new(0.0, 0.0, width, height);
+        let region = area.unwrap_or_else(|| Rect::new(0.0, 0.0, width, height));
         let mut placed: Vec<Painted> = vec![];
-        for o in def.offsets_covering(cell) {
+        let offsets = if area.is_some() || place == TilePlace::Cell {
+            def.offsets_covering(region)
+        } else {
+            // The art of a symbol can reach farther than the pattern measures it.
+            let Some(reach) = found.painted.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return TileInks::Apart };
+            // Search the tile origins from which the art box can intersect the region.
+            let near = Rect::new(
+                region.x0 - (reach.x1 - def.tile.x0),
+                region.y0 - (reach.y1 - def.tile.y0),
+                region.x1 - (reach.x0 - def.tile.x0),
+                region.y1 - (reach.y0 - def.tile.y0),
+            );
+            let offsets = def.offsets_covering(near);
+            // Tiles too many to place there can still be few in the area of the fill.
+            if offsets.is_empty() {
+                return TileInks::Mixed;
+            }
+            offsets
+        };
+        let touching = place.touching();
+        for o in offsets {
             let shift = def.instance_xf(o).translation();
             for p in &found.painted {
-                let area = (p.area + shift).intersect(cell);
-                if area.width() <= TOUCHING || area.height() <= TOUCHING {
+                let area = (p.area + shift).intersect(region);
+                if area.width() <= touching || area.height() <= touching {
                     continue;
                 }
                 if placed.len() == MAX_PAINTED {
@@ -173,7 +397,7 @@ impl Exporter<'_> {
                 placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone() });
             }
         }
-        overlap(&placed)
+        overlap(&placed, touching)
     }
 
     /// Adds what `n` paints to `found`, including areas drawn at zero row opacity.
@@ -233,13 +457,13 @@ impl Exporter<'_> {
         if rows.is_empty() {
             return Some(());
         }
-        // A translucent object is drawn in an isolated group, which has no inks to leave, and a blend
-        // mode would reach the art below the fill instead of the tile's own.
+        // An isolated group knocks out the inks below it, and a blend mode reaches the art below the fill.
+        let groups = self.holds_groups();
         let plain = |i: &&AppearanceItem| {
             i.effects().is_empty()
                 && i.blend() == BlendMode::Normal
                 && !matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())
-                && !may_isolate_row(i)
+                && !may_isolate_row(i, groups)
         };
         if !n.has_default_transparency() || !rows.iter().all(plain) {
             return None;
@@ -296,10 +520,78 @@ impl Exporter<'_> {
     }
 }
 
-/// The overlaps known so far, by the address of the pattern and the level its tiles are nested at: the
-/// patterns in them are written as one paint past the deepest level.
-pub(super) type KnownTiles = HashMap<(usize, u32), TileInks>;
+/// The overlaps known so far, by pattern address, nesting level, tile placement, and transparency group support.
+/// The patterns in the tiles are written as one paint past the deepest level.
+pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace, bool), TileInks>;
+
+/// Whether blending in the tiles of patterns drawn one by one reaches the art below them, by the address of
+/// the pattern, the levels of patterns and of inline graphics its tiles are nested at and whether they may
+/// be drawn already placed.
+pub(super) type BlendingTiles = HashMap<(usize, u32, u32, bool), bool>;
 
 /// Whether the one paint of a pattern nested too deep has a blend mode, by the address of the pattern and
 /// whether it is written on a plate. Many patterns can be painted with the same one.
 pub(super) type BlendingStandIns = HashMap<(usize, bool), bool>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::shapes;
+    use vectorcraft_color::{Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop};
+    use vectorcraft_doc::{Appearance, Document, NodeId, StrokeGradientMode};
+
+    use super::*;
+
+    /// A file without groups holds no mask for the opacity of a see-through fill, so its tiles knock out.
+    #[test]
+    fn see_through_tiles_that_lie_apart_knock_out_where_there_are_no_masks() {
+        let square = Rect::new(0.0, 0.0, 5.0, 10.0);
+        let look = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+        let art = vec![Arc::new(Node::path(NodeId(0), shapes::rectangle(square), look))];
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        let settings = crate::PdfSettings::default();
+        let (half, whole) = ((0.5, BlendMode::Normal), (1.0, BlendMode::Normal));
+        let cases = [
+            ("a file with groups", (false, false), true, half, true, true),
+            ("PDF 1.3", (true, false), true, half, false, false),
+            ("a flattened page", (false, true), true, half, false, false),
+            ("an opaque fill in PDF 1.3", (true, false), true, whole, true, false),
+            ("a fill that does not overprint in PDF 1.3", (true, false), false, half, true, false),
+            ("a blending fill", (false, false), true, (0.5, BlendMode::Multiply), false, false),
+        ];
+        for (case, (pdf13, flattened), overprints, style, held, masked) in cases {
+            let mut ex = Exporter::new(&d, &settings);
+            (ex.pdf13, ex.flattened, ex.overprint, ex.tiles_overprint) = (pdf13, flattened, true, overprints);
+            for _ in 0..2 {
+                let inks = ex.instance_inks(&d.patterns[0], Affine::translate((2e9, 0.0)), style, Rect::new(20.0, 20.0, 80.0, 80.0));
+                assert_eq!(inks, held.then_some(TileInks::Apart), "{case}");
+                assert_eq!(ex.masks_instances(inks, style.0), masked, "{case}");
+            }
+            // The canvas draws a blending fill without its overprint too.
+            let warnings: &[&str] = if held || style.1 != BlendMode::Normal { &[] } else { &[TILES_KNOCK_OUT] };
+            assert_eq!(ex.warnings, warnings, "{case}");
+        }
+    }
+
+    #[test]
+    fn known_inks_depends_on_transparency_group_support() {
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
+        let gradient = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.opacity, stroke.gradient_mode) = (0.5, StrokeGradientMode::Along);
+        let path = shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0));
+        let art = vec![Arc::new(Node::path(NodeId(0), path, look))];
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &settings);
+        ex.flattened = true;
+        assert_eq!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
+        ex.flattened = false;
+        assert_ne!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
+    }
+}

@@ -925,6 +925,19 @@ fn a_second_click_on_home_returns_to_the_document() {
     assert!(home(&mut bar), "a click with no document open leaves the Home screen up");
 }
 
+/// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's
+/// rule during a drag. It comes after the hint to duplicate, which a narrow Help Bar would cut off otherwise.
+#[test]
+fn the_selection_hints_name_the_key_that_switches_the_selection_box() {
+    for tool in ["selection", "selection.repeater"] {
+        let hint = super::tool_hint(tool, false).unwrap();
+        let key = hint.iter().position(|(text, bold)| *bold && text == "E").unwrap_or_else(|| panic!("{tool}: {hint:?}"));
+        assert!(hint.get(key + 1).is_some_and(|(text, _)| text.contains("selection box")), "{tool}: {hint:?}");
+        let duplicate = hint.iter().position(|(text, _)| text.contains("to duplicate"));
+        assert!(duplicate.is_some_and(|at| at < key), "{tool}: {hint:?}");
+    }
+}
+
 /// The labels of the Control bar panel menu's groups of options, in the menu's order.
 const CONTROL_BAR_GROUP_LABELS: &[&str] = &[
     "Snapping",
@@ -1264,7 +1277,7 @@ fn the_control_slot_follows_the_point_options() {
     app.select_tool("directSelection");
     let ctx = crate::testing::ui_context();
     for (key, value) in [
-        ("showHandlesMultipleAnchors", json!(false)),
+        ("showHandlesMultipleAnchors", json!(true)),
         ("deleteKeepsPathsJoined", json!(true)),
         ("doubleClickAddsAnchorPoints", json!(true)),
         ("reshapeKeepsHandleAngles", json!(true)),

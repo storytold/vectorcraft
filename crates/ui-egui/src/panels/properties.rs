@@ -717,9 +717,14 @@ pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;
-pub(crate) mod graph;
+pub(crate) use vectorcraft_ui_dialogs::panels::properties::graph;
 pub(crate) mod quick_actions;
-pub(crate) mod vertical_align;
+pub(crate) mod vertical_align {
+    pub use vectorcraft_ui_dialogs::panels::properties::vertical_align::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 
 #[cfg(test)]
 mod tests;

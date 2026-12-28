@@ -131,7 +131,7 @@ pub struct Present {
 struct Original {
     source: Source,
     selection: Vec<vectorcraft_doc::NodeId>,
-    path: Option<String>,
+    link: Option<LinkInfo>,
     at: f64,
     available: bool,
 }
@@ -142,18 +142,20 @@ impl Original {
     }
 }
 
+/// Whether Edit Original can open the file of `link`. Reuses the last check only for an equal link.
 pub(crate) fn available(app: &VectorcraftApp, link: &LinkInfo) -> bool {
     app.session.active().is_some_and(|st| {
         original_for(app, st)
-            .filter(|original| original.path.as_ref() == Some(&link.path))
-            .map_or_else(|| app.session.edit_original_file_exists(&link.path), |original| original.available)
+            .filter(|original| original.link.as_ref() == Some(link))
+            .map_or_else(|| app.session.edit_original_file_exists(link), |original| original.available)
     })
 }
 
+/// Whether Edit Original can open the file of the link it takes from the selection.
 pub(crate) fn selection_original_available(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
         original_for(app, st).map_or_else(
-            || crate::place::selected_original_link(st).is_some_and(|link| app.session.edit_original_file_exists(&link.path)),
+            || crate::place::selected_original_link(st).is_some_and(|link| app.session.edit_original_file_exists(link)),
             |original| original.available,
         )
     })
@@ -172,12 +174,12 @@ fn refresh_original(app: &mut VectorcraftApp, now: f64) {
     if let Some(cache) = original.as_mut().filter(|cache| cache.matches(st)) {
         if now - cache.at >= RECHECK {
             cache.at = now;
-            cache.available = cache.path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+            cache.available = cache.link.as_ref().is_some_and(|link| app.session.edit_original_file_exists(link));
         }
     } else {
-        let path = crate::place::selected_original_link(st).map(|link| link.path.clone());
-        let available = path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
-        *original = Some(Original { source: Source::new(st), selection: st.selection.objects.clone(), path, at: now, available });
+        let link = crate::place::selected_original_link(st).cloned();
+        let available = link.as_ref().is_some_and(|link| app.session.edit_original_file_exists(link));
+        *original = Some(Original { source: Source::new(st), selection: st.selection.objects.clone(), link, at: now, available });
     }
 }
 

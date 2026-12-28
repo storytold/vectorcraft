@@ -1608,6 +1608,26 @@ fn align_to_pixel_grid_state_is_measured_once_per_revision() {
     });
 }
 
+/// The command of each option check box reverses its preference, and its state follows. Scale Corners has no row in the
+/// panel's menu.
+#[test]
+fn the_option_check_boxes_have_commands_that_reverse_them() {
+    let mut app = new_app();
+    for id in [SCALE_CORNERS, SCALE_STROKES] {
+        for _ in 0..2 {
+            let before = checked(&app, id).unwrap_or_else(|| panic!("{id} has a check"));
+            let prefs = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(before, if id == SCALE_CORNERS { prefs.0 } else { prefs.1 }, "{id}");
+            app.run(id, json!({})).unwrap();
+            let after = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
+            assert_eq!(after, if id == SCALE_CORNERS { (!prefs.0, prefs.1) } else { (prefs.0, !prefs.1) }, "{id}");
+            assert_eq!(checked(&app, id), Some(!before), "{id}");
+        }
+    }
+    let listed = |id: &str| menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Command(command) if *command == CommandRef::new(id)));
+    assert!(listed(SCALE_STROKES) && !listed(SCALE_CORNERS));
+}
+
 /// Align New Objects to Pixel Grid shows and toggles the active document's setting, follows a
 /// switch to another document, and is unavailable with no document open.
 #[test]
@@ -1898,6 +1918,41 @@ fn length_fields_show_the_document_units_decimals() {
     app.run("tool.select", json!({"tool": "artboard"})).unwrap();
     let p = panel(app);
     assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
+}
+
+/// With Smaller Steps for X, Y, W and H in Large Units on, the Up arrow moves the fields by 0.1 cm and by 1 mm in the
+/// panel, the Control bar and the Artboard tool's fields. With it off, the default, both units step by 1. The rulers are
+/// the document's: on its own ruler an artboard keeps its X wherever it moves.
+#[test]
+fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let stepped = |p: &mut Panel, name: &str| {
+        p.type_into(name, "5");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::ArrowUp, Modifiers::NONE);
+        p.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap()
+    };
+    assert!(!new_app().session.prefs.transform_unit_steps, "off by default");
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    let fields: [(&str, &str, Draw); _] =
+        [("the panel", "selection", show), ("the Control bar", "selection", bar), ("the Artboard tool's fields", "artboard", show)];
+    for (place, tool, draw) in fields {
+        for (on, units, step) in [(false, "Centimeters", 1.0), (true, "Centimeters", 0.1), (true, "Millimeters", 1.0)] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": units})).unwrap();
+            app.run("view.globalRulers", json!({"global": true})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+            app.run("tool.select", json!({"tool": tool})).unwrap();
+            set_pref(&mut app, "transformUnitSteps", on);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            for name in ["X position", "Width"] {
+                let value = stepped(&mut p, name);
+                assert!((value - 5.0 - step).abs() < 1e-6, "{place}, {name} in {units}, preference {on}: {value}");
+            }
+        }
+    }
 }
 
 /// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the

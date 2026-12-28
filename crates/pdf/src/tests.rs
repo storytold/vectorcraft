@@ -24,13 +24,21 @@ mod file_fonts;
 mod file_info;
 mod focal;
 mod fx;
+mod gradient_overprint;
 mod import_color;
 pub(super) mod import_fidelity;
+mod import_knockout;
+mod import_knockout_images;
+mod import_layer_clips;
+mod import_layer_nesting;
 mod import_layers;
 mod import_lines;
 mod import_options;
 mod import_overprint;
+mod import_turns;
+mod import_xobject_groups;
 pub(crate) mod jpegimages;
+mod lab_spot;
 mod layers;
 mod links;
 pub(super) mod live_text;
@@ -38,6 +46,7 @@ mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
+mod mesh_plates;
 mod nested_patterns;
 mod output;
 mod pattern_overprint;
@@ -49,8 +58,11 @@ mod reader_compat;
 mod reader_streaming;
 mod realtext;
 mod reshaped;
+mod reshaped_file_fonts;
 mod rgb_spot;
+mod see_through_overprint;
 mod settings;
+mod spot_gradient_images;
 mod spread;
 mod stretched_strokes;
 pub(super) mod stroke;
@@ -240,6 +252,67 @@ fn an_instance_whose_art_reaches_the_page_is_written() {
     assert!(fills.contains(&[255, 0, 0, 255]) && fills.contains(&[0, 0, 255, 255]), "{fills:?}");
 }
 
+/// The art of a symbol that holds an instance of itself, directly or through another symbol, is written
+/// once for each instance outside it: the instance inside it draws nothing.
+#[test]
+fn a_symbol_that_holds_itself_is_written_once() {
+    let square = |x: f64, y: f64| Rect::new(x, y, x + 10.0, y + 10.0);
+    let instance = |name: &str, x: f64, y: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, y)) });
+    // A red square, and 20 pt to the right of it an instance of the symbol `shown`.
+    let symbol = |name: &str, shown: &str| {
+        let red = rect_node(square(0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(instance(shown, 20.0, 0.0))]);
+        vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+    };
+    // "Loop" alone, and "Loop" and "Other", each in the art of the other.
+    let direct = vec![symbol("Loop", "Loop")];
+    let through = vec![symbol("Loop", "Other"), symbol("Other", "Loop")];
+    for (symbols, columns) in [(direct, &[20.0][..]), (through, &[20.0, 40.0][..])] {
+        let mut d = doc(200.0, 100.0);
+        d.symbols = symbols;
+        // An instance of a missing symbol draws nothing. The last instance is drawn after the art of
+        // the one before it.
+        add(&mut d, instance("Missing", 20.0, 20.0));
+        for y in [20.0, 60.0] {
+            add(&mut d, instance("Loop", 20.0, y));
+        }
+        let report = vectorcraft_testkit::with_stack(8 << 20, || export_with_report(&d, &PdfOptions::default()).unwrap());
+        assert_eq!(report.warnings, [vectorcraft_doc::depth::symbols_note()]);
+        let out = import(&report.bytes).unwrap();
+        let boxes: Vec<Rect> = leaves(&out).iter().map(|n| n.geometric_bounds().unwrap()).collect();
+        let expected: Vec<Rect> = [20.0, 60.0].iter().flat_map(|y| columns.iter().map(|x| square(*x, *y))).collect();
+        assert_eq!(boxes.len(), expected.len(), "{boxes:?}");
+        for (written, square) in boxes.iter().zip(&expected) {
+            assert!(close(*written, *square, 0.01), "{boxes:?}");
+        }
+    }
+    // The opacity mask of the instance inside is left out with it. Only the visible loop warns.
+    let cases = [(20.0, 1.0, 1.0, true), (190.0, 1.0, 1.0, false), (20.0, 0.0, 1.0, false), (20.0, 1.0, 0.0, false)];
+    for (x, outer_opacity, inner_opacity, noted) in cases {
+        let mut inside = instance("Loop", 40.0, 0.0);
+        inside.opacity = inner_opacity;
+        let shown = rect_node(square(0.0, 0.0), Color::WHITE);
+        inside.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+        let red = rect_node(square(0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(inside)]);
+        let mut d = doc(200.0, 100.0);
+        d.symbols = vec![vectorcraft_doc::Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(art) }];
+        let mut outer = instance("Loop", x, 20.0);
+        outer.opacity = outer_opacity;
+        add(&mut d, outer);
+        let report = vectorcraft_testkit::with_stack(8 << 20, || export_with_report(&d, &PdfOptions::uncompressed()).unwrap());
+        assert!(
+            !String::from_utf8_lossy(&report.bytes).contains("/Luminosity"),
+            "at x = {x}, outer opacity = {outer_opacity}, inner opacity = {inner_opacity}"
+        );
+        assert_eq!(
+            report.warnings.contains(&vectorcraft_doc::depth::symbols_note()),
+            noted,
+            "at x = {x}, outer opacity = {outer_opacity}, inner opacity = {inner_opacity}"
+        );
+    }
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square, then a blue one), with an instance of
 /// "Mark" at (25, 25) and, in a knockout group above a green square, a half-opaque one at (70, 70).
 /// With `second` the blue square's symbol is named that instead.
@@ -341,14 +414,38 @@ fn an_instance_whose_character_strokes_reach_the_page_is_written() {
     }
 }
 
+/// A line 40 pt left of the page with a 1 pt stroke that a 100 pt round nib paints is written with
+/// the nib's art, 10 pt of which is on the page: on its own and as a symbol's art. 60 pt left of
+/// the page, where the nib does not reach it, the line is left out.
+#[test]
+fn a_path_whose_wide_nib_reaches_the_page_is_written() {
+    for (x, written) in [(-40.0, true), (-60.0, false)] {
+        for instanced in [false, true] {
+            let mut d = doc_with_nib(100.0);
+            let mut n = nib_line(x, true);
+            if instanced {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+            }
+            add(&mut d, n);
+            assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "x {x}, instance {instanced}");
+        }
+    }
+}
+
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
 fn doc_with_wide_nib() -> Document {
+    doc_with_nib(20.0)
+}
+
+/// A 200 × 100 pt document whose 3 pt. Round brush paints a round nib `size` pt wide.
+fn doc_with_nib(size: f64) -> Document {
     let mut d = doc(200.0, 100.0);
     let mut lib = vectorcraft_brush::library(&d);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
         panic!("the 3 pt. Round brush")
     };
-    c.size = 20.0;
+    c.size = size;
     vectorcraft_brush::store(&mut d, &lib);
     d
 }

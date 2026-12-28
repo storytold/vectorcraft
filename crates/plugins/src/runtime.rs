@@ -952,8 +952,8 @@ impl Plugin {
         if !input.len().checked_add(params.len()).is_some_and(|b| self.takes(b)) {
             return (None, Step::Done(Err(Error::Limit(SELECTION_TOO_LARGE.into())), Report::default()));
         }
-        let deadline = Deadline::new(limits.wall_time_ms);
         let m = &self.manifest;
+        let deadline = if m.kind == Kind::Tool { Deadline::of_event(limits.wall_time_ms) } else { Deadline::new(limits.wall_time_ms) };
         let run = Run::new(&m.id, m.kind != Kind::Effect, true, deadline).with_storage(crate::registry::storage(&m.id));
         let mut report = Report::default();
         if let Code::Js(script) = &self.code {
@@ -1100,7 +1100,7 @@ impl Plugin {
 
     fn event_inner(&self, event: &[u8], report: &mut Report, bridge: Option<&mut Bridge<'_>>) -> Result<()> {
         let limits = self.event_limits();
-        let deadline = Deadline::new(limits.wall_time_ms);
+        let deadline = Deadline::of_event(limits.wall_time_ms);
         let m = &self.manifest;
         let run = Run::new(&m.id, false, true, deadline).with_storage(crate::registry::storage(&m.id));
         let mut live = self.instantiate_with(run, &m.permissions(), report, limits.fuel_base)?;

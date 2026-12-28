@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
+use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Gradient, GradientStop, Paint};
 use vectorcraft_doc::inks::shown_gradient;
 use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer, TextKind, TextObject};
@@ -160,7 +161,14 @@ pub fn in_mode(color: Color, mode: ColorMode) -> Color {
 /// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
 /// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
 pub fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
-    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
+    swatch_full_color(doc.swatch(name)?)
+}
+
+/// The full color and spot flag of a global or spot swatch with a solid color of its own.
+pub fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
+    if !(sw.global || sw.spot) {
+        return None;
+    }
     let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
     Some((color, sw.spot))
 }
@@ -359,9 +367,53 @@ pub fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
     vectorcraft_effects::DashPen::shortest_list(pattern, DASH_LIST)
 }
 
+/// The dash list `dash` is written as. Dashes aligned to corners fit a whole number of the list
+/// between them, so a shorter list that repeats alike would draw otherwise: theirs is held as it is
+/// or not at all.
+pub fn written_dashes(dash: &vectorcraft_doc::Dash) -> Option<&[f64]> {
+    let count = dash.pattern.len();
+    if dash.align_corners { matches!(count, 1..=4 | 6).then_some(&dash.pattern[..]) } else { dash_pattern(&dash.pattern) }
+}
+
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
 pub fn dash_fits(st: &StrokeLayer) -> bool {
     st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
+}
+
+/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
+pub fn matrix(m: Affine) -> String {
+    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
+    format!("[{}]", n.join(" "))
+}
+
+/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
+pub fn precise(v: f64) -> String {
+    let r = (v * 1e10).round() / 1e10;
+    if !r.is_finite() {
+        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
+    }
+    format!("{}", r + 0.0)
+}
+
+/// The operator that paints fills (with `stroke`, strokes) with the pattern defined as `name`, placed by `m` (the
+/// pattern's space, y up from the lower left corner of its tile → art space): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`,
+/// `P` for strokes (§5.4).
+pub fn pattern_paint(name: &str, m: Affine, stroke: bool) -> String {
+    format!("{} 0 0 1 1 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
+}
+
+/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
+/// space with y down from the tile's upper left corner, and back: it is its own inverse.
+pub fn tile_flip(height: f64) -> Affine {
+    Affine::translate((0.0, height)) * Affine::FLIP_Y
+}
+
+/// Does a pattern placed by `m` still place once `m` is written ([`matrix`]), as the
+/// reader takes it: are its numbers finite and can it be inverted?
+pub fn written_places(m: Affine) -> bool {
+    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+    let det = written.determinant();
+    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
@@ -370,7 +422,8 @@ pub fn plain_stroke(st: &StrokeLayer) -> bool {
 }
 
 /// The stroke's width, cap, join, miter limit and dashes: `w J j M d`. Callers check
-/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback.
+/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback. Where the
+/// alignment to corners isn't written, a list too long for it is written shortened.
 pub fn line_style(s: &mut String, st: &StrokeLayer) {
     let cap = match st.cap {
         LineCap::Butt => ps::LineCap::Butt,
@@ -382,13 +435,15 @@ pub fn line_style(s: &mut String, st: &StrokeLayer) {
         LineJoin::Round => ps::LineJoin::Round,
         LineJoin::Bevel => ps::LineJoin::Bevel,
     };
-    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
+    let list = |d| written_dashes(d).or_else(|| dash_pattern(&d.pattern));
+    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| list(d).map(|p| (p, d.offset)));
     ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::Dash;
 
     /// Objects that share a gradient whose stops mix inks take the ramp converted for the first,
     /// and the ramps kept for them have no more stops than the cache holds.
@@ -430,5 +485,28 @@ mod tests {
         assert!(converted.stops[0].swatch.is_none());
         assert_eq!(cache.stop_count, 0);
         assert!(cache.ramps.is_empty());
+    }
+
+    /// A list aligned to corners is held at its own length of up to four or of six entries, and a longer
+    /// one that repeats still fits a line style that has no alignment. Other lists are shortened.
+    #[test]
+    fn aligned_dash_lists_keep_their_length() {
+        let twice = [3.0, 2.0, 3.0, 2.0];
+        let dash = |pattern: &[f64], align_corners| Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners };
+        assert_eq!(written_dashes(&dash(&twice, true)), Some(&twice[..]));
+        assert_eq!(written_dashes(&dash(&twice, false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), true)), None);
+        assert_eq!(written_dashes(&dash(&[1.0, 2.0, 3.0, 4.0, 5.0], true)), None);
+
+        let solid = vectorcraft_color::Paint::solid(Color::BLACK);
+        let stroke = |align| StrokeLayer { dash: Some(dash(&twice.repeat(2), align)), ..StrokeLayer::new(solid.clone(), 1.0) };
+        assert!(dash_fits(&stroke(true)));
+        let line = |align| {
+            let mut s = String::new();
+            line_style(&mut s, &stroke(align));
+            s
+        };
+        assert_eq!(line(true), line(false));
     }
 }

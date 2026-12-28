@@ -560,7 +560,8 @@ impl Shapes<'_, '_> {
     /// Whether evaluating `n` turns its members into plain paths, after which a member that counts by
     /// its box can no longer be told apart.
     fn merges_members(&self, n: &Node) -> bool {
-        let reshaped = || effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n) || effects::has_pathfinder(n);
+        let combined = || effects::has_pathfinder(n) || n.combines_letters();
+        let reshaped = || effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n) || combined();
         let in_symbol = || {
             matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.has_effects(symbol))
                 && effects::preview::draws_geometry(self.symbols, n)

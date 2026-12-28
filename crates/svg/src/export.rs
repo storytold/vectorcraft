@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -229,6 +229,7 @@ fn write(
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
+        class_text: 0,
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
@@ -257,11 +258,15 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
         inline_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
+        links: Links::default(),
+        identified_elsewhere: HashSet::new(),
+        type_frames: false,
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
         shared_masks: SharedMasks::new(),
@@ -273,6 +278,10 @@ fn write(
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
+        outer_xf: Affine::IDENTITY,
+        placed_patterns: 0,
+        placed_symbols: 0,
+        warp_patterns: HashMap::new(),
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
         fine_clips: 0,
@@ -282,9 +291,11 @@ fn write(
         exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
-        symbol_lookup: doc.symbol_boxes(),
+        symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
         symbol_nodes: 0,
+        symbol_text: 0,
+        symbol_objects: 0,
         inline_graphic: None,
         fonts: Vec::new(),
         font_places: HashMap::new(),
@@ -541,6 +552,9 @@ impl PatternNesting {
     }
 }
 
+/// A container, with the blend modes found in it.
+type ContainerBlends = (Arc<Node>, BlendsInside);
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -552,6 +566,8 @@ struct Writer<'a> {
     defs: String,
     /// Unique CSS declaration blocks, in first-use order (used for deterministic output).
     classes: Vec<String>,
+    /// The bytes in `classes`.
+    class_text: usize,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,
@@ -614,13 +630,15 @@ struct Writer<'a> {
     definition_blends: Option<Vec<(&'static str, bool)>>,
     /// Those warnings by the id of the definition, for the ones that have any.
     shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
-    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
-    /// kept with it, so no other one takes the address.
-    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
-    /// What [`Writer::symbol_blends`] found in the art of each symbol it looked at, with the overrides
-    /// on it.
+    /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
+    /// count. The container is kept with the result to preserve its address.
+    blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
+    changed_paths: std::cell::Cell<bool>,
+    /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
+    /// it, and of each placed file and brush.
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
-    /// The search of symbol art under way ([`Writer::search_symbol_art`]).
+    /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
     /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
     inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
@@ -628,6 +646,14 @@ struct Writer<'a> {
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
+    /// The links around the object being written. Opacity masks, knockout shapes and pattern tiles
+    /// are pictures of their own and start without any.
+    links: Links,
+    /// Objects written without their identity, which another element has ([`Writer::identity_hidden`]).
+    /// In a clipping group of type that is an object's fill, then its stroke, then its frame.
+    identified_elsewhere: HashSet<NodeId>,
+    /// Writing the frames that clipping type paints, whose paths are not editable paths of the type.
+    type_frames: bool,
     /// The filters that paint knockout shapes black (knockout masks), by the region attributes
     /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
@@ -639,7 +665,7 @@ struct Writer<'a> {
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
-    art_reach: HashMap<String, f64>,
+    art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
     /// Features written approximately (once each).
@@ -654,6 +680,16 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
+    /// How the user space being written in is placed on the page: the transforms of the pattern
+    /// tiles, groups and text elements around it (in a symbol def, the size and turn it is written
+    /// for).
+    outer_xf: Affine,
+    /// How many pattern defs were written for a placement of their own ([`Writer::pattern_def`]).
+    placed_patterns: u32,
+    /// How many symbol defs were written for a size or turn of their own ([`Writer::symbol_use`]).
+    placed_symbols: u32,
+    /// Whether the art of each pattern looked at so far can hold the pieces of a bent image.
+    warp_patterns: HashMap<String, bool>,
     /// The placement of the instances written out as their own art around the current art, relative
     /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
@@ -685,6 +721,11 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
+    /// The text that copies of symbol art have added to the file
+    /// ([`Writer::start_symbol_copy`]).
+    symbol_text: usize,
+    /// The objects in those copies, which count as a byte each toward the same limit.
+    symbol_objects: usize,
     /// An inline graphic in type is being written, and its type scales the strokes in its art by
     /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
     /// apply, as on the canvas.

@@ -51,8 +51,8 @@ pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the ed
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";
 
-/// Largest side of the document and its artboards (points).
-pub(super) const MAX_SIDE: f64 = 1e6;
+/// Largest side of the document and its artboards, and the limit on pattern tile coordinates (points).
+pub const MAX_SIDE: f64 = 1e6;
 
 /// Art space (y up) → a pattern's space in the document's terms (y down).
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
@@ -320,7 +320,8 @@ pub(super) enum Kind {
     Layer(Box<LayerAttrs>),
     Group,
     /// Wraparound text (`*w` … `*W`, version 7 specification §15.4.2): a group whose objects other
-    /// than its type are wrap objects.
+    /// than its type are wrap objects. Type masks move out of a visible group and stay inside a
+    /// hidden one ([`Reader::end_wraparound`]).
     Wrap,
     Compound,
     Clip,
@@ -352,8 +353,12 @@ pub(super) struct AddedParts {
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
     pub(super) own_mask: bool,
+    /// Are they the frames of one linked text object used as a mask?
+    pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    pub(super) only_paths: bool,
 }
 
 #[derive(Debug)]
@@ -364,6 +369,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::plugin_ended`] when it opened.
+    pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
     /// [`Reader::look_ended`] when it opened.
@@ -388,6 +395,8 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
+    /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
+    pub(super) wraps: WrapPlaces,
     /// The objects that the last container in it added to this one.
     pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -402,6 +411,114 @@ pub(super) struct Frame {
     pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
+    /// The last envelope whose dictionary was read in it, when it doesn't wait for its drawn art.
+    pub(super) drawn_envelope: Option<DrawnEnvelope>,
+}
+
+/// An envelope that stays its drawn art, from its dictionary to its plugin's `XP`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DrawnEnvelope {
+    /// How many children the innermost frame had: its drawn art is the one child after them.
+    pub(super) siblings: usize,
+    /// Its contents hold type.
+    pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
+}
+
+/// What a plugin's `XP` just ended, for the style marker that may follow it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PluginEnded {
+    /// An envelope, the last child of the innermost frame, live or as its drawn art, with this many
+    /// of its text slots right before it.
+    Envelope(usize),
+    /// A blend that wasn't made live: what the file draws of it is the last child of the innermost
+    /// frame. Its own art (its key objects and spine) was taken out, or may still be there.
+    Blend { own_art_out: bool },
+}
+
+/// The places, among a container's objects, of those that are or hold wrap objects. One that leaves the container takes its
+/// place along, so type after it no longer counts as after a wrap object.
+#[derive(Debug, Default)]
+pub(super) struct WrapPlaces {
+    /// Lowest first, each once.
+    places: Vec<usize>,
+    /// Is there one whose place isn't known? It stays, whatever leaves.
+    unplaced: bool,
+}
+
+impl WrapPlaces {
+    /// Does the container hold wrap objects?
+    pub(super) fn any(&self) -> bool {
+        self.unplaced || !self.places.is_empty()
+    }
+
+    /// Does it hold any below place `at`?
+    pub(super) fn any_below(&self, at: usize) -> bool {
+        self.unplaced || self.places.first().is_some_and(|&p| p < at)
+    }
+
+    /// The object at place `at`, the last one or the next one added, is or holds a wrap object.
+    pub(super) fn note(&mut self, at: usize) {
+        self.unplace(at.saturating_add(1));
+        if self.places.last() != Some(&at) {
+            self.places.push(at);
+        }
+    }
+
+    /// The objects from place `from` on take other places: theirs aren't known.
+    pub(super) fn unplace(&mut self, from: usize) {
+        let kept = self.places.len();
+        self.forget_from(from);
+        self.unplaced |= self.places.len() < kept;
+    }
+
+    /// The objects from place `from` on hold no wrap objects of the container.
+    pub(super) fn forget_from(&mut self, from: usize) {
+        self.places.truncate(self.places.partition_point(|&p| p < from));
+    }
+
+    /// The object at place `at` no longer is or holds a wrap object there. Whether it did.
+    pub(super) fn forget(&mut self, at: usize) -> bool {
+        self.places.binary_search(&at).map(|i| self.places.remove(i)).is_ok()
+    }
+
+    /// `count` objects that hold no wrap objects go in at place `at`, and those from there on move up.
+    pub(super) fn insert(&mut self, at: usize, count: usize) {
+        let from = self.places.partition_point(|&p| p < at);
+        for p in self.places.iter_mut().skip(from) {
+            *p += count;
+        }
+    }
+
+    /// The objects at places `start` to `end` leave, `end` included, and those after them move down.
+    pub(super) fn remove(&mut self, start: usize, end: usize) {
+        let first = self.places.partition_point(|&p| p < start);
+        let after = self.places.partition_point(|&p| p <= end);
+        self.places.drain(first..after);
+        for p in self.places.iter_mut().skip(first) {
+            *p -= end - start + 1;
+        }
+    }
+
+    /// Objects at `removed`, in ascending order, leave and those after them move down.
+    pub(super) fn remove_many(&mut self, removed: &[usize]) {
+        let Some(&start) = removed.first() else { return };
+        let first = self.places.partition_point(|&p| p < start);
+        let mut kept = first;
+        let mut shift = 0;
+        for i in first..self.places.len() {
+            let place = self.places[i];
+            while removed.get(shift).is_some_and(|&at| at < place) {
+                shift += 1;
+            }
+            if removed.get(shift) != Some(&place) {
+                self.places[kept] = place - shift;
+                kept += 1;
+            }
+        }
+        self.places.truncate(kept);
+    }
 }
 
 /// What VectorCraft's own entries in a group's dictionary say that it stands for.
@@ -605,6 +722,8 @@ pub(super) struct PendingEnvelope {
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
 }
 
 /// What a reader of a pattern's definition has of its head, `(name) llx lly urx ury`: the operands
@@ -648,9 +767,11 @@ pub(super) struct SymbolHead {
 /// The colors a brush's art uses, counted as the page's are once a brush that is kept uses the art.
 #[derive(Debug, Default)]
 pub(super) struct BrushArtColors {
-    /// The named colors its color operators define.
+    /// The named colors defined by its color operators and image separation inks.
     pub(super) spots: Vec<Named>,
-    /// The named colors its gradient stops name.
+    /// The named colors used by its mesh corners.
+    pub(super) mesh_spots: Vec<Named>,
+    /// The colors its gradient stops name.
     pub(super) stop_spots: Vec<Named>,
     /// Its colors set in each model.
     pub(super) cmyk: usize,
@@ -660,12 +781,13 @@ pub(super) struct BrushArtColors {
 }
 
 impl BrushArtColors {
-    /// Keep each name's first definition only, its color operators' before its gradient stops',
-    /// and at most `limit` names in all. The process-color counts stay as they are.
+    /// Keep at most `limit` names, using the first definition in color operator and image ink,
+    /// mesh corner, then gradient stop order.
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut seen = std::collections::HashSet::new();
         let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
         self.spots.retain(|n| keep(n));
+        self.mesh_spots.retain(|n| keep(n));
         self.stop_spots.retain(|n| keep(n));
     }
 }
@@ -894,6 +1016,9 @@ pub const NON_NATIVE_ART: &str = "Non-native art";
 /// The note for a file with a graph (`%_Gs` … `%_GS`) whose data and settings can't be kept: its
 /// drawn art comes in as plain art.
 pub const GRAPH_PLAIN: &str = "graphs come in as plain art, without their data or settings";
+
+/// The note for an editable graph that keeps its drawn paint where a pattern customization cannot be read.
+pub const GRAPH_PATTERN_UNREAD: &str = "graphs stay editable, but some pattern customizations could not be read";
 
 /// The note for a graph that starts inside another or doesn't end before its layer does: the art
 /// read so far is kept, and what follows the layer is read as usual.
