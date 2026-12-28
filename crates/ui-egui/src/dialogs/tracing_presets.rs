@@ -1,6 +1,7 @@
 //! Edit → Tracing Presets: every tracing preset in a list (built-in ones in brackets, protected,
-//! then the saved ones) with the selected one's settings under it; New… (a preset starting from
-//! the selected one), Edit… and Delete (saved presets), Import… and Export… (every saved preset).
+//! then the saved ones). The selected preset's settings appear beside the list, or below it in a
+//! narrow window. New… starts from the selected preset, Edit… and Delete act on saved presets,
+//! and Import… and Export… apply to the full set of saved presets.
 //! New… and Edit… open the preset editor (kind `tracingPreset`): its OK saves the preset with
 //! `imageTrace.presets.save` and selects it here, and its Cancel saves nothing. An import whose
 //! file holds presets with the names of saved ones asks whether to replace them (kind

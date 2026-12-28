@@ -267,13 +267,13 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
                     crate::panels::symbols::paint_symbol(painter, rect, &doc, &keys, &name);
                 })
             });
+            if graphics.is_empty() {
+                Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
+            }
             (grid, selection.lead)
         })
     });
     let mut dropped = captioned.inner;
-    if graphics.is_empty() {
-        Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
-    }
     let shown = dropped.as_mut().and_then(|dropped| {
         dropped.settle(|_, (grid, lead)| {
             let grid = &mut grid.response;

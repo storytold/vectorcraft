@@ -471,7 +471,15 @@ impl StackDialog for ScriptFiles {
             if Button::new(tl!("Choose…")).show(ui).response().clicked() {
                 *choose = true;
             }
-            let rows = |ui: &mut Ui| paths.iter().for_each(|path| drop(Text::new(shown_text(path, false)).show(ui)));
+            let rows = |ui: &mut Ui| {
+                let width = ui.available_width();
+                let env = Env::of(ui);
+                let ctx = ui.ctx().clone();
+                let style = StyleCx::of_env(&ctx, &env);
+                for path in paths {
+                    name_text(path, width, &style).show(ui);
+                }
+            };
             if paths.len() > 1 {
                 Stack::new()
                     .label(tl!("Picked files"))
@@ -1103,17 +1111,17 @@ const PRINT_LIST: f32 = 22.0;
 const PAGES_COLUMN: f32 = 2.5;
 
 /// Document and Printer share the space left by the Pages column and the two gaps.
-fn print_columns(ui: &Ui) -> ([f32; 3], Gap) {
+fn print_columns(ui: &Ui) -> [f32; 3] {
     let control = Env::of(ui).tokens.size.control.md;
     let room = ui.available_width().min(PRINT_LIST * control);
     let gaps = 2.0 * Gap::Row.points(ui);
-    let (cells, gap) = if room > gaps { (room - gaps, Gap::Row) } else { (room, Gap::None) };
+    let cells = (room - gaps).max(0.0);
     let pages = (PAGES_COLUMN * control).min(cells / 3.0);
     let name = (cells - pages) / 2.0;
-    ([name, name, pages], gap)
+    [name, name, pages]
 }
 
-/// The name of a document or a printer in a column `width` wide. Its accessible name has no added breaks.
+/// Text fitted to `width` with the original name exposed to assistive technology.
 fn name_text(name: &str, width: f32, style: &StyleCx<'_>) -> Text {
     let name = shown_text(name, false);
     let wrapped = wrap_name(&name, width, |word| style.text_width(TypeRole::Body, word));
@@ -1127,15 +1135,25 @@ fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
         let word = part.trim_end_matches(char::is_whitespace);
         let mut start = 0;
         if !word.is_empty() && measure(word) > width {
-            let ends = emergency_breaks(word, 0..word.len());
-            let mut previous = 0;
-            for end in ends.into_iter().chain([word.len()]) {
-                if previous > start && measure(&word[start..end]) > width {
-                    wrapped.push_str(&word[start..previous]);
-                    wrapped.push('\n');
-                    start = previous;
+            let mut breaks = emergency_breaks(word, 0..word.len());
+            breaks.push(word.len());
+            let mut ends = breaks.as_slice();
+            while !ends.is_empty() {
+                let fits = |&end: &usize| measure(&word[start..end]) <= width;
+                // Doubling the probe bounds the search without measuring distant prefixes on short lines.
+                let mut probe = 1;
+                while probe < ends.len() && fits(&ends[probe - 1]) {
+                    probe *= 2;
                 }
-                previous = end;
+                let lower = probe / 2;
+                let count = (lower + ends[lower..probe.min(ends.len())].partition_point(fits)).max(1);
+                let end = ends[count - 1];
+                ends = &ends[count..];
+                if !ends.is_empty() {
+                    wrapped.push_str(&word[start..end]);
+                    wrapped.push('\n');
+                    start = end;
+                }
             }
         }
         wrapped.push_str(&part[start..]);
@@ -1193,8 +1211,8 @@ impl StackDialog for ScriptPrint {
                 .answers(buttons)
                 .extras(move |ui| {
                     egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        let (widths, gap) = print_columns(ui);
-                        Grid::of_columns(widths.map(ColumnWidth::Fixed).to_vec()).gap(gap).cells(CellAlign::Top).show(ui, |ui, _| {
+                        let widths = print_columns(ui);
+                        Grid::of_columns(widths.map(ColumnWidth::Fixed).to_vec()).gap(Gap::Row).cells(CellAlign::Top).show(ui, |ui, _| {
                             let env = Env::of(ui);
                             let ctx = ui.ctx().clone();
                             let style = StyleCx::of_env(&ctx, &env);
@@ -1300,10 +1318,20 @@ mod tests {
             ("Short abcdefghij end", 5.0, "Short abcde\nfghij end"),
             ("abe\u{301}cd", 3.0, "ab\ne\u{301}c\nd"),
             ("a\u{0915}\u{094D}\u{0937}b", 3.0, "a\n\u{0915}\u{094D}\u{0937}\nb"),
+            ("e\u{301}x", 1.0, "e\u{301}\nx"),
             ("", 3.0, ""),
         ] {
             assert_eq!(wrap_name(name, width, |word| word.chars().count() as f32), wrapped, "{name}");
         }
+
+        let invisible = "\u{200b}".repeat(4096);
+        let measurements = std::cell::Cell::new(0);
+        let wrapped = wrap_name(&format!("a{invisible}b"), 1.0, |word| {
+            measurements.set(measurements.get() + 1);
+            word.chars().filter(|&ch| ch != '\u{200b}').count() as f32
+        });
+        assert_eq!(wrapped, format!("a{invisible}\nb"));
+        assert!(measurements.get() < 64, "{} width measurements", measurements.get());
     }
 
     /// A refused batch leaves each of the script dialogs without an answer.
