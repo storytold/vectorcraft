@@ -183,12 +183,17 @@ pub(super) fn copies_rows(appearance: &Appearance) -> bool {
     shown_rows(appearance).any(|i| copies_by(i.effects()) > 0)
 }
 
+/// [`copies_rows`] for a fill or stroke that draws something: one at 0% opacity draws no copy to check.
+pub(super) fn draws_copies_of_rows(appearance: &Appearance) -> bool {
+    shown_rows(appearance).any(|i| i.opacity() > 0.0 && copies_by(i.effects()) > 0)
+}
+
 /// Does `drawn`, the drawn look of an object with `appearance`, paint each fill and stroke that
 /// `appearance` shows as often as its own Transforms repeat it, the bottom one first and all its copies
-/// in one paint? Copies less than a pixel apart look alike with one more or one fewer, so they are
-/// counted. An appearance without such copies ([`copies_rows`]) isn't counted.
+/// in one paint, its own ([`paints_as`])? Copies less than a pixel apart look alike with one more or one
+/// fewer, so they are counted. An appearance without such copies ([`draws_copies_of_rows`]) isn't counted.
 pub(super) fn draws_row_copies(appearance: &Appearance, drawn: &Node) -> bool {
-    if !copies_rows(appearance) {
+    if !draws_copies_of_rows(appearance) {
         return true;
     }
     let mut painted = vec![];
@@ -197,12 +202,23 @@ pub(super) fn draws_row_copies(appearance: &Appearance, drawn: &Node) -> bool {
     for row in shown_rows(appearance).filter(|i| i.opacity() > 0.0) {
         let times = copies_by(row.effects()).saturating_add(1);
         let Some((copies, above)) = left.split_at_checked(times) else { return false };
-        if copies.windows(2).any(|pair| !alike_unplaced(pair[0], pair[1])) {
+        if copies.windows(2).any(|pair| !alike_unplaced(pair[0], pair[1])) || copies.first().is_some_and(|drawn| !paints_as(row.paint(), drawn)) {
             return false;
         }
         left = above;
     }
     left.is_empty()
+}
+
+/// Can a fill or stroke in paint `row` have drawn `drawn`? Solid colors show within a tenth of each channel of each
+/// other, as the two can be written in different color models. Gradients aren't of two swatches: their stops can be
+/// written apart. Patterns, whose placement and name a drawn look can change, count as alike.
+fn paints_as(row: &Paint, drawn: &Paint) -> bool {
+    match (row, drawn) {
+        (Paint::Solid { color: a, .. }, Paint::Solid { color: b, .. }) => a.to_rgb().into_iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() <= 0.1),
+        (Paint::Gradient(a), Paint::Gradient(b)) => a.swatch.is_none() || b.swatch.is_none() || a.swatch == b.swatch,
+        (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
 }
 
 /// Are `a` and `b` one paint, wherever each places its gradient, which a Transform can move along?
@@ -3424,7 +3440,8 @@ mod tests {
     }
 
     /// A look holds the copies of a fill's Transform where it paints each fill as often as they repeat it,
-    /// the bottom one first. What doesn't show isn't counted, and copies can place a gradient differently.
+    /// the bottom one first, in that fill's paint. What doesn't show isn't counted, and copies can place a
+    /// gradient differently.
     #[test]
     fn a_look_holds_as_many_paints_as_a_fills_copies() {
         use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
@@ -3462,9 +3479,17 @@ mod tests {
             ("a copy too many", &red, look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0)]), false),
             ("one more on top", &red, look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0), (&blue, 1.0)]), false),
             ("copies of a gradient", &placed[2], look(&[(&placed[0], 1.0), (&placed[1], 1.0), (&placed[2], 1.0), (&blue, 1.0)]), true),
+            ("the copies in the other fill's color", &red, look(&[(&blue, 1.0), (&blue, 1.0), (&blue, 1.0), (&blue, 1.0)]), false),
+            ("the copies of a gradient in a color", &placed[2], look(&[(&red, 1.0), (&red, 1.0), (&red, 1.0), (&blue, 1.0)]), false),
         ] {
             assert_eq!(draws_row_copies(&two_copies(paint), &drawn), holds, "{what}");
         }
+        // Copies of a fill at 0% opacity draw nothing, so there are none to count.
+        let mut clear = two_copies(&red);
+        let AppearanceItem::Fill(fill) = &mut clear.items[0] else { panic!("a fill") };
+        fill.opacity = 0.0;
+        assert_eq!((copies_rows(&clear), draws_copies_of_rows(&clear), draws_copies_of_rows(&two_copies(&red))), (true, false, true));
+        assert!(draws_row_copies(&clear, &look(&[(&blue, 1.0)])));
     }
 
     /// A Transform's copies take one check and more parts for more copies, a stroke, finer dashes,

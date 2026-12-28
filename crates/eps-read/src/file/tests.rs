@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use vectorcraft_doc::cancel::{self, CancelToken};
-use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError};
+use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError, with_art_chunk, with_free};
 use vectorcraft_testkit::TempDir;
 
 use super::{EpsFile, Marks, ReadError, STEP};
@@ -77,6 +77,12 @@ fn a_mark_is_found_wherever_a_step_ends_in_it() {
         // A bitmap starts a line.
         format!("{HEADER}x%%BeginPreview: 8 1 1 1\n"),
         HEADER.to_string(),
+        // Blanks before a section's name.
+        format!("{HEADER}{BEGIN_DATA} \t{NATIVE}\n"),
+        format!("{HEADER}{BEGIN_DATA}\n{NATIVE}\n"),
+        // As many blanks as a step can end in, and one more.
+        format!("{HEADER}{BEGIN_DATA}{}{NATIVE}\n", " ".repeat(34)),
+        format!("{HEADER}{BEGIN_DATA}{}{NATIVE}\n", " ".repeat(35)),
     ];
     let mut found = vec![];
     for program in &programs {
@@ -98,6 +104,10 @@ fn a_mark_is_found_wherever_a_step_ends_in_it() {
         (false, true, false, false, false),
         (false, false, false, true, true),
         (false, false, false, false, false),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (true, false, false, false, false),
         (false, false, false, false, false),
     ];
     assert_eq!(found, expected);
@@ -151,7 +161,16 @@ fn a_native_document_is_unpacked_from_its_section() {
     let no_end = whole.replace(END_DATA, "%end");
     let damaged = format!("{HEADER}{}", section(NATIVE, packed.get(..packed.len() / 2).unwrap()));
     let not_a_line = format!("{HEADER}x{}", section(NATIVE, &packed));
-    let cases = [(&whole, true, true), (&crlf, true, true), (&no_end, true, false), (&damaged, true, false), (&not_a_line, true, false)];
+    let spaced = whole.replace(&format!("{BEGIN_DATA}{NATIVE}"), &format!("{BEGIN_DATA} {NATIVE}"));
+    assert_ne!(spaced, whole);
+    let cases = [
+        (&whole, true, true),
+        (&crlf, true, true),
+        (&spaced, true, true),
+        (&no_end, true, false),
+        (&damaged, true, false),
+        (&not_a_line, true, false),
+    ];
     for (program, has, reads) in cases {
         let (_dir, open) = on_disk(program.as_bytes());
         let eps = EpsFile::open(Source::File(&open)).unwrap();
@@ -164,6 +183,27 @@ fn a_native_document_is_unpacked_from_its_section() {
     assert_eq!(crate::thumbnail(whole.as_bytes()).as_deref(), Some(b"png".as_slice()));
     assert_eq!(crate::thumbnail(no_end.as_bytes()), None);
     assert_eq!(EpsFile::open(Source::Borrowed(HEADER.as_bytes())).unwrap().native().unwrap(), None);
+}
+
+/// The largest native document is one for each chunk of the program. One larger than a chunk's needs free
+/// memory, and a file without it isn't one with a damaged document.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_native_document_larger_than_one_chunk_holds_needs_memory() {
+    let document = b"a native document ".repeat(5000);
+    let program = format!("{HEADER}{}", section(NATIVE, &deflate(&document)));
+    let read = |chunk, free, most| {
+        let old = super::TEST_MAX_NATIVE.replace(most);
+        let native = with_free(free, None, || with_art_chunk(chunk, || EpsFile::open(Source::Borrowed(program.as_bytes())).unwrap().native()));
+        super::TEST_MAX_NATIVE.set(old);
+        native.map(|native| native.map(|native| native == document))
+    };
+    let size = document.len() as u64;
+    assert!(matches!(read(1 << 20, Some(1 << 40), size), Ok(Some(true))), "all that one chunk holds");
+    assert!(matches!(read(1 << 20, Some(1 << 40), size - 1), Ok(None)), "one chunk");
+    assert!(matches!(read(10, None, size - 1), Ok(None)), "memory that isn't known");
+    assert!(matches!(read(10, Some(1 << 40), size / 5), Ok(Some(true))), "several chunks");
+    assert!(matches!(read(10, Some(0), size - 1), Err(SourceError::Memory)), "no memory");
 }
 
 /// A file that can't be read isn't one with a damaged document.

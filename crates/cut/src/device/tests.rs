@@ -306,7 +306,7 @@ fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     peer.write_all(b"late\x03").unwrap();
     // The handshake: the late reply has arrived before it is discarded.
     let mut first = [0u8; 1];
-    stream.try_clone().unwrap().peek(&mut first).unwrap();
+    stream.peek(&mut first).unwrap();
     let mut port = NetworkPort { stream: Some(stream), _busy: Connected::claim(&[]).unwrap() };
     port.discard_input().unwrap();
     peer.write_all(b"now\x03").unwrap();

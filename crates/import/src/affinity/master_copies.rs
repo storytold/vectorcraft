@@ -1,3 +1,5 @@
+use vectorcraft_doc::source::Chunks;
+
 use super::nodes::MAX_DEPTH;
 use super::{Kind, af};
 
@@ -18,10 +20,15 @@ impl CopyCost {
     }
 }
 
-/// Master page copies of one import together: as many objects, characters and pixels as a
+/// Master page copies of each chunk of a file together: as many objects, characters and pixels as a
 /// document may hold, a few times over. A master shown on thousands of pages, or a huge one
 /// on many, would otherwise multiply them.
-pub(super) const MAX_MASTER_COPIES: CopyCost = CopyCost { work: 1 << 23, pixels: 512 << 20 };
+const MAX_MASTER_COPIES: CopyCost = CopyCost { work: 1 << 23, pixels: 512 << 20 };
+
+/// [`MAX_MASTER_COPIES`] for each of `chunks`.
+pub(super) fn master_copies(chunks: Chunks) -> CopyCost {
+    CopyCost { work: chunks.most(MAX_MASTER_COPIES.work), pixels: chunks.most(MAX_MASTER_COPIES.pixels) }
+}
 
 /// One object a master spread shows on the pages that show it: a top-level node of the spread
 /// (`child` `None`) or one object in one of its layers, with its bounds and what copying it takes.
@@ -33,10 +40,16 @@ pub(super) struct MasterPart {
     pub(super) cost: CopyCost,
 }
 
+/// What copying `n` and its children takes.
 pub(super) fn copy_cost(n: &af::Node, depth: usize) -> CopyCost {
     if depth > MAX_DEPTH {
         return CopyCost::default();
     }
+    n.children.iter().fold(own_cost(n), |c, ch| c.plus(copy_cost(ch, depth + 1)))
+}
+
+/// What copying `n` without its children takes.
+pub(super) fn own_cost(n: &af::Node) -> CopyCost {
     let len = |runs: &[af::TextRun]| runs.iter().map(|r| r.text.len() as u64).sum::<u64>();
     let own = match &n.kind {
         Kind::Text(t) => CopyCost { work: 1 + len(&t.runs), pixels: 0 },
@@ -49,7 +62,7 @@ pub(super) fn copy_cost(n: &af::Node, depth: usize) -> CopyCost {
     // A vector mask is a path of its own, and a pixel mask an image of its own, in every copy.
     let mask =
         CopyCost { work: n.mask.as_ref().map_or(0, segments) + u64::from(n.pixel_mask.is_some()), pixels: n.pixel_mask.as_ref().map_or(0, pixels) };
-    n.children.iter().fold(own.plus(mask), |c, ch| c.plus(copy_cost(ch, depth + 1)))
+    own.plus(mask)
 }
 
 /// The subpaths and segments of `p`.

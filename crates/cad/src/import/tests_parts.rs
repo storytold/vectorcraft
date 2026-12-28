@@ -3,9 +3,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Arc;
 
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
-
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::{OpenFile, SourceError};
 use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
 use super::entity::MANY_ARRAYS;
@@ -14,7 +17,7 @@ use super::*;
 use crate::dwg::NO_MEMORY;
 
 /// Every entity in a batch of its own, and none kept in memory.
-const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30, chunk_bytes: 64 << 20 };
+pub(super) const NO_ROOM: Room = Room { batch_bytes: 1, batches: 0, tags: 1 << 20, bytes: 1 << 30, chunk_bytes: 64 << 20 };
 
 /// What `bytes` comes in as with `o`, after checking that it comes in the same in batches.
 pub(super) fn alike(bytes: &[u8], o: &ImportOptions) -> Imported {
@@ -114,28 +117,114 @@ fn a_drawing_past_its_room_in_memory_is_read_again_or_refused() {
     let bytes = lines(20);
     // Each line is a batch of nine group codes: some of them fit, not all.
     let room = Room { batch_bytes: 1, batches: usize::MAX, tags: 40, ..Room::default() };
-    let read_with =
-        |free, room, want| with_free(Some(free), None, || Parts::read(Source::Borrowed(&bytes), room, want).map(|parts| parts.not_held().is_some()));
-    let read = |room, want| read_with(0, room, want);
-    assert_eq!(read(room, Want::Art), Ok(true));
+    // Leaders stay in memory for the texts they point to.
+    let leader = [(0, "LEADER"), (8, "0"), (340, "B7"), (10, "0"), (20, "0"), (10, "9"), (20, "9")];
+    let leaders = file(&[("ENTITIES", &leader.repeat(20))]);
+    let read_with = |bytes: &[u8], free, room| {
+        with_free(Some(free), None, || Parts::read(Source::Borrowed(bytes), room, Want::Art).map(|parts| parts.not_held().is_some()))
+    };
+    let read = |bytes, room| read_with(bytes, 0, room);
+    assert_eq!(read(&bytes, room), Ok(true));
     let refused = Err(NO_MEMORY.to_string());
-    assert_eq!(read(room, Want::Whole), refused);
+    assert_eq!(read(&leaders, room), refused);
     // Without a figure for the free memory, the room is all there is.
-    let unknown = Parts::read(Source::Borrowed(&bytes), room, Want::Whole).err();
+    let unknown = Parts::read(Source::Borrowed(&leaders), room, Want::Art).err();
     assert_eq!(unknown.as_deref(), Some("the drawing is too large to open"));
     // Past its room, the free memory decides.
     let enough = CHUNK_MEMORY + SPARE_MEMORY;
-    assert_eq!(read_with(enough, room, Want::Whole), Ok(false));
-    assert_eq!(read_with(enough - 1, room, Want::Whole), refused);
-    assert_eq!(read(Room { tags: 1 << 10, ..room }, Want::Whole), Ok(false));
+    assert_eq!(read_with(&leaders, enough, room), Ok(true));
+    assert_eq!(read_with(&leaders, enough - 1, room), refused);
+    assert_eq!(read(&bytes, Room { tags: 1 << 10, ..room }), Ok(false));
     // One object is past the reader's own limit for a part, whatever memory is free.
-    assert_eq!(read_with(u64::MAX, Room { tags: 5, ..room }, Want::Art), Err("the drawing is too large to open".to_string()));
+    assert_eq!(read_with(&bytes, u64::MAX, Room { tags: 5, ..room }), Err("the drawing is too large to open".to_string()));
     // The memory they take counts too.
     let of_lines = Size::of(&craft_dxf::parse(&bytes).unwrap()).bytes;
     let room = Room { tags: 1 << 10, ..room };
-    assert_eq!(read(Room { bytes: of_lines / 2, ..room }, Want::Art), Ok(true));
-    assert_eq!(read(Room { bytes: of_lines / 2, ..room }, Want::Whole), refused);
-    assert_eq!(read(Room { bytes: 10, ..room }, Want::Art), refused);
+    assert_eq!(read(&bytes, Room { bytes: of_lines / 2, ..room }), Ok(true));
+    assert_eq!(read(&bytes, Room { bytes: 10, ..room }), refused);
+}
+
+/// A referenced drawing on disk whose entities are read in batches comes in as it does from memory: its
+/// blocks, and only the entities of its model space.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_reference_read_in_batches_comes_in_as_it_does_at_once() {
+    let block = |name, flags, path| [(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0"), (3, name), (1, path), (0, "ENDBLK")];
+    let insert = |name| [(0, "INSERT"), (8, "0"), (2, name), (10, "10"), (20, "20")];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("plan.dxf"), mixed()).unwrap();
+    let host = file(&[("BLOCKS", &block("Plan", "4", "plan.dxf")), ("ENTITIES", &insert("Plan"))]);
+    let read = |stored: &str, _: Option<&str>, max: u64| {
+        let path = dir.path().join(stored);
+        let disk = OpenFile::open(&path).unwrap();
+        assert!(disk.len() <= max);
+        XrefFile::Read { path: path.to_string_lossy().into_owned(), file: XrefData::Disk(Arc::new(disk)) }
+    };
+    let from_disk = Xrefs { read: &read, ..Xrefs::none() };
+    let bytes = mixed();
+    let in_memory = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(dir.path().join(stored).to_string_lossy(), bytes.clone());
+    let from_memory = Xrefs { read: &in_memory, ..Xrefs::none() };
+    let import = |xrefs: &Xrefs<'_>, room| import_impl(Source::Borrowed(&host), &ImportOptions::default(), xrefs, false, room).unwrap().0;
+    let whole = import(&from_memory, Room::default());
+    let names: Vec<&str> = whole.document.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(["Plan", "Plan|Door", "Plan|Window"].iter().all(|name| names.contains(name)), "{names:?}");
+    for (xrefs, room) in [(&from_disk, NO_ROOM), (&from_memory, NO_ROOM), (&from_disk, Room::default())] {
+        let read = import(xrefs, room);
+        assert_eq!(serde_json::to_value(&read.document).unwrap(), serde_json::to_value(&whole.document).unwrap());
+        assert_eq!((read.warnings, read.read_xrefs), (whole.warnings.clone(), whole.read_xrefs.clone()));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn an_owned_file_changed_by_a_batch_callback_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.dxf");
+    std::fs::write(&path, lines(3)).unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let parts = Parts::read_owned(XrefData::Disk(Arc::new(file)), NO_ROOM).unwrap();
+    let mut changed = false;
+    let result = parts.each_batch(|_| {
+        if !changed {
+            std::fs::write(&path, lines(5)).unwrap();
+            changed = true;
+        }
+        Ok(())
+    });
+    assert!(changed);
+    assert_eq!(result.unwrap_err(), SourceError::Changed.to_string());
+}
+
+/// A referenced drawing whose file changes before all its entities are read ends the import with an error
+/// that names it, and one that changes while it is first read is left out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_reference_that_changes_while_it_is_read_is_not_mixed_with_the_old_one() {
+    let block = |name, path| [(0, "BLOCK"), (8, "0"), (2, name), (70, "4"), (10, "0"), (20, "0"), (3, name), (1, path), (0, "ENDBLK")];
+    let insert = |name| [(0, "INSERT"), (8, "0"), (2, name), (10, "10"), (20, "20")];
+    let host = file(&[("BLOCKS", &[block("A", "a.dxf"), block("B", "b.dxf")].concat()), ("ENTITIES", &[insert("A"), insert("B")].concat())]);
+    // `a.dxf` changes when `on` is looked for or, for itself, between its opening and its reading.
+    let import = |on: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.dxf", "b.dxf"] {
+            std::fs::write(dir.path().join(name), lines(3)).unwrap();
+        }
+        let read = |stored: &str, _: Option<&str>, _: u64| {
+            let file = Arc::new(OpenFile::open(&dir.path().join(stored)).unwrap());
+            if stored == on {
+                std::fs::write(dir.path().join("a.dxf"), lines(5)).unwrap();
+            }
+            XrefFile::Read { path: stored.into(), file: XrefData::Disk(file) }
+        };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        import_impl(Source::Borrowed(&host), &ImportOptions::default(), &xrefs, false, NO_ROOM).map(|(r, _)| r)
+    };
+    let changed = SourceError::Changed.to_string();
+    let first = import("a.dxf").unwrap();
+    assert_eq!(first.missing_xrefs, [Xref { name: "A".into(), path: "a.dxf".into() }]);
+    assert!(first.warnings.iter().any(|w| w.contains("`A`") && w.contains(&changed)), "{:?}", first.warnings);
+    let why = import("b.dxf").unwrap_err();
+    assert!(why.contains("`A`") && why.contains(&changed), "{why}");
 }
 
 /// Text past what an import keeps still counts for where the drawing lands.
@@ -145,6 +234,26 @@ fn art_left_out_of_a_drawing_read_in_batches_still_places_it() {
     let text = |y| [(0, "TEXT"), (8, "0"), (10, "0"), (20, y), (40, "5"), (1, long.as_str())];
     let r = alike(&file(&[("ENTITIES", &["0", "100", "200", "900"].map(text).concat())]), &ImportOptions::default());
     assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
+}
+
+/// An insert whose attributes have more text than is left is drawn without them.
+#[test]
+fn an_insert_with_too_much_text_is_kept_without_it_in_batches() {
+    // The first text leaves no room for the attribute when the drawing is drawn, and both leave none
+    // when its items are kept.
+    let (long, tag) = ("x".repeat(60 << 10), "x".repeat(10 << 10));
+    let text = [(0, "TEXT"), (8, "0"), (10, "0"), (20, "0"), (40, "5"), (1, long.as_str())];
+    let mut blocks = vec![(0, "BLOCK"), (8, "0"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    blocks.extend(LINE);
+    blocks.push((0, "ENDBLK"));
+    let mut entities = text.repeat(2);
+    entities.extend([(0, "INSERT"), (8, "0"), (66, "1"), (2, "*U1"), (10, "20"), (20, "30")]);
+    entities.extend([(0, "ATTRIB"), (8, "0"), (10, "20"), (20, "30"), (40, "5"), (1, tag.as_str()), (2, "TAG"), (70, "0"), (0, "SEQEND")]);
+    let r = alike(&file(&[("BLOCKS", &blocks), ("ENTITIES", &entities)]), &ImportOptions::default());
+    assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
+    // One of the two texts, and the block.
+    let shown: Vec<_> = r.document.layers.iter().map(|layer| layer.children().map_or(0, |art| art.len())).collect();
+    assert_eq!(shown.iter().sum::<usize>(), 2, "{shown:?}");
 }
 
 /// The leaders and regions of a drawing don't count for what `document.dxfInfo` reads of it.

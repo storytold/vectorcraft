@@ -92,23 +92,43 @@ fn conversions_past_the_budget_are_held_one_at_a_time() {
     let b = vectorcraft_cad::dwg::hold(&b_dwg).unwrap();
     assert!(!a.same(&b));
     let reading = |held: &dxfimport::HeldConversions, h: &vectorcraft_cad::dwg::Held| held.reading.as_ref().is_some_and(|(_, r)| r.same(h));
+    let key = |dwg: &[u8]| dxfimport::bytes_key(Source::Borrowed(dwg)).unwrap();
     let mut held = dxfimport::HeldConversions::default();
-    held.add(&a_dwg, a.clone(), 0);
+    held.add(key(&a_dwg), a.clone(), 0);
     assert!(reading(&held, &a));
-    held.found(&a_dwg);
+    held.found(Some(key(&a_dwg)));
     assert!(reading(&held, &a), "the same drawing found again reuses its conversion");
-    held.found(&b_dwg);
+    held.found(Some(key(&b_dwg)));
     assert!(held.reading.is_none(), "the conversion past the budget is let go before another drawing is converted");
-    held.add(&b_dwg, b.clone(), 0);
+    held.add(key(&b_dwg), b.clone(), 0);
     assert!(reading(&held, &b));
     assert!(held.kept.is_empty());
     // A drawing already kept needs no conversion, so the one past the budget stays held.
     let c_dwg = craft_dwg::dxf_to_dwg_as(&dxf(&[], &[(0, "POINT"), (8, "0"), (10, "1"), (20, "1")]), "AC1018").unwrap();
     let c = vectorcraft_cad::dwg::hold(&c_dwg).unwrap();
     assert!(!c.same(&b));
-    held.add(&c_dwg, c, usize::MAX);
-    held.found(&c_dwg);
+    held.add(key(&c_dwg), c, usize::MAX);
+    held.found(Some(key(&c_dwg)));
     assert!(reading(&held, &b), "finding a kept drawing let the conversion past the budget go");
+}
+
+/// A referenced file on disk longer than one step compares as its bytes do, up to the last one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reference_on_disk_is_compared_with_the_bytes_kept() {
+    let dir = Folder::new("compared");
+    let step = dxfimport::COMPARE_STEP;
+    let bytes: Vec<u8> = (0..step + 5).map(|i| (i % 251) as u8).collect();
+    let path = dir.write("plan.dxf", &bytes);
+    let file = vectorcraft_doc::source::OpenFile::open(std::path::Path::new(&path)).unwrap();
+    let on_disk = Source::File(&file);
+    assert!(dxfimport::holds(on_disk, &bytes));
+    assert_eq!(dxfimport::bytes_key(on_disk), dxfimport::bytes_key(Source::Borrowed(&bytes)));
+    let mut other = bytes.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(!dxfimport::holds(on_disk, &other));
+    assert!(!dxfimport::holds(on_disk, &bytes[..step]));
+    assert_ne!(dxfimport::bytes_key(on_disk), dxfimport::bytes_key(Source::Borrowed(&other)));
 }
 
 #[test]
@@ -153,10 +173,14 @@ fn a_given_path_is_read_even_when_stored_path_policy_refuses_it() {
     assert!(document_path(&given, None).is_err());
     assert!(dxfimport::find_xref(&given, None).is_none());
     // Stored in a drawing, the same path is still refused.
-    assert_eq!(dxfimport::read_xref(&given, None, bytes.len() as u64), vectorcraft_cad::XrefFile::NotFound);
     let len = bytes.len() as u64;
-    assert_eq!(dxfimport::read_given_xref(&given, len), vectorcraft_cad::XrefFile::Read { path: given.clone(), bytes: bytes.clone() });
-    assert_eq!(dxfimport::read_given_xref(&given, len - 1), vectorcraft_cad::XrefFile::TooLarge { path: given.clone() });
+    assert!(matches!(dxfimport::read_xref(&given, None, len), vectorcraft_cad::XrefFile::NotFound));
+    let read = dxfimport::read_given_xref(&given, len);
+    // It is opened to be read in parts.
+    let vectorcraft_cad::XrefFile::Read { path, file: file @ vectorcraft_cad::XrefData::Disk(_) } = read else { panic!("{read:?}") };
+    assert_eq!(path, given);
+    assert!(dxfimport::holds(file.source(), &bytes));
+    assert!(matches!(dxfimport::read_given_xref(&given, len - 1), vectorcraft_cad::XrefFile::TooLarge { path } if path == given));
     let path = dir.write("host.dxf", &host("missing.dxf"));
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"path": path, "dxf": {"xrefPaths": {"Plan": given}}})).unwrap();
