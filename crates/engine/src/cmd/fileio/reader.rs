@@ -84,7 +84,7 @@ impl Read {
 pub struct Eps {
     /// The document shows the file's preview: its PostScript couldn't be read.
     pub preview: bool,
-    /// Beside the native document it carries an editing copy for other apps.
+    /// The file carries an editing copy for other apps. Set only when the native document was restored.
     pub editable: bool,
 }
 

@@ -122,23 +122,24 @@ fn a_preview_bitmap_is_read_without_the_program_around_it() {
     assert_eq!(EpsFile::open(Source::Borrowed(HEADER.as_bytes())).unwrap().with_bitmap(|text| Some(text.len())).unwrap(), None);
 }
 
-/// A complete bitmap without an end comment decodes without holding the rest of the program.
 #[test]
-fn a_complete_bitmap_needs_no_end_comment() {
-    let bitmap = "%%BeginPreview: 8 2 1 2\n% f0\n% 0f\n";
-    let program = format!("{HEADER}{bitmap}{}", "0 pop\n".repeat(1 << 18));
-    let (_dir, open) = on_disk(program.as_bytes());
-    let eps = EpsFile::open(Source::File(&open)).unwrap();
-    let held = Cell::new(0);
-    let decoded = eps
-        .with_bitmap(|text| {
-            held.set(held.get().max(text.len()));
-            craft_eps::epsi(text)
-        })
-        .unwrap();
-    assert_eq!(decoded, craft_eps::epsi(bitmap.as_bytes()));
-    assert!(decoded.is_some());
-    assert!(held.get() < program.len() / 2, "{} bytes held", held.get());
+fn a_bitmap_without_an_end_comment_leaves_the_program_on_disk() {
+    for (samples, complete) in [("% f0\n% 0f\n", true), ("% f0\n% 0\n", false)] {
+        let bitmap = format!("%%BeginPreview: 8 2 1 2\n{samples}");
+        let program = format!("{HEADER}{bitmap}{}", "0 pop\n".repeat(1 << 18));
+        let (_dir, open) = on_disk(program.as_bytes());
+        let eps = EpsFile::open(Source::File(&open)).unwrap();
+        let held = Cell::new(0);
+        let decoded = eps
+            .with_bitmap(|text| {
+                held.set(held.get().max(text.len()));
+                craft_eps::epsi(text)
+            })
+            .unwrap();
+        assert_eq!(decoded, craft_eps::epsi(bitmap.as_bytes()));
+        assert_eq!(decoded.is_some(), complete);
+        assert!(held.get() < program.len() / 2, "{} bytes held", held.get());
+    }
 }
 
 #[test]
@@ -219,6 +220,7 @@ fn dcs_detection_reads_header_lines_in_order() {
         (b"%!PS\n%%CyanPlate:\xa0art.C".to_vec(), true),
         (b"%!PS\n%%CyanPlate:\xc2\xa0".to_vec(), false),
         (b"%!PS\n%%CyanPlate:\xc2\xa0\xa0".to_vec(), true),
+        (format!("%!PS\n%%PlateFile:{}(Cyan) EPS Local art.C\n", " ".repeat(5000)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9998)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9999)).into_bytes(), false),
     ] {

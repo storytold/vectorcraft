@@ -1,14 +1,16 @@
 //! Programs that are read from disk in order as they run, against the same programs in memory.
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::Document;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+use vectorcraft_doc::{Document, NodeKind};
 use vectorcraft_testkit::TempDir;
 
+use super::data::with_data_limit;
 use super::graphics::{GState, Out};
 use super::interp::Interp;
 use super::lex::Lexer;
-use super::tests::eps;
+use super::tests::{eps, fill, objects};
 use super::tests_images::{fax_data, picture};
 use super::tests_type1::{OWN, font};
 use super::{Dsc, Imported, NameEncoding, Program, import_file, import_names, run_within};
@@ -26,7 +28,7 @@ fn on_disk(bytes: &[u8]) -> (TempDir, OpenFile) {
 }
 
 /// What the program of `file` draws when `step` bytes of it are read at a time.
-fn drawn_by(file: &OpenFile, step: usize) -> (Result<(), String>, serde_json::Value, Vec<String>) {
+fn drawn_by(file: &OpenFile, step: usize) -> (Result<(), String>, Document, Vec<String>) {
     let eps = EpsFile::open(Source::File(file)).unwrap();
     let dsc = Dsc::read(&eps.program().unwrap());
     let mut parts = eps.parts();
@@ -35,13 +37,13 @@ fn drawn_by(file: &OpenFile, step: usize) -> (Result<(), String>, serde_json::Va
 }
 
 /// What `program`, whose header is `dsc`, draws.
-fn drawn(program: Program<'_>, dsc: &Dsc) -> (Result<(), String>, serde_json::Value, Vec<String>) {
+fn drawn(program: Program<'_>, dsc: &Dsc) -> (Result<(), String>, Document, Vec<String>) {
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
     let ran = run_within(program, dsc, page, Rect::new(0.0, 0.0, 100.0, 100.0), super::interp::STACK_ROOM);
     assert!(ran.unread.is_none());
     let result = ran.result.clone();
     let Imported { document, warnings, .. } = *ran.finish();
-    (result, serde_json::to_value(&document).unwrap(), warnings)
+    (result, document, warnings)
 }
 
 /// Each way a program reads itself: objects, strings and procedures, its lines and its hexadecimal,
@@ -200,6 +202,55 @@ fn an_image_does_not_hold_what_follows_its_data() {
             it.release();
         }
     }
+}
+
+/// Runs an inline image followed by a blue square, from memory and in steps smaller than its data.
+fn inline_image(operators: &str, data: &[u8], limit: usize, size: Option<(u32, u32)>, warning: &str) {
+    let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n";
+    let after = b"\n0 0 1 setrgbcolor 10 10 80 80 rectfill\nshowpage\n%%EOF\n";
+    let program = [head.as_slice(), operators.as_bytes(), b"\n", data, after].concat();
+    let (_dir, file) = on_disk(&program);
+    with_data_limit(limit, || {
+        let expected = drawn(Program::Held(&program), &Dsc::read(&program));
+        assert_eq!(expected.0, Ok(()));
+        assert!(expected.2.iter().any(|w| w.contains(warning)), "{:?}", expected.2);
+        let art = objects(&expected.1);
+        assert_eq!(art.len(), 1 + usize::from(size.is_some()));
+        let image = art.iter().find_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some((im.width, im.height)),
+            _ => None,
+        });
+        assert_eq!(image, size);
+        assert_eq!(fill(art.last().unwrap()), Some(&Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        for step in [64, 257] {
+            assert!(data.len() > 2 * step);
+            assert_eq!(drawn_by(&file, step), expected, "{step} bytes at a time");
+        }
+    });
+}
+
+#[test]
+fn a_reduced_image_reads_its_inline_flate_data_in_steps() {
+    let mut samples = vec![0; 1125 * 8000];
+    samples[1125 * 4000..].fill(255);
+    let data = deflate(&samples);
+    inline_image(
+        "9000 8000 true [100 0 0 -100 0 100] currentfile /FlateDecode filter imagemask",
+        &data,
+        1125 * 4000,
+        Some((4500, 4000)),
+        "lower resolution",
+    );
+}
+
+#[test]
+fn an_image_skips_its_unfiltered_inline_data_in_steps() {
+    let plane = "/ImageType 1 /Width 32 /Height 16 /BitsPerComponent 8 /ImageMatrix [32 0 0 16 0 0] /Decode [0 1]";
+    let image = format!(
+        "/DeviceGray setcolorspace << /ImageType 3 /InterleaveType 1 \
+         /DataDict << {plane} /DataSource currentfile >> /MaskDict << {plane} >> >> image"
+    );
+    inline_image(&image, &[255; 2 * 32 * 16], 32 * 16, None, "too large to read");
 }
 
 /// Skipping an image with a filter that cannot be measured leaves the rest of the program on disk.

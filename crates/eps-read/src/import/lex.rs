@@ -191,15 +191,26 @@ impl<'a> Lexer<'a> {
                 (read, rest.len(), lex.immediate, whole)
             };
             if !whole && !self.all_held() {
-                // Only white space and comments are held: those before the last line are read.
                 if matches!(read, Ok(None)) {
-                    self.pos += self.rest().iter().rposition(|b| matches!(b, b'\n' | b'\r')).map_or(0, |at| at + 1);
+                    let comment = self.rest().rsplit(|b| matches!(b, b'\n' | b'\r')).next().is_some_and(|line| line.contains(&b'%'));
+                    self.pos = self.held.len();
+                    // Keep one byte as a comment marker when the last comment continues.
+                    if comment
+                        && let Cow::Owned(held) = &mut self.held
+                        && let Some(last) = held.last_mut()
+                    {
+                        *last = b'%';
+                        self.pos -= 1;
+                    }
                 }
                 if self.read_on() {
                     continue;
                 }
             }
             if self.unread.is_some() {
+                if matches!(read, Ok(None)) {
+                    self.pos = self.held.len();
+                }
                 return Err(PsError::Limit("the file can't be read"));
             }
             self.pos = self.held.len().saturating_sub(left);
@@ -270,15 +281,29 @@ mod tests {
         parts.step = 100;
         let mut lex = Lexer::in_parts(parts);
         let first = lex.next();
+        if matches!(first, Ok(Some(_))) {
+            let mut whole = Lexer::new(&program);
+            assert!(whole.next().unwrap().is_some());
+            assert_eq!(lex.left(), whole.left());
+        }
         (first, lex.held.len())
     }
 
     #[test]
     fn a_syntax_error_and_comments_do_not_hold_the_rest_of_the_program() {
         let comments = format!("%{}\n", "x".repeat(70)).repeat(1000);
-        for text in
-            ["} ", ") ", "> ", "<zz> ", "<~{{{{{~> ", "{ 1 } ", "( } ) ", &format!("{comments}7 "), &format!("{}7 ", comments.replace('\n', "\r"))]
-        {
+        for text in [
+            "} ",
+            ") ",
+            "> ",
+            "<zz> ",
+            "<~{{{{{~> ",
+            "{ 1 } ",
+            "( } ) ",
+            &format!("{comments}7 "),
+            &format!("{}7 ", comments.replace('\n', "\r")),
+            &format!("%{}\n7 ", "x".repeat(99_999)),
+        ] {
             let (first, held) = first_in_parts(text);
             assert!(held <= 400, "{held} bytes held for {}", text.get(..10).unwrap_or(text));
             let whole = Lexer::new(text.as_bytes()).next();

@@ -123,7 +123,7 @@ pub fn read(bytes: &[u8]) -> Option<Dcs> {
 const MAX_HEADER_LINES: usize = 10_000;
 
 /// Most bytes kept from each header line.
-const MAX_HEADER_LINE: usize = 4 << 10;
+const MAX_HEADER_LINE: usize = 64 << 10;
 
 /// Reads nonempty header lines in order, splitting at LF or CR and discarding bytes past
 /// `MAX_HEADER_LINE` on each line. Stops after `%%EndComments`, at the first byte of a

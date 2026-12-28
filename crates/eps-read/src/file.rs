@@ -213,7 +213,14 @@ impl<'a> EpsFile<'a> {
         loop {
             let text = self.bytes(&(from..from + len))?;
             let bitmap = decode(&text);
-            if bitmap.is_some() || len == end - from || memchr::memmem::find(&text, BITMAP_END).is_some() {
+            if bitmap.is_some()
+                || len == end - from
+                || memchr::memmem::find(&text, BITMAP_END).is_some()
+                || text
+                    .split_inclusive(|b| matches!(b, b'\r' | b'\n'))
+                    .skip(1)
+                    .any(|line| matches!(line, [first, .., b'\r' | b'\n'] if *first != b'%'))
+            {
                 return Ok(bitmap);
             }
             len = (len * 2).min(end - from);

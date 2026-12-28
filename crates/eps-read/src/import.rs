@@ -384,7 +384,7 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
 /// [`import_names`] of a file in memory or on disk, or [`import_ai`] when `ai_file`. The program of a
 /// file on disk is read in order as it runs. One that carries an editing copy of its art, or that is in
 /// the legacy format, is held whole when that copy is read (`editing_data`): it is gone through more
-/// than once.
+/// than once. The caller calls [`Source::finish`] afterward to check whether the file changed during the read.
 pub fn import_file(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, ReadError> {
     read_file(file, editing_data, trust, names, ai_file).map(|read| *read)
 }
