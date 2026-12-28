@@ -30099,6 +30099,11 @@ compared paint is a gradient or a pattern, the count is the largest distance bet
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
 keys without bounds make 1 step. Print separations use the counts of the composite artwork on every plate.
+Specified Distance measures from the edges of one key to the corresponding edges of the next: the count is the diagonal
+of the larger distance between their left or right edges and the larger one between their top or bottom edges, without
+strokes, divided by `distance`, rounded, less one, from 0 to 1000. So keys of different sizes around one center make
+steps too. When a key is or holds a symbol instance, the distance between the keys' centers counts instead. A blend
+with an edited or replaced spine is measured along that spine, except between keys where the spine has no length.
 A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
@@ -30152,7 +30157,9 @@ steps. A pattern fill or stroke against no paint switches halfway through the co
 one kind, and a solid color against a gradient, interpolate their colors with the color transition and their placement
 with the step's shape. A gradient placed on a key (with the Gradient tool, or by reflecting or rotating the key) keeps
 its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
-the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Two
+the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Between opposite angles, the
+steps turn through the direction that points up the page, or to the right between an upward and a downward gradient,
+whichever key is in front. Two
 freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
 solid color against a freeform gradient is sampled at its points, as is a linear, radial, conic or diamond gradient
 against a freeform one when neither gradient has linked stops or plates, so every step is freeform. When exactly one gradient is
