@@ -4439,6 +4439,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, Some(path), _) => files.push((ids, absolute_path(path))),
         (None, None, Some(dir)) => {
+            // Each file found is checked again as it is read: a script may be allowed the file and not the folder.
+            let roots = crate::file_access::current();
+            roots.map_or(Ok(()), |roots| roots.check(dir, crate::file_access::Access::Read)).map_err(EngineError::Other)?;
             for id in ids {
                 let Some(link) = image(&id).flatten() else { continue };
                 let path = absolute_path(&Path::new(dir).join(link.name()).to_string_lossy());
