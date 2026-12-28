@@ -125,7 +125,7 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
         }
         at += 2 + len;
     }
-    jfif.or(exif)
+    jfif.filter(in_range).or(exif)
 }
 
 /// TIFF (or EXIF) IFD0 XResolution / YResolution / ResolutionUnit, as (horizontal, vertical) ppi
