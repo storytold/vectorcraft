@@ -312,7 +312,7 @@ impl Part {
             // Where the edges cross the row, and which way: from left to right they add up to the winding.
             let crossing = |(a, b): &(Point, Point)| {
                 let turn = if a.y <= y { 1 } else { -1 };
-                ((a.y <= y) != (b.y <= y)).then(|| (a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), turn))
+                ((a.y <= y) != (b.y <= y)).then_some((a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), turn))
             };
             let mut crossings: Vec<(f64, i32)> = edges.iter().filter_map(crossing).collect();
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
