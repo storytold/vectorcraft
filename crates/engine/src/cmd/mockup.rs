@@ -439,7 +439,9 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mockup.release";
     let id = target(s, p, C)?;
-    check_editable(&s.doc()?.doc, &[id], C)?;
+    let d = &s.doc()?.doc;
+    // Hidden or locked artwork is released hidden or locked.
+    check_editable(d, &[id], C)?;
     let ids = s.edit_keeping_template_sources("Release Mockup", &[id], |d, sel| {
         let group = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
         let mut out = vec![];

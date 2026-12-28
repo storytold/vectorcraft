@@ -160,6 +160,58 @@ fn a_pressed_corner_does_not_undo_a_command_that_came_before_the_drag() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// The corners of a Mockup whose top right one is dragged through `moves`, with `edit` run after the
+/// first of them.
+fn corners_dragged_over(moves: &[(f64, f64)], edit: impl Fn(&mut Session, NodeId)) -> Value {
+    let (mut s, _, _, id) = mockup();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", view).unwrap();
+    s.prefs.allow_snapping = false;
+    s.prefs.real_time_drawing = true;
+    s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), view).unwrap();
+    for (i, &(x, y)) in moves.iter().enumerate() {
+        s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), view).unwrap();
+        if i == 0 {
+            edit(&mut s, id);
+        }
+    }
+    let (x, y) = *moves.last().unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, x, y), view).unwrap();
+    info(&mut s, id)["corners"].clone()
+}
+
+/// A command during a corner's drag moves another corner, or the whole Mockup. The drag goes on with
+/// the pressed corner alone, whether or not the pointer moves again before the release.
+#[test]
+fn a_corner_drag_keeps_what_a_command_changed_during_it() {
+    for moves in [&[(210.0, 95.0)][..], &[(210.0, 95.0), (220.0, 90.0)]] {
+        let last = json!(moves.last().unwrap());
+        let corners = corners_dragged_over(moves, |s, id| {
+            s.execute("object.mockup.set", &json!({"id": id.0, "corners": [[100, 100], [200, 100], [240, 230], [100, 200]]})).unwrap();
+        });
+        assert_eq!(corners, json!([[100.0, 100.0], last, [240.0, 230.0], [100.0, 200.0]]));
+        let corners = corners_dragged_over(moves, |s, id| {
+            s.execute("object.move", &json!({"ids": [id.0], "dx": -30, "dy": 10})).unwrap();
+        });
+        assert_eq!(corners, json!([[70.0, 110.0], last, [170.0, 210.0], [70.0, 210.0]]));
+    }
+}
+
+/// A null keeps a corner of the surface. A new surface has none to keep.
+#[test]
+fn a_corner_given_as_null_stays() {
+    let (mut s, photo) = photo();
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let some = json!([null, [220, 90], null, null]);
+    refused(&mut s, "object.mockup.make", json!({"photo": photo.0, "ids": [square.0], "corners": some}), "all four");
+    let (mut s, _, _, id) = mockup();
+    let (before, steps) = (info(&mut s, id), undo_steps(&s));
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [null, null, null, null]})).unwrap();
+    assert_eq!((info(&mut s, id), undo_steps(&s)), (before, steps));
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": some})).unwrap();
+    assert_eq!(info(&mut s, id)["corners"], json!([[100.0, 100.0], [220.0, 90.0], [200.0, 200.0], [100.0, 200.0]]));
+}
+
 /// Moving the photo inside the Mockup, or the whole Mockup, takes the artwork along once.
 #[test]
 fn the_artwork_follows_its_photo() {
@@ -538,6 +590,23 @@ fn releasing_a_mockup_keeps_locked_artwork_locked() {
     let d = &s.doc().unwrap().doc;
     assert_eq!([photo, square].map(|n| d.node(n).unwrap().locked), [false, true]);
     assert_eq!(s.doc().unwrap().selection.objects, [photo]);
+}
+
+/// Locked artwork is neither moved over the surface nor replaced. Release gives it back locked.
+#[test]
+fn locked_artwork_is_not_moved_or_replaced_and_is_released_locked() {
+    let (mut s, _, square, id) = mockup();
+    let new = rect(&mut s, 500.0, 300.0, 40.0, 20.0);
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    s.edit("Lock Mockup Envelope", |d, _| {
+        d.node_mut(envelope).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "object.mockup.set", json!({"id": id.0, "placement": {"x": 60}}), "locked");
+    refused(&mut s, "object.mockup.replaceArtwork", json!({"id": id.0, "ids": [new.0]}), "locked");
+    s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    assert!(s.doc().unwrap().doc.node(square).unwrap().locked);
 }
 
 #[test]
