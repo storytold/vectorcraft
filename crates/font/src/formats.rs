@@ -773,7 +773,8 @@ mod tests {
         ] {
             assert!(info.contains(record), "{info}");
         }
-        assert!(!info.contains("Regula"));
+        // The style name of the font itself is Regular.
+        assert!(!info.contains("<string>Regula</string>"), "{info}");
 
         let only = LocalizedName { language: "eo".into(), field: LocalizedField::Style, text: "Regula".into() };
         let mut warned = Vec::new();

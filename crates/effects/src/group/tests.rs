@@ -5959,18 +5959,16 @@ fn an_intertwine_in_other_art_takes_part_as_its_members() {
     }
 }
 
-/// A compound shape that subtracts an Intertwine from a square, and a group that divides both, give the
-/// same shapes in an envelope with a raised member in the Intertwine as without one, on the canvas and
-/// for export. The raised area reaches past the members, over the square.
+/// A compound shape that subtracts an Intertwine from a square gives the same shapes in an envelope with a
+/// raised member in the Intertwine as without one, on the canvas and for export. A group that divides
+/// both gives the raised member the overlap, which the other one has without it. The raised area reaches
+/// past the members, over the square.
 #[test]
-fn an_operation_in_an_envelope_leaves_raised_areas_out() {
+fn an_operation_in_an_envelope_takes_raised_areas_only_for_their_order() {
     use vectorcraft_doc::{EnvelopeKind, live};
     let base = Node::path(NodeId(40), shapes::rectangle(Rect::new(0.0, -10.0, 20.0, 20.0)), black());
     let bent = |operation: &str, raised: bool| {
-        let mut woven = raised_squares();
-        if !raised {
-            Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = None;
-        }
+        let mut woven = red_under_blue(raised.then_some(Rect::new(4.0, -5.0, 11.0, 15.0)));
         let mut g = Node::group(NodeId(41), vec![Arc::new(base.clone())]);
         if operation == "subtract" {
             woven.extras_mut().shape_mode = ShapeMode::Subtract;
@@ -6005,13 +6003,432 @@ fn an_operation_in_an_envelope_leaves_raised_areas_out() {
         for (way, (with, without)) in ["canvas", "export"].into_iter().zip(with.iter().zip(&without)) {
             // The copy stays in the bent art, for effects to measure.
             assert_eq!((clips_and_raised(with), clips_and_raised(without)), ((1, 1), (0, 0)), "{operation}, {way}");
-            let want = outlines(without);
-            assert!(!want.is_empty(), "{operation}, {way}");
-            assert_eq!(outlines(with), want, "{operation}, {way}");
+            if operation == "subtract" {
+                let want = outlines(without);
+                assert!(!want.is_empty(), "{operation}, {way}");
+                assert_eq!(outlines(with), want, "{operation}, {way}");
+                continue;
+            }
+            let [with, without] = [with, without].map(|g| pathfinder_children(None, g, None).unwrap());
+            let [(red, blue), (red_below, blue_above)] = [&with, &without].map(|p| (area_of(p, RED), area_of(p, BLUE)));
+            assert!(red > 1.5 * red_below && red_below > 0.0, "{operation}, {way}: {red} and {red_below}");
+            assert!((red + blue - red_below - blue_above).abs() < 0.5, "{operation}, {way}: {red}, {blue}, {red_below}, {blue_above}");
         }
         let mut settled = with[0].clone();
         crate::settle_raised_copies(&mut settled);
         assert_eq!(settled, with[0], "{operation}, in a document");
+    }
+}
+
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const BLUE: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+const GREEN: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 1.0, k: 0.0 };
+
+/// An Intertwine of a red 10 pt square at 0 and a blue one at 5 in front of it, the red one raised in
+/// `area`.
+fn red_under_blue(area: Option<Rect>) -> Node {
+    let mut red = sq(1, 0.0, RED);
+    Arc::make_mut(&mut red).extras_mut().intertwine = area.map(|r| Box::new(shapes::rectangle(r)));
+    Node::new(NodeId(32), NodeKind::Intertwine { children: vec![red, sq(2, 5.0, BLUE)] })
+}
+
+/// An area over the upper half of the overlap of [`red_under_blue`], which reaches past both squares.
+const UPPER_HALF: Rect = Rect::new(2.0, -5.0, 20.0, 5.0);
+
+/// The area of the `pieces` filled with `color`, to a thousandth of a square point.
+fn area_of(pieces: &[Arc<Node>], color: Color) -> f64 {
+    let filled = pieces.iter().filter(|n| n.appearance.fill_paint().color() == Some(color));
+    (filled.map(|n| area(n)).sum::<f64>() * 1e3).round() / 1e3
+}
+
+/// The areas of the red and the blue pieces that Pathfinder effect `id` leaves of `members`, and how many
+/// pieces there are.
+fn red_and_blue(doc: &Document, id: &str, members: Vec<Node>) -> (f64, f64, usize) {
+    let hook = |c: &Node| crate::outline_object(Some(doc), c);
+    let g = with_effect(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect()), effect(id, serde_json::json!({})));
+    let pieces = pathfinder_children(Some(doc), &g, Some(&hook)).unwrap();
+    (area_of(&pieces, RED), area_of(&pieces, BLUE), pieces.len())
+}
+
+/// Divide, Trim and Merge give the part of the overlap where the back square is raised its paint, and
+/// Crop does inside the cropping shape: wherever the Intertwine is in the group, in a symbol, and also
+/// once it is expanded among the members of the group.
+#[test]
+fn pathfinder_effects_paint_the_overlap_as_the_raised_square_shows_it() {
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let doc = doc_with_nested(&woven);
+    let group = Node::group(NodeId(33), vec![Arc::new(woven.clone())]);
+    let still = effect("distort.transform", serde_json::json!({"moveH": 0, "copies": 0, "scaleH": 100}));
+    // The clipping path, which nothing paints, is taken out of the shapes before those of the Intertwine.
+    let clip = Node::path(NodeId(35), shapes::rectangle(Rect::new(-1.0, -1.0, 20.0, 11.0)), Appearance::default());
+    let mut clipped = Node::group(NodeId(34), vec![Arc::new(clip), Arc::new(woven.clone())]);
+    clipped.set_clips(true);
+    let cases = [
+        ("alone", vec![woven.clone()]),
+        ("in a clip group", vec![clipped]),
+        ("in a group", vec![group.clone()]),
+        ("in a group with an effect", vec![with_effect(group, still)]),
+        ("in a repeat", vec![one_cell(woven)]),
+        ("in a symbol", vec![instance_of(6, "one")]),
+        ("in a nested symbol", vec![instance_of(6, "two")]),
+        ("expanded", expanded),
+    ];
+    let crop = Node::path(NodeId(9), shapes::rectangle(Rect::new(2.0, 2.0, 13.0, 8.0)), black());
+    for (what, members) in cases {
+        // The edges of the raised area split neither square outside the overlap.
+        assert_eq!(red_and_blue(&doc, "pathfinder.divide", members.clone()), (75.0, 75.0, 4), "{what}: divide");
+        assert_eq!(red_and_blue(&doc, "pathfinder.trim", members.clone()), (75.0, 75.0, 2), "{what}: trim");
+        assert_eq!(red_and_blue(&doc, "pathfinder.merge", members.clone()), (75.0, 75.0, 2), "{what}: merge");
+        let mut cropped = members;
+        cropped.push(crop.clone());
+        assert_eq!(red_and_blue(&doc, "pathfinder.crop", cropped), (33.0, 33.0, 2), "{what}: crop");
+    }
+}
+
+/// Group 33 of `members` with a green fill of its own below them.
+fn over_green(members: Vec<Arc<Node>>) -> Node {
+    let mut n = Node::group(NodeId(33), members);
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(GREEN)))];
+    n.appearance.contents_index = Some(1);
+    n
+}
+
+/// The own fill of a group around an Intertwine adds a shape below its members, for the place that an
+/// effect moved a member from. The raised areas still go with their members and not with the number of
+/// shapes before those.
+#[test]
+fn a_shape_added_below_an_intertwine_moves_no_raised_area() {
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let doc = Document::new(100.0, 100.0);
+    let moved = with_effect(Node::clone(&sq(4, 40.0, Color::BLACK)), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    for (what, members) in [("live", vec![woven]), ("expanded", expanded)] {
+        let group = over_green(std::iter::once(moved.clone()).chain(members).map(Arc::new).collect());
+        let (mut found, paint) = (vec![], OwnPaint::for_op(PathfinderOp::Divide));
+        operand_leaves(Some(&doc), &group, None, &SymbolNodes::default(), Some(&paint), &mut found);
+        let parts: Vec<Vec<usize>> = found.iter().map(|l| l.extras().woven.iter().map(|w| w.part).collect()).collect();
+        assert_eq!(parts, [vec![], vec![], vec![0], vec![1]], "{what}: the green shape, the moved square, red and blue");
+        for (id, pieces) in [("pathfinder.divide", 6), ("pathfinder.trim", 4), ("pathfinder.merge", 4)] {
+            assert_eq!(red_and_blue(&doc, id, vec![group.clone()]), (75.0, 75.0, pieces), "{what}: {id}");
+        }
+    }
+}
+
+/// A raised member that only the fill of a group below the contents paints does not hide the fill of
+/// the member that it is raised over: the canvas draws that fill above the one of the group.
+#[test]
+fn a_raised_member_without_a_fill_hides_no_fill_above_that_of_its_group() {
+    let mut woven = red_under_blue(Some(UPPER_HALF));
+    Arc::make_mut(&mut woven.children_mut().unwrap()[0]).appearance = Appearance::default().into();
+    let around = Node::group(NodeId(10), vec![Arc::new(over_green(vec![Arc::new(woven)]))]);
+    let g = with_effect(around, effect("pathfinder.divide", serde_json::json!({})));
+    let pieces = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!((area_of(&pieces, GREEN), area_of(&pieces, BLUE), pieces.len()), (50.0, 100.0, 3));
+}
+
+/// A layer with a Pathfinder effect follows the raised areas of an Intertwine in it as a group does.
+#[test]
+fn a_layer_follows_the_raised_areas_of_an_intertwine() {
+    for (id, pieces) in [("pathfinder.divide", 4), ("pathfinder.trim", 2), ("pathfinder.merge", 2)] {
+        let mut layer = with_effect(Node::layer(NodeId(10), "Layer", vectorcraft_doc::LayerColor::Preset(0)), effect(id, serde_json::json!({})));
+        layer.children_mut().unwrap().push(Arc::new(red_under_blue(Some(UPPER_HALF))));
+        let out = pathfinder_children(None, &layer, None).unwrap();
+        assert_eq!((area_of(&out, RED), area_of(&out, BLUE), out.len()), (75.0, 75.0, pieces), "{id}");
+    }
+}
+
+/// Where two members are raised over a third, the one of the higher tier is in front, whichever is
+/// further back in the stacking order.
+#[test]
+fn trim_puts_the_member_of_the_higher_tier_in_front() {
+    let doc = Document::new(100.0, 100.0);
+    let [left, upper] = [Rect::new(-1.0, -1.0, 5.0, 11.0), Rect::new(-1.0, -1.0, 11.0, 5.0)].map(shapes::rectangle);
+    for (red_above, want) in [(true, (50.0, 25.0, 3)), (false, (25.0, 50.0, 3))] {
+        let (mut red, mut blue) = (sq(1, 0.0, RED), sq(2, 0.0, BLUE));
+        let (low, high) = if red_above { (&mut blue, &mut red) } else { (&mut red, &mut blue) };
+        // The lower tier is raised in the left half and the higher one in the upper half.
+        Arc::make_mut(low).extras_mut().intertwine = Some(Box::new(left.clone()));
+        Arc::make_mut(high).extras_mut().intertwine_tiers = vec![upper.clone()];
+        let woven = Node::new(NodeId(32), NodeKind::Intertwine { children: vec![red, blue, sq(3, 0.0, Color::BLACK)] });
+        assert_eq!(red_and_blue(&doc, "pathfinder.trim", vec![woven]), want, "red above: {red_above}");
+    }
+}
+
+/// An Intertwine with nothing raised gives every Pathfinder effect exactly what a plain group of its
+/// members gives, and so do raised areas with the effects that take each member as one shape or draw
+/// only outlines.
+#[test]
+fn raised_areas_change_only_the_effects_that_paint_by_order() {
+    let run = |id: &str, member: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member), sq(4, 7.0, Color::BLACK)]), effect(id, serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap()
+    };
+    let mut same = vec![];
+    for id in PATHFINDER_EFFECTS.map(|(id, _, _)| id).into_iter().chain([crate::trap::TRAP]) {
+        let plain = run(id, Node::group(NodeId(32), red_under_blue(None).children().unwrap().clone()));
+        if id == crate::trap::TRAP {
+            // Trap keeps the members as they are, below its traps.
+            assert_eq!(run(id, red_under_blue(None))[2..], plain[2..], "{id}");
+            continue;
+        }
+        assert_eq!(run(id, red_under_blue(None)), plain, "{id}");
+        if run(id, red_under_blue(Some(UPPER_HALF))) == plain {
+            same.push(id.trim_start_matches("pathfinder."));
+        }
+    }
+    // Hard Mix gives the same colors in any order.
+    assert_eq!(same, ["add", "intersect", "exclude", "subtract", "minusBack", "outline", "hardMix"]);
+}
+
+/// The pieces of a raised member have its opacity and blend mode in the raised area too, also those of
+/// Hard Mix.
+#[test]
+fn a_raised_piece_has_the_transparency_of_its_member() {
+    let mut woven = red_under_blue(Some(UPPER_HALF));
+    let red = Arc::make_mut(&mut woven.children_mut().unwrap()[0]);
+    (red.opacity, red.blend) = (0.5, BlendMode::Multiply);
+    for id in ["pathfinder.divide", "pathfinder.trim", "pathfinder.hardMix"] {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(woven.clone())]), effect(id, serde_json::json!({})));
+        let pieces = pathfinder_children(None, &g, None).unwrap();
+        let clear: f64 = pieces.iter().filter(|n| (n.opacity, n.blend) == (0.5, BlendMode::Multiply)).map(|n| area(n)).sum();
+        assert!((clear - 75.0).abs() < 1e-6, "{id}: {clear}");
+    }
+}
+
+/// Soft Mix mixes the color of the raised square over that of the other one where it is in front.
+#[test]
+fn soft_mix_mixes_in_the_order_that_shows() {
+    let params = serde_json::json!({"mixingRate": 25.0});
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(red_under_blue(Some(UPPER_HALF)))]), effect("pathfinder.softMix", params));
+    let pieces = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(pieces.len(), 4);
+    for (what, shade) in [("blue over red", Color::cmyk(0.25, 0.75, 0.75, 0.0)), ("red over blue", Color::cmyk(0.75, 0.25, 0.25, 0.0))] {
+        assert_eq!(area_of(&pieces, shade), 25.0, "{what}: {pieces:?}");
+    }
+}
+
+/// Trap makes its strips along the edges that show: where the yellow square is raised, inside the blue
+/// one along the yellow one's far edge.
+#[test]
+fn trap_follows_the_edges_that_show() {
+    let far_edge = |area: Option<Rect>| {
+        let mut woven = red_under_blue(area);
+        let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        Arc::make_mut(&mut woven.children_mut().unwrap()[0]).appearance = Appearance::basic(yellow, Paint::None, 0.0).into();
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(woven)]), effect(crate::trap::TRAP, serde_json::json!({"thickness": 1.0})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        assert_eq!(out.len(), 2, "the Intertwine and one trap");
+        out[1].geometric_bounds().unwrap().x1
+    };
+    let (raised, plain) = (far_edge(Some(UPPER_HALF)), far_edge(None));
+    assert!((raised - 11.0).abs() < 0.02 && (plain - 6.0).abs() < 0.02, "{raised} and {plain}");
+}
+
+/// The segments of raised areas count against the budget of an operation before it runs. Past it, the
+/// operation takes the members in their stacking order.
+#[test]
+fn raised_areas_count_against_the_budget_of_an_operation() {
+    // A closed polygon of `n` segments over the upper half of the overlap.
+    let around = |n: usize| {
+        let at = |i: usize| std::f64::consts::TAU * i as f64 / n as f64;
+        let points = (0..n).map(|i| Point::new(7.5 + 9.0 * at(i).cos(), -4.0 + 9.0 * at(i).sin()));
+        PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] }
+    };
+    // Each square has four segments.
+    for (segments, fits) in [(PATHFINDER_MAX_SEGMENTS - 8, true), (PATHFINDER_MAX_SEGMENTS - 7, false)] {
+        let mut woven = red_under_blue(None);
+        Arc::make_mut(&mut woven.children_mut().unwrap()[0]).extras_mut().intertwine = Some(Box::new(around(segments)));
+        let (mut found, nodes, paint) = (vec![], SymbolNodes::default(), OwnPaint::for_op(PathfinderOp::Divide));
+        operand_leaves(None, &woven, None, &nodes, Some(&paint), &mut found);
+        let raised = paint.take_raised();
+        let weaves = weaves_of(&raised, true, found.iter());
+        assert_eq!((found.len(), weaves.len()), (2, 1), "{segments} segments");
+        assert_eq!(woven_within_budget(&found, &weaves), fits, "{segments} segments");
+        assert_eq!(fitting_raised(found.iter(), raised, &nodes).unwrap().len(), usize::from(fits), "{segments} segments");
+        if !fits {
+            assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", vec![woven]), (50.0, 100.0, 3));
+        }
+    }
+}
+
+/// The marked copy of a raised symbol instance that has an effect of its own takes the art drawn for
+/// the instance, which counts once in the allowance for symbol art.
+#[test]
+fn a_raised_instance_with_an_effect_is_drawn_once() {
+    let doc = doc_with_nested(&sq(1, 0.0, RED));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+    symbol.extras_mut().intertwine = Some(Box::new(shapes::rectangle(UPPER_HALF)));
+    let art = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), sq(2, 5.0, BLUE)])
+    };
+    assert_eq!(art.len(), 3, "two members and a copy");
+    let drawn = |children: &[Node]| {
+        let nodes = SymbolNodes::default();
+        let mut group = Node::group(NodeId(10), children.iter().cloned().map(Arc::new).collect());
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        (nodes.left(), group.children().unwrap().clone())
+    };
+    let (left, members) = drawn(&art[..2]);
+    assert!(matches!(members[0].kind, NodeKind::Group { .. }), "the instance is drawn");
+    let (left_with_copy, all) = drawn(&art);
+    assert_eq!(left_with_copy, left);
+    assert_eq!(all[..2], members[..]);
+    assert_eq!(all[2].children().unwrap()[1], members[0]);
+}
+
+/// Past the allowance for the art of raised copies, a plain member beside the instance keeps its stacking
+/// order as well.
+#[test]
+fn past_the_allowance_no_member_of_the_group_is_raised() {
+    let doc = doc_with_nested(&sq(1, 0.0, RED));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+    symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF)];
+    let mut plain = sq(3, 2.0, BLUE);
+    Arc::make_mut(&mut plain).extras_mut().intertwine = Some(Box::new(shapes::rectangle(UPPER_HALF)));
+    let art = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), plain, sq(2, 5.0, BLUE)])
+    };
+    assert_eq!(art.len(), 5, "three members and two copies");
+    for (room, raised) in [(true, 2), (false, 0)] {
+        let nodes = SymbolNodes::default();
+        assert!(nodes.charge_copies(if room { 0 } else { crate::SYMBOL_ART_MAX_NODES }));
+        let mut group = Node::group(NodeId(10), art.iter().cloned().map(Arc::new).collect());
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let (mut found, paint) = (vec![], OwnPaint::for_op(PathfinderOp::Divide));
+        leaves_of_each(Some(&doc), group.children().unwrap(), Some(&hook), &nodes, Some(&paint), &mut found);
+        assert_eq!(found.len(), 3, "room: {room}");
+        assert_eq!(paint.raised.borrow().iter().map(Vec::len).sum::<usize>(), raised, "room: {room}");
+    }
+}
+
+/// An effect that paints by the order of its members is incomplete once the areas of their marked copies
+/// are left out for a limit. One that does not use those areas is whole, and so is one over a live
+/// Intertwine, which has no such copies.
+#[test]
+fn an_effect_without_its_raised_areas_is_incomplete() {
+    let doc = Document::new(100.0, 100.0);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let live = [woven];
+    let whole = |id: &str, members: &[Node], compared: usize| {
+        let g = Node::group(NodeId(10), members.iter().cloned().map(Arc::new).collect());
+        let g = with_effect(g, effect(id, serde_json::json!({})));
+        let nodes = SymbolNodes::default();
+        nodes.compared.set(compared);
+        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_ok())
+    };
+    for id in ["pathfinder.divide", crate::trap::TRAP] {
+        assert_eq!(whole(id, &expanded, 0), Ok(true), "{id}");
+        assert_eq!(whole(id, &expanded, usize::MAX), Err(crate::IncompleteEffect), "{id}");
+        assert_eq!(whole(id, &live, usize::MAX), Ok(true), "{id}");
+    }
+    assert_eq!(whole("pathfinder.add", &expanded, usize::MAX), Ok(true));
+    // Hard Mix uses the areas only for the transparency of the member in front.
+    assert_eq!(whole("pathfinder.hardMix", &expanded, usize::MAX), Ok(true));
+    let mut clear = expanded.clone();
+    clear[1].opacity = 0.5;
+    assert_eq!(whole("pathfinder.hardMix", &clear, usize::MAX), Err(crate::IncompleteEffect));
+}
+
+/// An effect that an edit gives the clipping path of an expanded copy reshapes the area where the member
+/// is raised, as it reshapes what the canvas shows of the copy.
+#[test]
+fn an_effect_on_the_clipping_path_of_a_copy_moves_the_raised_area() {
+    let mut expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(red_under_blue(Some(UPPER_HALF)).children().unwrap())
+    };
+    let clip = Arc::make_mut(&mut expanded[2].children_mut().unwrap()[0]);
+    *clip = with_effect(clip.clone(), effect("distort.transform", serde_json::json!({"moveV": 5})));
+    // The area reaches over the whole overlap now.
+    assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", expanded), (100.0, 50.0, 3));
+}
+
+/// The areas of marked copies are made only until they have more segments than an operation takes, and none
+/// of them raises a member then. An effect that goes by no order makes none.
+#[test]
+fn the_areas_of_copies_are_made_up_to_the_budget() {
+    const SEGMENTS: usize = PATHFINDER_MAX_SEGMENTS / 2;
+    let turn = |i: usize| std::f64::consts::TAU * i as f64 / SEGMENTS as f64;
+    let points = (0..SEGMENTS).map(|i| Point::new(7.5 + 9.0 * turn(i).cos(), -4.0 + 9.0 * turn(i).sin()));
+    let area = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] };
+    let mut red = Node::clone(&sq(1, 0.0, RED));
+    red.extras_mut().intertwine_tiers = vec![area; 5];
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(red), sq(2, 5.0, BLUE)])
+    };
+    let members: Vec<Arc<Node>> = expanded.iter().cloned().map(Arc::new).collect();
+    assert_eq!(members.len(), 7, "two squares and five copies");
+    // Without the blue square there is nothing to raise the red one over.
+    let alone: Vec<Arc<Node>> = [&members[..1], &members[2..]].concat();
+    // The third area is the first that does not fit.
+    for (op, members, made) in
+        [(PathfinderOp::Divide, &members, (2, 3 * SEGMENTS)), (PathfinderOp::Unite, &members, (2, 0)), (PathfinderOp::Divide, &alone, (1, 0))]
+    {
+        let (mut found, paint) = (vec![], OwnPaint::for_op(op));
+        leaves_of_each(None, members, None, &SymbolNodes::default(), Some(&paint), &mut found);
+        assert_eq!((found.len(), paint.area_segments.get()), made, "{op:?}");
+        assert_eq!(paint.take_raised().len(), 0, "{op:?}");
+    }
+    assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", expanded), (50.0, 100.0, 3));
+}
+
+/// The art drawn for a raised instance counts once more for each of its copies, with its anchors. Past the
+/// allowance for them no copy takes the art, and the members keep their stacking order while the operation
+/// still runs.
+#[test]
+fn the_art_of_many_raised_copies_of_an_instance_is_limited() {
+    const ANCHORS: usize = 30_000;
+    let turn = |i: usize| std::f64::consts::TAU * i as f64 / ANCHORS as f64;
+    let points = (0..ANCHORS).map(|i| Point::new(5.0 + 5.0 * turn(i).cos(), 5.0 + 5.0 * turn(i).sin()));
+    let path = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] };
+    let doc = doc_with_nested(&Node::path(NodeId(1), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0)));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (copies, given) in [(8, 8), (9, 0)] {
+        let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+        symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF); copies];
+        let art = {
+            let _marks = MarkRaised::enter();
+            vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), sq(2, 5.0, BLUE)])
+        };
+        let mut group = Node::group(NodeId(10), art.into_iter().map(Arc::new).collect());
+        let nodes = SymbolNodes::default();
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let members = group.children().unwrap();
+        assert_eq!(members.len(), 2 + copies);
+        let shared = members[2..].iter().filter(|c| Arc::ptr_eq(&c.children().unwrap()[1], &members[0])).count();
+        assert_eq!(shared, given, "{copies} copies");
+        let size = objects_and_anchors(&members[0]);
+        assert!(size > ANCHORS as u64 && 8 * size <= crate::SYMBOL_ART_MAX_NODES && 9 * size > crate::SYMBOL_ART_MAX_NODES, "{size}");
+        assert_eq!((nodes.refused_copies(), nodes.spent()), (given == 0, false), "{copies} copies");
+        let (mut found, paint) = (vec![], OwnPaint::for_op(PathfinderOp::Divide));
+        leaves_of_each(Some(&doc), members, Some(&hook), &nodes, Some(&paint), &mut found);
+        let raised: usize = paint.raised.borrow().iter().map(Vec::len).sum();
+        assert_eq!((found.len(), raised, paint.unraised.get()), (2, given, given == 0), "{copies} copies");
+        if given > 0 {
+            // The count holds the art of each copy, and nothing more.
+            assert!(nodes.charge_copies(crate::SYMBOL_ART_MAX_NODES - 8 * size));
+        }
+        assert!(!nodes.charge_copies(1), "{copies} copies");
     }
 }
 

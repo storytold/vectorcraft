@@ -287,8 +287,12 @@ impl FontMetadata {
     pub fn set_localized_name(&mut self, mut name: LocalizedName) -> Result<bool, String> {
         name.language = name.check()?;
         let mut names = self.localized_names.clone();
+        // A font cannot tell two tags of one Windows language ID apart.
+        let id = name.windows_language_id();
         let same = |other: &LocalizedName| {
-            other.field == name.field && authored_names::canonical_language(&other.language).is_ok_and(|language| language == name.language)
+            other.field == name.field
+                && ((id.is_some() && other.windows_language_id() == id)
+                    || authored_names::canonical_language(&other.language).is_ok_and(|language| language == name.language))
         };
         match names.iter_mut().find(|other| same(other)) {
             Some(other) => *other = name,
@@ -363,6 +367,31 @@ mod tests {
         assert_eq!(
             metadata.localized_names,
             [localized("de-DE", LocalizedField::Style, "Fett"), localized("fr-FR", LocalizedField::Family, "Affiche")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setting_a_localized_name_replaces_it_under_another_tag_of_the_same_windows_language() -> Result<(), String> {
+        let mut metadata = FontMetadata::default();
+        for (language, field, text) in [
+            ("ff-NG", LocalizedField::Family, "A"),
+            ("ff-NG", LocalizedField::Style, "B"),
+            ("ff-Latn-NG", LocalizedField::Family, "C"),
+            // These two have no Windows ID, so they are two languages.
+            ("eo", LocalizedField::Family, "D"),
+            ("tlh", LocalizedField::Family, "E"),
+        ] {
+            assert!(metadata.set_localized_name(localized(language, field, text))?, "{language} {text}");
+        }
+        assert_eq!(
+            metadata.localized_names,
+            [
+                localized("eo", LocalizedField::Family, "D"),
+                localized("ff-Latn-NG", LocalizedField::Family, "C"),
+                localized("ff-NG", LocalizedField::Style, "B"),
+                localized("tlh", LocalizedField::Family, "E"),
+            ]
         );
         Ok(())
     }

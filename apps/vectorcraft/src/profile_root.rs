@@ -13,9 +13,10 @@ const STABLE_DIR_NAMES: [&str; 2] = ["VectorCraft", "vectorcraft"];
 
 const FORBIDDEN_ENV_VARS: [&str; 2] = ["VECTORCRAFT_CONFIG_DIR", "VECTORCRAFT_NO_PREFS"];
 
-const PROFILE_FOLDERS: [&str; 18] = [
+const PROFILE_FOLDERS: [&str; 19] = [
     "Data Recovery",
     "Fonts",
+    "Font List",
     "logs",
     "Launch",
     "Color Profiles",

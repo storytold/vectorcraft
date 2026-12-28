@@ -85,6 +85,129 @@ fn linked_files_on_other_computers_are_never_read() {
     assert!(s.link_stamps.keys().all(|(_, p)| !far.contains(p)), "{:?}", s.link_stamps.keys());
 }
 
+/// The file a link leads to is the one found, never a stored path that is not followed, and only
+/// one the caller asking may read.
+#[test]
+fn linked_file_gives_the_file_found_for_the_caller() {
+    let dir = Folder::new("linked-file");
+    let other = Folder::new("linked-file-other");
+    let doc = save_linked(&dir, &[r"\\192.0.2.1\share\x.png".to_string()]);
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"path": doc})).unwrap();
+    let id = opened["missingLinks"][0]["ids"][0].as_u64().unwrap();
+    assert_eq!(s.linked_file(id), None);
+    let beside = dir.file("x.png");
+    std::fs::write(&beside, png(8, 8, RED)).unwrap();
+    let (found, seen) = touched(|| s.linked_file(id));
+    assert_eq!(found.as_deref().map(std::path::Path::new), Some(std::path::Path::new(&beside)));
+    assert_eq!(far_reads(&seen), Vec::<&String>::new());
+    let roots = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap().unwrap();
+    assert_eq!(crate::file_access::confine(Some(&roots), || s.linked_file(id)), None);
+}
+
+/// Objects that store one path and show the same content each have the file at their own relative
+/// path.
+#[test]
+fn linked_file_follows_the_relative_path_of_its_object() {
+    let dir = Folder::new("linked-file-relative");
+    let far = r"\\192.0.2.1\share\x.png".to_string();
+    let doc = save_linked(&dir, &[far.clone(), far]);
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"path": doc})).unwrap();
+    let ids: Vec<u64> = opened["missingLinks"][0]["ids"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 2);
+    for (id, folder) in ids.iter().zip(["a", "b"]) {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+        std::fs::write(dir.0.join(folder).join("x.png"), png(8, 8, RED)).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Image(image)) = doc.node_mut(NodeId(*id)).map(|node| &mut node.kind) else { panic!("not an image") };
+        image.link.as_mut().unwrap().relative = Some(format!("{folder}/x.png"));
+    }
+    for (id, folder) in ids.iter().zip(["a", "b"]) {
+        assert_eq!(s.linked_file(*id).map(std::path::PathBuf::from), Some(dir.0.join(folder).join("x.png")));
+    }
+}
+
+/// Place a badge with a link that must be found away from its stored path.
+fn place_badge(s: &mut Session, path: &str, relative: Option<&str>) -> NodeId {
+    let id = NodeId(s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::PlacedDocument(placed)) = doc.node_mut(id).map(|node| &mut node.kind) else { panic!("not a placed document") };
+    placed.link.path = r"\\192.0.2.1\share\badge.vectorcraft".into();
+    placed.link.relative = relative.map(str::to_owned);
+    id
+}
+
+fn placed_key(s: &Session, parent: usize, id: NodeId) -> &str {
+    match s.documents()[parent].doc.node(id).map(|node| &node.kind) {
+        Some(NodeKind::PlacedDocument(placed)) => &placed.key,
+        _ => panic!("not a placed document"),
+    }
+}
+
+/// Saving a file refreshes the documents that place it where it was found, but not a document whose
+/// opener may not read there.
+#[test]
+fn a_save_refreshes_placed_documents_found_away_from_their_stored_path() {
+    let dir = Folder::new("placed-found");
+    let other = Folder::new("placed-found-other");
+    let badge = dir.file("badge.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = place_badge(&mut s, &badge, None);
+    let parent = s.active_index().unwrap();
+    let st = s.doc_mut().unwrap();
+    st.path = Some(dir.file("doc.vectorcraft"));
+    st.opened_by = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap();
+    let before = placed_key(&s, parent, id).to_owned();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(placed_key(&s, parent, id), before, "the opener may not read the file");
+    s.execute("document.activate", &json!({"index": parent})).unwrap();
+    s.doc_mut().unwrap().opened_by = None;
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    assert_ne!(placed_key(&s, parent, id), before, "the file found beside the document is read again");
+}
+
+/// Placements with the same stored path and content refresh according to their own relative paths.
+/// A placement that stores the saved path refreshes in the same undo step.
+#[test]
+fn a_save_refreshes_only_placements_that_match_the_saved_file_in_one_step() {
+    let dir = Folder::new("placed-relative");
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    std::fs::create_dir_all(dir.0.join("b")).unwrap();
+    let a = dir.file("a/badge.vectorcraft");
+    let b = dir.file("b/badge.vectorcraft");
+    let mut s = session();
+    let source = s.active_index().unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": b})).unwrap();
+    std::fs::copy(&b, &a).unwrap();
+
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let first = place_badge(&mut s, &a, Some("a/badge.vectorcraft"));
+    let second = place_badge(&mut s, &b, Some("b/badge.vectorcraft"));
+    let direct = place(&mut s, &b);
+    let parent = s.active_index().unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let before = placed_key(&s, parent, first).to_owned();
+    assert_eq!(placed_key(&s, parent, second), before);
+    let direct_before = placed_key(&s, parent, direct).to_owned();
+    let undo = s.documents()[parent].history.undo.len();
+
+    s.execute("document.activate", &json!({"index": source})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(placed_key(&s, parent, first), before);
+    assert_ne!(placed_key(&s, parent, second), before);
+    assert_ne!(placed_key(&s, parent, direct), direct_before);
+    assert_eq!(s.documents()[parent].history.undo.len(), undo + 1);
+}
+
 /// A place a link names from the file the document was read from is followed only when the
 /// document's own file follows it too: after a document read from a network share is saved on
 /// this computer, its links are not looked for on that share.

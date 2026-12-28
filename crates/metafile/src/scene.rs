@@ -222,10 +222,9 @@ pub(crate) struct Scene<'a> {
     /// Maps the space being drawn in into the document: the placements of the pattern tiles around
     /// the current object.
     placed: Affine,
-    /// How large the canvas draws the image of the pattern tiles around the current object, as a
-    /// share of their size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]): 1 outside of
-    /// tiles.
-    drawn_share: f64,
+    /// Maps the page to the space the canvas draws the image of the pattern tiles around the current
+    /// object in ([`vectorcraft_doc::PatternDef::drawn_space`]): the identity outside of tiles.
+    drawn_space: Affine,
     /// The format clips (EMF).
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
@@ -275,7 +274,7 @@ impl<'a> Scene<'a> {
             brushed_symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             region,
             placed: Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: Affine::IDENTITY,
             clips,
             outline_pen: false,
             ops: vec![],
@@ -728,8 +727,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 self.pattern_depth += 1;
-                let share = self.drawn_share;
-                self.drawn_share *= def.drawn_share((self.placed * *xf).determinant().abs().sqrt() * share);
+                let drawn = self.drawn_space;
+                self.drawn_space = def.drawn_space(self.placed * *xf, drawn);
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -738,7 +737,7 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
-                self.drawn_share = share;
+                self.drawn_space = drawn;
                 self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
@@ -910,7 +909,8 @@ impl<'a> Scene<'a> {
             }
             // Its colors at the box's edge run on past the box, as on the canvas.
             let in_inks = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-            let cells = placed.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share / up, in_inks);
+            let scale = (self.drawn_space * self.placed).determinant().abs().sqrt();
+            let cells = placed.page_grid(b, scale / up, in_inks);
             let field = placed.model_field(spread_scale(b)).padded(b, cells);
             field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {

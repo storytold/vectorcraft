@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
-use vectorcraft_engine::Session;
 use vectorcraft_engine::file_access::{AutomationRoots, confine};
+use vectorcraft_engine::{Prefs, Session};
 use vectorcraft_plugins::{registry, wat as tpl};
 use vectorcraft_testkit::TempDir;
 
@@ -26,8 +26,9 @@ fn set_confined(s: &mut Session, root: &Path, key: &str, folder: &str) {
 /// The session after a restart with the preferences saved as `saved`: the folders the session
 /// before it used are forgotten first, as they are when its process ends.
 fn restarted(saved: Value) -> Session {
+    let saved = Prefs::from_saved(saved.as_object().unwrap()).0;
     let mut last = Session::new();
-    last.apply_prefs(serde_json::from_value(saved.clone()).unwrap());
+    last.apply_prefs(saved.clone());
     for key in ["fontsFolder", "pluginsFolder"] {
         set(&mut last, key, "");
     }
@@ -35,7 +36,7 @@ fn restarted(saved: Value) -> Session {
         registry::remove(plugin.id());
     }
     let mut next = Session::new();
-    next.apply_prefs(serde_json::from_value(saved).unwrap());
+    next.apply_prefs(saved);
     next
 }
 
@@ -307,7 +308,8 @@ fn no_request_sees_or_sets_the_record_of_who_set_a_folder() {
 }
 
 /// A saved record about another folder than the saved preference, as when two windows saved one
-/// each, does not say who chose the folder: it isn't read until it is set again.
+/// each, does not say who chose the folder, and neither does a record that can't be read: the folder
+/// isn't read until it is set again.
 #[test]
 fn a_folder_saved_with_another_folders_record_is_not_read() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,11 +325,21 @@ fn a_folder_saved_with_another_folders_record_is_not_read() {
     for key in ["fontsFolder", "pluginsFolder"] {
         set_confined(&mut s, &dir, key, &text);
     }
-    let mut saved = s.prefs.to_json();
-    for record in ["fontsFolderConfined", "pluginsFolderConfined"] {
-        saved[record] = json!({"folder": dir.join("own"), "real": "", "lifted": true});
+    let saved = s.prefs.to_json();
+    let with_record = |record: Value| {
+        let mut saved = saved.clone();
+        for key in ["fontsFolderConfined", "pluginsFolderConfined"] {
+            saved[key] = record.clone();
+        }
+        restarted(saved)
+    };
+    for damaged in [json!("own"), json!({"folder": text, "real": 5})] {
+        let kept = with_record(damaged.clone());
+        assert_eq!(read(), (false, false), "a record that can't be read: {damaged}");
+        assert_eq!(kept.prefs.fonts_folder, text, "{damaged}");
+        assert_eq!(kept.prefs.plugins_folder, text, "{damaged}");
     }
-    let next = restarted(saved);
+    let next = with_record(json!({"folder": dir.join("own"), "real": "", "lifted": true}));
     assert_eq!(read(), (false, false), "a record about another folder");
     let mut next = restarted(next.prefs.to_json());
     assert_eq!(read(), (false, false), "and after the next start");
