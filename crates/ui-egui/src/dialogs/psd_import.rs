@@ -130,10 +130,12 @@ struct Question {
 
 /// The question [`offer`] asks about `file`; `None` when there is none, or the file can't be read any
 /// further, which opening it reports.
-fn question(file: &PsdSource<'_>) -> Option<Question> {
-    let info = fileio::psd_info(file).ok()?;
-    let comps = fileio::psd_layer_comps(file);
+fn question(source: FileSource<'_>) -> Option<Question> {
+    let file = PsdSource::from(source);
+    let info = fileio::psd_info(&file);
+    let comps = fileio::psd_layer_comps(&file);
     file.check().ok()?;
+    let info = info.ok()?;
     let (comps, comps_error) = match comps {
         Ok(comps) if info.layers > 0 => (comps, false),
         Err(_) if info.layers > 0 => (vec![], true),
@@ -141,17 +143,19 @@ fn question(file: &PsdSource<'_>) -> Option<Question> {
         Ok(_) | Err(_) => (vec![], false),
     };
     let asks = info.layers >= MIN_LAYERS || info.slices > 0 || !comps.is_empty() || comps_error;
-    asks.then_some(Question { info, comps, comps_error })
+    let question = asks.then_some(Question { info, comps, comps_error });
+    source.finish().ok()?;
+    question
 }
 
 /// Whether [`offer`] or [`offer_on_disk`] asks about `file`.
-pub(super) fn asks<'a>(file: impl Into<PsdSource<'a>>) -> bool {
-    question(&file.into()).is_some()
+pub(super) fn asks(file: FileSource<'_>) -> bool {
+    question(file).is_some()
 }
 
 /// [`offer`] of `file`, opened at `path` and left on disk, to open it. The dialog's OK reads it.
 pub(super) fn offer_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>) -> bool {
-    let Some(question) = question(&FileSource::File(file).into()) else { return false };
+    let Some(question) = question(FileSource::File(file)) else { return false };
     ask(app, path, Some(path.to_string()), question, Target::OpenOnDisk(Arc::clone(file)))
 }
 
@@ -171,7 +175,7 @@ fn offer_read(
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
 ) -> bool {
-    let Some(question) = question(&file.bytes().into()) else { return false };
+    let Some(question) = question(FileSource::Borrowed(file.bytes())) else { return false };
     let file = DialogFile::new(file.to_shared(), origin);
     let target = match place {
         Some(params) => Target::Place(params.clone(), file),

@@ -581,6 +581,7 @@ fn psd_image_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
     match psd_spot_image_within(file, &cms::active(), allowance) {
         Ok(Some(img)) => Ok(img),
         Ok(None) => psd_composite_within(file, allowance),
+        Err(SpotError::Unavailable(error) | SpotError::Damaged(error)) if !file.is_readable() => Err(err(error)),
         Err(error) => psd_composite_within(file, allowance).map(|mut img| {
             // The composite can have a note about its profile.
             img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));

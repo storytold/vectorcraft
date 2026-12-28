@@ -97,7 +97,10 @@ pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<Fi
     if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
         return ask(app, name, file, path, p);
     }
-    let asks = text || import_pdf::asks_to_open(name, file) || dxf_import::asks(name, bytes) || (!gives_layers(p) && psd_import::asks(bytes));
+    let asks = text
+        || import_pdf::asks_to_open(name, file)
+        || dxf_import::asks(name, bytes)
+        || (!gives_layers(p) && psd_import::asks(Source::Borrowed(bytes)));
     if asks {
         wait(app, name, Held::Bytes(file.to_shared()), path, p);
     }
@@ -325,8 +328,9 @@ mod tests {
         }
     }
 
-    /// Layered PSD files on disk ask in turn, and OK opens each from there. One without a question
-    /// opens at once, and one that was replaced while its dialog was open says so and keeps the dialog.
+    /// Layered PSD files on disk ask in turn, and OK opens from disk. One without a question opens
+    /// at once. A file changed during its dialog keeps the dialog. A replacement in the queue
+    /// opens neither import options nor a document.
     #[test]
     fn psd_files_left_on_disk_ask_in_turn_and_open_from_there() {
         let dir = vectorcraft_testkit::TempDir::new("import-opens-on-disk");
@@ -337,12 +341,16 @@ mod tests {
         };
         let layered = psd_import::tests::sliced(&psd_import::tests::layered());
         let (one, two) = (write("one.psd", &layered), write("two.psd", &layered));
+        let three = write("three.psd", &layered);
         let mut app = dialog::app();
         app.services.read = Some(Box::new(|_| panic!("the file is read in parts")));
         app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
         assert_eq!(io::open_file(&mut app, &one, true).unwrap(), Value::Null);
         assert_eq!(io::open_file(&mut app, &two, false).unwrap(), Value::Null);
-        assert_eq!((app.session.documents().len(), app.import_opens.len()), (0, 1));
+        assert_eq!(io::open_file(&mut app, &three, false).unwrap(), Value::Null);
+        assert_eq!((app.session.documents().len(), app.import_opens.len()), (0, 2));
+        std::fs::rename(&three, dir.join("original-three.psd")).unwrap();
+        write("three.psd", b"another file");
         assert_eq!(dialog::fields(&app, psd_import::KIND)["hasSlices"], true);
         confirm(&mut app, psd_import::KIND);
         let doc = &app.session.doc().unwrap().doc;
@@ -356,6 +364,11 @@ mod tests {
         assert_eq!(dialog::confirm(&mut app, psd_import::KIND).unwrap_err(), changed);
         assert!(dialog::is_open(&app, psd_import::KIND));
         cancel(&mut app, psd_import::KIND);
+        assert!(!dialog::is_open(&app, psd_import::KIND));
+        assert_eq!((app.session.documents().len(), app.import_opens.len()), (1, 0));
+        let message = crate::dialogs::confirm::MESSAGE;
+        assert!(dialog::is_open(&app, message));
+        dialog::cancel(&app, message);
 
         // One RGB pixel without layers.
         let flat = write("flat.psd", b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0a\x14\x1e");

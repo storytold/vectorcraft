@@ -52,6 +52,11 @@ impl<'a> PsdSource<'a> {
         self.read.fault.borrow_mut().take().map_or(Ok(()), Err)
     }
 
+    /// Whether there is no read error waiting for [`Self::check`].
+    pub(super) fn is_readable(&self) -> bool {
+        self.read.fault.borrow().is_none()
+    }
+
     /// [`vectorcraft_doc::raster_allowance`] of the file: the most memory decoding it may take.
     pub fn raster_allowance(&self) -> u64 {
         let pixels_per_byte = if self.header().is_ok_and(|h| h.depth == 1) { 8 } else { 1 };
@@ -149,6 +154,19 @@ impl<'a> Part<'a> {
         }
         let read = self.source.read_at(self.at, self.len).and_then(|bytes| bytes.ok_or(SourceError::Changed));
         read.map(Cow::Owned).map_err(|e| self.failed(e))
+    }
+
+    /// Appends this part's bytes to `out`, reading them from disk when needed.
+    pub(super) fn append_to(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let len = usize::try_from(self.len).map_err(|_| self.failed(SourceError::Memory))?;
+        out.try_reserve(len).map_err(|_| self.failed(SourceError::Memory))?;
+        let start = out.len();
+        out.resize(start + len, 0);
+        if let Err(e) = self.source.reader(self.at).read_exact(&mut out[start..]) {
+            out.truncate(start);
+            return Err(self.failed(e.into()));
+        }
+        Ok(())
     }
 
     /// The number its first two bytes hold, and what follows them.

@@ -547,6 +547,30 @@ fn spot_resources(names: &[u8]) -> Vec<u8> {
     [resource(1077, b"", &display), resource(1006, b"", names)].concat()
 }
 
+/// Canceling a read of the spot planes stops a flattened open.
+#[test]
+fn canceling_the_spot_planes_stops_a_flattened_open() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::READ_STEP;
+
+    let plane = vec![255; 1024 * 1024];
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    let f = psd(1, 6, (1024, 1024), 8, 3, &[], &resources, &[], &raw(&[plane.as_slice(); 6]));
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-spot-planes");
+    let path = write_file(&dir, "spots.psd", &f);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total {
+            stop.cancel();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path, "layers": false})));
+    assert_eq!(opened.unwrap_err().to_string(), crate::EngineError::Cancelled.to_string());
+    assert_eq!(s.documents().len(), 0);
+}
+
 #[test]
 fn the_rgb_profile_of_a_spot_psd_converts_only_the_process_base() {
     use vectorcraft_color::cms::PROCESS_PLATES;

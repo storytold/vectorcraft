@@ -24468,9 +24468,10 @@ resource with a missing or invalid list, a list item that isn't an object, or a 
 A file that is not a PSD or PSB file is an error.
 
 `document.open` and `document.psdInfo` read a PSD or PSB file given by `path` in parts: its header, image
-resources and layer records, then the image data in use. The merged image of a file that opens with its layers
-stays on disk, and `document.psdInfo` reads no image data. A file that changes while it is read is an error, and
-nothing opens. `document.open` with import options other than `layers`, `hiddenLayers`, `layerComp` and
+resources and layer records, then the image data in use. Opening the layers normally skips decoding the merged
+image. A damaged spot channel can cause VectorCraft to try to decode the merged image first. `document.psdInfo`
+and PSD Import Options decode no pixels. A file that changes while it is read is an error, and nothing opens.
+`document.open` with import options other than `layers`, `hiddenLayers`, `layerComp` and
 `importSlices` reads the whole file first, and so does `file.place`.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.

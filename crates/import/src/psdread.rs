@@ -217,25 +217,21 @@ fn held_resources<'a>(all: &Part<'a>) -> Result<Cow<'a, [u8]>, String> {
         return all.bytes();
     }
     let mut held = Vec::new();
-    let mut hold = |bytes: &[u8]| {
-        held.try_reserve(bytes.len()).map_err(|_| TooLarge::MESSAGE)?;
-        held.extend_from_slice(bytes);
-        Ok::<_, String>(())
-    };
     let mut r = all.scan();
     while r.rest().len() > 0 {
         let from = r.rest();
         let Ok((id, head, data)) = resource_place(&mut r) else {
             // A block that is cut short is the last one, and stays cut short.
-            hold(&from.sub(0, from.len().min(HELD_BLOCK))?.bytes()?)?;
+            from.sub(0, from.len().min(HELD_BLOCK))?.append_to(&mut held)?;
             break;
         };
         if data > HELD_BLOCK && !READ_RESOURCES.contains(&id) && !(2000..=2999).contains(&id) {
             // The head ends with the length of the data.
-            hold(&from.sub(0, head - 4)?.bytes()?)?;
-            hold(&[0; 4])?;
+            from.sub(0, head - 4)?.append_to(&mut held)?;
+            held.try_reserve(4).map_err(|_| TooLarge::MESSAGE)?;
+            held.extend_from_slice(&[0; 4]);
         } else {
-            hold(&from.sub(0, from.len() - r.rest().len())?.bytes()?)?;
+            from.sub(0, from.len() - r.rest().len())?.append_to(&mut held)?;
         }
     }
     Ok(Cow::Owned(held))
@@ -1364,6 +1360,8 @@ pub(super) fn has_spots(file: &PsdSource<'_>) -> Result<bool, String> {
     Ok(!spot_channels(file.header()?)?.is_empty())
 }
 
+/// Returns whether the header identifies a CMYK document, or false if the header is unreadable.
+/// For a file on disk, the caller asks [`PsdSource::check`] for read errors.
 pub fn uses_cmyk_context<'a>(file: impl Into<PsdSource<'a>>) -> bool {
     file.into().header().is_ok_and(|h| h.mode == Mode::Cmyk)
 }

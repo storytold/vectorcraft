@@ -3714,8 +3714,11 @@ fn an_unreadable_vector_mask_beside_a_disabled_layer_mask_is_said() {
     assert!(r["warnings"].to_string().contains("the vector masks of 2 layers weren't applied"), "{r}");
 }
 
-/// What `loaded` gave: the document with the bytes of its images and the warnings, or the error.
-fn outcome(loaded: Result<Loaded>) -> std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String> {
+/// A document, the bytes of its images and the warnings, or the error.
+type Outcome = std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String>;
+
+/// What `loaded` gave.
+fn outcome(loaded: Result<Loaded>) -> Outcome {
     let loaded = loaded.map_err(|e| e.to_string())?;
     let images = loaded.doc.images.values().map(|blob| blob.bytes.to_vec()).collect();
     Ok((serde_json::to_value(&loaded.doc).unwrap(), images, loaded.warnings))
@@ -3730,7 +3733,7 @@ fn on_disk(f: &[u8]) -> (vectorcraft_testkit::TempDir, std::path::PathBuf) {
 }
 
 /// The file `f` read from disk in parts, as [`outcome`] says.
-fn read_in_parts(f: &[u8], layers: bool) -> std::result::Result<(Value, Vec<Vec<u8>>, Vec<String>), String> {
+fn read_in_parts(f: &[u8], layers: bool) -> Outcome {
     let (_dir, path) = on_disk(f);
     let file = OpenFile::open(&path).unwrap();
     let opts = LoadOptions { layers, ..LoadOptions::default() };
@@ -3765,6 +3768,32 @@ fn a_file_on_disk_opens_as_one_in_memory() {
         }
     }
     let (_, whole) = &files[0];
+    let merged = whole.len() - 4 * 8 * 8 - 2;
+    let rows = whole[merged + 2..].chunks_exact(8);
+    let mut packbits = 1u16.to_be_bytes().to_vec();
+    packbits.extend(rows.clone().flat_map(|_| 2u16.to_be_bytes()));
+    packbits.extend(rows.clone().flat_map(|row| [249, row[0]]));
+    let mut compressed = vec![("PackBits", 2 + 32 * 2 + 1, packbits)];
+    for (what, method) in [("ZIP", 2u16), ("ZIP with prediction", 3)] {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        for row in rows.clone() {
+            let row = if method == 3 { predict(row, 8) } else { row.to_vec() };
+            std::io::Write::write_all(&mut z, &row).unwrap();
+        }
+        let mut image = method.to_be_bytes().to_vec();
+        image.extend(z.finish().unwrap());
+        compressed.push((what, 2 + (image.len() - 2) / 2, image));
+    }
+    let raw = in_memory(whole, false).unwrap();
+    for (what, cut, image) in compressed {
+        let mut f = whole[..merged].to_vec();
+        f.extend(image);
+        assert_eq!(read_in_parts(&f, false).unwrap(), raw, "{what}");
+        assert_eq!(in_memory(&f, false).unwrap(), raw, "{what}");
+        f.truncate(merged + cut);
+        let error = in_memory(&f, false).unwrap_err();
+        assert_eq!(read_in_parts(&f, false).unwrap_err(), error, "{what}, cut short");
+    }
     // The first bytes tell the format.
     for len in (6..whole.len()).step_by(7) {
         let cut = &whole[..len];
@@ -3827,6 +3856,39 @@ fn the_layer_options_leave_the_file_on_disk() {
     }
     assert_eq!(read_whole("document.psdInfo", json!({})), [""; 0]);
     assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [path.as_str()]);
+}
+
+/// PSD info reports a source fault while reading resources, even though it decodes no pixels.
+#[test]
+fn psd_info_reports_a_file_that_stops_being_readable() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{READ_STEP, SourceError};
+
+    let mut resources = super::tests_psdread::icc_resource(&vec![0; 2 << 20]);
+    resources.extend(comps_resource(&[(1, "Move", "", 2)]));
+    let layers = [layer("One", [0, 0, 4, 4], [255, 0, 0, 255])];
+    // The merged image leaves room for the resource read to report before the end of the file.
+    let f = file_in(512, 512, &layers, 8, (false, false), 3, &resources);
+    for cancels in [true, false] {
+        let (_dir, path) = on_disk(&f);
+        let token = CancelToken::new();
+        let (stop, at) = (token.clone(), path.clone());
+        let stopped = std::cell::Cell::new(false);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+            if what != READ_STEP || done == total || stopped.replace(true) {
+                return;
+            }
+            if cancels {
+                stop.cancel();
+            } else {
+                std::fs::File::options().write(true).open(&at).unwrap().set_len(1 << 20).unwrap();
+            }
+        });
+        let mut s = Session::new();
+        let info = scope(&token, Some(sink), || s.execute("document.psdInfo", &json!({"path": path.to_string_lossy()})));
+        let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
+        assert_eq!(info.unwrap_err().to_string(), expected.to_string());
+    }
 }
 
 /// A file that is canceled or changes while its layers are read opens nothing, not its merged image.
