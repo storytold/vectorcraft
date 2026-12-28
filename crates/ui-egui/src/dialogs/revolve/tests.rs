@@ -88,10 +88,10 @@ fn map_art_refuses_duplicate_surfaces_and_non_boolean_map_runs() {
     let before = (h.json("mapArt"), h.json("mapRuns"));
     assert_eq!(before, (json!([map]), json!(true)));
 
-    let ctx = h.fixture.ctx().clone();
     for (key, value, reason) in [("mapArt", json!([map, map]), "more than once"), ("mapRuns", json!("false"), "`mapRuns`")] {
-        let refused = super::super::three_d::with_fields(&mut h.app(), |dialog| dialog.set_json_field(&ctx, key, value)).unwrap().unwrap_err();
-        assert!(refused.contains(reason), "{refused}");
+        let reply = crate::testing::control_reply(&mut h.app(), "ui.dialog.set", json!({"field": key, "value": value}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].to_string().contains(reason), "{reply}");
         assert_eq!((h.json("mapArt"), h.json("mapRuns")), before);
     }
 }

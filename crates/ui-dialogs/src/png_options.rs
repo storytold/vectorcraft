@@ -111,7 +111,7 @@ pub fn check(key: &str, label: &'static str, default: bool) -> Param {
 /// Resolution: a preset, or Other with a field of its own (`__otherPpi` marks Other, so a typed
 /// 72 stays Other).
 fn resolution_row() -> Param {
-    Param::custom("ppi", tl!("Resolution:"), |ui, fields, _| {
+    Param::custom("ppi", tl!("Resolution:"), |ui, fields, cx| {
         let ppi = fields.number("ppi").unwrap_or(72.0);
         let preset = RESOLUTIONS.iter().position(|p| *p == ppi).filter(|_| fields.bool("__otherPpi") != Some(true));
         let other = RESOLUTION_LABELS.len() - 1;
@@ -125,6 +125,7 @@ fn resolution_row() -> Param {
                     .step(1.0)
                     .unit_kind(UnitKind::PixelsPerInch)
                     .show(ui);
+                cx.unparsed(field.edit.unparsed);
                 typed = field.edit.events.landed().copied().flatten();
             }
         });

@@ -831,7 +831,7 @@ The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui
 
 The lint fails on a hit of `unchecked-row` in the shipped code of `crates/ui-egui` and `crates/ui-dialogs`: a `Param::custom` row without `.on_set(…)` that has `.companions(…)`, or that shows a `Select`, a `Segmented` or an `id_select`, also through a function of the file. When OK refuses a wrong value itself, write `// test-lint: allow unchecked-row <reason>` above the row.
 
-It also fails on a hit of `dropped-range` in the same code. A `NumberField` that holds a typed value within its range gives the message for it in `out_of_range`. The rule reports code that reads only the events of the field, such as `NumberField::new(…).show(ui).edit.events`. It also reports a `Param::custom` row that shows a `NumberField` and calls `cx.gesture(…)` without `cx.unparsed(typed.edit.unparsed)`: OK would then use the value from before the text. Allow a case with `// test-lint: allow dropped-range <reason>`.
+It also fails on a hit of `dropped-range` in the same code. A `NumberField` that holds a typed value within its range gives the message for it in `out_of_range`. The rule reports code that reads only the events of the field, such as `NumberField::new(…).show(ui).edit.events`. It also reports a `Param::custom` row that shows a `NumberField` and calls `cx.gesture(…)` without `cx.unparsed(typed.edit.unparsed)`: OK would then use the value from before the text. A custom row that calls `cx.unparsed(…)` passes, as it cannot pass the range message on. Allow a case with `// test-lint: allow dropped-range <reason>`.
 
 ## Tests
 

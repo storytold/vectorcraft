@@ -10,6 +10,8 @@
 //!   local is never passed on;
 //! - a `Param::custom` row that shows a `NumberField` and reports its edit with `.gesture(…)`, but calls no
 //!   `.unparsed(…)`, which keeps OK from taking the value from before the text.
+//!
+//! A `Param::custom` row that calls `.unparsed(…)` has none of these hits: it cannot pass the range message on.
 
 use std::cell::OnceCell;
 
@@ -31,8 +33,23 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let functions = OnceCell::new();
     let all = || functions.get_or_init(|| callables(&file.m)).as_slice();
     let mut hits = vec![];
+    // A custom row has no way to pass the message on to its dialog: `.unparsed(…)` is all that it can report.
+    let mut reported: Vec<Span> = vec![];
+    for at in custom_rows(m) {
+        let code = drawn(file, all(), m, at);
+        let calls: Vec<(usize, String, bool)> = code.iter().flat_map(|&(from, to)| calls_at(m, from, to)).collect();
+        let calls_method = |wanted: &str| calls.iter().any(|(_, name, method)| *method && name == wanted);
+        if calls_method("unparsed") {
+            reported.extend(code);
+            continue;
+        }
+        let number = calls.iter().any(|(at, ..)| m[path_start(m, *at)..*at].ends_with(b"NumberField::"));
+        if number && calls_method("gesture") {
+            hits.push(file.hit(at, Rule::DroppedRange, "", "this row edits a number and drops text that does not read as one".into()));
+        }
+    }
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        if !(method && name == "show") {
+        if !(method && name == "show") || reported.iter().any(|&(from, to)| from <= at && at < to) {
             continue;
         }
         let Some((control, events)) = field_of(m, &all, at) else { continue };
@@ -43,15 +60,6 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             let mut hit = file.hit(at, Rule::DroppedRange, "", note);
             hit.first = file.lines.of(statement(m, at));
             hits.push(hit);
-        }
-    }
-    for at in custom_rows(m) {
-        let code = drawn(file, all(), m, at);
-        let calls: Vec<(usize, String, bool)> = code.iter().flat_map(|&(from, to)| calls_at(m, from, to)).collect();
-        let calls_method = |wanted: &str| calls.iter().any(|(_, name, method)| *method && name == wanted);
-        let number = calls.iter().any(|(at, ..)| m[path_start(m, *at)..*at].ends_with(b"NumberField::"));
-        if number && calls_method("gesture") && !calls_method("unparsed") {
-            hits.push(file.hit(at, Rule::DroppedRange, "", "this row edits a number and drops text that does not read as one".into()));
         }
     }
     hits
@@ -183,6 +191,10 @@ mod tests {
         let held = row.replace("    note(", "    cx.unparsed(typed.edit.unparsed);\n    note(");
         assert_ne!(row, held);
         assert_eq!(in_panel(&held), 0);
+        // Such a row cannot pass the range message on.
+        let events = held.replace("    note(&typed);\n", "");
+        assert_ne!(events, held);
+        assert_eq!(in_panel(&events), 0);
         let text = row.replace("NumberField", "TextField");
         assert_eq!(in_panel(&text), 0);
     }
