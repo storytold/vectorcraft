@@ -2828,14 +2828,22 @@ pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
     matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
 }
 
+/// Whether a path of the document keeps its strokes while others are outlined.
+pub(crate) type StaysStroked<'a> = &'a mut dyn FnMut(&Document, &Node) -> bool;
+
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
-/// how many paths changed).
+/// how many paths changed). A path that `stays` picks keeps its strokes.
 /// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
 /// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
 /// rolls back.
-pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_brush::Brush], root: NodeId) -> Result<(NodeId, usize)> {
+pub(crate) fn outline_strokes_under(
+    d: &mut Document,
+    brushes: &[vectorcraft_brush::Brush],
+    root: NodeId,
+    stays: StaysStroked,
+) -> Result<(NodeId, usize)> {
     replace_leaves(d, root, |d, l| {
-        if matches!(l.kind, NodeKind::Text(_)) {
+        if matches!(l.kind, NodeKind::Text(_)) || stays(d, l) {
             return Ok(None);
         }
         vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))
@@ -2844,20 +2852,25 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
-    with_trim_param(s, p, "object.path.outlineStroke", outline_selection)
+    outline_stroke_except(s, p, &mut |_, _| false)
+}
+
+/// `object.path.outlineStroke` for the selected paths that `stays` does not pick.
+pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStroked) -> Result<Value> {
+    with_trim_param(s, p, "object.path.outlineStroke", |s| outline_selection(s, stays))
 }
 
 /// Replace the selected strokes with filled outlines using the current trimming setting.
-fn outline_selection(s: &mut Session) -> Result<Value> {
+fn outline_selection(s: &mut Session, stays: StaysStroked) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots))?;
+    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays))?;
     let mut reply = ids_json(&ids);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
 /// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.
-fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked) -> Result<Vec<NodeId>> {
     s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
@@ -2871,7 +2884,7 @@ fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
         let mut new_sel = vec![];
         let mut changed = 0;
         for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root)?;
+            let (id, n) = outline_strokes_under(d, &brushes, *root, stays)?;
             new_sel.push(id);
             changed += n;
         }

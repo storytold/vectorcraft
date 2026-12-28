@@ -287,7 +287,8 @@ fn through(
     outcome
 }
 
-/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts.
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts. An error when the
+/// file changed after its key was made.
 fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'_>) -> Result<Converted, String>) -> Result<Held, String> {
     let key = key_in(kept, source);
     let converted = through(kept, (source, key), &now, convert)?;
@@ -300,7 +301,7 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Checks whether a DWG can be converted based on its size, without reading its bytes.
+/// Refuses a drawing whose size alone says that it can't be converted, without reading its bytes.
 pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
     if len > MAX_DWG_BYTES {

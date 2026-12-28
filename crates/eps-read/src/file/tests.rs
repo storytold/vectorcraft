@@ -5,7 +5,7 @@ use vectorcraft_doc::cancel::{self, CancelToken};
 use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError, with_art_chunk, with_free};
 use vectorcraft_testkit::TempDir;
 
-use super::{EpsFile, Marks, ReadError, STEP};
+use super::{BufRead as _, DataLines, EpsFile, LINE_PIECE, Marks, ReadError, STEP};
 use crate::ps::{deflate, push_ascii85_comments};
 use crate::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL};
 
@@ -232,6 +232,54 @@ fn the_plates_of_a_dcs_file_are_found_in_a_long_header() {
     }
 }
 
+/// A data section on one long line is read in pieces. Only the start of a line can hold its `%` or
+/// end the section.
+#[test]
+fn a_long_data_line_is_held_in_pieces() {
+    // The second piece starts with what would end the section, and the third with a `%`.
+    let filler = LINE_PIECE - 1;
+    let line = format!("{}{END_DATA}{}", "!".repeat(filler), "%".repeat(3 * LINE_PIECE));
+    let text = format!("{HEADER}{BEGIN_DATA}{NATIVE}\n%{line}\r\n{END_DATA}\nafter");
+    let mut lines = DataLines::find(text.as_bytes(), NATIVE).unwrap().unwrap();
+    let (mut read, mut longest) = (vec![], 0);
+    loop {
+        let piece = lines.fill_buf().unwrap();
+        if piece.is_empty() {
+            break;
+        }
+        longest = piece.len().max(longest);
+        read.extend_from_slice(piece);
+        let used = piece.len();
+        lines.consume(used);
+    }
+    assert!(lines.ended);
+    assert_eq!(longest, LINE_PIECE);
+    assert!(read == line.as_bytes(), "{} of {} bytes", read.len(), line.len());
+
+    // The line that starts a section is matched whole, however many blanks are around the name.
+    let blanks = " ".repeat(LINE_PIECE);
+    let first_line = |name: &str| {
+        let text = format!("{BEGIN_DATA}{name}\n%one\n{END_DATA}\n{BEGIN_DATA}{NATIVE}\n%two\n{END_DATA}\n");
+        let mut lines = DataLines::find(text.as_bytes(), NATIVE).unwrap().unwrap();
+        String::from_utf8(lines.fill_buf().unwrap().to_vec()).unwrap()
+    };
+    for (name, line) in [
+        (format!("{blanks}{NATIVE}{blanks}"), "one"),
+        (format!("{NATIVE}{blanks}x"), "two"),
+        (format!("nat{blanks}ive"), "two"),
+        (THUMBNAIL.to_string(), "two"),
+    ] {
+        assert_eq!(first_line(&name), line, "{}", name.trim());
+    }
+
+    // The document of a section whose lines were joined still opens.
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let joined = crate::ps::ascii85(&bytes).replace(['\n', '\r'], "");
+    assert!(joined.len() > 3 * LINE_PIECE);
+    let text = format!("{BEGIN_DATA}{NATIVE}\n%{joined}\n{END_DATA}\n");
+    assert_eq!(super::section(text.as_bytes(), NATIVE), Some(bytes));
+}
+
 /// DCS detection reads a long header once and stops before the program body.
 #[test]
 fn dcs_detection_reads_header_lines_in_order() {
@@ -261,6 +309,8 @@ fn dcs_detection_reads_header_lines_in_order() {
         (b"%!PS\n%%CyanPlate:\xc2\xa0".to_vec(), false),
         (b"%!PS\n%%CyanPlate:\xc2\xa0\xa0".to_vec(), true),
         (format!("%!PS\n%%PlateFile:{}(Cyan) EPS Local art.C\n", " ".repeat(5000)).into_bytes(), true),
+        (format!("%!PS\n%%PlateFile:{}(Cyan) EPS Local art.C\n", " ".repeat(64 << 10)).into_bytes(), true),
+        (format!("%!PS\n%%PlateFile: (Cyan){}EPS Local art.C\n", "\t ".repeat(1 << 20)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9998)).into_bytes(), true),
         (format!("%!PS\r{}%%CyanPlate: art.C", "%\n\n".repeat(9999)).into_bytes(), false),
     ] {

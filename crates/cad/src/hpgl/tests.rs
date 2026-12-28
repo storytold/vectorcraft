@@ -625,6 +625,28 @@ fn a_plot_read_in_small_steps_is_the_plot_in_memory() {
     }
 }
 
+/// The check of a file's start leaves the rest of a long instruction unread, whatever its data is.
+#[test]
+fn the_check_of_a_plot_does_not_read_a_long_instruction_to_its_end() {
+    const STEP: usize = 1 << 10;
+    let data = b"12,34,".repeat(100 * STEP);
+    let blank = b" \r\n".repeat(100 * STEP);
+    let quoted = b"\"a\"".repeat(100 * STEP);
+    for (name, data, end) in
+        [("PE", &data, ";"), ("PD", &data, ";"), ("LB", &data, "\x03"), ("PD12", &blank, "34;"), ("PU;", &blank, ""), ("PD", &quoted, ";")]
+    {
+        let bytes = [format!("IN;SP1;{name}").as_bytes(), data, end.as_bytes(), b"PU;"].concat();
+        let mut lex = Lexer::in_steps(Source::Borrowed(&bytes), STEP);
+        assert_eq!(start(&mut lex, true), Start::Plot, "{name}");
+        assert!(lex.pos() <= CHECKED + 4 * STEP as u64, "{name}: {} of {} bytes", lex.pos(), bytes.len());
+    }
+    // An instruction that isn't known needs its end, which tells whether it is one.
+    let unknown = |end: &[u8]| [&b"IN;SP1;QQ"[..], &data, end].concat();
+    for (end, holds) in [(&b";PU;"[..], Start::Plot), (&b"words"[..], Start::Other)] {
+        assert_eq!(start(&mut Lexer::in_steps(Source::Borrowed(&unknown(end)), STEP), true), holds);
+    }
+}
+
 /// The plot `bytes` read as `chunks` chunks while `free` bytes of memory are free.
 #[cfg(not(target_family = "wasm"))]
 fn in_chunks(bytes: &[u8], chunks: u64, free: u64) -> Result<Imported, ReadError> {

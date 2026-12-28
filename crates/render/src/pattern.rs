@@ -45,8 +45,9 @@ mod repeat;
 /// A tile key includes the pattern's name, the bits of its raster scale along x and y ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// Rasterize banding, coverage opacity and coverage bands, overprint preview settings, original mask source, document raster
-/// effects PPI, plate tables, neutral mark reference and visibility probe. A tile whose Rasterize images depended on the
+/// Rasterize banding, coverage opacity and coverage bands, overprint preview settings (including whether the tile is
+/// drawn in mask art), original mask source, document raster effects PPI, plate tables, neutral mark reference and
+/// visibility probe. A tile whose Rasterize images depended on the
 /// frame's band work also has the number of transparent Bitmap passes that hold it, so it never replaces a tile with all
 /// its bands. A tile that holds a pattern nested past [`MAX_TILE_DEPTH`] has the number of tiles it was drawn inside, so it
 /// never replaces a complete one. The last part is the template layers and guides left out ([`leaves_out`]): none for a
@@ -56,7 +57,7 @@ type TileKey = (
     (u64, u64),
     Ink,
     std::mem::Discriminant<ColorMode>,
-    (bool, (bool, bool), bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
+    (bool, (bool, bool), bool, bool, bool, (bool, bool), Option<(bool, bool)>, bool, u64),
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
@@ -453,10 +454,10 @@ fn rasterize(
     r: &mut Renderer,
     f: &Frame,
     def: &PatternDef,
-    region: Rect,
-    size: (u16, u16),
+    (region, size): (Rect, (u16, u16)),
     images: TileImages,
     band_pixels: Option<BandPixels>,
+    mask_art_depth: usize,
 ) -> (Pixmap, bool, bool, ContourCounts, BandPixels, BTreeSet<u64>) {
     let marks = std::cell::Cell::new(false);
     let tile = TileDraw {
@@ -466,6 +467,7 @@ fn rasterize(
         bitmap_source: f.bitmap_source,
         mask_source: f.mask_source,
         overprint_preview: crate::proof::overprints(f.opts),
+        mask_art_depth,
         brush_plate: f.brush_plate,
         neutral_marks: f.neutral_editor_marks,
         editor_reference: f.editor_reference,
@@ -498,6 +500,7 @@ struct TileDraw<'a> {
     bitmap_source: Option<&'a crate::SymbolBoxes<'a>>,
     mask_source: Option<&'a crate::SymbolBoxes<'a>>,
     overprint_preview: bool,
+    mask_art_depth: usize,
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     neutral_marks: bool,
     editor_reference: u8,
@@ -625,7 +628,7 @@ fn rasterize_as<T>(
     let symbols = doc
         .symbol_boxes()
         .quick()
-        .with_darkened_files(proof.is_some())
+        .with_darkened_files(tile.mask_art_depth == 0 && crate::proof::overprints(&opts))
         .with_brush_plate(tile.brush_plate.is_some_and(|plate| !plate.is_postscript()))
         .with_brush_check(vectorcraft_brush::is_brush);
     for a in &def.art {
@@ -635,6 +638,7 @@ fn rasterize_as<T>(
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.restore_contours(ContourCounts::default());
     r.begin_frame();
+    r.mask_art_depth = tile.mask_art_depth;
     r.band_pixels = tile.band_pixels.unwrap_or_default();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
@@ -681,7 +685,9 @@ fn rasterize_as<T>(
     });
     let repeats = r.band_pixels.repeated_draws(&band_pixels);
     let pixels = finish(r, &mut ctx);
-    // Nothing ends the frames of a tile.
+    r.mask_art_depth = 0;
+    r.frame_placed_composite_proof = None;
+    // Tiles skip the standard frame-end sweep.
     r.brushes.sweep(r.stamp);
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels, repeats)
 }
@@ -831,6 +837,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let params = (def.tile, def.tile_type, def.overlap);
     let plate_generation = f.plates.map(|plates| plates.generation);
     let rasterize_bands = crate::fx::draws_in_bands(f.opts);
+    let mask_art_depth = r.mask_art_depth;
     let view = leaves_out(f.opts);
     // `cut` is the tiles around this one, for a tile that holds a pattern nested past the limit.
     let key_for = |draft: bool, (bitmap_depth, cut): (Option<u8>, Option<u32>), view: (bool, bool, bool)| {
@@ -846,7 +853,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 draft,
                 rasterize_bands,
                 (f.opts.coverage_opacity, f.opts.coverage_bands),
-                crate::proof::overprints(f.opts).then_some(doc.setup.discard_white_overprint),
+                crate::proof::overprints(f.opts).then_some((doc.setup.discard_white_overprint, mask_art_depth > 0)),
                 f.mask_source.is_some(),
                 doc.raster_effects_ppi.to_bits(),
             ),
@@ -1015,7 +1022,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     with_lobe_fallback(|| {
                         with_nesting(|| {
                             note_levels(1);
-                            with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged))
+                            with_tile_renderer(|r| rasterize(r, f, def, (Rect::new(0.0, 0.0, pw, ph), (w, h)), images, charged, mask_art_depth))
                         })
                     })
                 });

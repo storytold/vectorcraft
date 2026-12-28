@@ -1978,6 +1978,64 @@ fn arrows_nudge_a_picked_spine_point_only_when_they_nudge_art() {
     assert_ne!(app.session.active().unwrap().selection.objects.as_slice(), [NodeId(blend)], "Alt nudges a copy");
 }
 
+/// With a direction handle picked, Down moves the path while Arrow Keys Move Selected Handles is off. With it on, Down
+/// moves the handle and leaves the anchors in place, and Alt+Down nudges a copy of the path.
+#[test]
+fn arrows_nudge_picked_handles_when_enabled_and_alt_nudges_a_copy() {
+    use craft_geom::{Anchor, Point, Vec2};
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let mut app = new_app();
+    app.run("prefs.set", json!({"values": {"keyboardIncrement": 10, "showHandlesMultipleAnchors": true, "arrowKeysMoveHandles": false}})).unwrap();
+    let path = app
+        .run(
+            "path.create",
+            json!({"anchors": [
+                {"x": 30, "y": 120},
+                {"x": 100, "y": 60, "in": [70, 60], "out": [130, 60], "smooth": true},
+                {"x": 170, "y": 120}
+            ]}),
+        )
+        .unwrap();
+    let id = NodeId(path["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let anchors = |app: &VectorcraftApp, id| -> [Anchor; 3] {
+        let doc = &app.session.active().unwrap().doc;
+        let path = doc.node(id).unwrap().path_data().unwrap();
+        [0, 1, 2].map(|i| path.subpaths[0].anchors[i])
+    };
+    let pick = |app: &mut VectorcraftApp, handle: Point| {
+        let view = app.view_info();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, handle.x, handle.y), view).unwrap();
+        }
+        assert!(app.session.overlays(view).iter().any(|o| matches!(o, Overlay::CurvePoint { p, filled: false, .. } if *p == handle)));
+    };
+
+    let start = anchors(&app, id);
+    let down = Vec2::new(0.0, 10.0);
+    pick(&mut app, start[1].h_out);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    let moved = anchors(&app, id);
+    assert_eq!(moved.map(|a| a.p), start.map(|a| a.p + down));
+
+    app.run("prefs.set", json!({"key": "arrowKeysMoveHandles", "value": true})).unwrap();
+    pick(&mut app, moved[1].h_out);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    let nudged = anchors(&app, id);
+    assert_eq!(nudged.map(|a| a.p), moved.map(|a| a.p));
+    assert_eq!(nudged[1].h_out, moved[1].h_out + down);
+
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::ALT));
+    assert_eq!(anchors(&app, id), nudged);
+    let [copy] = app.session.active().unwrap().selection.objects.as_slice() else { panic!("one selected copy expected") };
+    assert_ne!(*copy, id);
+    assert_eq!(anchors(&app, *copy).map(|a| a.p), nudged.map(|a| a.p + down));
+}
+
 /// With the Live Paint Bucket a plain Right picks the next swatch; Alt+Right and Shift+Right do not.
 #[test]
 fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {

@@ -3819,6 +3819,46 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
     assert_eq!(urls, ["https://example.com/"]);
 }
 
+/// Outlining unevenly stretched type for the canvas keeps the instance's fill and stroke effects
+/// on their respective character outlines, with or without a geometry effect on the instance itself.
+#[test]
+fn an_instances_canvas_effects_follow_the_fill_and_stroke_of_stretched_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut stretched = type_h();
+    let NodeKind::Text(text) = &mut stretched.kind else { panic!("type fixture") };
+    text.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0);
+    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    text.runs[0].style.stroke_width = 2.0;
+    let art = Node::group(NodeId(20), vec![Arc::new(stretched)]);
+    let move_by = |x| effect("distort.transform", serde_json::json!({"moveH": x}));
+    let mut instance = with_effect(instance_of(6, "s"), effect("distort.transform", serde_json::json!({"moveV": 5.0})));
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects.push(move_by(3.0));
+    let mut stroke = StrokeLayer::new(Paint::None, 1.0);
+    stroke.effects.push(move_by(7.0));
+    instance.appearance.items = vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)];
+
+    for own_effect in [true, false] {
+        if !own_effect {
+            instance.appearance.effects.clear();
+        }
+        let drawn = drawn_instance_of(&art, &instance);
+        let mut fill_moves = vec![];
+        let mut stroke_moves = vec![];
+        drawn.walk(&mut |n| {
+            assert!(!n.extras().outlined_text_stroke, "stroke markers must stay out of returned artwork");
+            for paint in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                let moves = if paint.paint().color() == Some(Color::BLACK) { &mut stroke_moves } else { &mut fill_moves };
+                moves.extend(paint.effects().iter().filter_map(|effect| effect.params["moveH"].as_f64()));
+            }
+        });
+        assert_eq!(fill_moves, [3.0], "character fill with instance geometry effect set to {own_effect}");
+        assert_eq!(stroke_moves, [7.0], "character stroke with instance geometry effect set to {own_effect}");
+    }
+}
+
 /// Under an instance's Offset Path, a blend's drawn art keeps its URL and text wrap once, including as a clipping path.
 #[test]
 fn an_instances_effect_keeps_a_blends_url_and_text_wrap() {

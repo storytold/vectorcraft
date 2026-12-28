@@ -46,6 +46,28 @@ fn oversized_editing_data_is_omitted_with_a_warning() {
     }
 }
 
+/// Save is an error where Export leaves the editing data out: the file at the path stays as it was, and the
+/// document has its unsaved changes.
+#[test]
+fn a_save_whose_editing_data_cannot_be_written_is_an_error() {
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for format in ["eps", "pdf", "svg", "svgz"] {
+        let path = tmp(&scratch, &format!("drawing.{format}"));
+        std::fs::write(&path, b"before").unwrap();
+        let params = json!({"path": path, "preserveEditing": true});
+        let error = vectorcraft_format::with_save_node_budget(0, || s.execute("document.save", &params)).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if *msg == why), "{format}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{format}");
+        assert!(s.doc().unwrap().is_dirty(), "{format}");
+    }
+    s.execute("document.save", &json!({"path": tmp(&scratch, "drawing.eps")})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+}
+
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());

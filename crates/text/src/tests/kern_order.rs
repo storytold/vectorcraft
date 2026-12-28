@@ -1,4 +1,4 @@
-//! Kerning from a `kern` table whose pairs are out of order (#13847).
+//! Kerning from a `kern` table whose pairs are out of order (#13847, #15995).
 
 use std::sync::Arc;
 
@@ -16,6 +16,10 @@ const FAMILY: &str = "Kern Order Sans";
 
 /// Kerning pairs in the order their glyphs have in the test font.
 const PAIRS: [(char, char, i16); 4] = [('A', 'V', -80), ('L', 'T', -90), ('T', 'o', -70), ('V', 'A', -60)];
+
+/// [`PAIRS`] out of order. A binary search of this list that starts at L-T finds L-T and V-A, and
+/// misses T-o and A-V. The shaper's own search of it would find A-V and miss L-T.
+const UNSORTED: [(char, char, i16); 4] = [PAIRS[2], PAIRS[1], PAIRS[0], PAIRS[3]];
 
 fn reversed() -> Vec<(char, char, i16)> {
     PAIRS.iter().rev().copied().collect()
@@ -95,15 +99,22 @@ fn width(db: &FontDb, family: &str, text: &str, kerning: Option<f64>) -> f64 {
 }
 
 #[test]
-fn pairs_out_of_order_kern_as_sorted_pairs_do() {
+fn pairs_out_of_order_kern_when_a_binary_search_finds_them() {
     for header in [Header::OpenType, Header::Apple] {
-        let sorted = width(&db(kerned(header, &PAIRS)), FAMILY, "AVALTo", None);
-        let font = kerned(header, &reversed());
+        let font = kerned(header, &UNSORTED);
+        let sorted = db(kerned(header, &PAIRS));
+        let kerning = |db: &FontDb, text| width(db, FAMILY, text, None) - width(db, FAMILY, text, Some(0.0));
         // As a font file, and as a font stored deflated in the program.
-        for db in [db(font.clone()), super::packed::db_with(super::packed::pack(&font))] {
-            assert_eq!(width(&db, FAMILY, "AVALTo", None), sorted);
-            assert!(sorted < width(&db, FAMILY, "AVALTo", Some(0.0)), "automatic kerning tightens the pairs");
-            assert_eq!(face(&db, FAMILY).file_data(), font, "the face keeps the font's own bytes for embedding");
+        for unsorted in [db(font.clone()), super::packed::db_with(super::packed::pack(&font))] {
+            for text in ["LT", "VA"] {
+                assert!(kerning(&unsorted, text) < 0.0, "{text} is found");
+                assert_eq!(kerning(&unsorted, text), kerning(&sorted, text), "{text} has the table's value");
+            }
+            for text in ["AV", "To"] {
+                assert!(kerning(&sorted, text) < 0.0, "{text} is kerned from a sorted table");
+                assert_eq!(kerning(&unsorted, text), 0.0, "{text} is missed");
+            }
+            assert_eq!(face(&unsorted, FAMILY).file_data(), font, "the face keeps the font's own bytes for embedding");
         }
     }
 }
@@ -170,12 +181,12 @@ fn instances_of_a_variable_font_share_one_sorted_copy() {
 fn faces_of_a_collection_share_one_sorted_copy() {
     let font = no_pair_kerning_font().unwrap();
     let member = |family, pairs: &[_]| with_kern(&font, family, kern_table(&font, Header::OpenType, pairs));
-    let file = collection(&[member("Kern First", &PAIRS), member("Kern Second", &reversed()), member("Kern Third", &reversed())]);
+    let file = collection(&[member("Kern First", &PAIRS), member("Kern Second", &UNSORTED), member("Kern Third", &UNSORTED)]);
     let db = db(file);
-    let expected = width(&db, "Kern First", "AVALTo", None);
-    assert!(expected < width(&db, "Kern First", "AVALTo", Some(0.0)));
+    let expected = width(&db, "Kern First", "LTVA", None);
+    assert!(expected < width(&db, "Kern First", "LTVA", Some(0.0)));
     for family in ["Kern Second", "Kern Third"] {
-        assert_eq!(width(&db, family, "AVALTo", None), expected, "{family}");
+        assert_eq!(width(&db, family, "LTVA", None), expected, "{family}");
     }
     let (second, third) = (face(&db, "Kern Second"), face(&db, "Kern Third"));
     assert!(std::ptr::eq(second.hb().unwrap().data().as_bytes(), third.hb().unwrap().data().as_bytes()));
