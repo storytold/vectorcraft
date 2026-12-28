@@ -13,10 +13,19 @@ use super::{AppearanceItem, FillLayer, StrokeLayer};
 /// Older writers may put the tag anywhere, and Serde also accepts a positional row. Keep
 /// Serde's buffered reader for those shapes so ordering and duplicate fields behave as before.
 #[derive(Deserialize)]
-#[serde(remote = "AppearanceItem", tag = "kind", rename_all = "lowercase")]
+#[serde(rename = "AppearanceItem", tag = "kind", rename_all = "lowercase")]
 enum BufferedRow {
     Fill(FillLayer),
-    Stroke(StrokeLayer),
+    Stroke(Box<StrokeLayer>),
+}
+
+impl From<BufferedRow> for AppearanceItem {
+    fn from(row: BufferedRow) -> Self {
+        match row {
+            BufferedRow::Fill(fill) => Self::Fill(fill),
+            BufferedRow::Stroke(stroke) => Self::Stroke(*stroke),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -50,13 +59,13 @@ impl<'de> Visitor<'de> for Row {
                     Kind::Stroke => StrokeLayer::deserialize(StreamedRow(map)).map(AppearanceItem::Stroke),
                 }
             }
-            Some(FirstField::Other(key)) => BufferedRow::deserialize(MapAccessDeserializer::new(ReplayFirst { key: Some(key), map })),
+            Some(FirstField::Other(key)) => BufferedRow::deserialize(MapAccessDeserializer::new(ReplayFirst { key: Some(key), map })).map(Into::into),
             None => Err(de::Error::missing_field("kind")),
         }
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        BufferedRow::deserialize(SeqAccessDeserializer::new(seq))
+        BufferedRow::deserialize(SeqAccessDeserializer::new(seq)).map(Into::into)
     }
 }
 
@@ -241,7 +250,7 @@ mod tests {
         let mut source = serde_json::Deserializer::from_str(json);
         let item = BufferedRow::deserialize(&mut source)?;
         source.end()?;
-        Ok(item)
+        Ok(item.into())
     }
 
     #[test]
