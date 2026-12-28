@@ -1328,6 +1328,9 @@ fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
     assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
     let pdf = text(&export_with_report(&d, &options()).unwrap());
     assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+    let gray = |v: &str| v.parse().is_ok_and(|v: f32| (v - 0.4).abs() < 1e-5);
+    let words: Vec<&str> = pdf.split_whitespace().collect();
+    assert!(words.windows(2).any(|w| w[1] == "g" && gray(w[0])) && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
 }
 
 /// A 0% gray shape in the brush art of an overprinting stroke knocks out in PDF/X-4 too with Discard White
