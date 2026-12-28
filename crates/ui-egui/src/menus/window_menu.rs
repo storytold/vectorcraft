@@ -68,6 +68,7 @@ pub(super) fn place(id: &str) -> Option<Place> {
         | "info"
         | "navigator"
         | "magicWand"
+        | panels::find_replace_art::ID
         | "attributes"
         | panels::links::ID
         | panels::three_d::ID

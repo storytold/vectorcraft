@@ -793,6 +793,23 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert_eq!(layer_children(&s), 40, "one undo step");
 }
 
+/// A find that does not select reads the document while the merge is computed, and leaves it pending.
+#[test]
+fn a_find_that_only_counts_leaves_a_merge_pending() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    square_row(&mut s);
+    click_row(&mut s, v);
+    for (find, params) in [("document.find", json!({"kind": "group"})), ("art.find", json!({})), ("art.find", json!({"mode": "preview"}))] {
+        s.execute(find, &params).unwrap();
+        assert!(s.tool_editing(), "{find} {params}");
+        assert_eq!(layer_children(&s), 40, "{find} {params}");
+    }
+    s.execute("art.find", &json!({"mode": "replace"})).unwrap();
+    assert!(!s.tool_editing(), "a find that selects takes the merge first");
+    assert_eq!(layer_children(&s), 41);
+}
+
 /// What comes after a click whose merge is being computed on another thread waits for the merge
 /// and runs on the merged art, as when the merge ran on the calling thread: a command (an edit,
 /// an undo, a selection, a save, a batch, Lock Guides, the proof views, a preference, Add Font

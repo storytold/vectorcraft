@@ -1680,7 +1680,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
 ///
 /// Letter case is compared one character at a time ([`fold_case`]), so a final Σ still matches σ,
 /// and each folded character keeps the byte offset of the character of `note` it comes from.
-fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
+pub(crate) fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
     if note.is_empty() || query.is_empty() {
         return false;
     }
@@ -1747,6 +1747,11 @@ fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool)
 /// `c` in lowercase for a comparison that ignores letter case, with the final sigma ς read as σ.
 fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
+/// Whether `a` and `b` are the same name, apart from letter case ([`fold_case`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(fold_case).eq(b.chars().flat_map(fold_case))
 }
 
 /// Does `document.inspect` report a fill and stroke for `n`, held by `parent`? A compound path's
