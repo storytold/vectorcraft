@@ -129,6 +129,38 @@ fn an_edit_measures_only_the_areas_it_changes() {
     assert_eq!(path_metrics_measured().1 - before, 1, "a tiny shape edit");
 }
 
+/// The metrics follow a fill rule changed without moving a point, and the document in front.
+#[test]
+fn the_path_metrics_follow_the_fill_rule_and_the_document() {
+    use craft_geom::{FillRule, Point, SubPath};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let square = |at: f64, side: f64| {
+        SubPath::polyline(&[(at, at), (at + side, at), (at + side, at + side), (at, at + side)].map(|(x, y)| Point::new(x, y)), true)
+    };
+    for (new_rule, area) in [(FillRule::NonZero, 100.0), (FillRule::EvenOdd, 64.0)] {
+        let st = s.doc_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let NodeKind::Path { path, live, rule, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        path.subpaths = vec![square(0.0, 10.0), square(2.0, 6.0)];
+        *live = None;
+        *rule = new_rule;
+        st.revision += 1;
+        let got = s.selection_path_metrics().unwrap();
+        assert!((got.area - area).abs() < 1e-6, "{new_rule:?}: {got:?}");
+    }
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let same_id = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    assert_eq!(same_id, id, "the documents number their objects alike");
+    s.doc_mut().unwrap().revision = 7;
+    assert_eq!(s.selection_path_metrics().map(|m| m.area), Some(25.0));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.doc_mut().unwrap().revision = 7;
+    assert!((s.selection_path_metrics().unwrap().area - 64.0).abs() < 1e-6, "the first document again");
+}
+
 #[test]
 fn a_distant_single_anchor_does_not_change_the_area_of_a_thin_strip() {
     use craft_geom::{Point, SubPath};

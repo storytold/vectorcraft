@@ -440,6 +440,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn info_refuses_switches_that_are_not_true_or_false() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for (key, value) in [("pathArea", json!("false")), ("selectionOnly", json!(1))] {
+            let err = s.execute("document.info", &json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
     /// Document Info › Brushes lists the brushes the art's strokes use, each once with its type, and
     /// leaves out the Brushes panel's brushes no art uses (`panelBrushNames` lists those). With
     /// Selection Only it lists the brushes the selected objects' strokes use.

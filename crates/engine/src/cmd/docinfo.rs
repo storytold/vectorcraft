@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, R
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
-use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, has_selection, str_param, switch_or, targets};
 
 mod held_gradients;
 mod path_metrics;
@@ -795,7 +795,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let artboard_tool = artboard_tool_selection(s);
     let st = s.doc()?;
     let d = &st.doc;
-    let selection_only = bool_or(p, "selectionOnly", false);
+    let selection_only = switch_or(p, "selectionOnly", false, C)?;
     // The document as it is drawn: Don't Fill Open Paths takes the fills of open paths, which then paint no color, pattern or
     // gradient. It holds the same objects in the same places.
     let shown = d.with_open_fills_hidden();
@@ -819,7 +819,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let mut path_area = PathArea::default();
     // The area normalizes every closed path's geometry, so it is worked out only for a request
     // that covers the Objects category and does not turn it off with `pathArea: false`.
-    let want_area = bool_or(p, "pathArea", true) && category.is_none_or(|c| c == "objects");
+    let want_area = switch_or(p, "pathArea", true, C)? && category.is_none_or(|c| c == "objects");
     // Each font with the number of text objects set in it.
     let mut fonts: BTreeMap<super::fonts::UsedFont, usize> = BTreeMap::new();
     let mut images: BTreeMap<String, Value> = BTreeMap::new();
