@@ -71,7 +71,8 @@ const NO_RESULT: &[&str] = &["help.commandPalette", "plugin.dialog", "ui.runInst
 /// Commands whose menu rows a toolbar does not hold, as `left_out` of `custom_toolbars/items.rs` says: the
 /// languages and the user's own things. An effect's row has the id `effect:<id>`, which the effects
 /// catalog gives.
-const LEFT_OUT: &[&str] = &["app.language", "effect.apply", "effect.dialog", "file.openWith", "plugin.dialog", "window.toolbar.custom"];
+const LEFT_OUT: &[&str] =
+    &["app.language", "effect.apply", "effect.dialog", "file.openWith", "plugin.dialog", "ui.actionStudio.playEntry", "window.toolbar.custom"];
 
 /// The effect that the rows of SVG filters apply, which is no row of its own.
 const SVG_FILTER: &str = "svg.filter";

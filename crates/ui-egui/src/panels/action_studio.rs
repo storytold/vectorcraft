@@ -627,7 +627,8 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.action_studio_ui.selection = Selection::default();
         app.ui.action_studio_ui.manual = false;
         app.ui.action_studio_ui.seen = 0;
-        app.ui.action_studio_ui.playing = None;
+        // Playback started from the Edit menu may be this document's.
+        app.ui.action_studio_ui.playing.take_if(|playing| playing.document != doc_key);
     }
     let playing = app.ui.action_studio_ui.playing.is_some();
     let Some(active) = app.session.active() else { return };
@@ -1170,33 +1171,151 @@ fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
     })
 }
 
-/// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
+/// Play an entry or a group from the panel, which shows an error in the status bar.
 fn play(app: &mut VectorcraftApp, id: u64) {
-    let Some((count, entries)) = app.session.active().and_then(|st| {
+    if let Err(e) = play_item(app, id) {
+        app.status(e);
+    }
+}
+
+/// Play an entry or a group: at once with Accelerated, stepped with the other speeds. Edit › Recorded Operations and
+/// the panel both play through it.
+fn play_item(app: &mut VectorcraftApp, id: u64) -> Result<Value, String> {
+    if still_playing(app) {
+        return Err(STILL_PLAYING.into());
+    }
+    let entries: Vec<u64> = app.session.active().map_or_else(Vec::new, |st| {
         let live = &st.action_studio;
-        if live.find_entry(id).is_some() {
-            Some((1, vec![id]))
-        } else {
-            let group = live.find_group(id)?;
-            let ids: Vec<u64> = group.children.iter().map(|e| e.id).collect();
-            Some((ids.len(), ids))
+        match live.find_group(id) {
+            Some(group) => group.children.iter().map(|e| e.id).collect(),
+            None => live.find_entry(id).map(|e| e.id).into_iter().collect(),
         }
-    }) else {
-        return;
-    };
-    match app.ui.action_playback.speed {
-        PlaybackSpeed::Accelerated => match app.run("actionStudio.play", json!({ "id": id })) {
-            Ok(_) => queue_played(app, count),
-            Err(e) => app.status(e),
-        },
-        _ => {
-            let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
-            if entries.is_empty() {
-                return;
-            }
+    });
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
+    match (app.ui.action_playback.speed, document) {
+        (PlaybackSpeed::Step | PlaybackSpeed::Pause, Some(document)) if !entries.is_empty() => {
             app.ui.action_studio_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0, pause_pending: false });
+            Ok(Value::Null)
+        }
+        // The command says what is wrong with an id that names nothing to play.
+        _ => {
+            let result = app.run("actionStudio.play", json!({ "id": id }))?;
+            queue_played(app, entries.len());
+            Ok(result)
         }
     }
+}
+
+/// Whether a stepped playback has entries left to play.
+pub(crate) fn still_playing(app: &VectorcraftApp) -> bool {
+    app.ui.action_studio_ui.playing.is_some()
+}
+
+/// Play an entry or group from the Edit menu when its first step can run and playback is idle.
+fn play_from_menu(app: &mut VectorcraftApp, id: u64) -> Result<Value, String> {
+    if still_playing(app) {
+        return Err(STILL_PLAYING.into());
+    }
+    if let Some(why) = vectorcraft_engine::cmd::actionstudio::play_off_reason(&app.session, id) {
+        return Err(why);
+    }
+    play_item(app, id)
+}
+
+/// The command of Edit › Replay, which plays [`replay_target`].
+pub const REPLAY: &str = "ui.actionStudio.replay";
+/// The command of a row of Edit › Recorded Operations: plays the entry or group `{id}`.
+pub(crate) const PLAY_ENTRY: &str = "ui.actionStudio.playEntry";
+/// The command of the Edit menu's Pause Recording and Resume Recording, whose label says what it does now.
+pub const TOGGLE_RECORDING: &str = "ui.actionStudio.toggleRecording";
+/// The command of the panel menu's Pause Recording, which has a check while recording is paused.
+const PAUSE_RECORDING: &str = "ui.actionStudio.pauseRecording";
+/// The command that opens the History Limit dialog.
+pub const LIMIT: &str = "ui.actionStudio.limit";
+/// The command that shows this panel.
+pub const OPEN_PANEL: &str = "ui.actionStudio.openPanel";
+/// What Edit › Recorded Operations says while the list is empty, and why Replay is dimmed then.
+pub(crate) const NOTHING_RECORDED: &str = tl_later!("No recorded operations");
+/// Why the Edit menu's rows are dimmed while a stepped playback runs.
+pub(crate) const STILL_PLAYING: &str = tl_later!("Action Studio is still playing recorded operations");
+
+/// The ids of the rows the panel shows for `live`, each with whether it is an entry.
+fn shown_ids(live: &ActionStudio) -> impl Iterator<Item = (u64, bool)> {
+    live.nodes.iter().flat_map(|node| {
+        let children = match node {
+            LiveNode::Group(g) if !g.collapsed => g.children.as_slice(),
+            _ => &[],
+        };
+        std::iter::once((node.id(), matches!(node, LiveNode::Entry(_)))).chain(children.iter().map(|e| (e.id, true)))
+    })
+}
+
+/// The entry or group that Edit › Replay plays: the one selected in the panel while the panel shows, else the entry
+/// recorded last. An entry recorded since the panel was drawn counts as selected, as the panel selects it.
+pub(crate) fn replay_target(app: &VectorcraftApp) -> Option<u64> {
+    let st = app.session.active()?;
+    let (panel, live) = (&app.ui.action_studio_ui, &st.action_studio);
+    let selected = panel.selection.lead.filter(|lead| {
+        crate::panel_docking::panel_body_shown(app, ID)
+            && panel.doc == Some((st.uid, st.reverts))
+            && shown_ids(live).all(|(id, entry)| !entry || id <= panel.seen)
+            && shown_ids(live).any(|(id, _)| id == *lead)
+    });
+    selected.or_else(|| live.newest_entry().map(|e| e.id))
+}
+
+/// The name the panel shows for the entry or group that Edit › Replay plays.
+pub(crate) fn replayed_name(app: &VectorcraftApp) -> Option<String> {
+    let (st, id) = (app.session.active()?, replay_target(app)?);
+    match st.action_studio.find_group(id) {
+        Some(group) => Some(group.name.clone()),
+        None => st.action_studio.find_entry(id).map(|e| entry_name(e, &st.doc)),
+    }
+}
+
+/// The name of an entry's row, without the bracketed detail after it. A fill or stroke of none keeps its detail, which
+/// says which of the two it is.
+fn entry_name(e: &LiveEntry, doc: &Document) -> String {
+    let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &None, Lock::None, false);
+    if matches!(e.command.as_str(), "paint.setFill" | "paint.setStroke") && !detail.is_empty() { format!("{name} {detail}") } else { name }
+}
+
+/// The rows of the active document's list, in the panel's order: each one's id, the name the panel shows for it, and
+/// whether it is in a group. A collapsed group's entries have no row.
+pub(crate) fn shown_rows(app: &VectorcraftApp) -> Vec<(u64, String, bool)> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let live = &st.action_studio;
+    let mut rows = Vec::with_capacity(live.nodes.len());
+    for node in &live.nodes {
+        match node {
+            LiveNode::Entry(e) => rows.push((e.id, entry_name(e, &st.doc), false)),
+            LiveNode::Group(g) => {
+                rows.push((g.id, g.name.clone(), false));
+                if !g.collapsed {
+                    rows.extend(g.children.iter().map(|e| (e.id, entry_name(e, &st.doc), true)));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Why Edit › Replay can't run now: a playback still runs, nothing is recorded, or the entry it plays needs a selection
+/// ([`vectorcraft_engine::cmd::actionstudio::play_off_reason`]).
+pub(crate) fn replay_off_reason(app: &VectorcraftApp) -> Option<String> {
+    match replay_target(app) {
+        _ if still_playing(app) => Some(STILL_PLAYING.into()),
+        Some(id) => vectorcraft_engine::cmd::actionstudio::play_off_reason(&app.session, id),
+        None => Some(NOTHING_RECORDED.into()),
+    }
+}
+
+/// What the Edit menu's rows read from the panel and the list, for the key that decides when the menus are read again.
+pub(crate) fn menu_key(app: &VectorcraftApp) -> impl std::hash::Hash {
+    let panel = &app.ui.action_studio_ui;
+    let list = app.session.active().map(|st| (st.action_studio.revision(), st.action_studio.recording_paused));
+    let shown = crate::panel_docking::panel_body_shown(app, ID);
+    (list, panel.doc, panel.selection.lead, panel.seen, shown, still_playing(app))
 }
 
 /// Delete every selected entry or group in list order; locked ones stay behind.
@@ -1300,6 +1419,10 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
 /// Play the selected entries and groups one by one in list order: each at once with
 /// Accelerated, their steps queued back to back with the other speeds.
 fn play_all(app: &mut VectorcraftApp, ids: &[u64]) {
+    if still_playing(app) {
+        app.status(STILL_PLAYING);
+        return;
+    }
     let Some(items): Option<Vec<(u64, Vec<u64>)>> = app.session.active().map(|st| {
         let live = &st.action_studio;
         ids.iter()
@@ -1463,9 +1586,9 @@ fn fkey(name: &str) -> Option<egui::Key> {
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     vec![
         PanelRow::Command(CommandRef::new("ui.actionStudio.playbackOptions")),
-        PanelRow::Command(CommandRef::new("ui.actionStudio.limit")),
+        PanelRow::Command(CommandRef::new(LIMIT)),
         PanelRow::Separator,
-        PanelRow::Command(CommandRef::new("ui.actionStudio.pauseRecording")),
+        PanelRow::Command(CommandRef::new(PAUSE_RECORDING)),
         PanelRow::Command(CommandRef::new("ui.actionStudio.recordOnStart")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.playSelected")),
     ]
@@ -1476,30 +1599,58 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let state = |title: &'static str, enabled: bool| CommandState::new().title(title).enabled(enabled);
     let live = app.session.active().map(|st| &st.action_studio);
     states.set(CommandRef::new("ui.actionStudio.playbackOptions"), state(tl!("Playback Options…"), true));
-    states.set(CommandRef::new("ui.actionStudio.limit"), state(tl!("History Limit…"), live.is_some()));
-    states.set(
-        CommandRef::new("ui.actionStudio.pauseRecording"),
-        state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)),
-    );
+    // Edit › Recorded Operations has this row too, which is off while the Home screen covers the document.
+    states.set(CommandRef::new(LIMIT), state(tl!("History Limit…"), crate::menus::shown_document(app).is_some()));
+    states.set(CommandRef::new(PAUSE_RECORDING), state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)));
     states.set(
         CommandRef::new("ui.actionStudio.recordOnStart"),
         state(tl!("Record on Start"), true).checked(app.session.prefs.action_studio_auto_record),
     );
     states.set(
         CommandRef::new("ui.actionStudio.playSelected"),
-        state(tl!("Play Selected Entry or Group"), app.ui.action_studio_ui.selection.lead.is_some()),
+        state(tl!("Play Selected Entry or Group"), app.ui.action_studio_ui.selection.lead.is_some() && !still_playing(app)),
     );
 }
 
-/// Runs the panel menu's own rows; `None` for an id that is not one of them.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+/// Shows this panel, and expands its group when the group is minimized to its title bar.
+fn open_panel(app: &mut VectorcraftApp) -> Result<Value, String> {
+    let shown = crate::panel_docking::reveal_panel(app, ID)?;
+    if crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), ID) {
+        app.run("window.panel.minimize", json!({ "panel": ID, "minimized": false }))?;
+    }
+    Ok(shown)
+}
+
+/// Runs the panel menu's own rows and the rows of the Edit menu; `None` for an id that is not one of them.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    let keys: Option<&[&str]> = match id {
+        REPLAY | TOGGLE_RECORDING | LIMIT | OPEN_PANEL => Some(&[]),
+        PLAY_ENTRY => Some(&["id"]),
+        _ => None,
+    };
+    if let Some(Err(why)) = keys.map(|keys| crate::menus::only_params(params, keys)) {
+        return Some(Err(why));
+    }
     match id {
+        REPLAY => {
+            if let Some(why) = replay_off_reason(app) {
+                return Some(Err(why));
+            }
+            Some(replay_target(app).ok_or_else(|| NOTHING_RECORDED.to_string()).and_then(|target| play_item(app, target)))
+        }
+        PLAY_ENTRY => Some(match params.get("id").and_then(Value::as_u64) {
+            Some(entry) => play_from_menu(app, entry),
+            None => Err(format!("{PLAY_ENTRY}: `id` must be the id of an entry or a group")),
+        }),
+        OPEN_PANEL => Some(open_panel(app)),
         "ui.actionStudio.playbackOptions" => {
             crate::dialogs::action_playback::open(app);
             Some(Ok(Value::Null))
         }
-        "ui.actionStudio.limit" => Some(crate::dialogs::action_studio_limit::open(app).map(|_| Value::Null)),
-        "ui.actionStudio.pauseRecording" => {
+        LIMIT => {
+            Some(vectorcraft_engine::cmd::has_doc(&app.session).and_then(|()| crate::dialogs::action_studio_limit::open(app)).map(|()| Value::Null))
+        }
+        PAUSE_RECORDING | TOGGLE_RECORDING => {
             let on = app.session.active().is_some_and(|st| st.action_studio.recording_paused);
             Some(app.run("actionStudio.setRecording", json!({ "paused": !on })))
         }
@@ -1508,6 +1659,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
         }
         "ui.actionStudio.playSelected" => {
+            if still_playing(app) {
+                return Some(Err(STILL_PLAYING.into()));
+            }
             let selected = {
                 let active = app.session.active()?;
                 // The selection belongs to its document (see `show`); another document's
@@ -1861,6 +2015,53 @@ mod tests {
         play_all(&mut app, &[group]);
         let playing = app.ui.action_studio_ui.playing.as_ref().expect("a stepped group play queues its entries");
         assert_eq!(playing.entries, first_two, "a played group starts from its first entry, in list order");
+        app.ui.action_studio_ui.doc = Some(playing.document);
+        app.ui.action_studio_ui.selection = Selection::single(first_two[0]);
+
+        let command = "ui.actionStudio.playSelected";
+        let mut states = CommandStates::default();
+        menu_states(&app, &mut states);
+        assert!(!states.get(&CommandRef::new(command)).unwrap().is_enabled());
+        assert_eq!(play_item(&mut app, first_two[0]), Err(STILL_PLAYING.into()));
+        play_all(&mut app, &first_two[..1]);
+        assert_eq!(app.ui.status, STILL_PLAYING);
+        app.ui_ctx = Some(crate::testing::ui_context());
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": command, "params": {} }));
+        assert_eq!(reply["error"], STILL_PLAYING);
+
+        let params = json!({ "id": first_two[0] });
+        let rows = crate::menus::menu_entries(&app);
+        let row = rows.iter().find(|row| row.command.as_deref() == Some(PLAY_ENTRY) && row.params == params).unwrap();
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": row.command, "params": row.params }));
+        assert_eq!(reply["error"], STILL_PLAYING);
+        let undo_steps = app.session.active().unwrap().history.undo.len();
+        app.run("actionStudio.play", params).unwrap();
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo_steps + 1, "the engine plays the same id immediately");
+        let playing = app.ui.action_studio_ui.playing.as_ref().unwrap();
+        assert_eq!(playing.entries, first_two, "another play request leaves the group queued");
+    }
+
+    #[test]
+    fn history_limit_requires_a_document() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui_ctx = Some(crate::testing::ui_context());
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({ "command": LIMIT, "params": {} }));
+        assert_eq!(reply["error"], "no document open");
+    }
+
+    /// The first frame of a panel that opens for a document keeps that document's stepped playback, which the Edit menu
+    /// can start while the panel is closed, and drops another document's.
+    #[test]
+    fn opening_the_panel_keeps_the_documents_playback() {
+        let (mut app, group) = grouped_app();
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        let entries = entry_ids(&app, "shape.rectangle");
+        run(&mut app, PLAY_ENTRY, json!({ "id": group }));
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.app().ui.action_studio_ui.playing.as_ref().map(|playing| playing.entries.clone()), Some(entries));
+        run(&mut panel.app(), "file.new", json!({ "width": 100, "height": 100 }));
+        panel.frame();
+        assert!(panel.app().ui.action_studio_ui.playing.is_none(), "the playback is the other document's");
     }
 
     fn entry_ids(app: &VectorcraftApp, command: &str) -> Vec<u64> {

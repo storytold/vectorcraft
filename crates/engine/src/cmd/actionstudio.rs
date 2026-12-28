@@ -413,13 +413,15 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
 /// inside the playback batch, so its own steps take its place. The recorded params are
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
 /// resolves the recorded batch's artboard into each step's own parameter, as the batch
-/// runner would resolve its outer artboard at playback.
-fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
-    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
+/// runner would resolve its outer artboard at playback. Each step carries whether it lost
+/// explicit object IDs and now acts on the selection.
+fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<(Value, bool)> {
+    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<(Value, bool)>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
             let mut command = command;
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+            let had_object_ids = command.starts_with("object.") && params.get("ids").is_some_and(|v| !v.is_null());
             crate::command_sets::strip_replay_only(&command, &mut params);
             // Played rotations, scales, reflections and shears act about the target's own pivot
             // rather than the recorded artboard-space origin or baked matrix translation.
@@ -470,7 +472,8 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
             {
                 resolve_artboard(s, &command, params, artboard);
             }
-            out.push(flat);
+            let stripped_ids = had_object_ids && flat["params"].get("ids").is_none_or(Value::is_null);
+            out.push((flat, stripped_ids));
             return;
         }
         let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
@@ -552,11 +555,49 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
-    let commands = flattened_steps(s, steps);
+    let commands: Vec<_> = flattened_steps(s, steps).into_iter().map(|(step, _)| step).collect();
     if commands.is_empty() {
-        return Err(bad(C, "nothing to play"));
+        return Err(bad(C, NOTHING_TO_PLAY));
     }
     s.replay("command.batch", &json!({ "label": name, "commands": commands }))
+}
+
+/// Why an entry or group whose recorded batches are empty does not play.
+const NOTHING_TO_PLAY: &str = "nothing to play";
+
+/// The availability error for the first step playback runs for entry or group `id` in the active document.
+/// Later steps use the selection as it changes during playback.
+pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
+    let live = &s.active()?.action_studio;
+    let mut entries = if let Some(entry) = live.find_entry(id) { std::slice::from_ref(entry).iter() } else { live.find_group(id)?.children.iter() };
+    let first = entries.find_map(|entry| flattened_steps(s, vec![(entry.command.clone(), entry.params.clone())]).into_iter().next());
+    let Some((step, stripped_ids)) = first else { return Some(NOTHING_TO_PLAY.into()) };
+    let command = step["command"].as_str()?;
+    let params = &step["params"];
+    // Playback takes the targets out of an effect's params, and these commands are on without a selection.
+    if EFFECT_TARGET_COMMANDS.contains(&command) {
+        return match super::appearance::edit_targets(s, params, command) {
+            Ok(targets) => targets.is_empty().then(|| "nothing selected".to_string()),
+            Err(why) => Some(why.to_string()),
+        };
+    }
+    let def = super::find_command(command)?;
+    let has_ids = ["ids", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    if has_ids || s.names_its_target(command, params, false) {
+        return None;
+    }
+    if stripped_ids {
+        let selection = match command {
+            "object.transform" | "object.move" | "object.rotate" | "object.transformAgain" | "object.nudge" | "object.align" => {
+                super::has_selection_or_guides(s)
+            }
+            _ => super::has_selection(s),
+        };
+        if let Err(why) = selection {
+            return Some(why);
+        }
+    }
+    (def.enabled)(s).err()
 }
 
 fn steps(s: &mut Session, p: &Value) -> Result<Value> {
@@ -570,7 +611,7 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Action Studio item {id}")));
     };
-    let steps = flattened_steps(s, live.steps(id));
+    let steps: Vec<_> = flattened_steps(s, live.steps(id)).into_iter().map(|(step, _)| step).collect();
     Ok(json!({ "name": name, "steps": steps }))
 }
 
