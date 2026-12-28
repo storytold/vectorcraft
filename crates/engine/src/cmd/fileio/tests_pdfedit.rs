@@ -8,6 +8,44 @@ use serde_json::{Value, json};
 
 include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
+/// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
+#[test]
+fn oversized_editing_data_is_omitted_with_a_warning() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+
+    let warning = format!("Editing data was left out: {}", vectorcraft_format::FormatError::TooMuchArt);
+    for (format, params) in [
+        ("pdf", json!({"format": "pdf", "preserveEditing": true})),
+        ("svg", json!({"format": "svg", "preserveEditing": true})),
+        ("eps", json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false})),
+        ("eps", json!({"format": "eps", "includeLinkedFiles": true, "previewFormat": "none", "thumbnails": false})),
+    ] {
+        let out = vectorcraft_format::with_save_node_budget(0, || s.execute("document.serialize", &params)).unwrap();
+        assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning.as_str())), "{format}: {}", out["warnings"]);
+        let bytes = match format {
+            "svg" => out["text"].as_str().unwrap().as_bytes().to_vec(),
+            _ => b64(&out),
+        };
+        let opened = load::load_with(&format!("drawing.{format}"), &bytes, &LoadOptions::default()).unwrap();
+        assert!(!opened.restored && !opened.editing_data && !opened.native_editable_eps, "{format}");
+        assert!(opened.doc.art_bounds().is_some(), "{format}");
+        match format {
+            "pdf" => {
+                assert!(vectorcraft_pdf::editing(&bytes).is_none());
+                assert!(!vectorcraft_pdf::has_illustrator_data(&bytes, None));
+            }
+            "svg" => assert!(vectorcraft_svg::editing(std::str::from_utf8(&bytes).unwrap()).is_none()),
+            _ => {
+                let source = vectorcraft_doc::source::Source::Borrowed(&bytes);
+                assert!(!vectorcraft_eps::EpsFile::open(source).unwrap().has_native().unwrap());
+            }
+        }
+    }
+}
+
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());
@@ -408,7 +446,8 @@ fn an_ai_file_opens_from_its_vectorcraft_document_when_the_editing_copy_differs(
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
-    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [id]})).unwrap();
+    // The copy has no setting for a blur in linear light.
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"linear": true}, "ids": [id]})).unwrap();
     let r = s.execute("document.export", &json!({"format": "ai"})).unwrap();
     assert!(r["warnings"].to_string().contains("live effects"), "{r}");
     let bytes = b64(&r);
@@ -530,7 +569,12 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     let mut arts = vec![];
     before.walk(|n| arts.extend(n.extras().mask.as_ref().map(|m| matches!(m.art.kind, vectorcraft_doc::NodeKind::Path { .. }))));
     assert_eq!(arts, [true]);
-    let want = see_through_outline(&before);
+    // The editing copy keeps each clipping path first, as files do (opening it puts it on top).
+    let want = {
+        let mut first = before.clone();
+        first.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        see_through_outline(&first)
+    };
     for opts in [json!({"format": "ai"}), json!({"format": "ai", "compress": false}), json!({"format": "ai", "pdfCompatible": true})] {
         let bytes = b64(&s.execute("document.export", &opts).unwrap());
         assert_eq!(see_through_outline(&editing_copy(&bytes)), want, "{opts}");

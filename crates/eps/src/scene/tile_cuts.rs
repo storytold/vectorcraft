@@ -315,7 +315,7 @@ impl Scene<'_> {
     /// [`Self::find_pieces`] of the members `children` of a clipping group, as [`Self::clip_group`] draws
     /// them.
     fn find_clipped(&self, children: &[Arc<Node>], clips: &[Arc<Clip>], depth: Depth, found: &mut Pieces) -> Option<()> {
-        let Some((clip, rest)) = children.split_first() else { return Some(()) };
+        let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return Some(()) };
         let paint = clip.clip_paint();
         if let Some(background) = &paint.background {
             self.find_pieces(background, clips, depth, found)?;
@@ -326,7 +326,7 @@ impl Scene<'_> {
         if let Some(fill) = &paint.fill {
             self.find_pieces(fill, &inside, depth, found)?;
         }
-        rest.iter().try_for_each(|c| self.find_pieces(c, &inside, depth, found))?;
+        rest.try_for_each(|c| self.find_pieces(c, &inside, depth, found))?;
         paint.stroke.iter().try_for_each(|stroke| self.find_pieces(stroke, clips, depth, found))
     }
 

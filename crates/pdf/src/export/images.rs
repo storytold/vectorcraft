@@ -5,7 +5,7 @@ use super::paint::process_ink;
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
-use vectorcraft_doc::NodeExtras;
+use vectorcraft_doc::{ImageBlob, ImageObject, NodeExtras, OpacityMask};
 
 use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
@@ -721,16 +721,8 @@ impl Exporter<'_> {
         extras: &NodeExtras,
         retain_alpha: bool,
     ) -> Option<(Image, WrittenAlpha)> {
-        let art = &m.art;
-        let NodeKind::Image(mi) = &art.kind else { return None };
-        // A color-masked image in the mask's art masks with the pixels it shows.
-        let shown_mask = self.doc.shown_image(art, mi);
-        let mi = &*shown_mask;
-        let plain =
-            art.opacity >= 1.0 && art.blend == BlendMode::Normal && art.extras().mask.is_none() && !art.appearance.effects.iter().any(|e| e.visible);
-        if m.invert || !plain || (mi.xf, mi.width, mi.height) != (im.xf, im.width, im.height) {
-            return None;
-        }
+        let mi = self.grid_mask_source(im, m)?;
+        let mi = &*mi;
         let size = self.image_size(shown);
         let interpolate = !extras.pixelated && self.interpolate;
         let source = ImageSource::Masked { key: im.key.clone(), shown: shown.key.clone(), mask: mi.key.clone(), clip: m.clip };
@@ -793,6 +785,34 @@ impl Exporter<'_> {
         }
         self.images.insert(cache, img.as_ref().map(|(i, _)| i.clone()));
         img
+    }
+
+    /// Whether the corners line up for a pixel mask. A separated PSD needs a mask around all of its inks.
+    pub(super) fn shares_mask_grid(&self, n: &Node, im: &ImageObject, m: &OpacityMask) -> bool {
+        n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(ImageBlob::is_psd_separated)
+    }
+
+    /// The image that supplies pixels for a mask on the same grid.
+    fn grid_mask_source<'m>(&self, im: &ImageObject, m: &'m OpacityMask) -> Option<std::borrow::Cow<'m, ImageObject>> {
+        let art = &m.art;
+        let NodeKind::Image(mi) = &art.kind else { return None };
+        let shown = self.doc.shown_image(art, mi);
+        let plain =
+            art.opacity >= 1.0 && art.blend == BlendMode::Normal && art.extras().mask.is_none() && !art.appearance.effects.iter().any(|e| e.visible);
+        (!m.invert && plain && (shown.xf, shown.width, shown.height) == (im.xf, im.width, im.height)).then_some(shown)
+    }
+
+    /// Checks whether a distorted image can carry the mask in its pixels before decoding either image.
+    pub(super) fn can_mask_distorted_image(&self, n: &Node, m: &OpacityMask) -> bool {
+        let NodeKind::Image(im) = &n.kind else { return false };
+        if !n.is_distorted_image() || !self.shares_mask_grid(n, im, m) {
+            return false;
+        }
+        let shown = self.doc.shown_image(n, im);
+        let Some(blob) = self.doc.image_blob(&shown) else { return false };
+        let source = if shown.key != im.key && !blob.is_cmyk() { self.doc.image_blob(im) } else { Some(blob) };
+        source.is_some_and(ImageBlob::is_cmyk)
+            && self.grid_mask_source(im, m).is_some_and(|mi| self.doc.image_blob(&mi).is_some_and(|mask| !mask.is_cmyk()))
     }
 
     /// [`Self::masked_image`] of image `im` of node `n`. A distorted image's is resampled for the

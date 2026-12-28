@@ -48,7 +48,7 @@ pub use by_run::ByRun;
 pub use context_alternates::{
     ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, is_alternate_feature, shaped_features,
 };
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, LANGUAGE_NAME_FACES, WEB_FONTS, WebFont};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
@@ -59,7 +59,7 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
+    build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
@@ -85,10 +85,10 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
-    take_source_composer,
+    take_source_composer, uses_shaped_frame,
 };
 pub use shape::{
-    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_mark, kinsoku_set_from,
     line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
@@ -229,12 +229,14 @@ pub struct PositionedGlyph {
     /// the path ([`GlyphBend`]) so it meets its neighbours, and `xf` is only the straight glyph
     /// nearest it (for the caret, hit testing and tools). `None`: the glyph is drawn through `xf`.
     pub bend: Option<GlyphBend>,
-    /// Font units → font units: `xf * unturned` places the glyph as it would be placed without
-    /// its Character Rotation. The identity for a glyph without one.
+    /// In font units, `xf * unturned` places the glyph without Character Rotation, centered
+    /// in its cell. The identity when the glyph has no rotation.
     pub unturned: Affine,
-    /// Font units: `xf * pivot` is the point its Character Rotation turns it about, its pen
-    /// position after composition spacing adjustments, moved by its baseline shift.
+    /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
+    /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// Character Rotation center in font units, including the prospective center at zero rotation.
+    pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the
     /// text): the caret stop between each two of them, in logical order, as the byte offset of the
     /// later character and how far the caret stands along the glyph's own width ([`Self::width`])
@@ -248,6 +250,7 @@ pub struct PositionedGlyph {
     /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). For a
     /// glyph standing upright in vertical type ([`Self::upright`]), the length of its cell down the
     /// column with the Proportional Metrics change to it, and for a tate-chu-yoko glyph its advance.
+    /// A turned horizontal glyph takes its share of the rotated cell.
     pub width: f64,
     /// How far right of the left end of its advance the glyph's own width ([`Self::width`]) starts,
     /// in text space: the font's placement of the glyph (`GPOS` x placement), less a leading space

@@ -51,13 +51,13 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, notes, run_at, u16_at, u32_at};
+use super::{Char, Chars, Direct, MAX_PARAGRAPHS, Part, Reader, Run, boxes, each_prl, limits, notes, run_at, u16_at, u32_at};
 
 /// The most cells a row can have.
 const MAX_CELLS: usize = 63;
 /// The deepest nesting of tables whose cells are merged.
 const MAX_NESTED: usize = 64;
-/// The most bytes of the marks' properties read for the cells' definitions. The marks of a document can
+/// The most bytes of the marks' properties read for the cells' definitions, for each chunk of the file. The marks of a document can
 /// share their properties, which are read for each mark.
 const MAX_READ: usize = 64 << 20;
 /// The size of a TC80.
@@ -458,11 +458,11 @@ impl Reader<'_> {
             }
             // No more marks are read than a document can have paragraphs.
             self.cells.marks += 1;
-            if self.cells.marks > MAX_PARAGRAPHS {
+            if self.cells.marks > limits::count(MAX_PARAGRAPHS) {
                 break;
             }
             let mark = self.table_mark(ch, papx);
-            if self.cells.read > MAX_READ {
+            if self.cells.read > limits::count(MAX_READ) {
                 break;
             }
             let paragraph = start..at + 1;

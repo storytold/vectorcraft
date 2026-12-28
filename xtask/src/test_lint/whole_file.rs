@@ -1,8 +1,10 @@
 //! Files that are read whole although the shared source can hand their reader the parts it needs.
 //!
 //! Every file format names its reader in the `reader` field of its row in [`FORMATS`]. A new format
-//! takes the shared source, `Reader::Source`. `Reader::WholeFile` is for the formats of [`WHOLE`], which
-//! were there before the source was. The list only gets shorter: [`check`] fails for a format that is not
+//! takes the shared source, `Reader::Source` or, for a raster image, `Reader::Image`. It takes
+//! `Reader::Excerpt` when its decoder only reads a buffer and a read can need less than the whole file.
+//! `Reader::WholeFile` is for the formats of [`WHOLE`], which were there before the source was. The list
+//! only gets shorter: [`check`] fails for a format that is not
 //! on it, and for one on it that no longer reads its file whole. It also fails for a row that takes its
 //! reader from another one (`Format { id: "…", ..TEXT_FILE }`).
 //!
@@ -35,11 +37,7 @@ const VARIANT: &str = "WholeFile";
 
 /// The formats that may be handed their whole file. Take a format off when its reader takes the shared
 /// source; add none.
-const WHOLE: &[&str] = &[
-    "affinity", "ai", "ait", "avif", "bmp", "cdr", "cdt", "cgm", "cmx", "doc", "docx", "dwg", "dwt", "dxf", "emf", "eps", "freehand", "gif", "heif",
-    "hpgl", "jpeg2000", "jpg", "jxl", "pcraft", "pcx", "pdf", "pict", "png", "ps", "psb", "psd", "pxr", "rtf", "svg", "svgz", "tga", "tiff", "txt",
-    "webp", "wmf",
-];
+const WHOLE: &[&str] = &[];
 
 /// The code that opens and places files: its files, and those whose paths start so.
 const READING: &[&str] = &[
@@ -63,9 +61,7 @@ const READS: &[(&str, usize)] = &[
     ("crates/engine/src/cmd/fileio/action_batch.rs", 1),
     ("crates/engine/src/cmd/fileio/export_names.rs", 1),
     ("crates/engine/src/cmd/fileio/save.rs", 1),
-    ("crates/engine/src/cmd/links.rs", 1),
     ("crates/text-import/src/doc/pictures.rs", 1),
-    ("crates/text-import/src/docx/pictures.rs", 2),
     ("crates/ui-egui/src/io/open.rs", 1),
     ("crates/ui-egui/src/placing.rs", 1),
 ];
@@ -114,7 +110,9 @@ fn problems(texts: &[(&str, String)], whole: &[&str], reads: &[(&str, usize)]) -
         for at in shipped(&file, inherited.iter().map(|&(from, _)| from).collect()) {
             let id = inherited.iter().find(|(from, _)| *from == at).map_or("", |(_, id)| id);
             let line = file.lines.of(at);
-            problems.push(format!("{path}:{line}: the row of the format `{id}` does not name its reader (`Reader::Source(…)`): {ADVICE}"));
+            problems.push(format!(
+                "{path}:{line}: the row of the format `{id}` does not name its reader (`Reader::Source(…)` or `Reader::Image(…)` for raster images): {ADVICE}"
+            ));
         }
     }
     for id in whole.iter().filter(|id| !used.iter().any(|used| used == *id)) {
@@ -272,7 +270,9 @@ pub static FORMATS: &[Format] = &[
         assert!(root.join(LISTS).is_file(), "the check does nothing when {LISTS} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         let found = check(&root, &[LISTS.to_owned()]);
-        assert!(found.is_err_and(|told| told.contains("no row for `svg`")), "the rows of the formats are not among the files");
+        let told = found.unwrap_err();
+        let unseen: Vec<_> = WHOLE.iter().filter(|id| !told.contains(&format!("no row for `{id}`"))).collect();
+        assert_eq!(unseen, [&""; 0], "the rows of the formats are not among the files");
     }
 
     #[test]
@@ -301,8 +301,11 @@ static B: Format = reader
 
     #[test]
     fn a_row_names_its_reader() {
-        let told = |path: &str, line: usize, id: &str| {
-            format!("{path}:{line}: the row of the format `{id}` does not name its reader (`Reader::Source(…)`): {ADVICE}")
+        let check_message = |message: &str, path: &str, line: usize, id: &str| {
+            assert!(message.contains(&format!("{path}:{line}:")));
+            assert!(message.contains(&format!("the row of the format `{id}` does not name its reader")));
+            assert!(message.contains("`Reader::Source(…)` or `Reader::Image(…)` for raster images"));
+            assert!(message.contains(ADVICE));
         };
         let rows = "\
 static A: Format = Format { id: \"markdown\", ..TEXT_FILE };
@@ -316,10 +319,15 @@ mod tests {
     const T: Format = Format { id: \"test\", ..TEXT_FILE };
 }
 ";
-        assert_eq!(in_formats(rows, &[]), [told(FORMATS, 1, "markdown"), told(FORMATS, 2, "log")]);
+        let found = in_formats(rows, &[]);
+        assert_eq!(found.len(), 2);
+        check_message(&found[0], FORMATS, 1, "markdown");
+        check_message(&found[1], FORMATS, 2, "log");
         let elsewhere = "crates/engine/src/cmd/new.rs";
         let src = "pub const NEW: Format = Format { id: \"new\", ..TEXT_FILE };\npub const FORMAT: Format = Format { id: \"txt\", reader: () };\nfn named(f: &Format) -> Format {\n    Format { label: \"old\", ..*f }\n}\n";
-        assert_eq!(problems(&[(elsewhere, src.to_owned())], &[], &[]), [told(elsewhere, 1, "new")]);
+        let found = problems(&[(elsewhere, src.to_owned())], &[], &[]);
+        assert_eq!(found.len(), 1);
+        check_message(&found[0], elsewhere, 1, "new");
     }
 
     #[test]

@@ -224,10 +224,18 @@ impl Renderer {
         let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
         let magnified = magnified && mask && !in_stack && f.opts.hard_image_masks;
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
+        // Whether an image drawn from tiles of its file is black and white.
+        let mut two_tones = false;
         let shown = if let Some(pm) = stacked {
             Some(pm)
         } else if outline && !self.shows_outline_images(f) {
             None
+        } else if let Some(shown) = (!outline && !in_stack && !self.in_warp_piece && !extras.warp_piece)
+            .then(|| file_tiles(f, (im, shows), embedded, tint.as_ref(), unit, mips, self.threads))
+            .flatten()
+        {
+            two_tones = magnified && shown.is_some() && file_bilevel(f, im, embedded, preserved_stencil);
+            shown
         } else if f.opts.kept_images_only {
             let kept = self.nearest_kept(f, (im, shows), embedded, outline, tint.clone(), unit);
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
@@ -291,7 +299,7 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob)?, level, at: (0, 0) })
             })
         };
-        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
+        let bilevel = two_tones || full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             crate::fx::note_band_fallback_image(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
@@ -769,12 +777,9 @@ struct ImageLevel {
 }
 
 impl ImageLevel {
-    fn new((w, h): (u16, u16), mip: u8) -> Self {
-        let side = 1u32 << mip;
-        Self {
-            size: (u32::from(w).div_ceil(side), u32::from(h).div_ceil(side)),
-            pixel: (f64::from(side) / f64::from(w.max(1)), f64::from(side) / f64::from(h.max(1))),
-        }
+    fn new((w, h): (impl Into<u32>, impl Into<u32>), mip: u8) -> Self {
+        let (w, h, side) = (w.into(), h.into(), 1u32 << mip);
+        Self { size: (w.div_ceil(side), h.div_ceil(side)), pixel: (f64::from(side) / f64::from(w.max(1)), f64::from(side) / f64::from(h.max(1))) }
     }
 }
 
@@ -1099,6 +1104,164 @@ fn window_pixmap(
         }
     }
     Shown { pm: Arc::new(out), level: window.level, at: window.at }
+}
+
+/// What shows of image `im`, drawn through `m` (unit square → device pixels), when it is kept at
+/// reduced size ([`crate::paint::drawn_in_tiles`]) and drawn larger than that: the tiles in view of its
+/// file's own pixels, with `mips` halved as [`mip_level`] says, each kept on its own. Those that aren't
+/// kept are read from the file in one pass. `None` to draw the copy of reduced size instead: for any
+/// other image, where that copy is as fine as the device pixels, for a tiny area, when there is no room
+/// for the tiles or they can't be read, and with [`RenderOptions::kept_images_only`] when one of them
+/// isn't kept. `Some(None)` after a cancel or when the preview read finds an undecodable image.
+///
+/// [`RenderOptions::kept_images_only`]: crate::RenderOptions::kept_images_only
+fn file_tiles(
+    f: &Frame,
+    (im, area): (&vectorcraft_doc::ImageObject, Option<Area>),
+    embedded: bool,
+    tint: Option<&images::Tint>,
+    m: Affine,
+    mips: bool,
+    threads: u16,
+) -> Option<Option<Shown>> {
+    let blob = f.doc.image_blob(im)?;
+    let (key, _, size) = blob_key_with(blob, embedded);
+    // Decoded at its own size.
+    if size.is_some_and(|(w, h)| (u32::from(w), u32::from(h)) == (im.width, im.height)) {
+        return None;
+    }
+    let crate::paint::Tiled { size: (w, h), reduced: (rw, rh), copy_bytes } = crate::paint::tiled_sizes(&blob.bytes)?;
+    let level = mip_level(m, w, h);
+    if (u64::from(rw) << level) >= u64::from(w) && (u64::from(rh) << level) >= u64::from(h) {
+        return None;
+    }
+    let mip = if mips { level } else { 0 };
+    let window = visible_tiles(f, im, area, ImageLevel::new((w, h), mip)).filter(|window| !window.tiny)?;
+    let most = u32::from(u16::MAX);
+    if window.size.0 > most || window.size.1 > most || window.cols[1] > most || window.rows[1] > most {
+        return None;
+    }
+    let tiles = Window::of_tiles(window.cols, window.rows, window.level);
+    let bytes = |(w, h)| u64::from(w) * u64::from(h) * 4;
+    let tile_bytes = bytes((tiles.size.0.min(images::TILE), tiles.size.1.min(images::TILE)));
+    let window_bytes = bytes(tiles.size) + bytes(window.size);
+    let room = crate::paint::decode_room();
+    if window_bytes > room || images::store().is_undecodable(&key.content) {
+        return None;
+    }
+    // An opaque tint is applied to the file's pixels before they are averaged, any other to the tiles.
+    let early = tint.filter(|t| t.paper.is_some());
+    let read_key =
+        |(col, row): (u32, u32)| images::ImageKey { tint: early.cloned(), mip, tile: Some((col as u16, row as u16)), own_grid: true, ..key.clone() };
+    let keep = !f.opts.kept_images_only;
+    // Where there is room for it, beside the table of a tint; the tiles are drawn without it too.
+    let previews = keep && f.opts.image_mips && size.is_none() && copy_bytes.saturating_add(256 * 3 * 4) <= crate::paint::decode_room();
+    let preview_failures = previews.then(crate::paint::DecodeMark::now);
+    if previews && preview_blocks_tiles(&key.content, || keep_preview(f, im, blob, embedded, tint, threads)) {
+        return Some(None);
+    }
+    let mut tiles: Vec<_> = window.tiles().map(|tile| (tile, lookup(&shown_key(f, read_key(tile), false, tint.cloned()), keep))).collect();
+    if tiles.iter().any(|(_, shown)| shown.is_none()) {
+        if !keep || tile_bytes * tile_conversion_copies(f, tint) > room - window_bytes {
+            return None;
+        }
+        // Held here until they are drawn, in case the store drops some for the others.
+        let mut read: HashMap<(u32, u32), Arc<Pixmap>> = HashMap::new();
+        let mut missing = Vec::new();
+        for (tile, _) in tiles.iter().filter(|(_, shown)| shown.is_none()) {
+            match lookup(&read_key(*tile), true) {
+                Some(pm) => {
+                    read.insert(*tile, pm);
+                }
+                None => missing.push(*tile),
+            }
+        }
+        if !missing.is_empty() {
+            let Some(made) = crate::paint::decode_tiles(&blob.bytes, mip, &missing, early) else {
+                return vectorcraft_doc::cancel::is_cancelled().then_some(None);
+            };
+            for (tile, pm) in missing.into_iter().zip(made) {
+                read.insert(tile, images::store().insert(read_key(tile), Arc::new(pm)));
+            }
+        }
+        for (tile, shown) in tiles.iter_mut().filter(|(_, shown)| shown.is_none()) {
+            let pm = read.remove(tile)?;
+            *shown = if early.is_some() { Some(pm) } else { shown_pixmap(f, read_key(*tile), pm, false, tint.cloned(), Some(blob)) };
+        }
+    }
+    let mut out = window.pixmap();
+    for (tile, shown) in tiles {
+        window.paste(&mut out, &*shown?, tile);
+    }
+    if let Some(failures) = preview_failures {
+        failures.restore();
+    }
+    let pm = Arc::new(out);
+    images::store().note_window(&pm);
+    Some(Some(Shown { pm, level: window.level, at: window.at }))
+}
+
+/// The extra pixmaps held at once while one file tile is converted.
+fn tile_conversion_copies(f: &Frame, tint: Option<&images::Tint>) -> u64 {
+    if let Some(tint) = tint {
+        return u64::from(tint.paper.is_none());
+    }
+    let ink = f.ink;
+    let copies = match ink {
+        Ink::Display | Ink::RichBlack | Ink::Proofed(_) => 0,
+        Ink::Cmy | Ink::K => 2,
+        _ => 1,
+    };
+    copies.max(u64::from(f.plates.is_some()) + u64::from(copies > 0))
+}
+
+/// A failed preview stops tile reads after a cancel or a permanent decode failure.
+fn preview_blocks_tiles(content: &str, keep: impl FnOnce() -> bool) -> bool {
+    !keep() && (vectorcraft_doc::cancel::is_cancelled() || images::store().is_undecodable(content))
+}
+
+/// Whether all pixels of image `im`, drawn from tiles of its file ([`file_tiles`]), are black and white
+/// once colorized ([`crate::paint::rows_bilevel`]), worked out once and kept as
+/// [`Renderer::image_bilevel`] keeps it. A frame that draws only kept pixels uses a kept answer, else
+/// `false`.
+fn file_bilevel(f: &Frame, im: &vectorcraft_doc::ImageObject, embedded: bool, preserved_stencil: bool) -> bool {
+    let Some(blob) = f.doc.image_blob(im) else { return false };
+    let (key, _, _) = blob_key_with(blob, embedded);
+    let key = images::ImageKey { own_grid: true, tint: preserved_stencil.then_some(images::Tint::OPAQUE), ..key };
+    let kept = images::store().kept_bilevel(&key);
+    if kept.is_some() || f.opts.kept_images_only {
+        return kept.unwrap_or(false);
+    }
+    let Some(bilevel) = crate::paint::rows_bilevel(&blob.bytes, preserved_stencil) else { return false };
+    images::store().keep_bilevel(key, bilevel);
+    bilevel
+}
+
+/// The most pixels of a side of the copy [`keep_preview`] keeps.
+const PREVIEW: f64 = 2048.0;
+
+/// Keep image `im` (`blob`) at reduced size, and a copy of that at most [`PREVIEW`] pixels a side as the
+/// frame shows it, for the frames that draw only kept images ([`Renderer::nearest_kept`]) until the tiles
+/// in their view are read. Whether the image could be decoded.
+fn keep_preview(
+    f: &Frame,
+    im: &vectorcraft_doc::ImageObject,
+    blob: &vectorcraft_doc::ImageBlob,
+    embedded: bool,
+    tint: Option<&images::Tint>,
+    threads: u16,
+) -> bool {
+    let opaque = tint.and_then(|t| reduced_opaque(f.doc, im, embedded, t));
+    let late = tint.filter(|_| opaque.is_none());
+    let Some((key, pm)) = opaque.unwrap_or_else(|| blob_pixmap_with(blob, embedded, true, threads)) else { return false };
+    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
+    let scale = PREVIEW / w.max(h);
+    let drawn = key.tint.is_some();
+    let (key, pm) = image_mip(key, pm, Affine::scale_non_uniform(w * scale, h * scale));
+    if !drawn {
+        let _kept = shown_pixmap(f, key, pm, false, late.cloned(), Some(blob));
+    }
+    true
 }
 
 /// The key [`Renderer::draw_image_in`] gives the pixels it draws of image pixels `key`: in

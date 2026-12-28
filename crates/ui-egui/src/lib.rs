@@ -62,6 +62,7 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
+mod field_grid;
 mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
@@ -109,6 +110,7 @@ mod panel_drag;
 pub mod panels;
 pub mod place;
 pub mod placing;
+mod plugin_icons;
 pub mod plugin_runs;
 pub mod prefs_dialog;
 mod preset_keys {
@@ -126,6 +128,7 @@ mod settings;
 pub mod shortcut_editor;
 pub mod shortcut_sheet;
 pub mod shortcuts;
+pub mod start_notices;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
@@ -283,6 +286,9 @@ pub struct VectorcraftApp {
     /// The current context (set by [`Self::adopt_context`]): the dialogs, the overlays and the
     /// window host are read through it.
     ui_ctx: Option<egui::Context>,
+    /// The native Home screen's previews, kept across paints and rebuilt for a new context.
+    #[cfg(not(target_arch = "wasm32"))]
+    home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).

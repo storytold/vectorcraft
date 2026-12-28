@@ -23,7 +23,8 @@ fn pop_up_shows(app: VectorcraftApp, opener: &str, control: &str) -> bool {
 }
 
 fn shows_option(panel: &Panel, option: &str) -> bool {
-    if option == "Presets:" { panel.count_named(option) > 0 } else { panel.shows(option) }
+    // The menu buttons of the number fields have the name of the Presets picker.
+    if option == "Presets" { panel.shows_role(option, Role::COMBO_BOX) } else { panel.shows(option) }
 }
 
 /// Hide Options in a panel's menu leaves the options of that panel's Control bar pop-up, which has no Show Options,
@@ -50,7 +51,7 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         (type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
         (type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
         (gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
-        (gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets:", panels::gradient::show),
+        (gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets", panels::gradient::show),
     ];
     for (app, hide, params, opener, option, draw) in cases {
         assert!(shows_option(&Panel::new(app(), draw), option), "{hide}: the panel shows {option} to start with");

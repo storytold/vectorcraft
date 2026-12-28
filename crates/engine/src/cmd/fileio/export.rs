@@ -12,7 +12,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
-use super::super::clipboard::resources::with_used_resources;
+use super::super::clipboard::resources::cut_to_layers;
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
@@ -216,7 +216,7 @@ pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Res
 
 /// The document an export of `st` writes: the whole document, or with `selectedOnly` just the
 /// selected objects, each in its layers and groups (a clipping group keeps its clipping path), and
-/// the resources they use ([`with_used_resources`]).
+/// the resources they use ([`cut_to_layers`]).
 pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document>> {
     if !switch_or(p, "selectedOnly", false, "document.export")? {
         return Ok(Cow::Borrowed(&*st.doc));
@@ -225,9 +225,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
     if keep.is_empty() {
         return Err(bad("document.export", "select something to export (or turn off selectedOnly)"));
     }
-    let mut d = Document::clone(&st.doc);
-    d.layers = enclosed(&st.doc, &keep, false);
-    Ok(Cow::Owned(with_used_resources(d)))
+    Ok(Cow::Owned(cut_to_layers(&st.doc, enclosed(&st.doc, &keep, false))))
 }
 
 /// The layers of `doc` with only the objects in `keep` (whole, with everything inside them), each
@@ -355,11 +353,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
         return Some(node.clone());
     }
     let children = node.children()?;
-    let leading = node.clips() || node.editing_children().len() < children.len();
+    let clip = node.clipping_path_index();
+    let source = !node.clips() && node.editing_children().len() < children.len();
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -1222,17 +1221,20 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
-/// visible). A template layer that holds one of them shows it.
+/// visible), to measure them. A template layer that holds one of them shows it. It has all resources
+/// of `doc`: a file of the objects is a [`cut_out`].
 fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
     d.layers = enclosed(doc, &ids.iter().copied().collect(), true);
     d
 }
 
-/// The document written for objects `ids` of `doc` [`alone`]: one artboard `bounds` named `name`, with
-/// only the resources those objects use ([`with_used_resources`]) and the slices over the artboard.
+/// The document written for objects `ids` of `doc`, which are on the layers they have [`alone`]: one
+/// artboard `bounds` named `name`, with only the resources those objects use ([`cut_to_layers`]) and
+/// the slices over the artboard.
 fn cut_out(doc: &Document, ids: &[NodeId], bounds: craft_geom::Rect, name: &str) -> Document {
-    let mut d = with_single_artboard(with_used_resources(alone(doc, ids)), bounds, name);
+    let layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let mut d = with_single_artboard(cut_to_layers(doc, layers), bounds, name);
     d.slices.retain(|slice| slice.rect.overlaps(bounds));
     d
 }
@@ -1749,7 +1751,12 @@ mod tests {
             s.journal.push(("select.all".into(), json!({})));
         }
         let at = s.journal.len() - Journal::MIN_ENTRIES;
-        let live = LiveTakeBack { doc_uid: 0, reverts: 0, recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() } };
+        let live = LiveTakeBack {
+            doc_uid: 0,
+            reverts: 0,
+            recorded: vectorcraft_doc::RecordedEntry { id: None, evicted: Vec::new() },
+            previous_stroke: None,
+        };
         s.journal.set_live(at, Some(live.clone()));
         let before = (s.journal.first_kept(), s.journal.len(), s.journal.held());
         let (reply, selection) = s.prepare_native_selection(&json!({"format": "vectorcraft"})).unwrap();

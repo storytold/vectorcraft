@@ -3,6 +3,8 @@
 //! the file is never held unpacked as a whole. An uncompressed file on disk is read the same way,
 //! part by part, and not held as a whole either. Limits apply per part ([`crate::MAX_JSON`], [`MAX_BLOB`],
 //! [`crate::MAX_BLOBS`], or the smaller [`ReadCaps`] a reader gives), guarding against decompression bombs.
+//! A compressed file may unpack to the first three once for each [`COMPRESSED_CHUNK`] of its size, as far
+//! as the free memory has room.
 
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -10,9 +12,9 @@ use std::sync::Arc;
 
 use craft_vectorcraft_format::{Entries, marker_at, split_tail};
 use flate2::read::GzDecoder;
-use vectorcraft_doc::source::{Source, SourceError, SourceReader};
+use vectorcraft_doc::source::{Chunks, Source, SourceError, SourceReader, need_memory};
 
-use crate::{BLOB_MAGIC, FormatError, MAX_BLOB, MAX_BLOBS, MAX_JSON, MAX_UNPACKED, ReadCaps, is_compressed};
+use crate::{BLOB_MAGIC, COMPRESSED_CHUNK, FormatError, MAX_BLOB, MAX_BLOBS, MAX_JSON, MAX_UNPACKED, ReadCaps, is_compressed};
 
 /// Bytes unpacked at a time while looking for the end of the JSON.
 const CHUNK: u64 = 64 << 10;
@@ -32,13 +34,92 @@ fn damaged(e: io::Error) -> FormatError {
 /// An entry's bytes (`None`: the data ends before it), shared by the entries naming them.
 pub(crate) type Entry = Option<Arc<Vec<u8>>>;
 
+/// The most bytes a part of a file may take.
+#[derive(Clone, Copy)]
+struct Most {
+    /// Without a look at the free memory.
+    first: u64,
+    /// In all.
+    all: u64,
+}
+
+impl Most {
+    /// At most `max` bytes, whatever memory is free.
+    const fn of(max: u64) -> Self {
+        Self { first: max, all: max }
+    }
+
+    /// `limit` bytes for each of `chunks`.
+    fn each(limit: u64, chunks: Chunks) -> Self {
+        Self { first: limit, all: chunks.most(limit) }
+    }
+
+    /// Returns how many bytes the next read may add. At the first chunk's limit, or when the
+    /// buffer needs to grow past it, checks for another byte before checking free memory.
+    /// Returns zero at the end of the stream and appends the probe byte only after the check.
+    fn make_room(self, r: &mut impl Read, buf: &mut Vec<u8>, step: u64) -> io::Result<u64> {
+        let len = buf.len() as u64;
+        if self.all == self.first {
+            return Ok(step);
+        }
+        if len < self.first {
+            return Ok(step.min(self.first - len));
+        }
+        if len > self.first && (buf.capacity() - buf.len()) as u64 >= step {
+            return Ok(step);
+        }
+        let mut next = Vec::new();
+        if r.by_ref().take(1).read_to_end(&mut next)? == 0 {
+            return Ok(0);
+        }
+        let more = (len / 4).max(step);
+        // The bytes read so far may be copied to where there is room for all of them.
+        need_memory(len.saturating_add(more)).map_err(io::Error::other)?;
+        usize::try_from(more).ok().and_then(|more| buf.try_reserve_exact(more).ok()).ok_or_else(|| io::Error::other(SourceError::Memory))?;
+        buf.append(&mut next);
+        Ok(step)
+    }
+}
+
+/// The most bytes that one chunk of a compressed file may unpack to.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    /// The JSON before the blob marker.
+    pub(crate) json: u64,
+    /// All of a file without the marker after its JSON.
+    pub(crate) whole: u64,
+    /// One entry of the data after the JSON.
+    pub(crate) blob: u64,
+    /// All the entries together.
+    pub(crate) blobs: u64,
+    /// The compressed bytes that make a chunk. `u64::MAX` takes every file as one.
+    pub(crate) chunk: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { json: MAX_JSON, whole: MAX_UNPACKED, blob: MAX_BLOB, blobs: MAX_BLOBS, chunk: COMPRESSED_CHUNK }
+    }
+}
+
+impl Limits {
+    /// The limits when every file is one chunk whose JSON, and the data after it, take at most `max` bytes.
+    pub(crate) fn capped(max: u64) -> Self {
+        let all = Self::default();
+        Self { json: all.json.min(max), whole: all.whole.min(max), blobs: all.blobs.min(max), chunk: u64::MAX, ..all }
+    }
+}
+
 /// A file opened for reading: its JSON, and where the data after it is.
 pub(crate) struct Unpacked<'a> {
     json: Json<'a>,
     tail: Tail<'a>,
-    /// Most bytes the entries after the JSON may have together ([`MAX_BLOBS`] unless capped).
-    max_blobs: u64,
-    /// Most bytes unpacked to find them in a streamed file ([`MAX_WORK`] unless capped).
+    /// Most bytes one entry after the JSON of a compressed file may have ([`MAX_BLOB`] for each chunk).
+    max_blob: Most,
+    /// Most bytes the entries after the JSON may have together ([`MAX_BLOBS`] for each chunk unless
+    /// capped).
+    max_blobs: Most,
+    /// Most bytes unpacked to find them in a streamed file ([`MAX_WORK`] for each chunk unless capped).
     max_work: u64,
     /// Must a streamed file's data after the JSON end within `max_blobs` bytes
     /// ([`Self::within_capped`])?
@@ -94,36 +175,50 @@ impl<'a> Unpacked<'a> {
     /// space (#3587).
     #[cfg(test)]
     fn within(bytes: &'a [u8], max_json: u64) -> Result<Self, FormatError> {
-        let (json, tail) = Self::split(Source::Borrowed(bytes), max_json, MAX_UNPACKED)?;
-        Ok(Self { json, tail, max_blobs: MAX_BLOBS, max_work: max_json.saturating_add(MAX_BLOBS).min(MAX_WORK), capped: false })
+        Self::of_within(Source::Borrowed(bytes), Limits { json: max_json, ..Limits::default() })
     }
 
-    /// Open `file` (compressed or not), in memory or on disk, within the default caps.
+    /// Open `file` (compressed or not), in memory or on disk. A compressed file may unpack to the
+    /// default caps once for each [`COMPRESSED_CHUNK`] of its size.
     pub(crate) fn of(file: Source<'a>) -> Result<Self, FormatError> {
-        let (json, tail) = Self::split(file, MAX_JSON, MAX_UNPACKED)?;
-        Ok(Self { json, tail, max_blobs: MAX_BLOBS, max_work: MAX_WORK, capped: false })
+        Self::of_within(file, Limits::default())
+    }
+
+    /// [`Self::of`], with each chunk of a compressed file kept within `limits`.
+    pub(crate) fn of_within(file: Source<'a>, limits: Limits) -> Result<Self, FormatError> {
+        let chunks = Chunks::of(file.len(), limits.chunk);
+        let (json, tail) = Self::split(file, Most::each(limits.json, chunks), Most::each(limits.whole, chunks))?;
+        let work = limits.json.saturating_add(limits.blobs).min(MAX_WORK);
+        Ok(Self {
+            json,
+            tail,
+            max_blob: Most::each(limits.blob, chunks),
+            max_blobs: Most::each(limits.blobs, chunks),
+            max_work: chunks.most(work),
+            capped: false,
+        })
     }
 
     /// Open `bytes` (compressed or not) within `caps` (each at most its default): the JSON part
     /// unpacks to at most `caps.json` bytes, and the entries after it are read within
     /// `caps.blobs` ([`Self::entries`]). An uncompressed file's JSON is already in memory, so the
     /// default cap doesn't apply to it, but a tighter one does: the document read from it is
-    /// several times its size.
+    /// several times its size. With the default caps, [`Self::of`] opens the file.
     pub(crate) fn open(bytes: &'a [u8], caps: ReadCaps) -> Result<Self, FormatError> {
         let caps = caps.within_defaults();
-        if !is_compressed(bytes) && caps.json < ReadCaps::default().json && split_tail(bytes).0.len() as u64 > caps.json {
+        if caps == ReadCaps::default() {
+            return Self::of(Source::Borrowed(bytes));
+        }
+        if !is_compressed(bytes) && caps.json < MAX_JSON && split_tail(bytes).0.len() as u64 > caps.json {
             return Err(FormatError::TooBig);
         }
-        let capped = caps != ReadCaps::default();
         // Without a recognized marker, the data may all be JSON. Its cap must hold even
-        // when the blob budget is larger. Ordinary document loads keep their existing limit.
-        let whole = if capped { MAX_UNPACKED.min(caps.json) } else { MAX_UNPACKED };
-        let (json, mut tail) = Self::split(Source::Borrowed(bytes), caps.json, whole)?;
+        // when the blob budget is larger.
+        let (json, mut tail) = Self::split(Source::Borrowed(bytes), Most::of(caps.json), Most::of(MAX_UNPACKED.min(caps.json)))?;
         if let Tail::Slice { limit, .. } = &mut tail {
             *limit = (caps.blobs < MAX_BLOBS).then_some(caps.blobs);
         }
-        let work = if capped { caps.blobs } else { MAX_WORK };
-        Ok(Self { json, tail, max_blobs: caps.blobs, max_work: work, capped })
+        Ok(Self { json, tail, max_blob: Most::of(MAX_BLOB), max_blobs: Most::of(caps.blobs), max_work: caps.blobs, capped: true })
     }
 
     /// Open bytes, with a compressed file that lacks the marker after its JSON (unpacked
@@ -132,13 +227,14 @@ impl<'a> Unpacked<'a> {
     /// at `max_json` and `max_blobs` together instead of [`MAX_WORK`]. A streamed file whose data
     /// after the JSON unpacks to more than `max_blobs` bytes is refused when its entries are read.
     pub(crate) fn within_capped(bytes: &'a [u8], max_json: u64, max_whole: u64, max_blobs: u64) -> Result<Self, FormatError> {
-        let (json, tail) = Self::split(Source::Borrowed(bytes), max_json, max_whole)?;
-        Ok(Self { json, tail, max_blobs, max_work: max_json.saturating_add(max_blobs).min(MAX_WORK), capped: true })
+        let (json, tail) = Self::split(Source::Borrowed(bytes), Most::of(max_json), Most::of(max_whole))?;
+        let max_work = max_json.saturating_add(max_blobs).min(MAX_WORK);
+        Ok(Self { json, tail, max_blob: Most::of(MAX_BLOB), max_blobs: Most::of(max_blobs), max_work, capped: true })
     }
 
     /// The JSON of `file` and where the data after it is, within `max_json` and `max_whole` when it
     /// is compressed.
-    fn split(file: Source<'a>, max_json: u64, max_whole: u64) -> Result<(Json<'a>, Tail<'a>), FormatError> {
+    fn split(file: Source<'a>, max_json: Most, max_whole: Most) -> Result<(Json<'a>, Tail<'a>), FormatError> {
         if !is_compressed(file.head()) {
             return if matches!(file, Source::File(_)) { Self::split_on_disk(file) } else { Ok(Self::split_in_memory(file)) };
         }
@@ -146,7 +242,7 @@ impl<'a> Unpacked<'a> {
         let (mut buf, nul) = up_to_marker(&mut dec, CHUNK, max_json).map_err(|e| e.map_or(FormatError::TooBig, damaged))?;
         if !nul {
             // No NUL, so no marker: all of it is JSON.
-            if buf.len() as u64 > max_json {
+            if buf.len() as u64 > max_json.all {
                 return Err(FormatError::TooBig);
             }
             return Ok((Json::Owned(buf), Tail::None));
@@ -154,7 +250,7 @@ impl<'a> Unpacked<'a> {
         // The marker where the writer puts it, right after the JSON's last byte: what is unpacked
         // so far reaches past it.
         if let Some(end) = marker_at(&buf) {
-            if end as u64 > max_json {
+            if end as u64 > max_json.all {
                 return Err(FormatError::TooBig);
             }
             let read = buf.split_off(end + BLOB_MAGIC.len());
@@ -164,10 +260,7 @@ impl<'a> Unpacked<'a> {
         }
         // Anything else (hand-made or damaged files) is unpacked whole and split as an
         // uncompressed file is.
-        dec.take(max_whole + 1 - (buf.len() as u64).min(max_whole)).read_to_end(&mut buf).map_err(damaged)?;
-        if buf.len() as u64 > max_whole {
-            return Err(FormatError::TooBig);
-        }
+        read_whole(&mut dec, &mut buf, max_whole)?;
         let (json, tail) = split_tail(&buf);
         let (json, tail) = (json.len(), buf.len() - tail.len());
         Ok((Json::Whole { buf, json }, Tail::Whole(tail)))
@@ -182,7 +275,7 @@ impl<'a> Unpacked<'a> {
     /// The JSON of an uncompressed file on disk, read up to the marker after it, and where the data
     /// after that is.
     fn split_on_disk(file: Source<'a>) -> Result<(Json<'a>, Tail<'a>), FormatError> {
-        let read = up_to_marker(&mut file.reader(0), DISK_CHUNK, u64::MAX);
+        let read = up_to_marker(&mut file.reader(0), DISK_CHUNK, Most::of(u64::MAX));
         let (mut buf, nul) = read.map_err(|e| e.map_or(FormatError::TooBig, |e| SourceError::from(e).into()))?;
         if !nul {
             return Ok((Json::Owned(buf), Tail::Parts { file, at: file.len() }));
@@ -206,10 +299,16 @@ impl<'a> Unpacked<'a> {
         }
     }
 
+    /// The byte limit for the data after the JSON across all chunks.
+    pub(crate) fn blob_cap(&self) -> u64 {
+        self.max_blobs.all
+    }
+
     /// The entries `[offset, length]` of the data after the JSON → each one's bytes, `None` for
     /// one that isn't there (the data ends before it). Entries naming the same bytes (only in
     /// hand-made files) share one buffer. Errors: the compressed data is damaged, or the entries
-    /// of a compressed file are larger than [`MAX_BLOB`] each or the caps' `blobs` together, or
+    /// of a compressed file are larger than [`MAX_BLOB`] each or the caps' `blobs` together (for each
+    /// chunk of an uncapped file, past the first as far as the free memory has room), or
     /// an uncompressed file's tail is larger than an explicit tail limit, or the
     /// distinct entries found larger together than the data they are in (overlapping entries
     /// would copy the same bytes once each, #3574). Entries are read in the order of their
@@ -222,7 +321,9 @@ impl<'a> Unpacked<'a> {
 
     /// [`Self::entries`], unpacking at most `work` bytes of a streamed file to find them.
     fn entries_within(self, wanted: &[[u64; 2]], work: u64) -> Result<Vec<Entry>, FormatError> {
-        let (max_blobs, capped) = (self.max_blobs, self.capped);
+        let (max_blob, max_blobs, capped) = (self.max_blob, self.max_blobs, self.capped);
+        // Entries of an uncompressed file are bounded by the bytes it has.
+        let any = Most::of(u64::MAX);
         let mut out: Vec<Entry> = vec![None; wanted.len()];
         // Data in memory is read through the crate's `Entries`: entries naming the same bytes
         // share them, and the bytes copied stay within the data.
@@ -242,11 +343,11 @@ impl<'a> Unpacked<'a> {
                 if limit.is_some_and(|limit| tail_len > limit) {
                     return Err(FormatError::TooBig);
                 }
-                within(wanted, u64::MAX, limit.unwrap_or_else(|| max_blobs.max(tail_len)))?;
+                within(wanted, any, Most::of(limit.unwrap_or_else(|| max_blobs.first.max(tail_len))))?;
                 in_memory(bytes, &mut out)?;
             }
             Tail::Whole(at) => {
-                within(wanted, MAX_BLOB, max_blobs)?;
+                within(wanted, max_blob, max_blobs)?;
                 let buf = match &self.json {
                     Json::Whole { buf, .. } => buf.as_slice(),
                     _ => &[],
@@ -257,7 +358,7 @@ impl<'a> Unpacked<'a> {
             // Read by the rules of an uncompressed file in memory.
             Tail::Parts { file, at } => {
                 let tail_len = file.len().saturating_sub(at);
-                within(wanted, u64::MAX, max_blobs.max(tail_len))?;
+                within(wanted, any, Most::of(max_blobs.first.max(tail_len)))?;
                 drop(self.json);
                 let mut done: HashMap<[u64; 2], Entry> = HashMap::new();
                 let mut copied = 0u64;
@@ -279,8 +380,8 @@ impl<'a> Unpacked<'a> {
                 }
             }
             Tail::Stream { file, at, read, rest } => {
-                within(wanted, MAX_BLOB, max_blobs)?;
                 drop(self.json);
+                within(wanted, max_blob, max_blobs)?;
                 // The entries read so far, by `[offset, length]`, and the bytes copied for them.
                 let mut done: HashMap<[u64; 2], Entry> = HashMap::new();
                 let mut copied = 0u64;
@@ -306,45 +407,75 @@ impl<'a> Unpacked<'a> {
                 }
                 // To the end, so the stream's checksum is verified as before. A capped file's data
                 // must end within its cap from its start: one byte more is over the budget.
-                s.left = if capped { max_blobs.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs };
-                s.skip(if capped { s.left.saturating_add(1) } else { max_blobs })?;
+                s.left = if capped { max_blobs.all.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs.all };
+                s.skip(if capped { s.left.saturating_add(1) } else { max_blobs.all })?;
             }
         }
         Ok(out)
     }
 }
 
-/// Reads `r` in steps of `chunk` bytes up to its first NUL and as many bytes as the marker has from
-/// there, or to its end → what was read, and whether it has a NUL. A JSON text has none, so without
-/// one there is no marker. `Err(None)`: more than `max` bytes and no NUL among them.
-fn up_to_marker(r: &mut impl Read, chunk: u64, max: u64) -> Result<(Vec<u8>, bool), Option<io::Error>> {
+/// Reads `r` in steps of up to `chunk` bytes through the marker after the first NUL, or to the end.
+/// Reports the bytes read and whether they contain a NUL. The first chunk's JSON and the marker
+/// are read without checking free memory. Returns `Err(None)` if scanning exceeds the size bound,
+/// or [`SourceError::Memory`] if a read past the first chunk and marker needs more memory.
+fn up_to_marker(r: &mut impl Read, chunk: u64, max: Most) -> Result<(Vec<u8>, bool), Option<io::Error>> {
+    // Leave room to read a marker whose NUL comes after its first byte.
+    let lookahead = 2 * BLOB_MAGIC.len() as u64;
+    let room = Most { first: max.first.saturating_add(lookahead), all: max.all.saturating_add(lookahead) };
     let mut buf = Vec::new();
     let mut nul = None;
+    let mut searched = 0;
     loop {
-        let start = buf.len();
-        let n = r.by_ref().take(chunk).read_to_end(&mut buf)?;
+        let step = room.make_room(r, &mut buf, chunk)?;
+        let n = r.by_ref().take(step).read_to_end(&mut buf)?;
         if nul.is_none() {
-            nul = buf.get(start..).and_then(|b| memchr::memchr(0, b)).map(|p| p + start);
+            nul = buf.get(searched..).and_then(|b| memchr::memchr(0, b)).map(|p| p + searched);
+            searched = buf.len();
         }
         if n == 0 || nul.is_some_and(|z| buf.len() >= z + BLOB_MAGIC.len()) {
             return Ok((buf, nul.is_some()));
         }
-        if buf.len() as u64 > max.saturating_add(chunk) {
+        if buf.len() as u64 > max.all.saturating_add(chunk) {
             return Err(None);
         }
     }
 }
 
-/// Are the entries at most `each` bytes long each and `all` together? Checked before any is read.
-fn within(wanted: &[[u64; 2]], each: u64, all: u64) -> Result<(), FormatError> {
-    let mut total = 0u64;
-    for &[_, len] in wanted {
-        if len > each {
+/// Reads the rest of `r` after what `buf` has of it, which may be `max` bytes in all.
+fn read_whole(r: &mut impl Read, buf: &mut Vec<u8>, max: Most) -> Result<(), FormatError> {
+    if buf.len() as u64 > max.all {
+        return Err(FormatError::TooBig);
+    }
+    loop {
+        let step = max.make_room(r, buf, DISK_CHUNK).map_err(damaged)?;
+        let left = max.all.saturating_add(1).saturating_sub(buf.len() as u64);
+        let n = r.by_ref().take(left.min(step)).read_to_end(buf).map_err(damaged)?;
+        if buf.len() as u64 > max.all {
             return Err(FormatError::TooBig);
         }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Are the entries at most `each` bytes long each and `all` together? Checked before any is read. Those
+/// past the first chunk need free memory for all of them.
+fn within(wanted: &[[u64; 2]], each: Most, all: Most) -> Result<(), FormatError> {
+    let mut total = 0u64;
+    let mut longest = 0u64;
+    for &[_, len] in wanted {
+        longest = longest.max(len);
         total = total.saturating_add(len);
     }
-    if total > all { Err(FormatError::TooBig) } else { Ok(()) }
+    if longest > each.all || total > all.all {
+        return Err(FormatError::TooBig);
+    }
+    if longest > each.first || total > all.first {
+        need_memory(total)?;
+    }
+    Ok(())
 }
 
 /// The data after a compressed file's JSON, being unpacked.
@@ -403,12 +534,23 @@ impl Stream<'_> {
         }
         let mut bytes = Vec::new();
         let n = usize::try_from(len).map_err(|_| FormatError::TooBig)?;
-        // The length is the file's word: reserve up to a bound, and let real data grow the rest.
+        // The length is the file's word: reserve up to a bound, and more as that much data is there.
         bytes.try_reserve_exact(n.min(RESERVE_MAX)).map_err(|_| FormatError::TooBig)?;
-        let got = (&mut self.r).take(len.min(self.left.saturating_add(1))).read_to_end(&mut bytes).map_err(damaged)?;
-        self.spend(got as u64)?;
-        self.pos += got as u64;
-        Ok((got as u64 == len).then_some(bytes))
+        let most = len.min(self.left.saturating_add(1));
+        let mut got = (&mut self.r).take(most.min(RESERVE_MAX as u64)).read_to_end(&mut bytes).map_err(damaged)? as u64;
+        while (RESERVE_MAX as u64..most).contains(&got) {
+            // As much again as is there, and never past the length.
+            let more = got.min(most - got);
+            usize::try_from(more).ok().and_then(|more| bytes.try_reserve_exact(more).ok()).ok_or(SourceError::Memory)?;
+            let read = (&mut self.r).take(more).read_to_end(&mut bytes).map_err(damaged)? as u64;
+            got += read;
+            if read < more {
+                break;
+            }
+        }
+        self.spend(got)?;
+        self.pos += got;
+        Ok((got == len).then_some(bytes))
     }
 }
 
@@ -538,6 +680,63 @@ mod tests {
         let shared = Unpacked::new(file).unwrap().entries(&[[0, 4], [0, 4]]).unwrap();
         assert_eq!(shared, vec![Some(Arc::new(b"abcd".to_vec())), Some(Arc::new(b"abcd".to_vec()))]);
         assert!(Arc::ptr_eq(shared[0].as_ref().unwrap(), shared[1].as_ref().unwrap()));
+    }
+
+    /// Each chunk of a compressed file may unpack to the limits. A file that unpacks to more than one
+    /// chunk's needs the memory for it, and one past the limits of all its chunks is refused.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn each_chunk_of_a_compressed_file_may_unpack_to_the_limits() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let n = 2 << 20;
+        let json = [&br#"{"pad":""#[..], &vec![b'x'; n], br#""}"#].concat();
+        let tail: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let third = json.len().max(tail.len()).div_ceil(3) as u64;
+        let limits = Limits { json: third, whole: 2 * third, blob: third, blobs: third, chunk: u64::MAX };
+        let with_tail = |json: &[u8]| [json, crate::BLOB_MAGIC, &tail].concat();
+        // The JSON, the data after it as it is streamed, and a file unpacked whole.
+        let entry: &[[u64; 2]] = &[[0, n as u64]];
+        let files = [("json", gzip(&json), &entry[..0]), ("entries", gzip(&with_tail(b"{}")), entry), ("whole", gzip(&with_tail(b"1")), entry)];
+        for (what, gz, wanted) in &files {
+            let len = gz.len() as u64;
+            let read = |chunk, free| {
+                with_free(Some(free), None, || Unpacked::of_within(Source::Borrowed(gz), Limits { chunk, ..limits }).and_then(|f| f.entries(wanted)))
+            };
+            let room = SPARE_MEMORY + (64 << 20);
+            let expected: Vec<Entry> = wanted.iter().map(|_| Some(Arc::new(tail.clone()))).collect();
+            assert_eq!(read(len.div_ceil(3), room).unwrap(), expected, "{what}: three chunks");
+            assert!(matches!(read(len, room), Err(FormatError::TooBig)), "{what}: one chunk");
+            assert!(matches!(read(len.div_ceil(3), SPARE_MEMORY), Err(FormatError::Source(SourceError::Memory))), "{what}: no memory");
+        }
+
+        let mut boundary = json[..third as usize - 2].to_vec();
+        boundary.extend_from_slice(br#""}"#);
+        let read = |data: &[u8], wanted: &[[u64; 2]]| {
+            let gz = gzip(data);
+            let chunk = (gz.len() as u64).div_ceil(3);
+            assert_eq!(Chunks::of(gz.len() as u64, chunk).count(1), 3);
+            with_free(Some(0), None, || {
+                let file = Unpacked::of_within(Source::Borrowed(&gz), Limits { chunk, ..limits })?;
+                let json = file.json().to_vec();
+                Ok((json, file.entries(wanted)?))
+            })
+        };
+        assert_eq!(read(&boundary, &[]).unwrap().0, boundary);
+        let entry = b"entry";
+        let marked = [boundary.as_slice(), BLOB_MAGIC, entry].concat();
+        assert_eq!(read(&marked, &[[0, entry.len() as u64]]).unwrap(), (boundary.clone(), vec![Some(Arc::new(entry.to_vec()))]));
+        boundary.resize(boundary.len() + 2 * BLOB_MAGIC.len(), b' ');
+        assert_eq!(read(&boundary, &[]).unwrap().0, boundary);
+        boundary.push(b' ');
+        assert!(matches!(read(&boundary, &[]), Err(FormatError::Source(SourceError::Memory))));
+
+        let read = |len| {
+            let mut buf = vec![b'x'; 1];
+            let mut rest = &tail[..len];
+            with_free(Some(0), None, || read_whole(&mut rest, &mut buf, Most { first: 128, all: 384 })).map(|()| buf.len())
+        };
+        assert_eq!(read(127).unwrap(), 128);
+        assert!(matches!(read(128), Err(FormatError::Source(SourceError::Memory))));
     }
 
     /// A file on disk is read by the rules of the same bytes in memory, whichever way its JSON ends,

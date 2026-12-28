@@ -51,6 +51,9 @@ craft = { workspace = true, features = [
     "platform-clipboard-system",
     "suite-account",
 ] }
+# The tokens that a second launch and the running app greet each other with (src/single_instance.rs).
+# MIT OR Apache-2.0, already in Cargo.lock.
+getrandom = "0.4"
 # The system's Pictures folder, for generated pictures (src/host_services.rs). MIT OR Apache-2.0, already in
 # Cargo.lock.
 dirs = "7"
@@ -195,13 +198,14 @@ krilla = { workspace = true, features = ["simple-text"] }
 toml = "1"
 vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["generated-limit", "image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
+vectorcraft-format = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-import = { workspace = true, features = ["default", "test-access"] }

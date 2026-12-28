@@ -316,7 +316,7 @@ pub fn expand_transparent_image_patterns(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
 ) -> Result<usize> {
-    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::MAX_GENERATED)
+    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::max_generated())
 }
 
 /// [`expand_transparent_image_patterns`] with the expanded art held to `budget` objects.
@@ -420,11 +420,12 @@ fn holds_transparent_image_patterns_within(
             let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
         }
-        _ => n.children().is_some_and(|children| {
-            children.iter().enumerate().any(|(index, child)| {
-                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+        _ => {
+            let clip_at = n.clipping_path_index();
+            n.children().into_iter().flatten().enumerate().any(|(index, child)| {
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, clip_at == Some(index))
             })
-        }),
+        }
     }
 }
 

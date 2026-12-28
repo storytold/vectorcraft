@@ -491,7 +491,7 @@ impl Renderer {
         &mut self,
         content: &Content,
         opts: &crate::RenderOptions,
-        before: &DrawWork,
+        (made, before): (u64, &DrawWork),
         draw: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let (last, drawn) = (self.draw_work(), self.work_counts());
@@ -504,7 +504,7 @@ impl Renderer {
             self.set_work_counts(charge.start);
             self.repeat_charge = charge.repeats;
         }
-        let out = draw(self);
+        let out = self.drawing_again(made, draw);
         let last = last.with_most_work(&self.draw_work());
         self.set_draw_work(&last);
         out

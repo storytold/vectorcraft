@@ -541,10 +541,10 @@ impl Document {
         }
         /// Does `n`, in a clipping path or not, hold a placed document that is replaced by its art?
         fn shows(n: &Node, clipping: bool) -> bool {
-            let clips = n.clips();
+            let clip_at = n.clipping_path_index();
             !clipping && matches!(n.kind, NodeKind::PlacedDocument(_))
                 || n.extras().mask.as_ref().is_some_and(|m| shows(&m.art, false))
-                || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, if clips { i == 0 } else { clipping }))
+                || n.children().into_iter().flatten().enumerate().any(|(i, c)| shows(c, clip_at.map_or(clipping, |at| at == i)))
         }
         /// The next free id, how many more objects the steps of blends may add, and how many more the
         /// graph design being updated holds.
@@ -639,7 +639,7 @@ impl Document {
             let own_designs = self.graph_designs.len();
             let designs = PlacedDesigns::join(self);
             let doc = self.clone();
-            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED, room: None };
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::max_generated(), room: None };
             for design in self.graph_designs.iter_mut().filter(|g| holds(&g.art)) {
                 steps.room = Some(crate::GraphDesign::MAX_NODES.saturating_sub(design.art.count_with_masks()));
                 // A graph can draw the design in a knockout group ([`Document::roots_in_knockout_groups`]).
@@ -686,22 +686,50 @@ impl Document {
         if self.placed_reads.unsliced_symbols.is_empty() {
             return;
         }
+        let unshown: BTreeSet<String> = self.unshown_unsliced_copies().into_iter().map(str::to_string).collect();
         let (copies, symbols): (Vec<_>, Vec<_>) = std::mem::take(&mut self.symbols).into_iter().partition(|s| self.is_unsliced_copy(&s.name));
         self.symbols = symbols;
-        let art: BTreeMap<&str, &Arc<Node>> = copies.iter().map(|s| (s.name.as_str(), &s.art)).collect();
-        let mut shown = BTreeSet::new();
-        let mut left: Vec<&Arc<Node>> = roots(self).collect();
-        while let Some(n) = left.pop() {
-            shown_symbols(n, &mut |name| {
-                if let Some((&name, &art)) = art.get_key_value(name)
-                    && shown.insert(name)
-                {
-                    left.push(art);
+        self.symbols.extend(copies.into_iter().filter(|s| !unshown.contains(&s.name)));
+    }
+
+    /// The names of the symbols' copies without 9-slice guides ([`Self::is_unsliced_copy`]) that no
+    /// art of the document shows. A placed document counts as showing the copies of the symbols in
+    /// its file's art, and in that of the files placed there, whatever its scale; with art given in
+    /// its place ([`Self::set_placed_art`]), those that art names.
+    pub fn unshown_unsliced_copies(&self) -> BTreeSet<&str> {
+        let copies = self.symbols.iter().filter(|s| self.is_unsliced_copy(&s.name));
+        let mut unshown: BTreeMap<&str, &Arc<Node>> = copies.map(|s| (s.name.as_str(), &s.art)).collect();
+        if unshown.is_empty() {
+            return BTreeSet::new();
+        }
+        // Art of a file is walked as the file holds it, with the prefix its names take in the document.
+        let mut files = HashSet::new();
+        let own = self.symbols.iter().filter(|s| !self.is_unsliced_copy(&s.name)).map(|s| &s.art);
+        let others = self.graph_designs.iter().map(|g| &g.art).chain(self.patterns.iter().flat_map(|p| &p.art));
+        let roots = self.layers.iter().chain(own).chain(others).chain(self.mounted_art.iter().map(|(n, _)| n));
+        let mut left: Vec<(String, Arc<Node>)> = roots.map(|n| (String::new(), n.clone())).collect();
+        while let Some((file, n)) = left.pop() {
+            shown_symbols(&n, &mut |name| {
+                let copy = if file.is_empty() { None } else { unshown.remove(unsliced_name(&file, name).as_str()) };
+                let named = unshown.remove(format!("{file}{name}").as_str());
+                left.extend(copy.into_iter().chain(named).map(|art| (String::new(), art.clone())));
+            });
+            walk_all(&n, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    let p = PlacedDocument { key: format!("{file}{}", p.key), ..(**p).clone() };
+                    if files.insert(p.key.clone())
+                        && let Some(read) = p.art_read(Some(self)).0
+                    {
+                        // Art given in place of the file's has the names of this document.
+                        left.push(match read.replaced_art() {
+                            Some(art) => (String::new(), art.clone()),
+                            None => (prefix(&p.key), read.linked.as_ref().unwrap_or(&read.art).clone()),
+                        });
+                    }
                 }
             });
         }
-        let kept: Vec<Symbol> = copies.iter().filter(|s| shown.contains(s.name.as_str())).cloned().collect();
-        self.symbols.extend(kept);
+        unshown.into_keys().collect()
     }
 
     /// Placed documents whose key is in `keys` replaced by images of their previews (for output
@@ -997,6 +1025,14 @@ pub const RESOURCE_PREFIX: &str = "placed:";
 /// bounds). The native format lives above this crate, so the engine registers one with
 /// [`set_loader`].
 pub type Loader = fn(&PlacedDocument, &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)>;
+
+/// What `loader` gives, on the heap: a file read for drawing can place others, each read here in turn, so
+/// a level holds no document on the stack.
+#[inline(never)]
+fn loaded_art(loader: Loader, p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Arc<Document>, Arc<Node>, Rect)> {
+    let (doc, art, frame) = loader(p, bytes)?;
+    Some((Arc::new(doc), Arc::new(art), frame))
+}
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
 
@@ -2093,15 +2129,15 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         return Some(e);
     }
     let loader = LOADER.get()?;
-    let (loaded, inks) = watch_inks(|| loader(p, bytes));
+    let (loaded, inks) = watch_inks(|| loaded_art(*loader, p, bytes));
     let (doc, art, frame) = loaded?;
     let e = Arc::new(ReadDocument {
         key: p.key.clone(),
         preview: false,
         bytes: bytes.clone(),
         frame,
-        art: Arc::new(art),
-        doc: Arc::new(doc),
+        art,
+        doc,
         linked: None,
         replaced: None,
         caches: Default::default(),
@@ -5337,6 +5373,16 @@ pub(crate) mod tests {
         let holder = host.symbols.iter().find(|s| s.name == copies[1]).unwrap();
         let NodeKind::SymbolInstance { symbol, .. } = &holder.art.children().unwrap()[0].kind else { panic!("nested instance") };
         assert_eq!(symbol, copies[0]);
+        // Nothing shows the copies until the file is placed.
+        assert_eq!(host.unshown_unsliced_copies(), std::collections::BTreeSet::from(copies));
+        let mut placed_in = host.clone();
+        let placed = Node::new(NodeId(70), NodeKind::PlacedDocument(Box::new(scaled.clone())));
+        let member = Node::group(NodeId(71), vec![Arc::new(placed)]);
+        Arc::make_mut(&mut placed_in.layers[0]).children_mut().unwrap().push(Arc::new(member));
+        assert!(placed_in.unshown_unsliced_copies().is_empty(), "{:?}", placed_in.unshown_unsliced_copies());
+        // Art given in place of the file's shows what it names, not what the file's art did.
+        placed_in.set_placed_art(&scaled.key, Arc::new(instance(copies[0])));
+        assert_eq!(placed_in.unshown_unsliced_copies(), std::collections::BTreeSet::from([copies[1]]));
         // A file for older versions, which holds groups of the art, keeps the copies that art shows.
         let kept = |d: &Document| d.symbols.iter().filter(|s| host.is_unsliced_copy(&s.name)).map(|s| s.name.clone()).collect::<Vec<_>>();
         let older = |p: &PlacedDocument| {

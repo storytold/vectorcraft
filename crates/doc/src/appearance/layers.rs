@@ -1,5 +1,6 @@
 use super::profile::{AngleProfile, PressureProfile, WidthProfile};
 use super::stroke_style::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign};
+use super::wire::read_buffered;
 use super::{BlendMode, Deserialize, Paint, Serialize};
 
 /// A live effect in an appearance stack. Parameters are interpreted by `vectorcraft-effects`.
@@ -47,6 +48,46 @@ impl Effect {
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
+
+    /// Whether this Pathfinder effect has the parameter that applies it after the fills and strokes of
+    /// its group.
+    pub fn is_after_paint(&self) -> bool {
+        self.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    /// Whether this is a Subtract or Minus Back that applies after the paint, which leaves the members
+    /// as they are.
+    pub fn leaves_members(&self) -> bool {
+        matches!(self.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && self.is_after_paint()
+    }
+
+    /// Whether this effect and `other` are one row of a selection of several objects: they are equal,
+    /// leaving aside the `onArt` of an effect that takes it ([`takes_on_art`]), which a new effect
+    /// has on for a path and not for type or a group.
+    pub fn same_row(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        if self.id != other.id || self.visible != other.visible || !takes_on_art(&self.id) {
+            return false;
+        }
+        // An effect saved without parameters has null for them.
+        let (a, b) = (&self.params, &other.params);
+        if ![a, b].iter().all(|params| params.is_object() || params.is_null()) {
+            return false;
+        }
+        let rest = |params: &serde_json::Value| params.as_object().map_or(0, |params| params.keys().filter(|key| *key != ON_ART).count());
+        rest(a) == rest(b) && a.as_object().into_iter().flatten().all(|(key, value)| key == ON_ART || b.get(key) == Some(value))
+    }
+}
+
+/// The option of Outline Stroke, Scribble and Convert to Shape with which they work on what an
+/// object's fills and strokes draw instead of on its path. An effect without it has it off.
+pub const ON_ART: &str = "onArt";
+
+/// Does effect `id` read [`ON_ART`]?
+pub fn takes_on_art(id: &str) -> bool {
+    matches!(id, "path.outlineStroke" | "stylize.scribble") || id.starts_with("convertToShape.")
 }
 
 fn yes() -> bool {
@@ -71,13 +112,13 @@ pub struct FillLayer {
     /// separation is prepared ([`super::with_mesh_inks`]). Never saved.
     #[serde(skip)]
     pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
-    #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
+    #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Overprint Fill: on press the fill's inks print over the inks below instead of knocking
     /// them out (Overprint Preview and Separations Preview show it).
@@ -135,21 +176,25 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
+    /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
+    /// used for stroke bounds.
+    #[serde(skip)]
+    pub measure_in_clip_fill: bool,
     /// Weight in points.
     pub width: f64,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub cap: LineCap,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub join: LineJoin,
     #[serde(default = "ten", deserialize_with = "read_miter_limit", skip_serializing_if = "is_ten")]
     pub miter_limit: f64,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub align: StrokeAlign,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub dash: Option<Dash>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub start_arrow: Option<Arrowhead>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrowhead>,
     /// The subpath whose end has the end arrowhead, counted through the path's subpaths in order
     /// (a compound path's members one after another) without its open lone anchors. `None`, or an
@@ -160,7 +205,7 @@ pub struct StrokeLayer {
     /// Arrowhead scale in percent (start, end).
     #[serde(default = "hundreds", skip_serializing_if = "is_hundreds")]
     pub arrow_scale: (f64, f64),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
     /// Where the width profile starts along a closed subpath, as a fraction `0..1` of its length.
     /// Zero starts at the subpath's first anchor; open subpaths ignore it.
@@ -180,16 +225,16 @@ pub struct StrokeLayer {
     /// Older files omit this flag and continue using the brush's own size source.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub brush_uses_width_profile: bool,
-    #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
+    #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Arrowhead placement at both ends.
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub arrow_align: ArrowAlign,
     /// Overprint Stroke (see [`FillLayer::overprint`]).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -198,32 +243,32 @@ pub struct StrokeLayer {
     #[serde(skip)]
     pub darkened: bool,
     /// How a gradient paint maps onto the stroke (within, along or across it).
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub gradient_mode: StrokeGradientMode,
     /// The pen pressure the stroke was drawn with (Paintbrush with a tablet): pressure-sensitive
     /// brushes vary with it. It belongs to this path's shape, so appearances copied to other
     /// art leave it behind ([`Appearance::without_pressure`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub pressure: Option<PressureProfile>,
     /// How far the pen leaned from upright along the stroke (Paintbrush with a tablet that reads
     /// tilt): 0 upright to 1 lying flat (90°). Brushes with Tilt variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub tilt: Option<PressureProfile>,
     /// Which way the pen leaned along the stroke, in degrees counter-clockwise on the page from the
     /// x axis. Brushes with Bearing variation vary with it. Like the pressure, it stays with this
     /// path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub bearing: Option<AngleProfile>,
     /// How far the pen's barrel was turned along the stroke, in degrees counter-clockwise (a pen
     /// that reads barrel rotation). Brushes with Rotation variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub rotation: Option<AngleProfile>,
     /// Where the finger wheel of an airbrush pen was set along the stroke: 0 at one end of its
     /// travel to 1 at the other. Brushes with Stylus Wheel variation vary with it. Like the
     /// pressure, it stays with this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub wheel: Option<PressureProfile>,
 }
 
@@ -286,6 +331,7 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            measure_in_clip_fill: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

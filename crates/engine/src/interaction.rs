@@ -11,6 +11,12 @@ pub(crate) struct MeshPickSnapshot {
     pub(crate) cleared: Option<MeshPointSelection>,
 }
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -48,6 +54,8 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
@@ -165,6 +173,10 @@ pub struct Interaction {
     /// An edit of the Type tool's text moved its place into the document without the preview
     /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
     pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 /// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.

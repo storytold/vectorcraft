@@ -73,7 +73,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let last = FieldValue::Bool(false);
         let rows = vec![
             Param::section(tl!("Numbers")),
-            value("start", tl!("Start:"), 1.0),
+            value("start", tl!("Start:"), 1.0).beside_next(),
             value("step", tl!("Step:"), 1.0),
             Param::new("toLast", tl!("Number to Last Text"), ParamKind::bool(true)),
             value("end", tl!("End:"), 10.0).enabled_when("toLast", last.clone()),
@@ -89,7 +89,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
                 .and_enabled_when_in("leadingZeros", [FieldValue::Bool(true)]),
             Param::new("trailingZeros", tl!("Trailing Zeros"), ParamKind::bool(false)),
             Param::new("order", tl!("Order:"), radio(&ORDERS)).enabled_when("shuffle", FieldValue::Bool(false)),
-            Param::new("replace", tl!("Replace:"), radio(&REPLACES)),
+            Param::new("replace", tl!("Replace:"), radio(&REPLACES)).beside_previous(),
         ];
         ParamDialog::new(COMMAND, tl!("Make Numbers Sequence"), rows).values(Bind::bound(fields)).previews(true)
     })

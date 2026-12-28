@@ -107,6 +107,46 @@ fn click_page_footer_ok(app: VectorcraftApp, dismiss: bool) -> egui_kittest::Har
     h
 }
 
+/// The choices stand beside the page preview, and under it in a narrow window. In a short one the dialog scrolls to
+/// them.
+#[test]
+fn the_choices_go_under_the_preview_in_a_narrow_window() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let last = "Import PDF pages as links";
+    let pages = |size: egui::Vec2| {
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.exact_window(size);
+        io::open_bytes(&mut panel.app(), "three.pdf", &three_pages(), None).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        panel
+    };
+    let is_whole = |panel: &Panel, name: &str, role: Role| {
+        let whole = panel.rect_role(name, role);
+        panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+    };
+    for (width, beside) in [(1200.0, true), (420.0, false)] {
+        let panel = pages(egui::vec2(width, 1200.0));
+        let turn = panel.rect_role("Last Page", Role::BUTTON);
+        let crop = panel.rect_role("Crop To", Role::COMBO_BOX);
+        assert_eq!(crop.left() >= turn.right(), beside, "a window {width} wide: {turn:?} {crop:?}");
+        assert_eq!(crop.top() >= turn.bottom(), !beside, "a window {width} wide: {turn:?} {crop:?}");
+        for (name, role) in [("Crop To", Role::COMBO_BOX), ("Text", Role::COMBO_BOX), (last, Role::CHECK_BOX)] {
+            assert!(is_whole(&panel, name, role), "{name} in a window {width} wide");
+        }
+    }
+
+    let mut panel = pages(egui::vec2(420.0, 360.0));
+    assert!(!is_whole(&panel, last, Role::CHECK_BOX), "the check box is below the short window");
+    panel.reveal(last);
+    panel.frame();
+    assert!(is_whole(&panel, last, Role::CHECK_BOX), "the dialog scrolls to the check box");
+}
+
 #[test]
 fn pdf_page_footer_ok_opens_the_chosen_range() {
     let mut app = app();
@@ -2297,6 +2337,39 @@ fn an_empty_password_still_asks_for_the_password() {
     let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn place_large_pdf_without_dialog(pages: usize, show_import_options: bool) {
+    let dir = vectorcraft_testkit::TempDir::new("place-large-pdf");
+    let path = dir.join("art.pdf");
+    let pages = vec![PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"); pages];
+    // An unused stream before the cross-reference table brings the file up to the excerpt reader's minimum size.
+    let padding = " ".repeat(1 << 20);
+    let stream = format!("<< /Length {} >>\nstream\n{padding}\nendstream", padding.len());
+    let bytes = pdf_with(&pages, &[&stream], None);
+    assert!(bytes.len() as u64 > crate::placing::MAX_HELD);
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|_| panic!("the dialog check reads only parts of the file")));
+    app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+    let p = json!({"path": path.to_string_lossy(), "link": false, "showImportOptions": show_import_options});
+    crate::place::run_for_user(&mut app, &p).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_single_page_pdf_places_without_import_options() {
+    place_large_pdf_without_dialog(1, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_unencrypted_pdf_places_without_a_password_dialog() {
+    place_large_pdf_without_dialog(2, false);
 }
 
 /// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places

@@ -20,7 +20,9 @@
 //!   `%AI7_GridSettings` (§2.1.1), and the version comment `%%AI8_CreatorVersion`
 //!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
-//!   ([`TEMPLATE_LAYERS_FLAGGED`]).
+//!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
+//!   ([`LAST_LINES_BY_DIRECTION`]); with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
+//!   ([`SCRIBBLE_ANGLES`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -142,7 +144,7 @@
 //!   one paint, `/SimpleStyle :`, which holds the pattern or gradient and its place in the document,
 //!   a pattern's in the symbol the type is in), the alignment, indents, spacing, hyphenation,
 //!   justification options, tab stops and direction of each paragraph, and the frame:
-//!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
+//!   point type's point and matrix, area type's frame, rows, columns, gutters, inset and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
 //!   of the document defined in the setup after the patterns, in a non-printing block
@@ -174,14 +176,18 @@
 //!   nor in a symbol's art when it is an instance; the last three when they are written live,
 //!   and a group holding any of the last four when all of them are) with live effects or linked to a
 //!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
-//!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
+//!   `U`, its transparency, `0 0 Xd`, `6 () XW`; with [`AiEditingOptions::effect_pixels`], what the
+//!   shadows, glows, feathers and blurs of a path, group or type draw, as images and opacity
+//!   masks), then the
 //!   object itself on `%_` lines (its points painted with nothing, or with its bottom gradient fill; a
 //!   group with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
 //!   its own: the reader places each where the look has the gradient of its name. One with a stroke
-//!   whose dashes are aligned to corners has such a style too.
+//!   whose dashes are aligned to corners has such a style too. So has one with a Warp, or with geometry
+//!   effects on a fill or stroke (in its filter's chain, in their order), where it draws as its drawn
+//!   look, by the comparison the reader makes.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
@@ -369,8 +375,8 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY,
-    TEMPLATE_LAYERS_FLAGGED,
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
+    SCRIBBLE_ANGLES, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED, scribble_angle,
 };
 
 use program::Program;
@@ -485,6 +491,9 @@ pub struct AiEditingOptions {
     /// assigned profile gets none. The pixels of RGB images are converted to an RGB profile, as
     /// they show; other colors are written as they are without it.
     pub embed_profiles: bool,
+    /// Draw the shadows, glows, feathers and blurs of paths, groups and type into their drawn looks,
+    /// which other apps show until the object is edited. Without it the looks lack them.
+    pub effect_pixels: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -731,6 +740,7 @@ fn export_held_inner(
     let mut w = Writer::new(doc, to_art, origin);
     w.images_in_profile = profile.is_some() && doc.color_mode == vectorcraft_doc::ColorMode::Rgb;
     w.version = o.version;
+    w.effect_pixels = o.effect_pixels;
     w.template_settings = eps_page.is_some();
     w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.
@@ -1171,16 +1181,15 @@ fn hidden_in(n: &Arc<Node>, doc: &mut Document, room: Option<Rect>) -> Option<Ar
     if !n.visible {
         return room.is_none_or(|r| fits_definition(n, r)).then(|| n.clone());
     }
-    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
-    if room.is_some() && (n.clips() || n.extras().mask.is_some()) {
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || room.is_some() && (n.clips() || n.extras().mask.is_some()) {
         return None;
     }
-    let (clipping, members) = children.split_at(usize::from(n.clips()).min(children.len()));
-    let hidden: Vec<Arc<Node>> = members.iter().filter_map(|c| hidden_in(c, doc, room)).collect();
+    let members = n.children_over_clipping_path().skip(usize::from(n.clips()));
+    let hidden: Vec<Arc<Node>> = members.filter_map(|c| hidden_in(c, doc, room)).collect();
     if hidden.is_empty() {
         return None;
     }
-    let mut held = clipping.to_vec();
+    let mut held: Vec<Arc<Node>> = n.clipping_path().cloned().into_iter().collect();
     for c in &mut held {
         let mut seen = HashSet::new();
         c.walk(&mut |c| {
@@ -1807,6 +1816,9 @@ fn ruler_origin(doc: &Document, to_art: Affine) -> (f64, f64) {
 /// spare on each side for the rounding of [`ruler_origin`], else [`LARGE_CANVAS_SCALE`]: then the
 /// art, boxes and artboards are written at 1/[`LARGE_CANVAS_SCALE`] of their size.
 fn canvas_scale(doc: &Document) -> f64 {
+    if doc.large_canvas {
+        return LARGE_CANVAS_SCALE;
+    }
     let all = doc.artboards.iter().map(|ab| ab.rect).filter(|r| r.is_finite()).reduce(|a, b| a.union(b));
     let room = f64::from(CANVAS_SIZE) - 2.0;
     if all.is_some_and(|r| r.width() > room || r.height() > room) { LARGE_CANVAS_SCALE } else { 1.0 }
@@ -1881,6 +1893,12 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if w.template_settings {
         let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
+    }
+    if !w.texts.is_empty() {
+        let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}");
+    }
+    if w.scribbles {
+        let _ = writeln!(s, "%{SCRIBBLE_ANGLES}");
     }
     // The user and the organization (§2.1.1).
     ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));

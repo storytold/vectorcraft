@@ -188,6 +188,7 @@ fn rich_black_reaches_files_from_the_export_dialogs() {
     app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
     let px = |w: &Written| rgba(&w.borrow().last().unwrap().1).get_pixel(10, 10).0;
+    app.session.prefs.black_output = "accurate".into();
     app.run("file.exportAs", json!({"path": "/out/all.png"})).unwrap();
     let accurate = px(&written);
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");

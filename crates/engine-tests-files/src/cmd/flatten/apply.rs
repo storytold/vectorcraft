@@ -301,7 +301,9 @@ mod tests {
             s.edit("Live clipping repeat", |d, _| {
                 let mut node = d.remove(repeat)?;
                 Arc::make_mut(&mut node).set_clipping_path(true);
-                d.node_mut(mask).unwrap().children_mut().unwrap()[0] = node;
+                let at = d.node(mask).unwrap().clipping_path_index().unwrap();
+                d.node_mut(mask).unwrap().children_mut().unwrap()[at] = node;
+                d.clipping_replacements.push((stub, repeat));
                 Ok(())
             })
             .unwrap();
@@ -317,7 +319,7 @@ mod tests {
         assert_eq!(result["ids"], json!([ordinary.0, mask.0]));
         let ordinary = doc.node(ordinary).unwrap();
         ordinary.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_)), "copies and type are expanded"));
-        let clip = &doc.node(mask).unwrap().children().unwrap()[0];
+        let clip = doc.node(mask).unwrap().clipping_path().unwrap();
         assert!(clip.is_clipping_path() && clip.path_data().is_some(), "the live clipping repeat becomes one marked path");
         let region = Rect::new(0.0, 0.0, 340.0, 290.0);
         let mut renderer = vectorcraft_render::Renderer::new();

@@ -470,7 +470,7 @@ pub fn warp_pieces_edge_over(pieces: &[Arc<Node>], images: &[Option<usize>], rea
 pub fn collapsed_warp_piece(n: &Node) -> bool {
     collapsed_image(n)
         && !holds_other_art(n)
-        && n.children().and_then(|c| c.first()).is_none_or(|clip| {
+        && n.clipping_path().is_none_or(|clip| {
             let paint = clip.clip_paint();
             paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()
         })

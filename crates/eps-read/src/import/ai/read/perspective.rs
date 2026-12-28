@@ -358,7 +358,10 @@ impl Reader<'_> {
     /// as a group's follow its end.
     pub(super) fn end_perspective_group(&mut self) {
         let Some(f) = self.frames.last_mut() else { return };
-        self.after_object |= matches!(f.children.last().map(|n| &n.kind), Some(NodeKind::Group { .. }));
+        if matches!(f.children.last().map(|n| &n.kind), Some(NodeKind::Group { .. })) {
+            self.after_object = true;
+            self.after_unread_object = false;
+        }
         let Some(at) = f.children.len().checked_sub(2) else { return };
         let Some(id) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) else { return };
         if !self.hidden_ids.contains(&id) || !self.perspective.plugin_art.remove(&id) || f.clips.contains(&at) {

@@ -30,7 +30,7 @@
 //!
 //! The markers of lists are counted, written and placed as those of a Word document are
 //! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
-//! bytes of markers is refused. One whose list definitions are past the most that are kept is placed
+//! bytes of markers for each chunk of it is refused. One whose list definitions are past the most that are kept is placed
 //! without the ones after that, with a warning.
 
 use std::collections::HashMap;
@@ -40,6 +40,7 @@ use craft_rtf::TextDecoder;
 use vectorcraft_doc::text::{LIST_LEVELS, NumberStyle};
 
 use super::super::docx::{self, Format, Legal, Level, MAX_MARKER, ParaProps, RunProps, symbol_font};
+use super::super::limits::past;
 use super::{Chars, Dest, Justify, MAX_RUNS, MAX_TABLE, Para, Reader, Script, text};
 
 /// The most bytes and characters read of a `\leveltext` group: its length and up to 255 UTF-16 code
@@ -1067,10 +1068,11 @@ impl Reader {
         format!("{}%{}{}", pieces(&pn.before), pn.index + 1, pieces(&pn.after)).into()
     }
 
-    /// Counts `bytes` of a marker; false when the markers are more than [`text::MAX_TEXT`].
+    /// Counts `bytes` of a marker; false when the markers are more than [`text::MAX_TEXT`] for each chunk
+    /// of the file.
     fn count_marker(&mut self, bytes: usize) -> bool {
         self.lists.marker_bytes = self.lists.marker_bytes.saturating_add(bytes);
-        if self.lists.marker_bytes > text::MAX_TEXT {
+        if past(self.lists.marker_bytes, text::MAX_TEXT) {
             (self.lists.too_long, self.full) = (true, true);
         }
         !self.lists.too_long
@@ -1385,7 +1387,7 @@ impl Reader {
             let Some((to, start)) = place((*run, bytes.start)) else { break };
             (*run, *bytes) = (to, start..start + bytes.len());
         }
-        self.full |= self.total(|f| f.spans.len()) > MAX_RUNS;
+        self.full |= past(self.total(|f| f.spans.len()), MAX_RUNS);
     }
 
     /// Adds `text` in formatting `chars` at the end of the text being read, and gives its place there.

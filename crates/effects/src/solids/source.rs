@@ -226,7 +226,11 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
         // Each patch gives at least one piece.
         NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
         NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
-        _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // The clipping path is no object of its own.
+        _ if n.clips() => {
+            let (below, above) = kids(n).split_at(n.clipping_path_index().unwrap_or_default());
+            inside(below, placed).0.saturating_add(inside(above.get(1..).unwrap_or_default(), placed).0)
+        }
         // Its members can leave no area.
         _ if builds_area(n) => 0,
         // A Shaper group's original shapes are not drawn.

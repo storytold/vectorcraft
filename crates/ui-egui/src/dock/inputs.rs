@@ -100,7 +100,10 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         doc.menu,
                     )
                 }),
-                borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                (
+                    borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                    borrowed(ctx, "last-screen-export", &prefs.last_screen_export),
+                ),
                 session.documents().iter().map(|doc| doc.uid).collect::<Vec<_>>(),
                 file_capabilities(app),
                 (prefs.export_for_screens_extended, vectorcraft_render::effects::stroke::trim_key()),
@@ -218,6 +221,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 }),
                 panels::layers::by_xml_id(app),
                 vectorcraft_render::effects::stroke::trim_key(),
+                // The Opacity control shows and sets the opacity of picked gradient mesh points.
+                panels::layers::opacity_points(app),
             ),
         ),
         "docInfo" => generation(ctx, id, (ui.doc_info.selection_only, ui.doc_info.category.clone())),

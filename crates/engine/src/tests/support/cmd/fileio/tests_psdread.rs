@@ -56,7 +56,11 @@ fn exported(s: &mut Session, p: Value) -> Vec<u8> {
 /// uses the even-odd rule, and the image it clips.
 fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {
     let Some(NodeKind::Group { children, clip: true }) = d.node(id).map(|n| &n.kind) else { panic!("not a clip group: {:?}", d.node(id)) };
-    let [path, image] = &children[..] else { panic!("{} children", children.len()) };
+    let (path, image) = match &children[..] {
+        [a, b] if a.is_clipping_path() => (a, b),
+        [a, b] => (b, a),
+        _ => panic!("{} children", children.len()),
+    };
     let NodeKind::Path { path: p, rule, clipping: true, .. } = &path.kind else { panic!("not a clipping path") };
     assert!(matches!(image.kind, NodeKind::Image(_)));
     let anchors = p.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect();

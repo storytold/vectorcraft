@@ -1160,6 +1160,9 @@ thread_local! {
     pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Why a job failed whose worker ended without a result.
+pub(crate) const WORKER_STOPPED: &str = "the background worker stopped";
+
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
 /// or no job is left. If the drainer stops, fail jobs that gave no result.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
@@ -1171,7 +1174,7 @@ pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> b
             app.background.lane = Lane::default();
             app.background.results = None;
             for job in std::mem::take(&mut app.background.jobs) {
-                apply(app, job, Err("the background worker stopped".into()));
+                apply(app, job, Err(WORKER_STOPPED.into()));
             }
             return;
         };

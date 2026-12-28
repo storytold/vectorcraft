@@ -513,10 +513,24 @@ impl Warper<'_> {
         Self { hooks, ..*self }
     }
 
+    /// The hook that bakes the appearance of painted art before it bends: [`Hooks::type_appearance`],
+    /// which leaves strokes as strokes, in an envelope that keeps the weight of its strokes
+    /// ([`EnvelopeOptions::keep_stroke_weight`]), else [`Hooks::appearance`]. The art of a pattern's
+    /// tile, whose strokes scale with the tile, has the latter.
+    fn bake_appearance(&self) -> Outliner<'_> {
+        let keeps = self.keeps_strokes() && !self.hooks.clipping;
+        if keeps { self.hooks.type_appearance.or(self.hooks.appearance) } else { self.hooks.appearance }
+    }
+
+    /// Do strokes keep their weight in the art that this bends? Those of a pattern's tile don't.
+    fn keeps_strokes(&self) -> bool {
+        self.options.keep_stroke_weight && matches!(self.tiles, Tiles::None | Tiles::Around)
+    }
+
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
     /// art? In a clipping path, `n` gives only its region and paints nothing.
     fn clip_paint_bends(&self, n: &Node) -> bool {
-        let strokes = self.options.distort_appearance && self.hooks.appearance.is_some();
+        let strokes = self.options.distort_appearance && !self.keeps_strokes() && self.hooks.appearance.is_some();
         let patterns = self.options.patterns() && self.hooks.pattern.is_some();
         if !(strokes || patterns) || self.hooks.clipping || !n.clips() {
             return false;
@@ -921,7 +935,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         && (!baked || last.is_some())
         && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
-        && let Some(bake) = w.hooks.appearance
+        && let Some(bake) = w.bake_appearance()
     {
         // The hook draws the art of a group on the plane when it makes a solid of it. The other art it
         // makes of a group is flat and marked as the group is. What it makes of a path is on the plane,
@@ -1429,7 +1443,7 @@ pub(crate) fn warp_image_pieces(
         e.image_quad = None;
         e.embedded_profile = false;
     }
-    if mesh_warp_cost(k) > MAX_GENERATED {
+    if mesh_warp_cost(k) > max_generated() {
         PlacementBudget::refuse();
         return g;
     }
@@ -1793,7 +1807,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
 /// The most objects that may be evaluated to count the anchors of the copies of one live object
 /// ([`copy_anchors`]): what the running budgets have left, as they would refuse copies of more.
 fn countable() -> usize {
-    let left = GENERATED_LEFT.get().unwrap_or(MAX_GENERATED);
+    let left = GENERATED_LEFT.get().unwrap_or_else(max_generated);
     if PlacementBudget::active() { left.min(PlacementBudget::left()) } else { left }
 }
 
@@ -2253,6 +2267,34 @@ fn geometry_children(n: &Node) -> impl Fn(usize) -> bool + use<> {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// The limit in place of [`MAX_GENERATED`] while [`with_max_generated`] runs, in every thread.
+#[cfg(feature = "generated-limit")]
+static GENERATED_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_GENERATED);
+
+/// [`MAX_GENERATED`], or the lower limit that a test runs with (the `generated-limit` feature,
+/// dev-dependencies only).
+pub fn max_generated() -> usize {
+    #[cfg(feature = "generated-limit")]
+    return GENERATED_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "generated-limit"))]
+    MAX_GENERATED
+}
+
+/// What `run` gives when [`max_generated`] is `limit`, or [`MAX_GENERATED`] when that is less. The
+/// limit holds for the whole process, as an export can use more threads than this one, so only one
+/// test at a time can run with it (the `generated-limit` feature, dev-dependencies only).
+#[cfg(feature = "generated-limit")]
+pub fn with_max_generated<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GENERATED_LIMIT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _restore = Restore(GENERATED_LIMIT.swap(limit.min(MAX_GENERATED), std::sync::atomic::Ordering::Relaxed));
+    run()
+}
 
 /// Share one budget across a drawn expansion and the live objects it draws later.
 pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
@@ -2966,13 +3008,13 @@ struct Generating(Option<BudgetNumber>);
 
 impl Generating {
     fn enter() -> Self {
-        Self::with_limit(MAX_GENERATED)
+        Self::with_limit(max_generated())
     }
 
     fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
+            GENERATED_LEFT.set(Some(limit.min(max_generated())));
         }
         Self(outermost.then(BudgetNumber::start))
     }

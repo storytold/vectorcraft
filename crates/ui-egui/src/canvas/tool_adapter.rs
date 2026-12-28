@@ -801,7 +801,7 @@ impl CanvasTool for SessionTool<'_> {
         if claim(&mut app, EngineKey::Delete) {
             claims = claims.deletes();
         }
-        if claim(&mut app, EngineKey::Left) {
+        if claim(&mut app, EngineKey::Left) || claim(&mut app, EngineKey::Up) || claim(&mut app, EngineKey::Down) {
             claims = claims.nudges();
         }
         // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
@@ -1606,6 +1606,9 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
             extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
+    if !revolve {
+        extra.extend(crate::addons::pathtools::parallel_offset::preview_overlays(app, ui.ctx().cumulative_pass_nr()));
+    }
     // A press that began on the canvas keeps `hover_doc` while it is dragged off it, so the pointer must also be over the
     // canvas.
     if !revolve
@@ -1788,7 +1791,13 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
             }
             crate::panels::actions::after_journaled_edit(app);
         }
-        Err(e) => app.status(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+                crate::dialogs::confirm::tell(app, &msg, "");
+            }
+            app.status(msg);
+        }
     }
     crate::panels::color::forget_passed_view(app);
 }
