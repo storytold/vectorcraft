@@ -185,7 +185,9 @@
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
 //!   its own: the reader places each where the look has the gradient of its name. One with a stroke
-//!   whose dashes are aligned to corners has such a style too.
+//!   whose dashes are aligned to corners has such a style too. So has one with a Warp, or with geometry
+//!   effects on a fill or stroke (in its filter's chain, in their order), where it draws as its drawn
+//!   look, by the comparison the reader makes.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its

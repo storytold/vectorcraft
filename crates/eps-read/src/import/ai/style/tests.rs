@@ -678,27 +678,28 @@ fn style_of(on_object: Vec<String>, rows: Vec<String>) -> ArtStyle {
     art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}\n/Execution ;\n /Def ;\n").as_bytes()).remove("S").unwrap()
 }
 
+/// The settings of a Free Distort that takes the corners of the object's box, y up, top left, top right,
+/// bottom left and bottom right, to `to`.
+fn distort(to: [[f64; 2]; 4]) -> String {
+    let from = [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]];
+    let mut out = String::new();
+    for (which, corners) in [("src", from), ("dst", to)] {
+        for (i, [h, v]) in corners.into_iter().enumerate() {
+            out += &format!("{h} /Real ({which}{i}h) ,\n{v} /Real ({which}{i}v) ,\n");
+        }
+    }
+    out
+}
+
 /// Effects that reshape a fill, shown or hidden, are ones a path takes, and so are a Transform's copies
-/// beside Offset Path and other Transforms. Copies beside another effect, a Free Distort to other than a
-/// parallelogram, Convert to Shape, Tweak and Roughen are not.
+/// beside Offset Path and other Transforms. Copies beside another effect, Convert to Shape among them, a
+/// Free Distort to other than a parallelogram, Tweak and Roughen are not.
 #[test]
 fn a_path_takes_a_style_with_effects_that_reshape_its_fills() {
     // GUARDS: a path's style with an effect other than a Warp on a fill wasn't read.
     let on_fill = |filters: Vec<String>| {
         let chain = compound("Chain Style Filter", &filters.into_iter().chain([fill("0 0 0 0 1 0 0 Xa")]).collect::<Vec<_>>());
         style_of(vec![], vec![chain])
-    };
-    // The corners of the object's box, y up, top left, top right, bottom left and bottom right, and
-    // where each goes.
-    let distort = |to: [[f64; 2]; 4]| -> String {
-        let from = [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 0.0]];
-        let mut out = String::new();
-        for (which, corners) in [("src", from), ("dst", to)] {
-            for (i, [h, v]) in corners.into_iter().enumerate() {
-                out += &format!("{h} /Real ({which}{i}h) ,\n{v} /Real ({which}{i}v) ,\n");
-            }
-        }
-        out
     };
     let (slanted, bent) = (distort([[0.25, 1.0], [1.25, 1.0], [0.0, 0.0], [1.0, 0.0]]), distort([[0.25, 1.0], [1.25, 0.5], [0.0, 0.0], [1.0, 0.0]]));
     let moved = |copies: u8| {
@@ -733,7 +734,7 @@ fn a_path_takes_a_style_with_effects_that_reshape_its_fills() {
     let left = [
         ("copies beside Zig Zag", vec![zig_zag(), moved(2)]),
         ("Free Distort to other than a parallelogram", vec![basic("Adobe Free Distort", &bent)]), // brand-ok: the filter's name in the files
-        ("Convert to Shape", vec![basic("Adobe Shape Effects", shape)]),                          // brand-ok: the filter's name in the files
+        ("copies beside Convert to Shape", vec![basic("Adobe Shape Effects", shape), moved(2)]),  // brand-ok: the filter's name in the files
         ("Tweak", vec![basic("Adobe Scribble and Tweak", "0 /Real (horz) ,\n0 /Real (vert) ,\n")]), // brand-ok: the filter's name in the files
         ("Roughen", vec![basic("Adobe Roughen", "5 /Real (amount) ,\n")]),                        // brand-ok: the filter's name in the files
     ];
@@ -745,6 +746,67 @@ fn a_path_takes_a_style_with_effects_that_reshape_its_fills() {
     let hidden = || offset().replacen("1 /Visible", "0 /Visible", 1);
     for (many, reads) in [(MAX_PATH_WARPS, true), (MAX_PATH_WARPS + 1, false)] {
         let st = on_fill((0..many).map(|_| hidden()).collect());
+        assert_eq!((st.looks[0].effects.len(), st.path_warp), (many, reads));
+    }
+}
+
+/// Each geometry effect that an object is read with is read on a fill of a path too, shown or hidden:
+/// Convert to Shape for a path or compound path only ([`ArtStyle::plain`]).
+#[test]
+fn a_path_takes_a_style_with_geometry_effects_on_its_fills() {
+    // GUARDS: a path's style with an effect other than a Warp on a fill wasn't read.
+    let red = || fill("0 0 0 0 1 0 0 Xa");
+    let (slanted, bent) = (distort([[0.25, 1.0], [1.25, 1.0], [0.0, 0.0], [1.0, 0.0]]), distort([[0.25, 1.0], [1.25, 0.5], [0.0, 0.0], [1.0, 0.0]]));
+    let sized = |shape: u8, absolute: u8| {
+        format!(
+            "{shape} /Int (Shape) ,\n{absolute} /Real (Absolute) ,\n30 /Real (AbsWidth) ,\n20 /Real (AbsHeight) ,\n4 /Real (RelWidth) ,\n3 /Real (RelHeight) ,\n"
+        )
+    };
+    let moved = |copies: u8| {
+        format!("5 /Real (moveH_Pts) ,\n{copies} /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n0 /Bool (randomize) ,\n")
+    };
+    let hatched = "30 /Real (Angle) ,\n0 /Real (EdgeOverlap) ,\n0.5 /Real (EdgeOverlapVariation) ,\n3 /Real (StrokeWidth) ,\n0.05 /Real (Scribbliness) ,\n0 /Real (ScribbleVariation) ,\n5 /Real (Spacing) ,\n0.5 /Real (SpacingVariation) ,\n";
+    let taken = [
+        (basic("Adobe Round Corners", "6 /Real (radius) ,\n"), "stylize.roundCorners"),
+        (basic("Adobe Scribble Fill", hatched), "stylize.scribble"),
+        (basic("Adobe Shape Effects", &sized(0, 0)), "convertToShape.rectangle"),
+        (basic("Adobe Shape Effects", &sized(1, 0)), "convertToShape.roundedRectangle"),
+        (basic("Adobe Shape Effects", &sized(2, 1)), "convertToShape.ellipse"),
+        (basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"), "path.offsetPath"),
+        (basic("Adobe Outline Type", ""), "path.outlineObject"),
+        (basic("Adobe Outline Stroke", ""), "path.outlineStroke"),
+        (basic("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n"), "distort.puckerBloat"),
+        (basic("Adobe Twirl", "45 /Real (angle) ,\n"), "distort.twist"),
+        (basic("Adobe Zigzag", "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n"), "distort.zigZag"),
+        (basic("Adobe Transform", &moved(0)), "distort.transform"),
+        (basic("Adobe Free Distort", &slanted), "distort.freeDistort"),
+    ];
+    for (filter, id) in taken {
+        for visible in [true, false] {
+            let filter = if visible { filter.clone() } else { filter.replacen("1 /Visible", "0 /Visible", 1) };
+            let st = style_of(vec![], vec![compound("Chain Style Filter", &[filter, red()])]);
+            let on_rows: Vec<_> = st.looks.iter().flat_map(|l| &l.effects).map(|e| (e.id.as_str(), e.visible)).collect();
+            assert_eq!(on_rows, [(id, visible)], "{id}");
+            // Type and the Graphic Styles panel read a plain style.
+            let plain = !id.starts_with("convertToShape.");
+            assert_eq!((st.path_warp, st.plain, st.simple, st.stacked), (true, plain, false, false), "{id}, shown {visible}");
+        }
+    }
+    let left = [
+        ("Transform with Random", basic("Adobe Transform", &moved(0).replace("0 /Bool (randomize)", "1 /Bool (randomize)"))),
+        ("Free Distort to other than a parallelogram", basic("Adobe Free Distort", &bent)),
+        ("an ellipse sized from the object", basic("Adobe Shape Effects", &sized(2, 0))),
+        ("Tweak", basic("Adobe Scribble and Tweak", "0 /Real (horz) ,\n0 /Real (vert) ,\n")),
+        ("Roughen", basic("Adobe Roughen", "5 /Real (amount) ,\n")),
+    ];
+    for (what, filter) in left {
+        let st = style_of(vec![], vec![compound("Chain Style Filter", &[filter, red()])]);
+        assert!(!st.path_warp, "{what}: {:?}", st.looks);
+    }
+    // The count takes in hidden effects.
+    let offset = || basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n").replacen("1 /Visible", "0 /Visible", 1);
+    for (many, reads) in [(MAX_PATH_WARPS, true), (MAX_PATH_WARPS + 1, false)] {
+        let st = style_of(vec![], vec![compound("Chain Style Filter", &(0..many).map(|_| offset()).chain([red()]).collect::<Vec<_>>())]);
         assert_eq!((st.looks[0].effects.len(), st.path_warp), (many, reads));
     }
 }
@@ -765,6 +827,7 @@ fn a_path_takes_a_style_of_warps_within_the_limit() {
         basic("Stroke Style Filter", "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n")
     };
     let chain = |kids: Vec<String>| compound("Chain Style Filter", &kids);
+    // Where each copy goes is the drawn look's.
     let copied = || basic("Adobe Transform", "5 /Real (moveH_Pts) ,\n2 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n"); // brand-ok: the filter's name in the files
     let read = style_of;
     let most = MAX_PATH_WARPS;

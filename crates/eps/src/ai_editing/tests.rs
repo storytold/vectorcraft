@@ -17227,6 +17227,80 @@ fn warped_type_that_is_not_compared_leaves_room_for_the_rest() {
     assert_eq!(typed, [Some("Last")]);
 }
 
+/// Images written as their drawn look, for a Warp of the earlier map or in art cut to a clipping
+/// object that isn't a path, leave the reader's checks to type with a Warp, however many they are.
+#[test]
+fn warped_images_never_written_live_leave_the_checks_to_type() {
+    // GUARDS: a check was set aside for each such image, and the type was written as its outlines.
+    let warp = serde_json::json!({"bend": 40.0});
+    for (cut, effect) in [(false, earlier_warp("warp.flag", warp.clone())), (true, fx("warp.flag", warp.clone()))] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let images: Vec<Node> = (0..crate::import::ENVELOPE_CHECKS).map(|_| warped_photo(&mut doc, vec![effect.clone()])).collect();
+        if cut {
+            // The clipping object is an empty group.
+            let first = Node::group(doc.alloc_id(), vec![]);
+            let children = std::iter::once(first).chain(images).map(Arc::new).collect();
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            put(&mut doc, group);
+        } else {
+            for image in images {
+                put(&mut doc, image);
+            }
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Kept");
+        n.appearance.effects = vec![fx("warp.arc", warp.clone())];
+        put(&mut doc, n);
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "cut {cut}: {warnings:?}");
+        assert!(cut || warnings.iter().any(|w| w == writer::EARLIER_WARPS), "cut {cut}: {warnings:?}");
+    }
+}
+
+/// Hidden images with a Warp, which the reader compares with no artboard, leave the comparisons with
+/// artboards to type with a Warp.
+#[test]
+fn hidden_warped_images_leave_the_comparisons_with_artboards_to_type() {
+    // GUARDS: each was counted on every artboard, and the type was written as its outlines.
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for i in 1..16 {
+        let x0 = 250.0 * f64::from(i);
+        doc.artboards.push(Artboard { id: i + 1, rect: Rect::new(x0, 0.0, x0 + 200.0, 100.0), ..doc.artboards[0].clone() });
+    }
+    assert!(super::canvas_scale(&doc) == 1.0);
+    // 128 images compared with each of 16 artboards would take all 2,048 comparisons.
+    for _ in 0..128 {
+        let mut image = warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+        image.visible = false;
+        put(&mut doc, image);
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Kept");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    let (_, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+}
+
+/// Images whose Transforms make copies take one of the reader's checks each, before type with a Warp
+/// does: beside as many as there are checks, the type is written as its outlines, with the warning.
+#[test]
+fn images_with_transforms_take_their_checks_before_warped_type() {
+    // GUARDS: the save counted only images with one Warp, and wrote type live that the reader has
+    // no check left for.
+    for (images, outlined) in [(crate::import::ENVELOPE_CHECKS, true), (crate::import::ENVELOPE_CHECKS - 1, false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        for _ in 0..images {
+            let image = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 5.0, "copies": 1}))]);
+            put(&mut doc, image);
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Last");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), outlined, "{images}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{images}: {warnings:?}");
+    }
+}
+
 /// Type with a Warp takes one of the reader's checks, as envelopes and images with a Warp do: past
 /// them it is written as its outlines, with the warning, and what was written live opens live. The
 /// envelopes keep their checks whether they are above the type or below it.
@@ -17417,9 +17491,51 @@ fn only_envelopes_written_live_take_checks_from_warped_type() {
     }
 }
 
+/// With more symbols than the reader keeps, an instance of a symbol without a definition is written as
+/// its art, and its envelope takes a check from type with a Warp. One of a symbol defined before the
+/// type takes none of its own.
+#[test]
+fn an_envelope_in_a_symbol_past_the_readers_count_takes_a_check_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    for (defined, stays) in [(true, true), (false, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+        doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+        for i in 0..crate::import::MAX_SYMBOLS {
+            let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::gray(0.5));
+            doc.symbols.push(Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+        }
+        if defined {
+            let first = instance(&mut doc, "Bent", Affine::IDENTITY);
+            put(&mut doc, first);
+        }
+        for i in 0..crate::import::MAX_SYMBOLS {
+            let one = instance(&mut doc, &format!("S{i}"), Affine::translate((10.0, 10.0)));
+            put(&mut doc, one);
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "First");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        for _ in 0..limit {
+            let one = instance(&mut doc, "Bent", Affine::IDENTITY);
+            put(&mut doc, one);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::SYMBOL_COUNT), "{warnings:?}");
+        assert_eq!(!warnings.iter().any(|w| w == writer::TYPE), stays, "{warnings:?}");
+        let (back, _) = crate::ai_alone(&p.data).unwrap();
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(stays), "defined: {defined}");
+    }
+}
+
 /// An envelope of type with text wrap options and one of type in a symbol's definition, which are
-/// written as their art, leave the last check to type with a Warp. An envelope in the definition whose
-/// type is only in an envelope it holds is written live with that type as art, so it takes the check,
+/// written as their art, leave the last check to type with a Warp, as one does whose type is in a
+/// blend, a repeat or an Intertwine, in the definition or on the layer. An envelope in the definition
+/// whose type is only in an envelope it holds is written live with that type as art, so it takes the check,
 /// as one written on the layer does for a scaled instance of the symbol or an inline graphic.
 #[test]
 fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
@@ -17427,7 +17543,9 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
     let limit = crate::import::ENVELOPE_CHECKS;
     let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
     let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
-    for (case, stays) in [("moved", true), ("clipped", true), ("nested", false), ("scaled", false), ("inline", false), ("scaled inside", false)] {
+    let live = ["blend", "repeat", "Intertwine", "scaled repeat"].map(|case| (case, true));
+    let cases = [("moved", true), ("clipped", true), ("nested", false), ("scaled", false), ("inline", false), ("scaled inside", false)];
+    for (case, stays) in cases.into_iter().chain(live) {
         // The envelope of the symbol "Inner" takes a check in its own definition.
         let limit = if case == "scaled inside" { limit - 1 } else { limit };
         let mut doc = Document::new(200.0, 100.0);
@@ -17455,6 +17573,15 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
             let mut children = vec![Arc::new(Node::path(doc.alloc_id(), mask, Appearance::default()))];
             children.append(content);
             content.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })));
+        } else if matches!(case, "blend" | "repeat" | "Intertwine" | "scaled repeat") {
+            let NodeKind::Envelope { content, .. } = &mut art.kind else { unreachable_envelope() };
+            let children = std::mem::take(content);
+            let kind = match case {
+                "blend" => NodeKind::Blend { children, spec: Box::default() },
+                "Intertwine" => NodeKind::Intertwine { children },
+                _ => NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children, 8.0, 12.0)),
+            };
+            content.push(Arc::new(Node::new(doc.alloc_id(), kind)));
         } else if case == "scaled inside" {
             // A scaled instance of a symbol that shows "Inner" without scaling it.
             let inner = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
@@ -17471,7 +17598,7 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
             t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Worded"), style));
             holder
         } else {
-            let scale = if case == "scaled" { 0.5 } else { 1.0 };
+            let scale = if case.starts_with("scaled") && case != "scaled inside" { 0.5 } else { 1.0 };
             instance(&mut doc, "Worded", Affine::translate((10.0, 5.0)) * Affine::scale(scale))
         };
         put(&mut doc, placed);
@@ -17528,6 +17655,99 @@ fn clipped_envelopes_of_scaled_instances_keep_their_comparisons_with_artboards()
         let (back, notes) = crate::ai_alone(&p.data).unwrap();
         let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
         assert_eq!(typed, usize::from(stays), "{instances} {clip}: {notes:?}");
+    }
+}
+
+/// A clipping path that cuts only an envelope the reader doesn't open live, as its type has text wrap
+/// options, leaves the envelopes beside it on the artboards they lie on: 128 of them, off all 16
+/// artboards, leave type with a Warp its comparisons.
+#[test]
+fn a_clipped_envelope_written_as_its_art_takes_no_comparisons_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let points = [(30.0, 0.0), (410.0, 0.0), (30.0, 410.0), (410.0, 410.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 1..16 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "First");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    let mut wrapped = typed_envelope_node(&mut doc, kind.clone(), false);
+    let NodeKind::Envelope { content, .. } = &mut wrapped.kind else { unreachable_envelope() };
+    Arc::make_mut(content.last_mut().unwrap()).extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+    let cut = shapes::rectangle(Rect::new(395.0, 395.0, 405.0, 405.0));
+    let cut = Node::path(doc.alloc_id(), cut, Appearance::default());
+    let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(cut), Arc::new(wrapped)], clip: true });
+    let live = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(clipped), Arc::new(live)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+    for _ in 0..crate::import::ENVELOPE_CHECKS / 2 {
+        let n = instance(&mut doc, "Bent", Affine::translate((10.0, 205.0)) * Affine::scale(0.5));
+        put(&mut doc, n);
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+    assert_eq!(typed, 1, "{notes:?}");
+}
+
+/// The copy without 9-slice guides of a placed document's symbol is defined only where art shows it.
+/// The 103 envelopes of a copy that nothing shows leave type with a Warp its comparisons with ten
+/// artboards; those of a copy an instance shows take them, with the symbol's own.
+#[test]
+fn only_shown_copies_of_placed_symbols_take_comparisons_from_warped_type() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let mut linked = Document::new(200.0, 100.0);
+    let envelopes = (0..103).map(|_| Arc::new(envelope_node(&mut linked, kind.clone(), 50.0, false, EnvelopeOptions::NEW))).collect();
+    let panel = Node::group(linked.alloc_id(), envelopes);
+    linked.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(panel) });
+    linked.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let beside = square(&mut linked, Rect::new(150.0, 80.0, 160.0, 90.0), LEAF);
+    let art = Node::group(linked.alloc_id(), vec![Arc::new(beside)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("panel.vectorcraft"),
+        key: "warp-comparisons".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", b"warp-comparisons".to_vec());
+    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    let mut host = Document::new(200.0, 100.0);
+    for i in 1..10 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        host.artboards.push(Artboard { id: host.next_artboard_id(), rect, ..host.artboards[0].clone() });
+    }
+    host.images.insert(placed.key.clone(), blob);
+    let mut n = label(&mut host, 60.0, 60.0, "First");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut host, n);
+    let n = Node::new(host.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    put(&mut host, n);
+    let host = host.with_placed_art().into_owned();
+    let copy = host.symbols.iter().find(|s| host.is_unsliced_copy(&s.name)).expect("a copy without guides").name.clone();
+    for shown in [false, true] {
+        let mut doc = host.clone();
+        if shown {
+            let n = instance(&mut doc, &copy, Affine::IDENTITY);
+            put(&mut doc, n);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), shown, "{warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        assert_eq!(back.symbols.iter().any(|s| s.name == copy), shown);
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(!shown), "{notes:?}");
     }
 }
 
@@ -18285,6 +18505,31 @@ fn type_with_a_pattern_past_the_object_limit_defines_no_unused_pattern() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only what keeps it type");
 }
 
+/// The warning about a stroke in a pattern's tile stays whenever the pattern is defined, also when the
+/// type that first uses it is written without its art style for the object limit.
+#[test]
+fn a_pattern_of_type_past_the_object_limit_keeps_the_warnings_about_its_tile() {
+    let mut doc = tiled_document(200.0, 100.0, &["Rings"]);
+    let mut ring = square(&mut doc, Rect::new(1.0, 1.0, 5.0, 5.0), Color::WHITE);
+    let stroke = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..StrokeLayer::new(black_fill(), 1.0) };
+    ring.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+    doc.patterns[0].art = vec![Arc::new(ring)];
+    let mut n = label(&mut doc, 20.0, 60.0, "Limit");
+    n.appearance = Appearance { items: vec![tiled_fill("Rings", Affine::IDENTITY)], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut without_style = 0;
+    for max in 1..=read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let text = shown(&out.program);
+        if text.contains("%AI3_BeginPattern: ") {
+            assert!(out.warnings.iter().any(|w| w == writer::STROKES), "room for {max}: {:?}", out.warnings);
+            without_style += usize::from(!text.contains("1 (Anon 1) XW"));
+        }
+    }
+    assert!(without_style > 0, "a limit takes out the style and keeps the pattern");
+}
+
 /// Type that paints with a pattern whose tile doesn't fit within the object limit has tiles written a
 /// few times in a save, not again for each type object: neither that tile nor the tile of another
 /// pattern that is hidden, which its outlines don't draw.
@@ -18369,6 +18614,24 @@ fn a_hidden_pattern_past_the_object_limit_leaves_nothing_out() {
     assert_eq!(out.warnings, [writer::TYPE]);
     let text = shown(&out.program);
     assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("/AI11Text :"), "{text}");
+}
+
+/// Type whose hidden stroke no art style of type holds is written as its outlines, with a warning:
+/// as type it would have lost the stroke without one. Without the stroke it stays type.
+#[test]
+fn type_with_a_hidden_stroke_no_style_holds_is_written_as_its_outlines() {
+    let save = |stroke: Option<StrokeLayer>| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+        n.appearance = Appearance { items: stroke.into_iter().map(AppearanceItem::Stroke).collect(), ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        (out.warnings, shown(&out.program).contains("/AI11Text :"))
+    };
+    let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true });
+    let hidden = StrokeLayer { visible: false, dash, ..StrokeLayer::new(black_fill(), 1.0) };
+    assert_eq!(save(Some(hidden)), (vec![writer::TYPE.to_string()], false));
+    assert_eq!(save(None), (vec![], true));
 }
 
 /// The names of the gradients that `text` defines, once each, and that its gradient instances all
@@ -20017,7 +20280,7 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             other => panic!("type: {other:?}"),
         }
     }
-    let cases: [(&str, Change); 7] = [
+    let cases: [(&str, Change); _] = [
         ("an Art brush too thin to compare", |doc, ids| {
             vectorcraft_brush::store(doc, &brush_library());
             let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.02))];
@@ -20027,6 +20290,11 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             vectorcraft_brush::store(doc, &brush_library());
             let items = vec![AppearanceItem::Stroke(brush_line("Spray", 0.5))];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
+        ("a hidden stroke with dashes aligned to corners", |doc, ids| {
+            let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true });
+            let hidden = StrokeLayer { visible: false, dash, ..StrokeLayer::new(black_fill(), 1.0) };
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(hidden)], ..Appearance::default() }.into();
         }),
         ("one gradient on a fill and a stroke", |doc, ids| {
             let items = vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)];
@@ -20136,6 +20404,28 @@ fn a_thread_with_appearances_past_the_object_limit_names_its_story() {
         seen.insert(frames);
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2], "the limits leave out each number of frames");
+}
+
+/// A frame whose only effect is hidden is written wherever the frame without the effect is, down to
+/// room for its text object alone.
+#[test]
+fn a_frame_with_a_hidden_effect_needs_no_more_room_than_a_plain_one() {
+    let save = |hidden: bool, max: Option<usize>| {
+        let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+        if hidden {
+            doc.node_mut(ids[1]).unwrap().appearance.effects = vec![vectorcraft_doc::Effect { visible: false, ..drop_shadow() }];
+        }
+        match max {
+            Some(max) => export_within(&doc, &opts(), max).unwrap(),
+            None => export_ai_editing(&doc, &opts()).unwrap(),
+        }
+    };
+    let frames = |hidden: bool, max: usize| String::from_utf8_lossy(&save(hidden, Some(max)).program).matches("/AI11Text :").count();
+    let all = crate::import::objects_read(&save(false, None).program).unwrap();
+    assert_eq!(frames(false, all), 2, "both plain frames fit");
+    for max in 1..=all {
+        assert_eq!(frames(true, max), frames(false, max), "room for {max} of {all}");
+    }
 }
 
 /// Each frame of a thread has its style looked for once, and a thread of twice the frames doesn't
@@ -24711,6 +25001,229 @@ fn a_warped_stroked_path_keeps_the_bounds_it_is_measured_from() {
     }
 }
 
+/// Exports a document of a closed path, an open path and a compound path with `ap` ([`three_shapes`])
+/// and checks that each opens as the same object with the same appearance, and that the save warns of
+/// nothing.
+fn three_shapes_keep(what: &str, ap: &Appearance) {
+    let mut doc = Document::new(200.0, 100.0);
+    let made = three_shapes(&mut doc, ap);
+    for n in &made {
+        put(&mut doc, n.clone());
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, Vec::<String>::new(), "{what}");
+    let back = read_back(&doc);
+    let got = back.layers[0].children().unwrap();
+    assert_eq!(got.len(), made.len(), "{what}: {got:?}");
+    for (shape, (n, made)) in got.iter().zip(&made).enumerate() {
+        assert_eq!(std::mem::discriminant(&n.kind), std::mem::discriminant(&made.kind), "{what}, shape {shape}: {n:?}");
+        let (got, want) = (n.geometric_bounds().unwrap(), made.geometric_bounds().unwrap());
+        let apart = (got.origin() - want.origin()).hypot() + (got.size() - want.size()).to_vec2().hypot();
+        assert!(apart < 2e-2, "{what}, shape {shape}: {got:?} for {want:?}");
+        assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(ap)), "{what}, shape {shape}:\n  got  {:?}\n  want {ap:?}", n.appearance);
+    }
+}
+
+/// A closed path, an open path and a compound path with each geometry effect an art style holds on a
+/// fill, on a stroke, on both, on both beside Offset Path on the object, and beside a Warp on the
+/// object, are written as themselves and open with the same appearance.
+#[test]
+fn a_path_keeps_each_geometry_effect_on_a_fill_or_a_stroke() {
+    use serde_json::json;
+    // GUARDS: a path with one of these on a fill or a stroke came back as its drawn look.
+    let slanted = json!({"corners": [[0.25, 0.0], [1.25, 0.0], [1.0, 1.0], [0.0, 1.0]]});
+    let kinds = [
+        fx("path.offsetPath", json!({"offset": 3.0, "joins": "round"})),
+        fx("path.outlineObject", json!({})),
+        fx("path.outlineStroke", json!({})),
+        fx("stylize.roundCorners", json!({"radius": 6.0})),
+        fx("stylize.scribble", json!({"spacing": 6.0, "strokeWidth": 2.0})),
+        fx("convertToShape.rectangle", json!({"relative": true, "extraW": 8.0, "extraH": 6.0})),
+        fx("convertToShape.roundedRectangle", json!({"relative": true, "extraW": 8.0, "extraH": 6.0, "radius": 5.0})),
+        fx("convertToShape.ellipse", json!({"relative": false, "width": 40.0, "height": 25.0})),
+        fx("distort.puckerBloat", json!({"amount": 30.0})),
+        fx("distort.twist", json!({"angle": 30.0})),
+        fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 3, "points": "corner"})),
+        fx("distort.zigZag", json!({"size": 5.0, "relative": true, "ridges": 2, "points": "smooth"})),
+        fx("distort.transform", json!({"scaleH": 80.0, "scaleV": 110.0, "moveH": 4.0, "moveV": -3.0, "rotate": 15.0, "strokes": true})),
+        fx("distort.freeDistort", slanted),
+    ];
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let stroke = || clear_stroke(black_fill(), 1.0, BlendMode::Normal);
+    let grown = || fx("path.offsetPath", json!({"offset": 2.0}));
+    for (nth, effect) in kinds.into_iter().enumerate() {
+        let on = |item: AppearanceItem| with_effect(item, effect.clone());
+        let cases = [
+            ("on a fill", vec![on(fill()), stroke()], vec![]),
+            ("on a stroke", vec![fill(), on(stroke())], vec![]),
+            ("on both", vec![on(fill()), on(stroke())], vec![]),
+            ("beside Offset Path on the object", vec![on(fill()), on(stroke())], vec![grown()]),
+            ("beside a Warp on the object", vec![on(fill()), stroke()], vec![arc()]),
+        ];
+        for (what, items, effects) in cases {
+            let ap = Appearance { items, effects, ..Appearance::default() };
+            three_shapes_keep(&format!("{} ({nth}) {what}", effect.id), &ap);
+        }
+    }
+}
+
+/// Several effects on one fill or stroke of a path keep their order, a hidden one stays hidden, and
+/// those on a hidden fill, on one of several fills, on a see-through fill and on a stroke over a
+/// gradient fill stay on it. As many as the reader takes on one path stay too.
+#[test]
+fn effects_on_a_paths_fill_keep_their_order_and_place() {
+    use serde_json::json;
+    let grown = || fx("path.offsetPath", json!({"offset": 3.0, "joins": "miter"}));
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3, "points": "corner"}));
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let stroke = || clear_stroke(black_fill(), 1.0, BlendMode::Normal);
+    let faint = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Multiply);
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(LEAF)) });
+    let off = |e: vectorcraft_doc::Effect| vectorcraft_doc::Effect { visible: false, ..e };
+    let many = (0..crate::import::MAX_PATH_WARPS).fold(fill(), |item, _| with_effect(item, off(zigzag())));
+    let cases = [
+        ("Offset Path before Zig Zag", vec![with_effect(with_effect(fill(), grown()), zigzag())]),
+        ("Zig Zag before Offset Path", vec![with_effect(with_effect(fill(), zigzag()), grown())]),
+        ("a Warp before Offset Path", vec![with_effect(with_effect(fill(), arc()), grown())]),
+        ("Offset Path before a Warp", vec![with_effect(with_effect(fill(), grown()), arc())]),
+        ("a hidden one", vec![with_effect(fill(), off(zigzag())), stroke()]),
+        ("a hidden one before a shown one", vec![with_effect(with_effect(fill(), off(zigzag())), grown()), stroke()]),
+        ("on a hidden fill", vec![with_effect(hidden(), zigzag()), stroke()]),
+        ("on one of several fills", vec![fill(), with_effect(faint(), zigzag()), stroke()]),
+        ("on a stroke over a gradient fill", vec![graded_fill(sunset()), with_effect(stroke(), zigzag())]),
+        ("as many as the reader takes", vec![many, stroke()]),
+    ];
+    for (what, items) in cases {
+        three_shapes_keep(what, &Appearance { items, ..Appearance::default() });
+    }
+}
+
+/// A path with an effect on a fill or stroke that the reader wouldn't open live there is written as its
+/// drawn look, with the warning, and opens as art that paints and has no effect on a fill or stroke.
+#[test]
+fn a_path_whose_fill_effect_no_style_holds_is_its_drawn_look() {
+    use serde_json::json;
+    // GUARDS: the path lost the effect without a warning.
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let on_fill = |id: &str, params: serde_json::Value| vec![with_effect(fill(), fx(id, params))];
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3}));
+    let hidden = || vectorcraft_doc::Effect { visible: false, ..zigzag() };
+    let too_many = (0..=crate::import::MAX_PATH_WARPS).fold(fill(), |item, _| with_effect(item, hidden()));
+    let cases = [
+        ("Roughen", on_fill("distort.roughen", json!({"size": 3.0, "relative": false}))),
+        ("Roughen on a stroke", vec![with_effect(clear_stroke(black_fill(), 1.0, BlendMode::Normal), fx("distort.roughen", json!({})))]),
+        ("Tweak", on_fill("distort.tweak", json!({}))),
+        ("Transform with copies", on_fill("distort.transform", json!({"moveH": 5.0, "copies": 2}))),
+        ("Transform with Random", on_fill("distort.transform", json!({"moveH": 5.0, "random": true}))),
+        (
+            "Free Distort to other than a parallelogram",
+            on_fill("distort.freeDistort", json!({"corners": [[0.1, 0.05], [0.9, 0.1], [1.0, 1.0], [0.0, 0.8]]})),
+        ),
+        ("a Scribble with a seed", on_fill("stylize.scribble", json!({"seed": 7}))),
+        ("an ellipse sized from the object", on_fill("convertToShape.ellipse", json!({"relative": true}))),
+        ("Outline Stroke with a width", on_fill("path.outlineStroke", json!({"width": 4.0}))),
+        ("a Feather beside it", vec![with_effect(with_effect(fill(), zigzag()), fx("stylize.feather", json!({})))]),
+        ("a gradient that it moves", vec![with_effect(graded_fill(sunset()), fx("distort.transform", json!({"moveH": 5.0})))]),
+        ("a gradient on a stroke", vec![with_effect(graded_stroke(sunset(), 2.0), zigzag())]),
+        ("more effects than the reader reads", vec![too_many]),
+    ];
+    for (what, items) in cases {
+        let (n, warnings, p) = read_one(|doc| {
+            let ap = Appearance { items, ..Appearance::default() };
+            three_shapes(doc, &ap).into_iter().next().unwrap()
+        });
+        assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{what}: {warnings:?}");
+        assert!(!p.contains("1 (Anon"), "{what}: {p}");
+        assert_eq!(row_effects_in(&n), 0, "{what}: {n:?}");
+        assert!(n.visual_bounds().is_some(), "{what}: {n:?}");
+    }
+}
+
+/// Paths with effects on their fills that are written as their drawn look, as many as the reader has
+/// checks, take none from type with a Warp; those the reader compares take one each, however many
+/// effects they have, and one past them is written as its drawn look, with the warning.
+#[test]
+fn paths_with_effects_on_their_fills_share_the_checks() {
+    use serde_json::json;
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3, "points": "corner"}));
+    let grown = || fx("path.offsetPath", json!({"offset": 3.0}));
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let add = |doc: &mut Document, item: AppearanceItem| {
+        let n = painted(doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![item]);
+        put(doc, n);
+    };
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..limit {
+        add(&mut doc, with_effect(fill(), fx("distort.roughen", json!({}))));
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Last");
+    n.appearance.effects = vec![arc()];
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..=limit {
+        add(&mut doc, with_effect(with_effect(fill(), zigzag()), grown()));
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let live: Vec<_> = back.layers[0].children().unwrap().iter().map(|n| row_effects_in(n)).collect();
+    let want: Vec<_> = (0..=limit).map(|nth| if nth < limit { 2 } else { 0 }).collect();
+    assert_eq!(live, want, "{notes:?}");
+}
+
+/// Paths linked to a graphic style with Zig Zag, whose outline is compared with the drawn look's, take
+/// what the effect makes from one budget on saving: with just enough for three all stay live, and with an
+/// anchor less the last is written as its drawn look, with a warning.
+#[test]
+fn paths_with_zig_zag_share_one_budget_for_their_effects() {
+    use crate::import::SAVE_WORK_LIMIT;
+    use vectorcraft_effects::EffectWork;
+    let mut doc = Document::new(200.0, 100.0);
+    let zigzag = fx("distort.zigZag", serde_json::json!({"size": 3.0, "relative": false, "ridges": 6, "points": "corner"}));
+    let jagged = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY)))], effects: vec![zigzag], contents_index: None };
+    // An object's own style holds no Zig Zag; a style of the Graphic Styles panel does.
+    let mut style = vectorcraft_doc::GraphicStyle::new("Jagged", jagged.clone());
+    style.id = 7;
+    doc.graphic_styles.push(style);
+    for i in 0..3 {
+        let at = Rect::new(10.0 + 60.0 * f64::from(i), 20.0, 50.0 + 60.0 * f64::from(i), 60.0);
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(at), jagged.clone());
+        n.extras_mut().graphic_style = Some(7);
+        put(&mut doc, n);
+    }
+    let live = |doc: &Document| doc.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect::<Vec<usize>>();
+    let save = |work: EffectWork| {
+        let before = SAVE_WORK_LIMIT.replace(work);
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        SAVE_WORK_LIMIT.set(before);
+        (p.data, warnings.iter().any(|w| w == writer::OUTLINE_WORK))
+    };
+    let open = |data: &[u8]| crate::ai_alone(data).unwrap().0;
+    let mut plenty = EffectWork::new(100_000, 100_000);
+    let paths = doc.layers[0].children().unwrap();
+    let all = paths.iter().map(|n| plenty.work_out(n).unwrap()).fold(EffectWork::new(0, 0), EffectWork::plus);
+
+    // Each has 4 anchors, and 7 on each of its 4 sides with the effect.
+    assert_eq!(all.anchors(), 3 * (4 + 28));
+    let (data, warned) = save(all);
+    assert!(!warned);
+    assert_eq!(live(&open(&data)), [1, 1, 1]);
+    let (short, warned) = save(EffectWork::new(all.anchors() - 1, all.lines()));
+    assert!(warned);
+    assert_eq!(live(&open(&short)), [1, 1, 0]);
+}
+
+/// How many effects the fills and strokes of `n` and of the objects in it have.
+fn row_effects_in(n: &Node) -> usize {
+    let own: usize = n.appearance.items.iter().map(|i| i.effects().len()).sum();
+    own + n.children().into_iter().flatten().map(|c| row_effects_in(c)).sum::<usize>()
+}
+
 /// A path with a Warp on its fill keeps it with an opacity mask, hidden and locked, in an opacity
 /// mask's art, and linked to a graphic style of its appearance.
 #[test]
@@ -24781,9 +25294,9 @@ fn a_warped_path_no_style_holds_is_its_drawn_look() {
             let dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
             (vec![with_effect(AppearanceItem::Stroke(StrokeLayer { dash, ..StrokeLayer::new(black_fill(), 2.0) }), arc())], vec![])
         }),
-        ("another effect on the fill", |_| {
-            let grown = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("path.offsetPath", serde_json::json!({"offset": 3.0})));
-            (vec![with_effect(grown, arc())], vec![])
+        ("Roughen on the fill", |_| {
+            let rough = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("distort.roughen", serde_json::json!({})));
+            (vec![with_effect(rough, arc())], vec![])
         }),
         ("a shadow on the object", |_| (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())], vec![drop_shadow()])),
         ("Twist on the object", |_| {
@@ -25200,6 +25713,31 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
             back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
         assert_eq!(typed, [Some("Last")], "{what}: {notes:?}");
     }
+}
+
+/// Finding which paths take a check looks at what baking left of those with a gradient. It doesn't
+/// work out their effects again, which no limit would count.
+#[test]
+fn weighing_paths_with_gradients_works_out_no_effects() {
+    use vectorcraft_doc::live::with_placement_work;
+    let mut doc = Document::new(200.0, 100.0);
+    let bent_stroke = with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc());
+    let path = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![graded_fill(sunset()), bent_stroke]);
+    let id = path.id;
+    let art = masked_square(&mut doc, path.clone());
+    put(&mut doc, art);
+    let art = baked(&doc).unwrap();
+    let mut w = Writer::new(&art, Affine::IDENTITY, (0.0, 0.0));
+    w.styled = writer::styled_objects(&doc);
+    assert!(w.styled.contains_key(&id), "the path may be written with an art style");
+    // Working out the effects of a path reserves its pieces.
+    let reserved = |work: &mut dyn FnMut()| {
+        let mut left = 1_000_000;
+        assert!(with_placement_work(&mut left, || (work(), 0)).is_some());
+        1_000_000 - left
+    };
+    assert!(reserved(&mut || drop(vectorcraft_effects::bake_type_appearance(None, &path))) > 0);
+    assert_eq!(reserved(&mut || w.weigh_warped_paths()), 0);
 }
 
 /// Paths with a Warp in opacity masks leave type with a Warp the checks and the comparisons with
@@ -28048,6 +28586,42 @@ fn a_cmyk_documents_live_art_of_rgb_colors_stays_live_where_it_draws_the_same() 
     let again = sample::graphs(&read_back(&back));
     assert_eq!(again.len(), 1, "saved again");
     assert!(sample::same(&graphs[0].0, &again[0].0), "saved again");
+}
+
+/// In a CMYK document, a path with Offset Path on its RGB fill, and type with a pattern fill under an RGB
+/// stroke, open as the path and the type with the same appearance, their RGB colors as the CMYK
+/// equivalents.
+#[test]
+fn a_cmyk_documents_effect_on_a_fill_and_patterned_type_stay_live() {
+    use vectorcraft_doc::ColorMode;
+
+    let mut doc = tiled_document(300.0, 100.0, &["Dots"]);
+    doc.color_mode = ColorMode::Cmyk;
+    let grown = || fx("path.offsetPath", serde_json::json!({"offset": 3.0, "joins": "round"}));
+    let line = |color: Color| AppearanceItem::Stroke(StrokeLayer::new(solid(color), 1.5));
+    // The path's and the type's appearance with `color` in both.
+    let looks = |color: Color| {
+        let fill = with_effect(clear_fill(solid(color), 1.0, BlendMode::Normal), grown());
+        [vec![fill, line(color)], vec![tiled_fill("Dots", Affine::IDENTITY), line(color)]].map(|items| Appearance { items, ..Appearance::default() })
+    };
+    let slate = Color::rgb(0.2, 0.25, 0.33);
+    let [path, dotted] = looks(slate);
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 90.0, 70.0)), path);
+    put(&mut doc, n);
+    let mut label = label(&mut doc, 120.0, 60.0, "Dotted");
+    label.appearance = dotted.into();
+    put(&mut doc, label.clone());
+
+    let back = read_back(&doc);
+    let got = back.layers[0].children().unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(matches!(got[0].kind, NodeKind::Path { .. }) && matches!(got[1].kind, NodeKind::Text(_)), "{got:?}");
+    let written = crate::ai_ops::in_mode(slate, ColorMode::Cmyk);
+    assert!(matches!(written, Color::Cmyk { .. }), "{written:?}");
+    let [path, dotted] = looks(written);
+    assert!(writer::same_appearance(&got[0].appearance, &path), "\n  got  {:?}\n  want {path:?}", got[0].appearance);
+    label.appearance = dotted.into();
+    assert_type_appearance(&got[1], &label, "patterned type");
 }
 
 /// In a CMYK document, a mesh from RGB black to a black of C, M and Y is written as it is drawn, with
@@ -31825,6 +32399,42 @@ fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() 
     }
 }
 
+/// Objects whose Transform makes copies take what the effect makes from one budget, on saving and on
+/// opening: with just enough for three all stay live, and with an anchor less the last is its drawn
+/// look, with warnings from the save about the effects compared and about links left out.
+#[test]
+fn objects_with_copies_share_one_budget_for_their_effects() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let doc = repeated_squares(3);
+    let limit = |anchors: usize| EffectWork::new(anchors, 1_000_000);
+    let save = |anchors: usize| {
+        let before = SAVE_WORK_LIMIT.replace(limit(anchors));
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        SAVE_WORK_LIMIT.set(before);
+        (p.data, [writer::COPY_WORK, writer::STYLE_LINKS].map(|text| warnings.iter().any(|w| w == text)))
+    };
+    let live = |data: &[u8], anchors: usize| {
+        let before = OPEN_WORK_LIMIT.replace(limit(anchors));
+        let (back, _) = crate::ai_alone(data).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        back.layers[0].children().unwrap().iter().map(|n| n.appearance.effects.len()).collect::<Vec<usize>>()
+    };
+    // A square with two copies makes three times its 4 anchors, and one with a copy fewer twice.
+    let (all, fewer) = (4 + 12, 4 + 8);
+
+    // The save draws each with its copies and with a copy fewer.
+    let (data, warned) = save(3 * (all + fewer));
+    assert_eq!(warned, [false; 2]);
+    let (short, warned) = save(3 * (all + fewer) - 1);
+    assert_eq!(warned, [true; 2]);
+    assert_eq!(live(&short, 1_000_000), [1, 1, 0]);
+
+    // Opening draws each with its copies three times and with a copy fewer once.
+    assert_eq!(live(&data, 3 * (3 * all + fewer)), [1, 1, 1]);
+    assert_eq!(live(&data, 3 * (3 * all + fewer) - 1), [1, 1, 0]);
+}
+
 /// Objects whose Transform makes copies keep their link in two groups with effects that are both
 /// written without them, as the inner one holds type that the text document can't hold: each object
 /// is looked at for the outer group, for the inner one and alone.
@@ -32310,6 +32920,44 @@ fn an_envelope_takes_the_last_check_before_its_contents_do() {
         assert_eq!(!warnings.iter().any(|w| w == writer::ENVELOPES), live, "{warnings:?}");
         assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "live: {live}, {warnings:?}");
     }
+}
+
+/// A path with a Warp takes its check before the definition of a symbol in its opacity mask, whose
+/// art holds a warped image: with one check left the path stays live, and the image is written as its
+/// drawn look. A symbol with type has the definition written before the path.
+#[test]
+fn a_warped_path_takes_the_last_check_before_a_symbol_in_its_mask_does() {
+    let mut doc = document_with_checks_left(1);
+    let photo = arched_photo(&mut doc);
+    let pictured = masked_square(&mut doc, photo);
+    doc.symbols.push(Symbol { dynamic: false, name: "Pictured".into(), art: Arc::new(pictured) });
+    let words = label(&mut doc, 0.0, 20.0, "Words");
+    doc.symbols.push(Symbol { dynamic: false, name: "Words".into(), art: Arc::new(words) });
+    let bent = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
+    let bent = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![bent]);
+    let mask = instance(&mut doc, "Pictured", Affine::IDENTITY);
+    put(&mut doc, named(with_mask(bent, mask), "Arched"));
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let path = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Arched")).unwrap();
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && warps_in(path) == 1, "{notes:?}");
+}
+
+/// A path with a Feather on its fill, which no style of its own holds, takes no check when none is
+/// left, and gives none back: an image with a Warp after it is written as its drawn look.
+#[test]
+fn a_path_no_style_holds_adds_no_check() {
+    let mut doc = document_with_checks_left(0);
+    let feathered = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("stylize.feather", serde_json::json!({"radius": 2.0})));
+    let mut n = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![feathered]);
+    n.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, n);
+    let photo = arched_photo(&mut doc);
+    put(&mut doc, photo);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
 }
 
 /// Art taken out at the object limit gives the reader's checks its warped images took back: the

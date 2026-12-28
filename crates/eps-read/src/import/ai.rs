@@ -73,11 +73,13 @@ pub use envelope::{
     copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
 pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};
-pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
+#[cfg(any(test, feature = "work-count"))]
+pub use envelope::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use envelope::{PathShares, aligns_dashes, bends_path, dashed_path_opens_live, dashed_type_opens_live, save_work};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub use image_look::{blurs_follow, checks_needed as image_checks, image_draws_as};
+pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many};
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};
@@ -87,7 +89,10 @@ pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 pub(crate) use read::LOOKS_LIMIT;
 pub use read::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
+pub use read::MAX_OUTLINE_LINES;
+#[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
+pub use read::outlines_countable;
 #[cfg(test)]
 pub use read::read;
 #[cfg(test)]
@@ -118,8 +123,8 @@ pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, linked_content_key, settle_label_styles, with_parts};
 pub use style::{
-    MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
-    warp_number,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, path_row_takes, pathfinder_command, pathfinder_precision,
+    pathfinder_removes_unpainted, warp_number,
 };
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;

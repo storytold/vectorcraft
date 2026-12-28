@@ -220,8 +220,11 @@ pub(crate) use legacy_text::{NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MAS
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::LOOKS_LIMIT;
+#[cfg(any(test, feature = "work-count"))]
+pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
+pub use ops::outlines_countable;
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
@@ -543,14 +546,16 @@ impl<'a> Reader<'a> {
         r
     }
 
-    /// Check no more objects against their drawn looks: each one that would be checked keeps its look. Nor find any more
-    /// areas that compound paths with type clip to.
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look,
+    /// and no geometry effect is worked out to compare one. Nor find any more areas that compound paths
+    /// with type clip to.
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.move_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.member_looks.paint_left, self.type_cut_work) = (0, 0, 0, 0);
         self.look_pairs = 0;
         self.brush_checks = super::brush::ChecksLeft::NONE;
         self.outlines = ops::OutlineChecks::default();
+        self.envelope_spent.work = vectorcraft_effects::EffectWork::new(0, 0);
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when

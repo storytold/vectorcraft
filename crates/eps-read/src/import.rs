@@ -142,12 +142,15 @@ pub use ai::{
     type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+pub use ai::{ImageLook, outlines_countable, save_work};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
-pub use ai::{blurs_follow, image_checks};
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
     MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
