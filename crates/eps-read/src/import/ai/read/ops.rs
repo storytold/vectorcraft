@@ -1203,7 +1203,10 @@ impl<'a> Reader<'a> {
         // its drawn look, which the brush may bend: it bends no art with a mask or effects
         // ([`super::super::brush::art_bends`]). A group that draws unlike its look is read with the
         // drawn looks of its members where it draws as its look with them.
-        let more = put_back.is_none() && appearance.as_ref().is_some_and(|ap| !is_reshaped_image(object, ap) && moves_more(object, ap));
+        let more = put_back.is_none()
+            && appearance.as_ref().is_some_and(|ap| {
+                !is_reshaped_image(object, ap) && (moves_more(object, ap) || scales_retained_members(object, ap, &self.inner_looks))
+            });
         if more {
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
@@ -2361,6 +2364,22 @@ fn moves_more(object: &Node, appearance: &Appearance) -> bool {
     slot_of(object.name.as_deref()).is_none()
         && appearance.effects.iter().any(crate::import::ai::style::moves_outline)
         && (twisted_stroke() || !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint()))))
+}
+
+/// A retained member can be a filled stroke outline. An uneven scale, or one with Scale Strokes
+/// off, may move that outline differently from the stroke the file draws.
+fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashSet<NodeId>) -> bool {
+    if looks.is_empty() || !matches!(object.kind, NodeKind::Group { .. }) {
+        return false;
+    }
+    appearance.effects.iter().any(|effect| {
+        if !effect.visible || effect.id != "distort.transform" || effect.params["objects"].as_bool() == Some(false) {
+            return false;
+        }
+        let scale = |axis| effect.params[axis].as_f64().unwrap_or(100.0).abs();
+        let (h, v) = (scale("scaleH"), scale("scaleV"));
+        h != v || (h != 100.0 && effect.params["strokes"].as_bool() != Some(true))
+    }) && looks_inside(object, looks) > 0
 }
 
 /// Does `appearance` have a stroke that shows?
