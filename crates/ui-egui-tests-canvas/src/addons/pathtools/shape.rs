@@ -22,7 +22,36 @@ mod tests {
             let panel = Panel::new(app(kind), show);
             assert_eq!(panel.shows("Slice Start"), visible, "{kind}");
             assert_eq!(panel.shows("Slice End"), visible, "{kind}");
+            assert_eq!(panel.shows("Open Slice"), visible, "{kind}");
         }
+    }
+
+    #[test]
+    fn open_slice_sets_the_next_shape_or_the_selected_one_in_one_undo_step() {
+        let mut panel = Panel::new(app("ellipse"), show);
+        let undo = undo_len(&panel.app());
+        panel.click_role("Open Slice", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(panel.app().session.tool_options_of(tool::ID)["sliceOpen"], json!(true));
+        assert_eq!(undo_len(&panel.app()), undo, "the next shape's option is no undo step");
+
+        let (mut app, id) = app_with_shape("ellipse");
+        app.run("addon.pathtools.shape.set", json!({"id": id.0, "sliceStart": 0, "sliceEnd": 90})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let undo = undo_len(&panel.app());
+        let open = |app: &VectorcraftApp| {
+            let node = app.session.active().unwrap().doc.node(id).unwrap();
+            (tool::read_drawn(node).unwrap().slice_open, node.path_data().unwrap().subpaths[0].closed)
+        };
+        assert_eq!(open(&panel.app()), (false, true));
+        panel.click_role("Open Slice", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(open(&panel.app()), (true, false));
+        assert_eq!(undo_len(&panel.app()), undo + 1);
+        assert_eq!(panel.app().session.tool_options_of(tool::ID)["sliceOpen"], json!(false), "the next shape keeps its own");
+        panel.click_role("Open Slice", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(open(&panel.app()), (false, true));
     }
 
     #[test]

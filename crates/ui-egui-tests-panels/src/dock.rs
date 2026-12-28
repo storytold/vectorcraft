@@ -663,6 +663,9 @@ pub(crate) mod tests {
             ("Keep Bounding Box Square to the Page", |app| {
                 app.session.prefs.bounding_box_stays_square = !app.session.prefs.bounding_box_stays_square;
             }),
+            ("Smaller Steps for X, Y, W and H in Large Units", |app| {
+                app.session.prefs.transform_unit_steps = !app.session.prefs.transform_unit_steps;
+            }),
             ("Trim Inner Stroke Lobes", |app| {
                 app.session.prefs.trim_inner_stroke_lobes = !app.session.prefs.trim_inner_stroke_lobes;
             }),

@@ -829,7 +829,11 @@ fn read_pages(
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
-    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
+    let any_picked = |has: fn(&craft::pdf::syntax::page::Page<'_>) -> bool| picked.iter().filter_map(|&n| pages.get(n)).any(has);
+    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && any_picked(crate::pages::has_private_data);
+    // The page's art can come in beside art of the editing data, in the profile that has.
+    let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
+    b.colors.rgb_apart = in_profile;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -1054,6 +1058,7 @@ fn read_pages(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
+    let srgb_but = b.colors.srgb_but(|| if in_profile { crate::import_profile::rgb_profile(original) } else { None });
     take_colors(original, opts, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
@@ -1082,9 +1087,24 @@ fn read_pages(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    let apart = srgb_but.as_ref().filter(|numbers| numbers.any_moved()).map(|numbers| {
+        let apart = Box::new(doc.clone());
+        doc.art_roots_mut().for_each(|n| numbers.move_back(Arc::make_mut(n)));
+        apart
+    });
     let native = crate::editing::editing_in(pdf);
     steps.report(picked.len())?;
-    Ok(Reading::Done(Box::new(ImportReport { document: doc, warnings, native, only_text, bounding_source, graphic_style_trim_transform, user_unit })))
+    Ok(Reading::Done(Box::new(ImportReport {
+        document: doc,
+        warnings,
+        native,
+        only_text,
+        bounding_source,
+        graphic_style_trim_transform,
+        user_unit,
+        srgb_but,
+        apart,
+    })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque

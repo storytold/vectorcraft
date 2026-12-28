@@ -363,6 +363,29 @@ fn ok_refuses_a_set_with_an_unknown_source() {
     assert_eq!((doc_sets(&app), steps(&app)), before);
 }
 
+/// A set given with its own name as an unknown `from` is refused on OK, and the list given again without `from` is taken.
+#[test]
+fn a_list_corrected_after_an_unknown_source_is_taken() {
+    let mut app = app();
+    let before = doc_sets(&app);
+    open(&mut app).unwrap();
+    let ctx = crate::testing::ui_context();
+    dialog(&app, |dialog| {
+        dialog.set_json_field(&ctx, "sets", json!([{"name": "Book", "base": "none", "from": "Book"}])).unwrap();
+    });
+    ok(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(doc_sets(&app), before);
+
+    dialog(&app, |dialog| {
+        dialog.set_json_field(&ctx, "sets", json!([{"name": "Book", "base": "none"}])).unwrap();
+        assert_eq!(dialog.drafts[0].from, None);
+    });
+    ok(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(doc_sets(&app), [MojikumiSet::new("Book".into(), Mojikumi::None)]);
+}
+
 #[test]
 fn new_and_duplicate_preserve_the_list_and_selection_at_the_set_limit() {
     let mut app = app();
