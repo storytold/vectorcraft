@@ -1500,6 +1500,45 @@ fn an_option_or_option_value_that_is_not_unicode_is_refused() {
     assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
 }
 
+/// A start on other graphics than the last one keeps the notice about a saved preference that could not be read.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_graphics_notice_keeps_the_notice_about_saved_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.ui.engine_prefs = serde_json::json!({"lockGuidesByDefault": "yes"});
+    vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+    let preferences = app.ui.status.clone();
+    assert!(!preferences.is_empty());
+
+    tell_graphics_start(&mut app, "Second GPU", false, &[], false, None);
+    assert_eq!(app.ui.status, preferences, "a start on the graphics it tries first adds nothing");
+
+    let skipped = ["first".to_owned()];
+    let adapter = gpu::Crash::Adapter { key: "first".into(), name: "First GPU".into() };
+    let starts: [(bool, &[String], bool, Option<&gpu::Crash>); _] = [
+        (true, &skipped, false, Some(&adapter)),
+        (false, &skipped, false, Some(&adapter)),
+        (false, &skipped, true, None),
+        (false, &[], false, Some(&adapter)),
+        (false, &[], false, Some(&gpu::Crash::Listing)),
+    ];
+    let mut told = Vec::new();
+    for (software, skipped, chosen_gpu, crash) in starts {
+        app.status(preferences.clone());
+        tell_graphics_start(&mut app, "Second GPU", software, skipped, chosen_gpu, crash);
+        let graphics = app.ui.status.strip_suffix(&format!("; {preferences}")).unwrap_or_else(|| panic!("{}", app.ui.status));
+        assert!(graphics.contains("Second GPU"), "{graphics}");
+        told.push(graphics.to_owned());
+    }
+    // A start that draws on the CPU says so, whatever else was left out; then come the skipped processors.
+    let [software, tried, tried_chosen, crashed, listing] = told.as_slice() else { panic!("{told:?}") };
+    assert!(software.contains(gpu::NEEDS), "{software}");
+    assert!(!tried.contains("First GPU") && !tried.contains("Automatic"), "{tried}");
+    assert!(tried_chosen.contains("Automatic"), "{tried_chosen}");
+    assert!(crashed.contains("First GPU"), "{crashed}");
+    assert!(listing.contains("with OpenGL alone"), "{listing}");
+}
+
 #[test]
 fn paths_that_are_not_unicode_are_reported_as_one_failed_open() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
