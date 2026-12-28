@@ -1178,6 +1178,15 @@ fn sample_for_picker(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, id: cra
     response
 }
 
+/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
+fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
+    if button_down && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+    } else {
+        app.session.tool_hover_ended(view);
+    }
+}
+
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
 /// The returned view info is for painting overlays after the canvas has settled its transform.
 pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
@@ -1353,7 +1362,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
         app.canvas.tool_hover = ToolHover::None;
         if was_over && app.hover_doc.is_none() && free {
-            app.session.tool_hover_ended(view_info);
+            end_tool_hover(app, view_info, ui.input(|i| i.pointer.any_down()));
             ui.ctx().request_repaint();
         }
     } else if let Some(view) = view {
