@@ -11,8 +11,8 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
-use super::fountain;
 use super::portion::MemoryCheck;
+use super::{as_written, fountain};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::source::Chunks;
@@ -885,7 +885,26 @@ fn live_rect(w: f64, h: f64, radii: [f64; 4], m: Affine) -> Option<(PathData, Op
 
 /// Whether every control point of `path` is finite and within `MAX_COORD` of the origin.
 pub(super) fn in_range(path: &PathData) -> bool {
-    path.control_bounds().is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+    path.control_bounds().is_some_and(bounds_in_range)
+}
+
+/// Whether every edge of `r` is finite and within `MAX_COORD` of the origin.
+fn bounds_in_range(r: Rect) -> bool {
+    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)
+}
+
+/// Whether every one of `objects`, the curves and groups of curves a `.cmx` file is written with, is
+/// [`in_range`] where `to_doc`, the place of their page, maps what the file holds of it, as
+/// [`Builder::objects`] needs it to keep them.
+pub(super) fn all_written_in_range(objects: &[cd::Object], to_doc: Affine) -> bool {
+    objects.iter().all(|o| match o {
+        cd::Object::Shape(s) => outline_of(&s.geometry, affine(&s.matrix)).and_then(|(path, _)| path.control_bounds()).is_none_or(|r| {
+            let written = Rect::new(as_written(r.x0), as_written(r.y0), as_written(r.x1), as_written(r.y1));
+            bounds_in_range(to_doc.transform_rect_bbox(written))
+        }),
+        cd::Object::Group { objects, .. } | cd::Object::Clip { objects, .. } => all_written_in_range(objects, to_doc),
+        cd::Object::Image(_) | cd::Object::Text(_) => true,
+    })
 }
 
 #[cfg(test)]

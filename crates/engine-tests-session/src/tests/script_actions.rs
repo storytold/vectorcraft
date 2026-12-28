@@ -62,6 +62,33 @@ fn do_script_remembers_the_paint_of_each_standalone_step_of_a_batch_run() {
     assert_eq!(s.last_solid.to_hex(), "#ff0000");
 }
 
+/// A step that names the art of an earlier step acts on the art of this run, also when that step is
+/// a recorded batch, whose steps play one by one. Without that step the call throws.
+#[test]
+fn do_script_gives_a_step_the_art_an_earlier_step_made() {
+    let marked = |mut step: Value| {
+        step["params"][action_art::MADE_ART] = json!(["m"]);
+        step
+    };
+    let hidden = |count: usize, place: usize| {
+        let picked = json!({"/id": format!("m:{place}/{count}")});
+        json!({"command": "layer.setProps", "params": {"id": 1, "name": "New", action_art::PICKED_ART: picked}})
+    };
+    let batch = json!({"command": "command.batch", "params": {"commands": [rect(0), rect(50)]}});
+    let actions =
+        set(&[("One", vec![marked(rect(0)), hidden(1, 0)]), ("Batch", vec![marked(batch), hidden(2, 0)]), ("Missing", vec![rect(0), hidden(1, 0)])]);
+    let names = |s: &Session| -> Vec<bool> {
+        let layers = &s.active().unwrap().doc.layers;
+        layers[0].children().unwrap().iter().map(|node| node.name.as_deref() == Some("New")).collect()
+    };
+    let mut s = doc();
+    run_with(&mut s, "app.doScript('One', 'Set'); app.doScript('Batch', 'Set');", &actions).unwrap();
+    assert_eq!(names(&s), [true, true, false]);
+    let error = caught(&mut s, "app.doScript('Missing', 'Set')", &actions);
+    assert!(error.contains("a step that did not run before it"), "{error}");
+    assert_eq!(names(&s), [true, true, false, false], "the steps before it stay done");
+}
+
 #[test]
 fn do_script_skips_a_batch_selection_restoration_with_a_missing_target() {
     let restoration = json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true});

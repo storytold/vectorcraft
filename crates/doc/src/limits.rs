@@ -26,8 +26,9 @@ pub enum DocError {
 /// ([`crate::twist`]). Version 3: Color Halftone's Max Radius is in pixels of the raster effects
 /// resolution (older documents are converted on opening,
 /// [`crate::Document::migrate_halftone_radii`]). Version 4: Pucker & Bloat moves an anchor its whole
-/// amount of the way to the center ([`crate::Document::migrate_pucker_bloat`]).
-pub const FORMAT_VERSION: u32 = 4;
+/// amount of the way to the center ([`crate::Document::migrate_pucker_bloat`]). Version 5: a positive
+/// Scribble angle turns counterclockwise ([`crate::scribble`]).
+pub const FORMAT_VERSION: u32 = 5;
 
 /// Node, slice and asset ids are handed out below this: no document gets near it by counting, so
 /// larger ids in a file are damage (or made by hand) and the counter never follows them (#1718).

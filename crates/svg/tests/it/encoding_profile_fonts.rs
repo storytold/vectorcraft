@@ -600,6 +600,8 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
         assert!(!o.svg.contains("<text") && !o.svg.contains("@font-face"), "{why}: {}", o.svg);
         let warnings = carried_warnings(&o);
         assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
+        // A warning about a license names the font it is about.
+        assert_eq!(warnings[0].contains(&format!("{CARRIED} Regular")), why == "license", "{:?}", o.warnings);
     }
 }
 

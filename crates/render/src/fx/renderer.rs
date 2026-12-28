@@ -285,10 +285,12 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         // The least stroke width in the silhouette follows the full-size frame's pixels, and what the
         // symbols in it charged depends on how many objects around it share a charge between their draws.
-        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.can_draw_symbols().then_some(self.repeat_levels)));
+        // A raster made in made art counts all of its content, and one made outside it does not.
+        let levels = reads.can_draw_symbols().then_some(self.repeat_levels);
+        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), levels, self.in_made_art));
         let phase = f.type_phase(reads.text);
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
-        let work = self.work_state(content);
+        let work = self.work_state(content, f.opts.made_art);
         let tile_side = self.tile_side;
         // Content drawn from an image of what this frame needs makes a raster for this frame alone.
         let keeps = !content.part.cropped;
@@ -1280,6 +1282,12 @@ impl Renderer {
                 }
                 None if three_d => self.separate_group_three_d(f, symbols, a, &art),
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
+                None if matches!(a.kind, NodeKind::PlacedDocument(_)) => {
+                    // Geometry expands a placed read in the file's original inks. Its spot
+                    // swatches are available in the mounted document, as they were during expansion.
+                    let mounted = symbols.placed_resources();
+                    crate::proof::generated_colors(mounted.as_deref().unwrap_or(f.doc), f.opts, &art)
+                }
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
@@ -2416,7 +2424,7 @@ impl Renderer {
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
-        let made_start = self.made_drawn;
+        let made_start = self.made_art();
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
@@ -2481,7 +2489,10 @@ impl Renderer {
                 };
                 let view = (screen, around, over);
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
-                content.cache.and_then(|slot| self.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                // Each raster is measured from where the content starts, so it is reused from the same count.
+                content.cache.and_then(|slot| {
+                    self.drawing_again(made_start, |r| r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                })
             };
             if effects::render_allowance::refused()
                 || matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied))

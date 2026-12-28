@@ -24,11 +24,11 @@ pub(super) fn psd_info(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// What the PSD or PSB file `file` holds.
-fn tell(file: Source<'_>) -> Result<Value> {
+pub(super) fn tell(file: Source<'_>) -> Result<Value> {
     let file = PsdSource::from(file);
     let (i, comps) = (info(&file), psdcomps::comps(&file));
     file.check()?;
-    let i = i.map_err(err)?;
+    let i = i.map_err(|e| super::psd_comp_cancelled(&e).unwrap_or_else(|| err(e)))?;
     let (comps, comps_error): (Vec<Value>, _) = match comps {
         Ok(comps) => (comps.into_iter().map(|c| json!({"id": c.id, "name": c.name, "comment": c.comment})).collect(), None),
         Err(error) => {

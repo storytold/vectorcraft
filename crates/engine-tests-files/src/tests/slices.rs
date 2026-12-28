@@ -778,6 +778,27 @@ fn slices_survive_a_native_round_trip() {
     assert_eq!(s.doc().unwrap().doc.object_slices().len(), 2);
 }
 
+/// Both corners of a drawn slice land on locked ruler guides and follow the pointer with Allow
+/// Snapping off.
+#[test]
+fn a_drawn_slice_lands_on_a_locked_guide_until_allow_snapping_is_off() {
+    use vectorcraft_tools::{PointerEvent, PointerKind as K};
+    let mut s = session();
+    let view = ViewInfo { smart_guides: false, ..Default::default() };
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 17}));
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 113}));
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    s.select_tool("slice", view).unwrap();
+    for (allowed, expected) in [(true, [17.0, 10.0, 96.0, 50.0]), (false, [20.0, 10.0, 90.0, 50.0])] {
+        run(&mut s, "prefs.set", json!({"key": "allowSnapping", "value": allowed}));
+        for (k, x, y) in [(K::Down, 20.0, 10.0), (K::Drag, 50.0, 30.0), (K::Drag, 110.0, 60.0), (K::Up, 110.0, 60.0)] {
+            s.pointer(&PointerEvent::new(k, x, y), view).unwrap();
+        }
+        let id = s.doc().unwrap().doc.slices.last().unwrap().id;
+        assert_eq!(rect_of(&mut s, id.0), expected, "Allow Snapping {allowed}");
+    }
+}
+
 #[test]
 fn slice_tool_gestures_are_one_undo_step_each() {
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind as K, ToolKey};
