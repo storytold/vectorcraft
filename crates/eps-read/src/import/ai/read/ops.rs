@@ -1061,7 +1061,7 @@ impl<'a> Reader<'a> {
         // An object whose effects aren't all as its style has them isn't linked to that style.
         if left_out {
             self.warn(super::types::APPEARANCE_LEFT_OUT);
-        } else if !hidden && self.style_links.len() < MAX_NODES {
+        } else if !hidden && self.style_links.len() < self.node_room.most {
             self.style_links.push((id, style.to_string()));
         }
     }

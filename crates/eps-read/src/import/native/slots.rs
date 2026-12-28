@@ -61,17 +61,9 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)
         || note.ends_with(crate::import::text::UNMAPPED_CMAP)
-        || [
-            ART_LEFT_OUT,
-            SHOWN_ART_LEFT_OUT,
-            LAYERS_UNREAD,
-            DREW_DIFFERENTLY,
-            graphics::TOO_MUCH,
-            graphics::NO_MEMORY_FOR_ART,
-            graphics::FAR_AWAY,
-        ]
-        .iter()
-        .any(|n| note.starts_with(n))
+        || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
+            .iter()
+            .any(|n| note.starts_with(n))
 }
 
 /// Most text objects in the layers, and most pieces of type in one place on the page, that are matched

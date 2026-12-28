@@ -4967,7 +4967,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   read, with the same warning. This also applies when a different file of the same name is found beside the drawing.
   A copy with the same bytes can be read from its new location. That is VectorCraft's own rule. So is this one: a DXF or DWG drawing or an HP-GL plot
   that is read again because the artboard it is placed on changed since is placed there from what was first read of
-  each of its files that is gone or can't be read by then, with a warning that says so.
+  each of its files that is gone or can't be read by then, with a warning that says so. A drawing or plot of more than
+  64 MB is not kept in memory, so placing it gives an error when its file is gone or can't be read by then.
   The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
   to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
@@ -23500,6 +23501,14 @@ When the picture would hold an image that can't be decoded or whose pixels the d
 raster effect, the image is left out, and `warnings` carries "an image couldn't be decoded and is missing from the
 picture" once for all such images.
 
+An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for each 4 MB of the file, and reads up to
+16,777,216 pixels of brush tiles into patterns for each 4 MB. It leaves out the objects past the limit with a warning,
+and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
+readers of these formats also have limits on what one file may hold, and a warning says when a file reached one. A file
+that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
+a file of up to 64 MB in memory and reads a larger one from disk in parts. It reads a PICT file whole if its first
+bytes look like a FreeHand drawing. These limits are VectorCraft's own.
+
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,
 images and point type in the font the file names. Type keeps the file's character advances as tracking, with pair
@@ -23514,7 +23523,7 @@ line, as far as its advances reach (NULs' included), placed before the type. An 
 draws with EMF+ records is read from them. Hatched, pattern, texture and gradient brushes fill with a pattern named
 `Pattern 1`, `Pattern 2` and so on: its art is one image, the brush's tile, repeating from where the file starts it, and
 brushes with the same tile at the same size share a pattern. A tile of one color is a solid fill. One file makes at most
-1,000 patterns from at most 16,777,216 pixels of tiles; a brush past that, or whose tile is too small or too far away for
+1,000 patterns from at most 16,777,216 pixels of tiles for each 4 MB of it; a brush past that, or whose tile is too small or too far away for
 a pattern, fills with its average color, with one warning. So does a shape that takes more than 250,000 tiles.
 Clip regions and clip paths combine in every mode the formats have. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.
@@ -23589,7 +23598,8 @@ The highlight check reads only that color setting, so a highlight over colored a
 warning counts the images left out, among them QuickTime images in other formats and TIFF images with fax or JPEG
 compression, and doesn't name the format. Regions and images past the reader's limits are reported too. The images of
 one picture hold at most 40,000,000 pixels together. A picture cut short keeps what came before it with a warning, and one that draws nothing
-VectorCraft reads opens empty with a warning. A file that holds no picture is refused with "not a PICT file".
+VectorCraft reads opens empty with a warning. A file that holds no picture is refused with "not a PICT file". The limits
+on objects and pattern pixels under [EMF and WMF](#emf-and-wmf) apply.
 
 ```json
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/logo.pct","at":[300,200]}}}
@@ -23691,6 +23701,11 @@ given above.
 `SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
 (`IW`) does not clip the art, and hatched and patterned fills are filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".
+
+An import makes up to 1,048,576 objects and 4,000,000 path points for each 4 MB of the plot, and leaves out the rest
+with a warning. These limits are VectorCraft's own. In the web app they hold for the whole plot. A plot that passes the
+limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds a plot of up to
+64 MB in memory and reads a larger one from disk in parts.
 
 ```json
 {"name":"open_file","arguments":{"path":"/tmp/part.plt"}}

@@ -1662,7 +1662,7 @@ fn read_source(
         }
         Err(error) if format.id != "freehand" || !blames_the_file(&error) => Err(error),
         // Any settings noted were for the drawing that couldn't be read.
-        Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
+        Err(error) => picture_in(file)?.map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
 }
 
@@ -1684,17 +1684,24 @@ pub(super) fn blames_the_file(error: &EngineError) -> bool {
 
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and
 /// can't be read as one. Only decoding can settle a collision with a plausible but unreadable stream.
-fn picture_in(file: FileSource<'_>) -> Option<(&'static Format, reader::Read)> {
-    // The picture is read whole, so a file on disk past the limit of one chunk needs free memory for that.
-    let small = file.len() <= vectorcraft_freehand::Limits::default().max_input as u64;
-    let fits = small || !matches!(file, FileSource::File(_)) || need_memory(file.len()).is_ok();
-    if !fits || !vectorcraft_metafile::is_pict(file.head()) {
-        return None;
+/// Returns `Ok(None)` when no picture can be read or the PICT format is missing. Propagates
+/// whole-file read errors and errors from decoding such as cancellation or insufficient memory.
+pub(super) fn picture_in(file: FileSource<'_>) -> Result<Option<(&'static Format, reader::Read)>> {
+    if !vectorcraft_metafile::is_pict(file.head()) {
+        return Ok(None);
     }
-    let pict = super::format("pict")?;
-    let whole = file.whole().ok()?;
-    let (doc, warnings) = FontWait::current().waiting().run(|| super::metafile::import_pict(whole.head())).ok()?;
-    Some((pict, reader::Read::of(doc, warnings)))
+    let Some(pict) = super::format("pict") else { return Ok(None) };
+    // The picture is read whole, so a file on disk past the limit of one chunk needs free memory for that.
+    // Where the free memory isn't known, the error of the drawing says what the limit is.
+    if file.len() > vectorcraft_freehand::Limits::default().max_input as u64 && matches!(file, FileSource::File(_)) {
+        if file.len() > super::freehand_input_limit() as u64 {
+            return Ok(None);
+        }
+        need_memory(file.len())?;
+    }
+    let whole = file.whole()?;
+    let read = FontWait::current().waiting().run(|| super::metafile::pict_in(whole.head()))?;
+    Ok(read.map(|read| (pict, read)))
 }
 
 /// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]

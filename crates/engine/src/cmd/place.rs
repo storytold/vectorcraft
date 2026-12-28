@@ -593,6 +593,10 @@ fn load_psd_art(
     Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None })
 }
 
+/// Where [`load_into`] is told that vector art goes: the transform of an HP-GL plot when `apply` knows it, the
+/// document's coordinate limit, and the external references kept of a drawing.
+type PlacedAt<'a> = (Option<Affine>, f64, Option<&'a KeptXrefs>);
+
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
@@ -608,13 +612,13 @@ fn load_into(
     link_pdf: bool,
     given: Option<Given<'_>>,
     psd: &mut PsdPlaceInfo,
-    layout: (Option<Affine>, f64, Option<&KeptXrefs>),
+    layout: PlacedAt<'_>,
 ) -> Result<Loaded> {
     let bytes = match given {
-        Some(Given::File(file)) => return load_in_parts(p, cmd, board, file, layout.2),
+        Some(Given::File(file)) => return load_in_parts(p, cmd, board, file, layout),
         Some(Given::Bytes(bytes)) => Some(bytes),
         None => match fileio::importer::place_in_parts(p, cmd)? {
-            Some(file) => return load_in_parts(p, cmd, board, &file, layout.2),
+            Some(file) => return load_in_parts(p, cmd, board, &file, layout),
             None => None,
         },
     };
@@ -622,8 +626,8 @@ fn load_into(
 }
 
 /// [`load_into`] of `file`, which `p` names and whose reader takes the parts it needs: a DXF or DWG
-/// drawing, or else a VectorCraft document as an editable copy.
-fn load_in_parts(p: &Value, cmd: &str, board: Option<Rect>, file: &fileio::OpenFile, xrefs: Option<&KeptXrefs>) -> Result<Loaded> {
+/// drawing, an HP-GL plot, a metafile, or a VectorCraft document as an editable copy.
+fn load_in_parts(p: &Value, cmd: &str, board: Option<Rect>, file: &fileio::OpenFile, layout: PlacedAt<'_>) -> Result<Loaded> {
     let path = str_param(p, "path").ok_or_else(|| bad(cmd, "give path"))?;
     // The roots in force now still apply to a file opened earlier.
     #[cfg(not(target_arch = "wasm32"))]
@@ -636,14 +640,44 @@ fn load_in_parts(p: &Value, cmd: &str, board: Option<Rect>, file: &fileio::OpenF
         return Err(bad(cmd, LAYER_COMP_ONLY));
     }
     check_crop(opts.crop, cmd)?;
-    if !fileio::importer::is_drawing(format.id) {
+    if document::is_native(path, file.head()) {
         let a = document::native_art(path, FileSource::File(file), page as u32, opts.crop == CropTo::Bounding, cmd)?;
         return Ok(editable_copy(name, format, a));
     }
     let of = VectorFile { name: path, path: Some(path), file: FileSource::File(file), format };
-    let anchored = opts.dxf.fit || !opts.dxf.center;
-    let read = read_vector(&of, opts.dxf, anchored, xrefs, cmd)?;
+    let read = read_placed_vector(p, &of, opts.dxf, board, layout, cmd)?;
     place_vector(p, cmd, name, read, page, opts.crop != CropTo::Bounding)
+}
+
+/// Reads the vector art of `of` that `file.place`'s params `p` place, as [`load_into`] is told where: an HP-GL
+/// plot for the place it goes to, any other file by [`read_vector`].
+fn read_placed_vector(
+    p: &Value,
+    of: &VectorFile<'_>,
+    dxf: vectorcraft_cad::ImportOptions,
+    board: Option<Rect>,
+    (placed, limit, xrefs): PlacedAt<'_>,
+    cmd: &str,
+) -> Result<VectorRead> {
+    if of.format.id != "hpgl" {
+        let anchored = fileio::importer::is_drawing(of.format.id) && (dxf.fit || !dxf.center);
+        return read_vector(of, dxf, anchored, xrefs, cmd);
+    }
+    // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
+    // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
+    // places it.
+    let placed = match placed {
+        Some(m) => Some(m),
+        None => hpgl_placed(p, board, cmd)?,
+    };
+    let read = vectorcraft_cad::hpgl::import_to_place_with_limit(of.file, placed, limit);
+    // A file that changed meanwhile can look like something else.
+    of.file.finish()?;
+    let i = read.map_err(|e| match e {
+        vectorcraft_cad::hpgl::ReadError::Source(e) => e.into(),
+        vectorcraft_cad::hpgl::ReadError::Plot(why) => bad(cmd, why),
+    })?;
+    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new() })
 }
 
 /// The options that `file.place`'s params `p` give the reader of a file. A drawing is fitted to the
@@ -722,7 +756,7 @@ fn load_whole(
     link_pdf: bool,
     given: Option<&Arc<Vec<u8>>>,
     psd: &mut PsdPlaceInfo,
-    (placed, limit, xrefs): (Option<Affine>, f64, Option<&KeptXrefs>),
+    layout: PlacedAt<'_>,
 ) -> Result<Loaded> {
     let src = fileio::importer::place_source(p, cmd, given)?;
     let name = fileio::file_name(src.name);
@@ -852,21 +886,8 @@ fn load_whole(
         let (natural, warnings) = (s.frame, s.warnings.clone());
         return Ok(Loaded { name, format, art: Art::Document(Box::new(s), link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
-    let anchored = fileio::importer::is_drawing(format.id) && (opts.dxf.fit || !opts.dxf.center);
-    let read = if format.id == "hpgl" {
-        // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
-        // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
-        // places it.
-        let placed = match placed {
-            Some(m) => Some(m),
-            None => hpgl_placed(p, board, cmd)?,
-        };
-        let i = vectorcraft_cad::hpgl::import_to_place_with_limit(&src.bytes, placed, limit).map_err(|e| bad(cmd, e))?;
-        VectorRead { doc: i.document, warnings: i.warnings, format, images: None, inks: BTreeMap::new() }
-    } else {
-        let of = VectorFile { name: src.name, path: src.path, file: FileSource::Shared(&src.bytes), format };
-        read_vector(&of, opts.dxf, anchored, xrefs, cmd)?
-    };
+    let of = VectorFile { name: src.name, path: src.path, file: FileSource::Shared(&src.bytes), format };
+    let read = read_placed_vector(p, &of, opts.dxf, board, layout, cmd)?;
     place_vector(p, cmd, name, read, page, crop)
 }
 
@@ -1943,11 +1964,16 @@ impl PlaceJob {
     /// Whether `file` passes the named HP-GL format check or the DXF or DWG drawing info check.
     fn can_be_read(file: &KeptFile, format: &str) -> bool {
         let source = match file {
-            KeptFile::Bytes(bytes) if format == "hpgl" => return vectorcraft_cad::hpgl::is_named_hpgl(bytes),
             KeptFile::Bytes(bytes) => FileSource::Shared(bytes),
             KeptFile::OnDisk(file) => FileSource::File(file),
         };
-        vectorcraft_cad::info_of(source).is_ok() && source.finish().is_ok()
+        let reads = if format == "hpgl" {
+            // Of a plot on disk, the first bytes told the format when it was opened.
+            vectorcraft_cad::hpgl::is_named_hpgl(source.head())
+        } else {
+            vectorcraft_cad::info_of(source).is_ok()
+        };
+        reads && source.finish().is_ok()
     }
 
     /// The file `first` was read from, read again: a DXF or DWG drawing laid out on `target`, or an HP-GL
