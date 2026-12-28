@@ -122,6 +122,34 @@ fn a_pattern_tile_with_more_gradients_than_a_dictionary_holds_goes_in_several_fo
     }
 }
 
+/// The tiles of a pattern drawn inline, with one gradient each, share forms.
+#[test]
+fn more_tiles_than_a_dictionary_holds_go_in_several_forms() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Dot", gradient_dots(&mut d, 1, 1.5));
+    pattern.tile = Rect::new(0.0, 0.0, 2.0, 2.0);
+    d.patterns.push(pattern);
+    let mut paint = vectorcraft_doc::pattern::pattern_paint("Dot");
+    let Paint::Pattern { xf, .. } = &mut paint else { panic!("expected a pattern") };
+    *xf = craft_geom::Affine::translate((2e9, 0.0));
+    // 80 by 60 tiles.
+    let area = shapes::rectangle(Rect::new(0.5, 0.5, 159.5, 119.5));
+    let art = Node::path(d.alloc_id(), area, Appearance::basic(paint, Paint::None, 0.0));
+    let id = d.insert(d.default_layer(), 0, art).unwrap();
+    let opts = options(json!({"compatibility": "1.4"}));
+
+    let bytes = export(&d, &opts).unwrap();
+
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("/PatternType 1"), "the tiles are drawn inline");
+    let forms = text.matches("/Subtype/Form").count();
+    assert!((2..=100).contains(&forms), "{forms} forms");
+
+    // Tiles that blend with the page one after another stay in its stream.
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    assert_eq!(export(&d, &opts).unwrap_err(), crate::export::too_many_resources(&opts.settings));
+}
+
 #[test]
 fn a_knockout_group_with_more_gradients_than_a_dictionary_holds_cannot_be_split() {
     let mut d = Document::new(200.0, 200.0);

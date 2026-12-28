@@ -2738,8 +2738,11 @@ impl Exporter<'_> {
         let mut cuts_fit = true;
         // The objects looked at for strokes that get an even width, once for all the tiles.
         let mut evened = HashSet::new();
-        for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
-            let instance = at * def.instance_xf(o);
+        let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
+        // Keeps each tile object separate in a knockout group.
+        let can_split = !s.compositing().knocks_out;
+        self.stream_objects(s, offsets.len(), can_split, |ex, s, k| {
+            let instance = at * def.instance_xf(offsets[k]);
             for run in &runs {
                 let placed = instance * Affine::translate(run.origin);
                 let local_area = placed.inverse().transform_rect_bbox(area);
@@ -2748,15 +2751,13 @@ impl Exporter<'_> {
                 for same in fits.chunk_by(|a, b| a == b) {
                     let (art, rest) = remaining.split_at(same.len());
                     remaining = rest;
-                    // Keeps each tile object separate in a knockout group.
-                    let can_split = !s.compositing().knocks_out;
                     if same[0] {
-                        (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                        (ex.mounted_origin, ex.tile_placement) = (run.origin, placement * placed);
                         let moved = placed != Affine::IDENTITY;
                         if moved {
                             s.push_transform(&xf(placed));
                         }
-                        self.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                        ex.stream_objects(s, art.len(), can_split, |ex, s, i| {
                             let (n, _) = &art[i];
                             let page = shown.map_or(Some(local_area), |shown| ex.tile_page(n, placed, shown));
                             ex.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
@@ -2766,8 +2767,8 @@ impl Exporter<'_> {
                         }
                     } else {
                         let origin = if instance.with_translation(Vec2::ZERO) == Affine::IDENTITY { -instance.translation() } else { Vec2::ZERO };
-                        (self.mounted_origin, self.tile_placement) = (origin, placement);
-                        self.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                        (ex.mounted_origin, ex.tile_placement) = (origin, placement);
+                        ex.stream_objects(s, art.len(), can_split, |ex, s, i| {
                             let (n, _) = &art[i];
                             let n = ex.place_tile_object(n, (placed, instance), (&slices, &mut cuts_fit), &mut evened);
                             let page = shown.map_or(Some(area), |shown| ex.tile_page(&n, Affine::IDENTITY, shown));
@@ -2776,7 +2777,7 @@ impl Exporter<'_> {
                     }
                 }
             }
-        }
+        });
         self.open_symbols = open_symbols;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
@@ -3477,9 +3478,8 @@ impl Exporter<'_> {
             let tagging = std::mem::take(&mut ex.tagging);
             // The brush art of a clear stroke shows nothing.
             ex.with_unseen(st.opacity <= 0.0, |ex| {
-                for piece in &art {
-                    ex.node(s, piece, page, false);
-                }
+                let can_split = !s.compositing().knocks_out;
+                ex.stream_objects(s, art.len(), can_split, |ex, s, i| ex.node(s, &art[i], page, false));
             });
             (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
             ex.tagging = tagging;

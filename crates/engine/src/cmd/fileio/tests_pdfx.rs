@@ -393,7 +393,8 @@ fn a_flat_pdf_file_keeps_the_image_under_a_see_through_panel() {
         // Beside both panels and in both.
         let shown = [(54, 60), (125, 75), (90, 106), (80, 65)].map(|(x, y)| (kept.pixel(x, y), redrawn.pixel(x, y)));
         for (a, b) in shown {
-            assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 3), "{mode}: {shown:?}");
+            let difference = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(difference <= 3, "{mode}: {shown:?}");
         }
     }
 }

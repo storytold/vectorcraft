@@ -612,5 +612,8 @@ mod tests {
         let error = done.unwrap_err().to_string();
         assert!(error.contains(set.compatibility.label()) && error.contains("4,095") && error.contains("divide it"), "{error}");
         assert_eq!(runs, [false, true]);
+        let (done, runs) = written([too_long(), Some(krilla::error::LimitError::TooLargeFloat)]);
+        assert_eq!(done.unwrap_err(), limit(krilla::error::LimitError::TooLargeFloat));
+        assert_eq!(runs, [false, true]);
     }
 }

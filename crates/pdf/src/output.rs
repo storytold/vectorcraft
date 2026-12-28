@@ -327,8 +327,9 @@ pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
 }
 
-/// Whether `set` writes the RGB images of CMYK document `doc` in the inks that the color settings
-/// give them: a CMYK destination in the document's own profile, with the same intent.
+/// Whether `set` writes the RGB images of `doc`, in either color mode, in the inks that the color
+/// settings give them: a CMYK destination in the document's own CMYK profile, with the same rendering
+/// intent and black point compensation.
 pub fn separates_images_as_shown(doc: &Document, set: &PdfSettings) -> bool {
     let own = |out: &ColorOut, dest: &Cms| {
         let profiles = out.source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());

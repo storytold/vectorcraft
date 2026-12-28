@@ -862,6 +862,8 @@ fn plan_keeping(
     let mut backdrops = vec![];
     // What [`colored_cells`] found for the images looked at, by their bytes.
     let file_colors = std::cell::RefCell::new(HashMap::new());
+    // The outlines of the clipping paths around those images, and how many lines the others can have.
+    let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -942,17 +944,17 @@ fn plan_keeping(
         let drawn_under = |i: usize| backdrop && Some(layer_state(src, roots[i])) == state && !blends(i) && drawn_plainly(i);
         // The opaque images at the bottom stay as they are, with an image of the see-through art over
         // them, in a file that can hold both.
-        let mut stays = 0;
-        if o.keeps_images && under.is_empty() && !preserve_source_order {
+        let images = || {
             let opaque = |i: usize| {
                 let around = || clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c));
                 !see_through[i] && drawn_under(i) && !in_knockout(i) && !reads_backdrop(&plain[i]) && !around().any(clip_paints)
             };
             let image = |i: usize, over: Rect| {
-                let [line_art, gradients] = [o.line_art_ppi, o.gradient_ppi].map(|ppi| raster_scale(over, ppi.max(1.0)));
+                let [line_art, gradients] = [o.line_art_ppi, o.gradient_ppi].map(|ppi| raster_scale(over, ppi));
                 let sharper = o.downsamples_images.filter(|&limits| stays_sharper(line_art * 72.0, limits));
                 let takes = |im: &ImageObject, blob: &ImageBlob, area: [Point; 4]| {
-                    if sharper.is_some_and(|limits| downsamples_image(im, limits)) {
+                    let pixels = || blob.pixel_size().unwrap_or((im.width, im.height));
+                    if sharper.is_some_and(|limits| downsamples_image(im, pixels(), limits)) {
                         return false;
                     }
                     let mut found = file_colors.borrow_mut();
@@ -962,13 +964,19 @@ fn plan_keeping(
                 // The image made of the flat art reaches a pixel further, in the largest it can have.
                 let px = 1.0 / line_art.min(gradients);
                 let r = over.inflate(2.0 * px, 2.0 * px);
-                let shown = clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c)?.clipping_path()).all(|clip| clip_holds(clip, r));
+                let shows = |clip: &Arc<Node>| {
+                    let (known, most_lines) = &mut *image_clips.borrow_mut();
+                    let outline = known.entry(clip.id).or_insert_with(|| clip_reach(clip, most_lines));
+                    outline.as_ref().is_some_and(|(outline, rule)| outline.surrounds(r, *rule))
+                };
+                let shown = clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c)?.clipping_path()).all(shows);
                 shown && draws_image_under(&sc.doc, &plain[i], r, &takes)
             };
-            stays = images_below(&g, &reaches, opaque, image);
-            under = g.drain(..stays).collect();
-            out.kept.extend(under.iter().map(|&i| roots[i]));
-        }
+            images_below(&g, &reaches, opaque, image)
+        };
+        let stays = (o.keeps_images && under.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
+        under.extend(g.drain(..stays));
+        out.kept.extend(under.iter().take(stays).map(|&i| roots[i]));
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
@@ -1024,7 +1032,7 @@ fn plan_keeping(
                 images: cmyk && !o.process_images && (o.makes_ink_images(src) || o.clips_opaque_images()),
                 names: vec![],
             });
-            let stays = if stays > 0 { plain.len() - g.len() } else { 0 };
+            let stays = usize::from(stays > 0) * (plain.len() - g.len());
             flatten_group((&plain.iter().collect::<Vec<_>>(), stays), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
         });
         vectorcraft_doc::cancel::check()?;
@@ -2272,10 +2280,11 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
     Some((inside.to_vec(), under.to_vec()))
 }
 
-/// Whether clipping path `clip` shows all of `r`.
-fn clip_holds(clip: &Node, r: Rect) -> bool {
-    let Some((outline, rule)) = effects::clip_outline(clip) else { return false };
-    ClipReach::new(&PathData::from_bezpath(&outline), &mut MAX_LINES.clone()).is_some_and(|clip| clip.surrounds(r, rule))
+/// The outline and the fill rule of clipping path `clip`, whose lines are taken from `most_lines`.
+/// `None` when it takes more or has none.
+fn clip_reach(clip: &Node, most_lines: &mut usize) -> Option<(ClipReach, FillRule)> {
+    let (outline, rule) = effects::clip_outline(clip)?;
+    Some((ClipReach::new(&PathData::from_bezpath(&outline), most_lines)?, rule))
 }
 
 /// Whether `n` shows one accepted image across `r`, including through clips.
@@ -2287,7 +2296,8 @@ fn draws_image_under(doc: &Document, n: &Node, r: Rect, takes: &dyn Fn(&ImageObj
     let NodeKind::Image(im) = &n.kind else {
         let mut drawn = n.children().into_iter().flatten().filter(|c| c.visible && !c.is_clipping_path());
         let (Some(only), None) = (drawn.next(), drawn.next()) else { return false };
-        return n.clipping_path().is_none_or(|clip| clip_holds(clip, r)) && draws_image_under(doc, only, r, takes);
+        let holds = |clip: &Arc<Node>| clip_reach(clip, &mut MAX_LINES.clone()).is_some_and(|(outline, rule)| outline.surrounds(r, rule));
+        return n.clipping_path().is_none_or(holds) && draws_image_under(doc, only, r, takes);
     };
     if Document::color_mask_of(n).is_some() || vectorcraft_doc::overprint::is_colorized_image(n) || im.xf.determinant() == 0.0 {
         return false;
@@ -2303,11 +2313,12 @@ fn rect_quad(r: Rect) -> [Point; 4] {
     [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from)
 }
 
-/// Checks whether PDF downsampling reduces either side at the image's placed size.
-fn downsamples_image(im: &ImageObject, (to, above): (f64, f64)) -> bool {
+/// Whether a file that writes images with more than `above` pixels per inch at `to` has fewer pixels
+/// of image `im`, which has `pixels`, at its placed size.
+fn downsamples_image(im: &ImageObject, pixels: (u32, u32), (to, above): (f64, f64)) -> bool {
     let [a, b, c, d, ..] = im.xf.as_coeffs();
-    let sides = [(f64::from(im.width), a.hypot(b)), (f64::from(im.height), c.hypot(d))];
-    let sides = sides.map(|(px, scale)| (px, 72.0 / scale));
+    let placed = [f64::from(im.width) * a.hypot(b), f64::from(im.height) * c.hypot(d)];
+    let sides = [(f64::from(pixels.0), placed[0]), (f64::from(pixels.1), placed[1])].map(|(px, size)| (px, px * 72.0 / size));
     sides.iter().any(|&(_, ppi)| ppi.is_finite() && ppi > above)
         && sides.iter().any(|&(px, ppi)| ppi.is_finite() && ppi > to && (px * to / ppi).round().max(1.0) < px)
 }
