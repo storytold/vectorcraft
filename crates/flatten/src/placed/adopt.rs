@@ -635,11 +635,55 @@ impl<'a, T> Held<'a, T> {
 
 /// Prefer the original name, then only canonical numbered variants from `unique_name`, which
 /// start with `stem`. Another incoming name is never stolen.
-fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, same: impl Fn(&T) -> bool) -> Option<String> {
-    if held.definitions.get(base).is_some_and(&same) {
+fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, mut same: impl FnMut(&T) -> bool) -> Option<String> {
+    if held.definitions.get(base).is_some_and(&mut same) {
         return Some(base.to_string());
     }
     held.numbered.get(stem)?.values().find(|(_, definition)| same(definition)).map(|(name, _)| name.to_string())
+}
+
+/// Reuse an already-imported variant and base when the base draws the variant, which in turn
+/// refers to the base only for editing. Compare both definitions with both proposed names in force.
+fn reuse_variant_pair(
+    name: &str,
+    base: &str,
+    [dst, src]: [&Document; 2],
+    held: &HeldResources<'_>,
+    symbols: &mut Renames,
+    [images, patterns, brushes, swatches, rasters, designs]: [&Renames; 6],
+) -> bool {
+    // A resource the plan can copy under its original name keeps that name.
+    let proposed = |key: &str| symbols.get(key).filter(|(name, copy)| *copy && name.as_deref() != Some(key)).cloned();
+    let (Some(variant_plan), Some(base_plan)) = (proposed(name), proposed(base)) else { return false };
+    let Some((source, source_base)) = src.symbols.iter().find(|s| s.name == name).zip(src.symbols.iter().find(|s| s.name == base)) else {
+        return false;
+    };
+    matching_name(name, name, &held.symbols, |target| {
+        let Some(variant) = adopted_variant(dst, held.destination_variants, target) else { return false };
+        let base_name = &variant.of;
+        if matching_name(base, base, &held.symbols, |s| s.name == *base_name).is_none() {
+            return false;
+        }
+        let Some(target_base) = held.symbols.definitions.get(base_name) else { return false };
+        symbols.insert(name.to_owned(), (Some(target.name.clone()), false));
+        symbols.insert(base.to_owned(), (Some(base_name.clone()), false));
+        let maps = [images, &*symbols, patterns, brushes, swatches, rasters, designs];
+        let matches = |source: &Symbol, target: &Symbol| {
+            let mut incoming = Symbol { name: target.name.clone(), ..source.clone() };
+            refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
+            same_symbol(dst, target, &incoming) && SymbolOptions::of(dst, &target.name) == SymbolOptions::of(src, &source.name)
+        };
+        if held.incoming_variants.get(name).and_then(|v| remap_variant(v, symbols)).as_ref() == Some(variant.as_ref())
+            && matches(source, target)
+            && matches(source_base, target_base)
+        {
+            return true;
+        }
+        symbols.insert(name.to_owned(), variant_plan.clone());
+        symbols.insert(base.to_owned(), base_plan.clone());
+        false
+    })
+    .is_some()
 }
 
 /// The symbols, patterns, brushes and graph designs that a document holds.
@@ -778,9 +822,31 @@ fn reuse_remapped_resources(
         brushes: Held::new(dst_definitions.brushes, listed(&used.brushes)),
         designs: Held::new(dst_definitions.designs, listed(&used.graph_designs)),
     };
-    while let Some(key) = ready.pop_first() {
+    loop {
+        let Some(key) = ready.pop_first() else {
+            for key in &pending {
+                let Some(variant) = (key.0 == ResourceKind::Symbol).then(|| used.variants.get(&key.1)).flatten() else { continue };
+                let base = (ResourceKind::Symbol, variant.of.clone());
+                if waiting.get(key) == Some(&1)
+                    && waiting.get(&base) == Some(&1)
+                    && parents.get(key).is_some_and(|parents| parents.contains(&base))
+                    && parents.get(&base).is_some_and(|parents| parents.contains(key))
+                    && reuse_variant_pair(&key.1, &base.1, [dst, src], &held, symbols, [fixed[0], patterns, brushes, fixed[1], fixed[2], designs])
+                {
+                    ready.extend([key.clone(), base]);
+                }
+            }
+            if ready.is_empty() {
+                break;
+            }
+            continue;
+        };
+        if !pending.remove(&key) {
+            continue;
+        }
         let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1], fixed[2], &*designs];
-        if let Some(name) = reusable_name(&key, dst, src, src_brushes, &held, maps) {
+        let reused_pair = key.0 == ResourceKind::Symbol && symbols.get(&key.1).is_some_and(|(_, copy)| !copy);
+        if !reused_pair && let Some(name) = reusable_name(&key, dst, src, src_brushes, &held, maps) {
             let map = match key.0 {
                 ResourceKind::Symbol => &mut *symbols,
                 ResourceKind::Pattern => &mut *patterns,
@@ -3258,6 +3324,32 @@ mod naming_tests {
         let copy = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
         assert_eq!(copy.art.children().unwrap()[1].appearance.effects[0].params["radius"].as_f64(), Some(4.0));
         assert!(target.symbol_variant(symbol).is_none(), "the base with the smaller blur cannot rebuild this art");
+    }
+
+    #[test]
+    fn repeated_placement_reuses_a_base_that_draws_its_own_changed_variant() {
+        let square =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            Symbol { name: "Star".into(), art: Arc::new(square.clone()), dynamic: false },
+            Symbol { name: "Card".into(), art: Arc::new(instance("Changed")), dynamic: true },
+            Symbol { name: "Changed".into(), art: Arc::new(instance("Star")), dynamic: true },
+        ]);
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![], symbol: "Star".into(), scale: [1.0; 2] }] };
+        source.set_symbol_variant("Changed", Some(&variant));
+        assert!(source.variant_holds(&source.symbols[2].art, &variant));
+
+        let mut target = Document::new(20.0, 20.0);
+        target.symbols.extend(["Card", "Changed"].into_iter().map(|name| Symbol { name: name.into(), art: Arc::new(square.clone()), dynamic: true }));
+        for _ in 0..2 {
+            let mut art = [instance("Card")];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+            assert_eq!(symbol, "Card 2");
+            assert_eq!(target.symbol_variant("Changed 2").unwrap().of, "Card 2");
+            assert_eq!(target.symbols.len(), 5, "both definitions are reused together");
+        }
     }
 
     /// A file with symbols `Star`, `Star 2`… of a square in `color`, or, `nested`, of an instance of
