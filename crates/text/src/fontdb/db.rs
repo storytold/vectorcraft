@@ -62,7 +62,12 @@ impl FontDb {
     fn system() -> Self {
         let db = Self::new(system_catalog());
         #[cfg(not(target_arch = "wasm32"))]
-        let db = Self { follows_app_dirs: true, ..db };
+        let db = {
+            // The generic constructor also configures custom catalogs. Publish
+            // a single fresh system snapshot before exposing this database.
+            super::dirs::refresh_app_dirs(&db.catalog);
+            Self { follows_app_dirs: true, ..db }
+        };
         db
     }
 

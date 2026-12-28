@@ -157,8 +157,15 @@ fn follow_app_dirs() {
 /// file as it opens it, since a folder may change during its walk.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn refresh_app_dirs(catalog: &Catalog) {
+    // The pinned catalog has separate setters. Serialize all publishers and
+    // withdraw the previous folders before replacing their confinement. A
+    // concurrent scan may temporarily see no app folders, never the old ones
+    // with the new roots. A later change check will notice missing folders.
+    static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _update = UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dirs = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let roots = dirs.for_scan();
+    catalog.set_app_dirs(Vec::new());
     catalog.set_confined_dirs(if dirs.confined.is_some() { roots.clone() } else { Vec::new() });
     catalog.set_app_dirs(app_font_dir().map(Path::to_path_buf).into_iter().chain(roots).collect());
 }
