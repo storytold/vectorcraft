@@ -24911,7 +24911,24 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
+A blend of version 9 and later opens as a live blend, as `object.blend.make` makes, with its step count. The objects
+it runs between are its key objects and stay editable, and the steps pair their outlines from the points where the
+drawing starts them. Hidden steps between hidden objects open as one hidden blend, and locked steps between locked
+objects lock the blend. A lock on the steps alone is dropped with a warning. A blend along a path follows a copy of that
+path, between the points nearest the centers of its objects. An object whose center is more than 0.5 points off the path
+bends the copy to that center, with a warning. If the path cannot be used, the blend stays live with its steps in a
+straight line and a warning. From version 23 the accelerations become the easing and the color shift whose middle
+step lies nearest the drawing's. The turns of the steps and their colors around the hue circle are not kept.
+A warning names these changes, and an object acceleration
+always eases the sizes with the places. When the blends between three or more objects have different step counts, paths,
+accelerations or flags, each run of equal ones opens as a blend of its own, with a warning; of the object two blends share, the
+upper one has a hidden copy. If the shared object cannot be copied, the steps above it are left out with a warning.
+The steps are also left out, with a warning, when they are hidden and one of their objects shows, when one of their
+objects is left out, or when the blend is nested deeper than the 32 levels a document holds. The objects stay in
+their place. Each live blend keeps its requested step count and draws fewer steps with a warning if it would exceed
+100,000 steps, including steps from blends nested in its key objects and generated steps.
+
+Text of versions before 7, blends of versions before 9, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
 without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
@@ -30523,8 +30540,10 @@ long and thin that, in its own proportions, a side is less than 0.1% of the surf
 - `object.mockup.release {id?}` gives the photo and the flat artwork back.
 - `object.mockup.info {id?}` answers the photo's and the envelope's ids and the settings.
 
-`id` names a Mockup or an object in it; without it the selected Mockup is used. The artwork itself is edited with
-`object.envelope.editContents` on the envelope, and follows the photo when the photo is moved, scaled, stretched or turned.
+`id` names a Mockup or an object in it; without it the selected Mockup is used. To edit the
+artwork itself, select the envelope with `select.set {ids: [artwork]}`, where `artwork` is the id that
+`object.mockup.make` and `object.mockup.info` answer, and then run `object.envelope.editContents {editing: true}`. The
+artwork follows the photo when the photo is moved, scaled, stretched or turned.
 When `object.cropImage` crops the photo, the artwork stays where it lies. A crop that would leave the surface more than
 the width or height of the cropped photo away from it is an error. A saved Mockup whose artwork has no place on its
 surface opens as a plain group with the artwork as it was drawn.

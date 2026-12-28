@@ -454,6 +454,32 @@ mod tests {
         assert_eq!(t.pointer(&later, &ev(PointerKind::Up, to)), vec![]);
     }
 
+    /// A press that first puts a typed value into the document drags the handle from where it lies
+    /// after that, over the other corners as they are then.
+    #[test]
+    fn a_press_that_changes_the_document_drags_the_handle_as_it_is_now() {
+        let (d, id, s) = mockup_doc();
+        let p = paint();
+        let mut after = d.clone();
+        after.node_mut(id).unwrap().extras_mut().mockup.as_mut().unwrap().corners[1] = Point::new(0.7, 0.3);
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&after, &s, &p) };
+        let corner = Point::new(300.0, 100.0);
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        let a = t.pointer(&now, &ev(PointerKind::Drag, corner + Vec2::new(30.0, 10.0)));
+        let corners = &previewed(&a)["corners"];
+        assert!(close(&corners[1][0], 310.0) && close(&corners[1][1], 130.0), "{corners}");
+        assert!(corners[2].is_null(), "the other corners stay as the document has them: {corners}");
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, corner + Vec2::new(30.0, 10.0))), vec![Action::Commit]);
+
+        // A Mockup that the change locked has no handle left to drag.
+        after.node_mut(id).unwrap().locked = true;
+        let now = ToolContext { revision: (0, 2), ..cx(&after, &s, &p) };
+        assert_eq!(t.press_shown(&shown, &now, &ev(PointerKind::Down, corner)), vec![]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Drag, corner + Vec2::new(30.0, 10.0))), vec![]);
+    }
+
     #[test]
     fn a_click_on_a_handle_changes_nothing_and_only_an_editable_mockup_has_handles() {
         let (mut d, id, s) = mockup_doc();

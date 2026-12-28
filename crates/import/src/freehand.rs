@@ -3,7 +3,7 @@
 //! never written back.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hasher as _};
 use std::rc::Rc;
@@ -18,13 +18,14 @@ use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, add_pattern};
 use vectorcraft_doc::swatches::colorizes_transparency;
 use vectorcraft_doc::text::{CHAR_SPACING, CharStyle, INLINE_MAX_SCALE, InlineArt, MAX_AKI, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, png_with_clip, raster_image_shared};
 use super::ppi::png_chunks;
 use super::{pcxread, psdread, pxrread, tgaread};
 use crate::Result;
+use crate::blend_depth::{UNBLENDED, unblend_deep};
 use crate::load::{kept_unread, readable_and_kept};
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
@@ -199,9 +200,10 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
-        let mut deep = unblend_deep(&mut self.doc.layers, 1);
+        // This import copies no objects into its blends.
+        let mut deep = unblend_deep(&mut self.doc.layers, 1, &mut HashSet::new());
         for pattern in &mut self.doc.patterns {
-            deep |= unblend_deep(&mut pattern.art, 1);
+            deep |= unblend_deep(&mut pattern.art, 1, &mut HashSet::new());
         }
         if deep {
             self.warn(UNBLENDED);
@@ -652,7 +654,7 @@ impl Builder {
         let around = std::mem::replace(&mut self.pattern_levels, 0);
         let mut nodes: Vec<_> = shape.items.iter().filter_map(|item| self.item(item)).collect();
         let pattern_levels = std::mem::replace(&mut self.pattern_levels, around);
-        if unblend_deep(&mut nodes, 1) {
+        if unblend_deep(&mut nodes, 1, &mut HashSet::new()) {
             self.warn(UNBLENDED);
         }
         let art = match nodes.pop() {
@@ -697,40 +699,6 @@ pub fn seat_shape(run: &mut TextRun) {
     if let Some(art) = run.inline.as_mut().filter(|art| art.symbol.starts_with(SHAPE_SYMBOL)) {
         seat(art, &run.style);
     }
-}
-
-/// The warning for the blends that [`unblend_deep`] takes apart.
-const UNBLENDED: &str = "blends nested too deep were drawn without their steps";
-
-/// Put the objects of a blend in `nodes` (each `depth` deep) in its place when they reach past
-/// [`MAX_DEPTH`]. That gives them back the level the blend takes, so that the depth limit
-/// ([`Document::limit_depth`]) merges no more than it would without the blend. Returns whether
-/// there was such a blend.
-fn unblend_deep(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
-    let mut found = false;
-    let mut kept = Vec::with_capacity(nodes.len());
-    for mut n in std::mem::take(nodes) {
-        if let NodeKind::Blend { children, .. } = &n.kind
-            && depth + levels(&n) > MAX_DEPTH + 1
-        {
-            kept.extend(children.iter().cloned());
-            found = true;
-            continue;
-        }
-        if n.children().is_some()
-            && let Some(children) = Arc::make_mut(&mut n).children_mut()
-        {
-            found |= unblend_deep(children, depth + 1);
-        }
-        kept.push(n);
-    }
-    *nodes = kept;
-    found
-}
-
-/// How many levels of objects `n` has: 1 without objects in it.
-fn levels(n: &Node) -> usize {
-    1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
 }
 
 /// Whether `n` is anything but a group with nothing in it, or with only such groups. An image that
@@ -983,6 +951,8 @@ fn path_data(path: &FhPath) -> PathData {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::MAX_DEPTH;
+
     use super::super::tests_psdread;
     use super::*;
 

@@ -17,7 +17,7 @@ use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
 
-use super::pathops::Beside;
+use super::pathops::{Beside, as_one_key};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_or_selection, checked_ids_param, cmd, finite_numbers, has_doc, number_or,
     object_param, text_param,
@@ -458,6 +458,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => out.push(Arc::unwrap_or_clone(member)),
             }
         }
+        // A blend keeps one key in the Mockup's place.
+        let out = as_one_key(d, id, out);
         let ids: Vec<NodeId> = out.iter().map(|n| n.id).collect();
         let mut released = Beside::replacing(d, &[id]);
         released.put(d, id, out)?;

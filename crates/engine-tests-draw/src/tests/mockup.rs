@@ -609,6 +609,45 @@ fn locked_artwork_is_not_moved_or_replaced_and_is_released_locked() {
     assert!(s.doc().unwrap().doc.node(square).unwrap().locked);
 }
 
+/// A Mockup between the other objects of a blend is released as one group, so the blend steps between
+/// as many objects as before.
+#[test]
+fn releasing_a_mockup_in_a_blend_keeps_one_key() {
+    let (mut s, photo, square, id) = mockup();
+    let other = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [id.0, other.0], "steps": 1})).unwrap());
+    let keys = |s: &Session, id: NodeId| -> Vec<NodeId> { s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
+    assert_eq!(keys(&s, blend), [id, other]);
+
+    let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    let ids = keys(&s, blend);
+    let [group, last] = ids[..] else { panic!("{ids:?}") };
+    assert_eq!((released["ids"].clone(), last), (json!([group.0]), other));
+    assert_eq!(keys(&s, group), [photo, square]);
+}
+
+/// Artwork whose envelope is locked stays locked, also in the group that keeps the envelope's
+/// opacity, and artwork whose envelope is not locked stays editable.
+#[test]
+fn released_artwork_has_the_lock_of_its_envelope_with_any_opacity() {
+    for (locked, opacity) in [(false, 1.0), (true, 1.0), (true, 0.5)] {
+        let (mut s, photo, _, id) = mockup();
+        let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+        s.edit("Lock Mockup Envelope", |d, _| {
+            let n = d.node_mut(envelope).unwrap();
+            (n.locked, n.opacity) = (locked, opacity);
+            Ok(())
+        })
+        .unwrap();
+
+        let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+        let ids: Vec<NodeId> = released["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        let d = &s.doc().unwrap().doc;
+        let states: Vec<_> = ids.iter().map(|id| (*id == photo, d.node(*id).unwrap().locked)).collect();
+        assert_eq!(states, [(true, false), (false, locked)], "{locked} {opacity}");
+    }
+}
+
 #[test]
 fn replaced_artwork_keeps_the_center_and_its_own_proportions() {
     let (mut s, photo, square, id) = mockup();

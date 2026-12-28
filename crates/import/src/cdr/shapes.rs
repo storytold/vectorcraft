@@ -15,7 +15,7 @@ use super::fountain;
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::swatches::FreeSwatchNames;
-use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
+use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeId, NodeKind};
 
 /// The most nested groups mapped; the reader holds nesting well below it.
 const MAX_DEPTH: usize = 256;
@@ -122,6 +122,20 @@ pub(super) struct Builder {
     pub(super) line_heights: HashMap<(String, String), f64>,
     /// An editable fountain was kept without applying an unverified placement field.
     pub(super) fountain_approximated: bool,
+    /// The chains of blends between objects of the drawing.
+    pub(super) blends: super::blends::Chains,
+    /// The subpath and segment counts of shared blend paths.
+    pub(super) blend_path_costs: HashMap<*const cd::BlendPath, usize>,
+    /// Work left for key copies, searches along blend paths, and flattened spine points.
+    pub(super) blend_copies_left: usize,
+    /// A blend has settings that a live blend does not have or only comes near to.
+    pub(super) blends_approximated: bool,
+    /// The hidden copies of the objects that two live blends of one chain share.
+    pub(super) shared_copies: HashSet<NodeId>,
+    /// A lock on blend steps was dropped to keep a key editable.
+    pub(super) blend_step_locks_lost: bool,
+    /// The steps of a blend were left out.
+    pub(super) blend_steps_lost: bool,
     /// The arrowheads made for outlines.
     pub(super) arrows: super::arrows::Made,
     /// An arrowhead is on a stroke thinner than the least weight arrowheads are drawn at.
@@ -170,6 +184,13 @@ impl Builder {
             text_path_costs: HashMap::new(),
             line_heights: HashMap::new(),
             fountain_approximated: false,
+            blends: super::blends::Chains::new(),
+            blend_path_costs: HashMap::new(),
+            blend_copies_left: super::blends::MAX_COPIES,
+            blends_approximated: false,
+            shared_copies: HashSet::new(),
+            blend_step_locks_lost: false,
+            blend_steps_lost: false,
             arrows: super::arrows::Made::new(),
             thin_heads: false,
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
@@ -259,68 +280,77 @@ impl Builder {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(objects.len());
-        for o in objects.iter().rev() {
-            match o {
-                cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
-                cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
-                cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
-                cd::Object::Group { objects: kids, flags } => {
-                    out.extend(self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)));
-                }
-                // A clipping group whose clipping path keeps the container's paint: its fill
-                // behind the clipped objects and its outline over them.
-                cd::Object::Clip { container, objects } => {
-                    // A clipping path's stroke paints over the clipped objects, so an outline
-                    // behind the fill becomes a shape of its own below the clipping group, the
-                    // two in a group of their own.
-                    let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
-                    let clip = if behind {
-                        self.grouped(|b| b.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
-                    } else {
-                        self.grouped(|b| b.shape(container, to_doc, true))
-                    };
-                    let Some(clip) = clip else { continue };
-                    let mut children = vec![clip];
-                    let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
-                    children.extend(self.objects_at(objects, to_doc, depth + 1));
-                    if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
-                        self.frames_emptied = true;
-                    }
-                    // The outline takes its room after the clipped objects. The clipping path takes
-                    // no graded transparency, so its outline takes none.
-                    let outline = if behind {
-                        let only =
-                            cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..(**container).clone() };
-                        self.grouped(|b| b.shape(&only, to_doc, false))
-                    } else {
-                        None
-                    };
-                    let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
-                    // A see-through container's fill knocks out the outline behind it, so the two
-                    // parts do not add up their transparency where they overlap; the clipped
-                    // objects inside still combine as usual.
-                    let knock = outline.is_some() && (container.opacity < 1.0 || container.blend != cd::Blend::Normal);
-                    if knock {
-                        group.knockout = Knockout::Off;
-                    }
-                    let group = Arc::new(group);
-                    // The container's flags hide or lock the whole clipping group.
-                    let whole = match outline {
-                        Some(outline) => {
-                            let children = vec![outline, group];
-                            let mut pair = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false });
-                            if knock {
-                                pair.knockout = Knockout::On;
-                            }
-                            Arc::new(pair)
-                        }
-                        None => group,
-                    };
-                    out.push(with_flags(whole, container.flags));
-                }
+        // How many nodes `out` had before each object was mapped.
+        let mut starts = vec![0; objects.len()];
+        for (i, o) in objects.iter().enumerate().rev() {
+            if let Some(start) = starts.get_mut(i) {
+                *start = out.len();
             }
+            out.extend(self.object(o, to_doc, depth));
+            self.join_blend(objects.get(i..).unwrap_or_default(), starts.get(i..).unwrap_or_default(), &mut out, to_doc);
         }
         out
+    }
+
+    /// Object `o` of a list nested `depth` deep, mapped by `to_doc`; `None` when it is left out.
+    pub(super) fn object(&mut self, o: &cd::Object, to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        match o {
+            cd::Object::Shape(s) => self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags)),
+            cd::Object::Image(img) => self.image(img, to_doc).map(|n| with_flags(n, img.flags)),
+            cd::Object::Text(t) => self.text(t, to_doc).map(|n| with_flags(n, t.flags)),
+            cd::Object::Group { objects: kids, flags } => self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)),
+            cd::Object::Clip { container, objects } => self.clip(container, objects, to_doc, depth),
+        }
+    }
+
+    /// A clipping group of `objects` whose clipping path keeps the paint of `container`: its fill
+    /// behind the clipped objects and its outline over them.
+    fn clip(&mut self, container: &cd::Shape, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        // A clipping path's stroke paints over the clipped objects, so an outline
+        // behind the fill becomes a shape of its own below the clipping group, the
+        // two in a group of their own.
+        let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
+        let clip = if behind {
+            self.grouped(|b| b.shape(&cd::Shape { outline: None, ..container.clone() }, to_doc, true))
+        } else {
+            self.grouped(|b| b.shape(container, to_doc, true))
+        };
+        let mut children = vec![clip?];
+        let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
+        children.extend(self.objects_at(objects, to_doc, depth + 1));
+        if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
+            self.frames_emptied = true;
+        }
+        // The outline takes its room after the clipped objects. The clipping path takes
+        // no graded transparency, so its outline takes none.
+        let outline = if behind {
+            let only = cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..container.clone() };
+            self.grouped(|b| b.shape(&only, to_doc, false))
+        } else {
+            None
+        };
+        let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
+        // A see-through container's fill knocks out the outline behind it, so the two
+        // parts do not add up their transparency where they overlap; the clipped
+        // objects inside still combine as usual.
+        let knock = outline.is_some() && (container.opacity < 1.0 || container.blend != cd::Blend::Normal);
+        if knock {
+            group.knockout = Knockout::Off;
+        }
+        let group = Arc::new(group);
+        // The container's flags hide or lock the whole clipping group.
+        let whole = match outline {
+            Some(outline) => {
+                let children = vec![outline, group];
+                let mut pair = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false });
+                if knock {
+                    pair.knockout = Knockout::On;
+                }
+                Arc::new(pair)
+            }
+            None => group,
+        };
+        Some(with_flags(whole, container.flags))
     }
 
     /// Makes a group if it has children and fits in the document.
@@ -927,7 +957,7 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
+            let (doc, warnings, _) = super::super::build(&d, &[], super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;
