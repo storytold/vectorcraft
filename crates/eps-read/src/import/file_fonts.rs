@@ -14,15 +14,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
 use vectorcraft_text::embed::stricter_fs_type;
-use vectorcraft_text::{
-    FileFontInfo, FileGlyph, FontDb, FontFace, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph, cased_chars, shaped_texts,
-};
-
-/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
-/// Layout can take missing whitespace from a fallback face.
-fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
-    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
-}
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, GlyphNeeds, MAX_FILE_GLYPHS, build_file_font, can_write_file_glyph};
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
 const MAX_GLYPHS: usize = 200_000;
@@ -383,22 +375,23 @@ impl PageFonts {
             let Some(index) = *indices.entry((family, style)).or_insert_with(|| {
                 let (name, candidates) = self.fonts.get_key_value(&(family.to_owned(), style.to_owned()))?;
                 let index = groups.len();
-                groups.push((name, candidates, HashSet::new(), false));
+                groups.push((name, candidates, GlyphNeeds::default(), false));
                 Some(index)
             }) else {
                 continue;
             };
             groups[index].3 |= r.inline.is_none() && !r.text.is_empty();
         }
-        for (st, text) in shaped_texts(&t.runs) {
-            if let Some(Some(index)) = indices.get(&(st.font_family.as_str(), st.font_style.as_str())) {
-                groups[*index].2.extend(subset_chars(&text, st));
+        let group_of = |st: &CharStyle| indices.get(&(st.font_family.as_str(), st.font_style.as_str())).copied().flatten();
+        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| group_of(st).is_some()) {
+            if let Some(index) = group_of(st) {
+                groups[index].2.extend(needs);
             }
         }
         let mut out = vec![];
-        for (name, candidates, chars, has_text) in groups {
+        for (name, candidates, needs, has_text) in groups {
             if (!require_text || has_text)
-                && let Some(font) = candidates.iter().find(|(_, face)| can_draw_editable_text(face, name, &chars, t))
+                && let Some(font) = candidates.iter().find(|(_, face)| can_draw_editable_text(face, name, &needs, t))
             {
                 out.push((name, font));
             }
@@ -456,14 +449,14 @@ impl PageFonts {
 }
 
 /// A ligature component has a mapping but may have no ink or advance unless it joins its neighbors.
-fn can_draw_editable_text(face: &FontFace, name: &FontStyle, chars: &HashSet<char>, text: &TextObject) -> bool {
-    if !chars.iter().all(|&ch| face.covers(ch)) {
+fn can_draw_editable_text(face: &FontFace, name: &FontStyle, needs: &GlyphNeeds, text: &TextObject) -> bool {
+    if !needs.met_by(face) {
         return false;
     }
     let Some(components) = face.file_ligature_components() else { return true };
     let matching = |run: &vectorcraft_doc::TextRun| run.style.font_family == name.0 && run.style.font_style == name.1;
     let whitespace = text.runs.iter().filter(|r| r.inline.is_none() && matching(r)).flat_map(|r| r.text.chars()).filter(|c| c.is_whitespace());
-    if !chars.iter().copied().chain(whitespace).any(|ch| components.contains(&face.glyph_for(ch))) {
+    if !needs.drawn_in(face).chain(whitespace).any(|ch| components.contains(&face.glyph_for(ch))) {
         return true;
     }
     let matches = |run: &vectorcraft_doc::TextRun| run.inline.is_none() && matching(run);

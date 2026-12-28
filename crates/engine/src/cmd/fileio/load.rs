@@ -25,7 +25,7 @@ pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
-use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, FontWait, GlyphNeeds};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -766,10 +766,10 @@ fn settle_measuring_fonts(doc: &mut Document, carried: &mut [ThreadFonts]) {
         let texts: Vec<_> = frames.iter().filter_map(|f| crate::cmd::threads::text_of(doc, f.id)).collect();
         let mut unnamed = texts.iter().flat_map(|t| &t.runs).filter(|r| !r.text.is_empty() && r.style.file_font_id.is_none());
         let mut renamed = unnamed.any(|r| shared_face(fonts, &r.style).is_some());
-        let chars = subset_chars_by_font(&texts);
+        let needs = glyph_needs_by_font(&texts, fonts);
         for f in fonts.iter_mut().filter(|f| f.measure.is_some()) {
             let name = (f.reference.family.as_str(), f.reference.style.as_str());
-            if chars.get(&name).is_some_and(|chars| chars.iter().any(|&ch| !f.face.covers(ch))) {
+            if needs.get(&name).is_some_and(|needs| !needs.met_by(&f.face)) {
                 f.measure = None;
                 renamed = true;
             }
@@ -822,29 +822,21 @@ impl ThreadFont {
     }
 }
 
-/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
-/// Layout can take missing whitespace from a fallback face.
-fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
-    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
-}
-
-/// The characters a subset needs to cover ([`subset_chars`]) for the type of `texts` in each family
-/// and style.
-fn subset_chars_by_font<'a>(texts: &[&'a TextObject]) -> HashMap<(&'a str, &'a str), HashSet<char>> {
-    let mut chars = HashMap::<_, HashSet<_>>::new();
+/// What a subset needs to draw the type of `texts` in the family and style of each of `fonts`.
+fn glyph_needs_by_font<'a>(texts: &[&'a TextObject], fonts: &[ThreadFont]) -> HashMap<(&'a str, &'a str), GlyphNeeds> {
+    let mut by_font = HashMap::<_, GlyphNeeds>::new();
     for &t in texts {
-        for (st, text) in shaped_texts(&t.runs) {
-            chars.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(subset_chars(&text, st));
+        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| fonts.iter().any(|f| f.matches(st))) {
+            by_font.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(needs);
         }
     }
-    chars
+    by_font
 }
 
 /// Does `t` set type in `font`'s family and style, and does `face` cover the glyphs it needs?
 fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
     let set_in = |st: &CharStyle| st.font_family == font.family && st.font_style == font.style;
-    t.runs.iter().any(|r| !r.text.is_empty() && set_in(&r.style))
-        && shaped_texts(&t.runs).iter().filter(|(st, _)| set_in(st)).all(|(st, text)| subset_chars(text, st).all(|ch| face.covers(ch)))
+    t.runs.iter().any(|r| !r.text.is_empty() && set_in(&r.style)) && GlyphNeeds::by_style(&t.runs, set_in).all(|(_, needs)| needs.met_by(face))
 }
 
 /// A thread frame with its text and active saved fonts before reflow, and all of a
@@ -885,7 +877,7 @@ fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
 /// are chosen.
 fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], fonts: &mut [ThreadFont], source: ThreadSource, most: usize) {
     let imported = source == ThreadSource::Import;
-    let mut chars = subset_chars_by_font(texts);
+    let mut needs = glyph_needs_by_font(texts, fonts);
     // The saved keys of frames with type in the family and style, then those of the other frames. A
     // stored None means frames named different keys for this family and style.
     let mut saved_keys = [HashMap::new(), HashMap::new()];
@@ -906,7 +898,7 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
         }
         for r in &t.runs {
             let name = (r.style.font_family.as_str(), r.style.font_style.as_str());
-            chars.entry(name).or_default();
+            needs.entry(name).or_default();
             if source == ThreadSource::Edit && !r.text.is_empty() && !active.iter().any(|f| (f.family.as_str(), f.style.as_str()) == name) {
                 unbound.insert(name);
             }
@@ -921,7 +913,7 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
         if !chosen.contains(&name)
             && !unbound.contains(&name)
             && (imported || saved_keys.iter().find_map(|keys| keys.get(&name)).copied().flatten() == Some(f.reference.key.as_str()))
-            && chars.get(&name).is_some_and(|chars| chars.iter().all(|&ch| f.face.covers(ch)))
+            && needs.get(&name).is_some_and(|needs| needs.met_by(&f.face))
         {
             chosen.insert(name);
             f.measure = Some(f.face.id());

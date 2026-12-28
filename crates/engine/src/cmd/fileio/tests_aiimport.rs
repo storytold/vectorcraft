@@ -1042,6 +1042,35 @@ fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
     assert_eq!(doc.text_threads, before.text_threads);
 }
 
+/// A story whose accents are typed as combining marks stays in a carried font that has the composed
+/// letters and no glyph for the marks.
+#[test]
+fn a_thread_with_combining_marks_stays_in_a_carried_font_with_the_composed_letters() {
+    let composed = "wide létters fill thé frame long béfore the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&composed);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        for r in &mut t.runs {
+            r.text = r.text.replace('é', "e\u{301}");
+        }
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+            assert!(db.bind_file_fonts(t, |key| images.get(key)));
+        }
+    }
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let frames = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(frames.map(|t| t.plain_text()).concat(), composed.replace('é', "e\u{301}"));
+    for t in frames {
+        assert_frame_in_carried_font(t);
+    }
+}
+
 /// A session with a story opened in two frames in the wide font its file carries, the frames, and the
 /// text each holds.
 fn session_with_carried_thread() -> (Session, [NodeId; 2], [String; 2]) {

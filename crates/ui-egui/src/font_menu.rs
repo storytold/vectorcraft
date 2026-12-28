@@ -31,6 +31,7 @@ use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
 use serde_json::json;
+use vectorcraft_doc::CharStyle;
 use vectorcraft_text::{FontDb, FontFace};
 
 use crate::VectorcraftApp;
@@ -530,10 +531,16 @@ pub(crate) fn covered_sample<'a>(row: &mut impl Remember, family: &str, style: &
     matches!(result, Pending::Ready(true)).then_some(text)
 }
 
+/// Does `face` draw the sample `text`? A mark needs no glyph of its own when it composes with its letter
+/// into one the face has. The letter itself does, since the sample is painted in the face that has a glyph
+/// for the first character of each grapheme cluster.
 fn sample_covers(face: Option<&FontFace>, text: &str) -> bool {
     #[cfg(test)]
     SAMPLE_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));
-    face.is_some_and(|face| text.chars().filter(|c| !c.is_whitespace()).all(|c| face.covers(c)))
+    face.is_some_and(|face| {
+        text.chars().all(|c| c.is_whitespace() || vectorcraft_text::is_mark(c) || face.covers(c))
+            && vectorcraft_text::undrawn_chars(Some(face), text, &CharStyle::default()).iter().all(|c| c.is_whitespace())
+    })
 }
 
 fn sample_face_bytes(face: &FontFace) -> FaceBytes {

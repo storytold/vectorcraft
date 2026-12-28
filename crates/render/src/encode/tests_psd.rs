@@ -712,6 +712,29 @@ fn all_caps_type_is_a_type_layer_when_its_font_has_the_capitals() {
     }
 }
 
+/// A letter typed with a combining mark is drawn with its font's composed letter, so it is a type
+/// layer without a glyph for the mark. A mark in a color of its own is drawn with another font.
+#[test]
+fn a_letter_with_a_mark_is_a_type_layer_when_its_font_has_the_composed_letter() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    const FAMILY: &str = "Type Layer Accents Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "TypeLayerAccentsTest-Regular", "eé").expect("the test font builds");
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let red = vectorcraft_color::Paint::solid(Color::rgb8(255, 0, 0));
+    for (letter, colored_mark, editable) in [("e\u{301}", None, true), ("e\u{302}", None, false), ("e", Some("\u{301}"), false)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), letter, |t| {
+            (t.runs[0].style.font_family, t.runs[0].style.font_style) = (FAMILY.into(), "Regular".into());
+            let style = CharStyle { fill: red.clone(), ..t.runs[0].style.clone() };
+            t.runs.extend(colored_mark.map(|mark| TextRun::new(mark, style)));
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{letter:?} and {colored_mark:?}");
+    }
+}
+
 #[test]
 fn vertical_type_and_maximum_editability() {
     let mut b = DocBuilder::new(100.0, 60.0);

@@ -1777,6 +1777,18 @@ pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec
     undrawn_in(face.character_map().as_ref(), text, &[], st).collect()
 }
 
+impl Piece<'_> {
+    /// Each grapheme cluster of the piece as typed, and whether one run holds all of it.
+    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.text.grapheme_indices(true).map(|(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
+    }
+
+    /// `cluster`, one of [`Self::clusters`], as the shaper reads it ([`cased_text`]).
+    pub(crate) fn cased_cluster(&self, cluster: &str) -> String {
+        cased_text(cluster, self.st.digits, self.st.all_caps || small_capital(cluster, self.st))
+    }
+}
+
 /// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
 /// style. A letter and a mark in two runs each need a glyph, also when they are in one text.
 pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
@@ -1815,7 +1827,7 @@ pub fn drawn_clusters(runs: &[TextRun]) -> Vec<(usize, bool)> {
 }
 
 /// [`cased_chars`] of one grapheme cluster, which is drawn in capitals or as typed as a whole.
-fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
+pub(crate) fn cluster_chars<'a>(cluster: &'a str, st: &CharStyle) -> impl Iterator<Item = char> + use<'a> {
     let upper = st.all_caps || small_capital(cluster, st);
     drawn_chars(cluster, st.digits).flat_map(move |c| {
         let (typed, capitals) = if upper { (None, Some(c.to_uppercase())) } else { (Some(c), None) };
