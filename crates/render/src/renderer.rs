@@ -177,7 +177,7 @@ impl Renderer {
             twice_drawn: 0,
             symbols_held: false,
             symbols_verified: false,
-            placed_expanded: 0,
+            placed_expanded: Default::default(),
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
@@ -423,6 +423,7 @@ impl Renderer {
             // Banded frames also give each pass the same starting stack allowance and charge both passes.
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+            self.placed_expanded.replay();
             let mut k: Vec<u8> =
                 self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
@@ -436,12 +437,14 @@ impl Renderer {
                 crate::paint::restore_decode_failures(decode_failures);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                self.placed_expanded.replay();
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                self.placed_expanded.replay();
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
                 self.ink_retry = false;
             }
@@ -492,6 +495,7 @@ impl Renderer {
                 let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                self.placed_expanded.replay();
                 let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
                 let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
@@ -551,6 +555,7 @@ impl Renderer {
         (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
         (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
         let stats = self.stats;
+        self.placed_expanded.replay();
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
         let deferred = self.stats.stacks_deferred;
         self.stats = stats;
@@ -604,7 +609,7 @@ impl Renderer {
         self.twice_drawn = 0;
         self.knockout_passes = 0;
         self.placed_frame = None;
-        self.placed_expanded = 0;
+        self.placed_expanded = Default::default();
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
         self.sweep_blends();
@@ -1033,6 +1038,7 @@ impl Renderer {
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+            self.placed_expanded.replay();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
             let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {

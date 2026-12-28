@@ -57,6 +57,65 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// that power; no real page comes near this many.
 pub(crate) const MAX_PLACED_EXPANSIONS: u32 = 4096;
 
+/// Multiple passes over the same frame revisit the same nested placements. Keep
+/// each placement's admitted multiplicity across passes, even when culling or
+/// cached rasters change the visit order. Identical copies in one pass still
+/// count individually. Only admitted entries occupy space.
+#[derive(Default)]
+pub(crate) struct Expansions {
+    admitted: u32,
+    visits: HashMap<u64, (u32, u32)>,
+}
+
+impl Expansions {
+    pub(crate) fn replay(&mut self) {
+        for (_, seen) in self.visits.values_mut() {
+            *seen = 0;
+        }
+    }
+
+    fn admit(&mut self, key: u64) -> bool {
+        if let Some((allowed, seen)) = self.visits.get_mut(&key)
+            && *seen < *allowed
+        {
+            *seen += 1;
+            return true;
+        }
+        if self.admitted == MAX_PLACED_EXPANSIONS {
+            return false;
+        }
+        self.admitted += 1;
+        let (allowed, seen) = self.visits.entry(key).or_default();
+        *allowed += 1;
+        *seen += 1;
+        true
+    }
+}
+
+#[test]
+fn ink_replays_share_admissions_but_new_placements_still_spend_the_frame_limit() {
+    let mut budget = Expansions::default();
+    for id in 0..2049 {
+        assert!(budget.admit(id));
+    }
+    for _ in 0..4 {
+        budget.replay();
+        for id in (0..2049).rev() {
+            assert!(budget.admit(id));
+        }
+    }
+    for _ in 2049..MAX_PLACED_EXPANSIONS {
+        assert!(budget.admit(3000));
+    }
+    assert!(!budget.admit(3000));
+    assert!(!budget.admit(5000));
+    budget.replay();
+    assert!(budget.admit(3000));
+    assert!(budget.admit(0));
+    assert!(!budget.admit(0));
+    assert!(!budget.admit(5000));
+}
+
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
 /// drawn: whether images whose pixels can't be decoded are marked
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
@@ -860,8 +919,11 @@ impl Renderer {
         // Placed documents inside placed documents are drawn only within [`MAX_PLACED_EXPANSIONS`]
         // a frame; past it, from their saved previews, as at the depth limit.
         let spent = depth() > 0 && {
-            self.placed_expanded = self.placed_expanded.saturating_add(1);
-            self.placed_expanded > MAX_PLACED_EXPANSIONS
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut key = DefaultHasher::new();
+            (depth(), &p.key, p.link.page, p.bounding, p.page_box as u8).hash(&mut key);
+            (f.view * p.xf).as_coeffs().map(f64::to_bits).hash(&mut key);
+            !self.placed_expanded.admit(key.finish())
         };
         #[cfg(test)]
         if depth() > 0 {

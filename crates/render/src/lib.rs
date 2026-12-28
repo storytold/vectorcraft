@@ -380,7 +380,7 @@ pub struct Renderer {
     symbols_held: bool,
     symbols_verified: bool,
     /// Placed documents drawn inside placed documents in this frame ([`placed_document::MAX_PLACED_EXPANSIONS`]).
-    placed_expanded: u32,
+    placed_expanded: placed_document::Expansions,
     /// Knockout elements drawn once per pass that hold what is being drawn (see
     /// [`Self::draw_knockout`]).
     knockout_passes: u32,
