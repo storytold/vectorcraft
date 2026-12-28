@@ -13,7 +13,8 @@
 //!
 //! The rule reads code: a name in a comment or a string is no hit. It follows the imports of the file
 //! (`use craft_doc::pcraft_layer_rgba as layer;`), `crate::`, `self::` and `super::`. It does not follow a
-//! name that another file exports again, so a row lists each path that a function has.
+//! name that another file exports again, so a row lists each path that a function has. It does not follow a
+//! `type` that renames another one either.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
