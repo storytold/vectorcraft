@@ -94,16 +94,17 @@ fn is_test_atom(atom: &str) -> bool {
 }
 
 /// A name that a `use` brings in.
-struct Import {
+pub(super) struct Import {
     /// The brace of the block or the module that holds the `use`; `None` at the top of the file.
-    block: Option<usize>,
+    pub(super) block: Option<usize>,
     /// `*` for every name of the path.
-    name: String,
-    path: Vec<String>,
+    pub(super) name: String,
+    /// Path segments, with a leading `::` in `absolute` and a trailing `*` in `name`.
+    pub(super) path: Vec<String>,
     /// Whether the path starts with `::`, so that its first name is always a crate.
-    absolute: bool,
+    pub(super) absolute: bool,
     /// The `use` statement.
-    span: Span,
+    pub(super) span: Span,
 }
 
 /// A target with its `target_vendor` and its `target_env`.
@@ -136,7 +137,7 @@ fn systems() -> Vec<System> {
 /// Features, and other settings whose values the system does not tell, are on and off in every
 /// combination. A file with more than [`COMBINED`] of them is read once for each system, with all the code
 /// that they can turn on.
-fn builds(m: &[u8], cfgs: &[CfgSpan]) -> impl Iterator<Item = Vec<u8>> {
+pub(super) fn builds(m: &[u8], cfgs: &[CfgSpan]) -> impl Iterator<Item = Vec<u8>> {
     let mut left_out = BTreeSet::new();
     for system in &systems() {
         let open: BTreeSet<_> = cfgs.iter().flat_map(|cfg| open_settings(&cfg.pred, system)).collect();
@@ -187,7 +188,8 @@ fn atom_in_build(atom: &str, system: &System) -> Option<bool> {
     }
 }
 
-fn imports(m: &[u8]) -> Vec<Import> {
+/// The names that the `use` statements of the code `m` bring in.
+pub(super) fn imports(m: &[u8]) -> Vec<Import> {
     let mut out = vec![];
     for at in words(m, b"use", 0, m.len()) {
         let (from, end) = (skip_ws(m, at + "use".len()), statement_end(m, at));
@@ -215,6 +217,7 @@ fn around(m: &[u8], at: usize) -> Option<usize> {
     enclosing_block(m, at).map(|(open, _)| open)
 }
 
+/// Whether `code` ends with `word` as a whole word.
 pub(super) fn ends_with_word(code: &[u8], word: &str) -> bool {
     code.strip_suffix(word.as_bytes()).is_some_and(|before| !before.last().copied().is_some_and(is_ident))
 }

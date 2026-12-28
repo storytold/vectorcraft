@@ -386,7 +386,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
     }) {
         let may_select = location_scrub_may_select(app);
         if let Err(e) = app.session.commit_interaction() {
-            app.ui.status = e.to_string();
+            app.status(e.to_string());
         }
         app.sync_views();
         if may_select {
@@ -436,7 +436,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
         } else if location_scrub_may_select(app) {
             if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed_location_may_commit(s, app)) {
                 if let Err(e) = app.session.commit_interaction() {
-                    app.ui.status = e.to_string();
+                    app.status(e.to_string());
                 }
                 app.sync_views();
             }
@@ -445,7 +445,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
             && !app.session.previews_stop()
         {
             if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             app.sync_views();
         } else {
@@ -628,7 +628,7 @@ fn end_stale_location_scrub(app: &mut VectorcraftApp, event: &EditEvent<Option<f
     if ends && s.opened && s.interaction.is_some() {
         if matches!(event, EditEvent::Commit { .. }) {
             if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             app.sync_views();
         } else {
@@ -695,7 +695,7 @@ fn end_lost_location_scrub_now(app: &mut VectorcraftApp) -> bool {
     }
     if s.opened {
         if let Err(e) = app.session.commit_interaction() {
-            app.ui.status = e.to_string();
+            app.status(e.to_string());
         }
         app.sync_views();
         select_stop(app, None);
@@ -1993,7 +1993,7 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
                 {
                     if matches!(event, EditEvent::Commit { .. }) {
                         if let Err(e) = app.session.commit_interaction() {
-                            app.ui.status = e.to_string();
+                            app.status(e.to_string());
                         }
                         app.sync_views();
                     } else {
@@ -2088,7 +2088,7 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
                     }
                     if opened {
                         if let Err(e) = app.session.commit_interaction() {
-                            app.ui.status = e.to_string();
+                            app.status(e.to_string());
                         }
                         app.sync_views();
                     }
