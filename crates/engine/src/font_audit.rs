@@ -88,7 +88,7 @@ pub struct OutlineAudit {
 }
 
 /// Readiness and OpenType roles used to narrow the mapped glyph list in Create Font.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlyphFilter {
     #[default]
     All,

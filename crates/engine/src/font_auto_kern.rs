@@ -121,7 +121,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     let st = session.doc()?;
     let mut saved = st.doc.unknown.get(KEY).cloned().unwrap_or_else(|| json!({}));
     if !saved.is_object() {
-        return Err(bad(COMMAND, "The font settings saved in the drawing cannot be read."));
+        return Err(bad(COMMAND, crate::font_export::UNREADABLE_SETTINGS));
     }
     if let Some(family) = params.get("family") {
         let family = family.as_str().ok_or_else(|| bad(COMMAND, "family must be text."))?;

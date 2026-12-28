@@ -870,6 +870,9 @@ Named glyphs retain their separate outlines and advances and may be used by more
 than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
 mappings. The nominal character map remains separate; a named alternate is
 accessible through the declared sequence.
+A UFOZ export also keeps named glyphs, without a Unicode value and after the
+characters in `public.glyphOrder`, but refuses variation sequences. An SVG
+export refuses named glyphs.
 **Check** also lists issues on named artboards and variation rules. The
 `document.auditFontOutlines` result includes `namedIssues` and `variationError`
 when applicable.
