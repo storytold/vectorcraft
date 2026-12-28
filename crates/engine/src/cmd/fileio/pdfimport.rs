@@ -337,8 +337,10 @@ pub(super) fn import(
     opened: &vectorcraft_pdf::Opened,
     o: &LoadOptions,
     editor_document: bool,
+    original_len: Option<u64>,
 ) -> Result<vectorcraft_pdf::ImportReport> {
-    let options = o.import_options(opened, editor_document)?;
+    let mut options = o.import_options(opened, editor_document)?;
+    options.original_len = original_len;
     vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
 }
 

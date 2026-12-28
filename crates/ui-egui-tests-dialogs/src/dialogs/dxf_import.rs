@@ -271,7 +271,7 @@ pub(crate) mod tests {
         io::open_bytes(&mut panel.app(), &host_path, &bytes, Some(host_path.clone())).unwrap();
         panel.frame();
         let f = host::fields(&panel.app(), KIND);
-        assert_eq!(f["xrefs"], json!([{"name": "Plan", "path": "plan.dxf", "found": null}]));
+        assert_eq!(f["xrefs"], json!([{"name": "Plan", "path": "plan.dxf", "found": null, "checked": true}]));
         panel.click("Locate…");
         panel.frame();
         let requests = picker.requests();

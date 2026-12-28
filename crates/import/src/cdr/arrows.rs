@@ -8,14 +8,15 @@ use craft_cdr::model as cd;
 use kurbo::{Affine, Cap, Join};
 use vectorcraft_doc::appearance::StrokeLayer;
 use vectorcraft_doc::geom::{FillRule, PathData, SubPath};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{ArrowAlign, Arrowhead, CustomArrowhead};
 
 use super::shapes::{Builder, bez};
 
-/// The most anchors the arrowheads of all strokes may have together, an arrowhead counted for each
-/// stroke end that shows it: a saved document stores it for each. An eighth of the anchors a saved
-/// document is read with, so that at least the rest is left for the paths: 4,194,304, or 524,288 on
-/// the web. They also take from [`super::room::Room`].
+/// The most anchors the arrowheads of all strokes may have together for each chunk of the drawing, an
+/// arrowhead counted for each stroke end that shows it: a saved document stores it for each. An eighth of
+/// the anchors of [`super::room::Room::FULL`], so that at least the rest is left for the paths: 4,194,304,
+/// or 524,288 on the web. They also take from [`super::room::Room`].
 const MAX_HEAD_ANCHORS: usize = vectorcraft_doc::geom::path::MAX_READ_ANCHORS / 8;
 /// The miter limit of the lines of an arrowhead: a new stroke's.
 const MITER_LIMIT: f64 = 10.0;
@@ -33,9 +34,9 @@ pub(super) struct Made {
 }
 
 impl Made {
-    /// An empty cache with the full arrowhead budget.
-    pub(super) fn new() -> Self {
-        Made { heads: HashMap::new(), anchors_left: MAX_HEAD_ANCHORS, shown: false }
+    /// An empty cache with the arrowhead budget of a drawing of `chunks`.
+    pub(super) fn in_chunks(chunks: Chunks) -> Self {
+        Made { heads: HashMap::new(), anchors_left: chunks.count(MAX_HEAD_ANCHORS), shown: false }
     }
 
     /// Whether any stroke got an arrowhead.

@@ -40,6 +40,9 @@ const ELSEWHERE: f64 = 2.0;
 /// Maximum combined text-search bytes and outlined-type region checks, counting repeated work.
 const MAX_SEARCHED: usize = 256 << 20;
 
+/// The longest name, in bytes, that each piece of the page's art on an object takes a copy of.
+const MAX_REPEATED_NAME: usize = 1024;
+
 /// An object to match: its box in the page's coordinates, and the type it holds.
 #[derive(Default)]
 struct Object {
@@ -63,7 +66,8 @@ struct Text {
 enum Entry {
     /// A layer, with its sublayers and the places of its objects.
     Layer(Box<Node>, Vec<Entry>),
-    /// The place of an object that the page draws.
+    /// The place of an object that the page draws. The name is the file's: that of a text object is apart
+    /// from the slot's, which stands for its story ([`Structure::slot_names`]).
     Place { name: Option<String>, locked: bool, is_type: bool },
 }
 
@@ -102,8 +106,9 @@ pub(super) fn eps_to_page(visible: &Document, data: &Structure) -> Option<Affine
 
 /// Put the art of the only layer of `visible` on the layers of `data`, whose document `to_page` moves to
 /// the page. `texts`: the text document of that data. `non_printing` as in [`undrawn`]. Consecutive pieces
-/// that fit the same non-text object form a group when there is more than one. Each run keeps the
-/// object's name and lock, and unmatched pieces stay as they are, in painting order. Returns whether a
+/// that fit the same non-text object form a group when there is more than one; those of a text object stay
+/// apart. Each keeps the object's name and lock ([`filled`]), and unmatched pieces stay as they are, in
+/// painting order. Returns whether a
 /// layer that the page doesn't draw had art, which is left out of it, or `None` with the layers of
 /// `visible` as they were when it has more than one, over a quarter of the page's art doesn't lie on an
 /// object of the layers of `data`, or the art would nest too deep on them.
@@ -272,7 +277,8 @@ impl Read<'_> {
                 let object = object_of(n, self.bounds, &mut |slot| self.type_of.of(slot), non_printing);
                 self.objects.push(object);
                 let is_type = is_slot(n);
-                out.push(Entry::Place { name: n.name.clone().filter(|_| !is_type), locked: n.locked, is_type });
+                let name = if is_type { self.type_of.data.slot_names.get(&n.id) } else { n.name.as_ref() };
+                out.push(Entry::Place { name: name.cloned(), locked: n.locked, is_type });
             } else {
                 self.left_empty |= !drawn;
             }
@@ -298,7 +304,9 @@ fn without_art(layer: &Node) -> Node {
 /// The page pieces assigned to one object of the layers and whether each lies on it.
 type Pieces = Vec<(Arc<Node>, bool)>;
 
-/// `entries` with the art of the page, `pieces` for each place in their order. `id` gives new ids.
+/// `entries` with the art of the page, `pieces` for each place in their order. `id` gives new ids. Art that
+/// lies on an object and has no name takes the object's: the first of it alone when the name is longer than
+/// [`MAX_REPEATED_NAME`].
 fn filled(entries: Vec<Entry>, pieces: &mut std::vec::IntoIter<Pieces>, id: &mut dyn FnMut() -> NodeId) -> Vec<Arc<Node>> {
     let mut out = vec![];
     for entry in entries {
@@ -311,7 +319,7 @@ fn filled(entries: Vec<Entry>, pieces: &mut std::vec::IntoIter<Pieces>, id: &mut
                 }
                 out.push(Arc::new(*layer));
             }
-            Entry::Place { name, locked, is_type } => {
+            Entry::Place { mut name, locked, is_type } => {
                 let Some(art) = pieces.next() else { continue };
                 for run in art.chunk_by(|a, b| !is_type && a.1 && b.1) {
                     let (mut node, fits) = match run {
@@ -319,8 +327,11 @@ fn filled(entries: Vec<Entry>, pieces: &mut std::vec::IntoIter<Pieces>, id: &mut
                         _ => (Arc::new(Node::group(id(), run.iter().map(|(node, _)| node.clone()).collect())), true),
                     };
                     if fits {
-                        if !is_type && node.name.is_none() && name.is_some() {
-                            Arc::make_mut(&mut node).name.clone_from(&name);
+                        if node.name.is_none()
+                            && let Some(own) = name.take()
+                        {
+                            name = (own.len() <= MAX_REPEATED_NAME).then(|| own.clone());
+                            Arc::make_mut(&mut node).name = Some(own);
                         }
                         if locked {
                             Arc::make_mut(&mut node).locked = true;
@@ -613,6 +624,25 @@ mod tests {
         for matched in [group, single] {
             assert_eq!(matched.name.as_deref(), Some("Object"));
             assert!(matched.locked);
+        }
+    }
+
+    /// The pieces of a text object stay apart, and each that lies on it and has no name takes its name. A
+    /// very long name goes to the first of them alone.
+    #[test]
+    fn the_pieces_of_a_text_object_take_its_name() {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, repeats) in [("Title".to_string(), true), ("a".repeat(MAX_REPEATED_NAME), true), ("a".repeat(MAX_REPEATED_NAME + 1), false)] {
+            let pieces = [(None, true), (None, false), (Some("Page piece"), true), (None, true)].map(|(own, fits)| {
+                let mut node = Node::group(doc.alloc_id(), vec![]);
+                node.name = own.map(String::from);
+                (Arc::new(node), fits)
+            });
+            let entries = vec![Entry::Place { name: Some(name.clone()), locked: false, is_type: true }];
+            let out = filled(entries, &mut vec![pieces.to_vec()].into_iter(), &mut || doc.alloc_id());
+            let names: Vec<_> = out.iter().map(|n| n.name.as_deref()).collect();
+            let name = name.as_str();
+            assert_eq!(names, [Some(name), None, Some("Page piece"), repeats.then_some(name)], "{} bytes", name.len());
         }
     }
 

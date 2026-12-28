@@ -4,6 +4,7 @@ use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, SymbolRegistration};
+use vectorcraft_engine::cmd::{REPEATER_LARGEST_IS_TEXT, can_make_repeater};
 use vectorcraft_engine::{Prefs, Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -549,6 +550,134 @@ fn make_refuses_a_default_boundary_when_only_groups_are_selected() {
     assert!(error.contains("path or compound path"), "{error}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// Text around a circle 80 pt wide.
+fn text_on_circle(s: &mut Session) -> NodeId {
+    let circle = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    id_of(&s.execute("text.createInPath", &json!({"path": circle, "mode": "onPath", "text": "Around", "size": 8})).unwrap())
+}
+
+/// The ids of the Repeater's sources, its boundary last.
+fn source_ids(s: &Session, id: NodeId) -> Vec<NodeId> {
+    let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a Repeat") };
+    spec.source.iter().map(|node| node.id).collect()
+}
+
+#[test]
+fn make_refuses_to_fill_a_small_path_with_larger_text_on_a_circle() {
+    let mut s = session();
+    let text = text_on_circle(&mut s);
+    let small = rect(&mut s, 0.0, 40.0, 6.0, 10.0);
+    select(&mut s, &[text, small]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    let error = s.execute("object.repeater.make", &json!({})).unwrap_err().to_string();
+    assert!(error.contains(REPEATER_LARGEST_IS_TEXT), "{error}");
+    assert_eq!(can_make_repeater(&s).unwrap_err(), REPEATER_LARGEST_IS_TEXT);
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+
+    // The same path named as the boundary is filled.
+    let id = id_of(&s.execute("object.repeater.make", &json!({"boundary": small.0})).unwrap());
+    assert_eq!(source_ids(&s, id), [text, small]);
+}
+
+#[test]
+fn make_accepts_path_text_when_the_hidden_text_check_does_not_apply() {
+    #[derive(Debug)]
+    enum Case {
+        Cycle,
+        AlongPath,
+        BackdropColorizer,
+        TextStroke,
+        TextEffect,
+        BoundaryEffect,
+    }
+
+    for case in [Case::Cycle, Case::AlongPath, Case::BackdropColorizer, Case::TextStroke, Case::TextEffect, Case::BoundaryEffect] {
+        let mut s = session();
+        let text = text_on_circle(&mut s);
+        let small = rect(&mut s, 0.0, 40.0, 6.0, 10.0);
+        let expected_sources = [text, small];
+        select(&mut s, &expected_sources);
+        let defaults = json!({});
+        let error = s.execute("object.repeater.make", &defaults).unwrap_err().to_string();
+        assert!(error.contains(REPEATER_LARGEST_IS_TEXT), "{case:?}: {error}");
+
+        let params = match case {
+            Case::Cycle => json!({"sourceSelection": "cycle"}),
+            Case::AlongPath => json!({"geometry": "alongPath"}),
+            Case::BackdropColorizer => json!({"colorizer": "backdropContent"}),
+            Case::TextStroke => {
+                s.execute("paint.setStroke", &json!({"ids": [text.0], "color": "#000000"})).unwrap();
+                defaults
+            }
+            Case::TextEffect => {
+                let effect = json!({"ids": [text.0], "item": null, "effect": "stylize.dropShadow", "params": {"x": 0, "y": 5, "blur": 0}});
+                s.execute("effect.apply", &effect).unwrap();
+                defaults
+            }
+            Case::BoundaryEffect => {
+                let effect = json!({"ids": [small.0], "item": null, "effect": "distort.transform", "params": {"scaleH": 90, "scaleV": 90}});
+                s.execute("effect.apply", &effect).unwrap();
+                defaults
+            }
+        };
+        let made = s.execute("object.repeater.make", &params).unwrap_or_else(|err| panic!("{case:?}: {err}"));
+        let sources = source_ids(&s, id_of(&made));
+        assert_eq!(sources, expected_sources, "{case:?}");
+    }
+}
+
+#[test]
+fn replayed_make_fills_a_small_path_with_larger_text_on_a_circle() {
+    let mut s = session();
+    shapes(&mut s);
+    let start = s.journal.len();
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let (cmd, params) = s.journal.since(start).last().cloned().unwrap();
+    assert_eq!(cmd, "object.repeater.make");
+    assert!(params.get("boundary").is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let text = text_on_circle(&mut s);
+    let small = rect(&mut s, 0.0, 40.0, 6.0, 10.0);
+    select(&mut s, &[text, small]);
+    let id = id_of(&s.replay(&cmd, &params).unwrap());
+    assert_eq!(source_ids(&s, id), [text, small]);
+}
+
+#[test]
+fn make_repeats_text_on_a_circle_that_shows_in_the_path() {
+    // A path larger than the text; a small path with cells smaller than it; whole copies.
+    for (side, params) in [(95.0, json!({})), (20.0, json!({"extentW": 5, "extentH": 5})), (20.0, json!({"clipped": false}))] {
+        let mut s = session();
+        let text = text_on_circle(&mut s);
+        let path = rect(&mut s, 0.0, 0.0, side, side);
+        select(&mut s, &[text, path]);
+        let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
+        assert_eq!(source_ids(&s, id), [text, path], "{params}");
+    }
+}
+
+#[test]
+fn make_repeats_a_small_shape_with_text_on_a_circle_around_it() {
+    let mut s = session();
+    let text = text_on_circle(&mut s);
+    let dot = rect(&mut s, 48.0, 48.0, 4.0, 4.0);
+    let small = rect(&mut s, 0.0, 40.0, 6.0, 10.0);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids": [text.0, dot.0, small.0]})).unwrap());
+    assert_eq!(source_ids(&s, id), [text, dot, small]);
+}
+
+#[test]
+fn make_fills_a_small_path_with_the_middle_of_larger_point_text() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 5, "y": 60, "text": "MMMM", "size": 30})).unwrap());
+    let small = rect(&mut s, 0.0, 0.0, 6.0, 10.0);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids": [text.0, small.0]})).unwrap());
+    assert_eq!(source_ids(&s, id), [text, small]);
 }
 
 #[test]

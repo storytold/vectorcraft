@@ -760,6 +760,36 @@ fn the_zoom_menu_stays_in_a_narrow_window_and_its_caption_focuses_it() {
     assert_eq!(shown(&p), json!(true));
 }
 
+/// The whole sample shows in a window narrower than itself, smaller at the same proportions. A window with the room
+/// shows it at its own size again.
+#[test]
+fn the_sample_shrinks_to_a_narrow_window() {
+    use craft::ui::contract::Role;
+
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.exact_window(egui::vec2(1300.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| d.sample.insert("sample".into(), json!(true)));
+    let mut sample_in = |width: f32| {
+        p.exact_window(egui::vec2(width, 1100.0)).frame();
+        p.frame();
+        let sample = p.rect_role("Sample", Role::IMAGE);
+        let seen = p.seen_rect_role("Sample", Role::IMAGE).expect("the sample shows");
+        assert!((seen.width() - sample.width()).abs() < 1.0, "{seen} of {sample} shows in a window {width} wide");
+        sample
+    };
+    let own = sample_in(1300.0);
+    let narrow = sample_in(420.0);
+    assert!(narrow.width() < own.width() && narrow.width() > own.width() / 2.0, "{narrow} {own}");
+    assert!((narrow.aspect_ratio() - own.aspect_ratio()).abs() < 0.05, "{narrow} {own}");
+    assert!((sample_in(1300.0).width() - own.width()).abs() < 1.0);
+    // Here the sample has its room and the Zoom menu has none beside it.
+    let above = sample_in(700.0);
+    assert!((above.width() - own.width()).abs() < 1.0, "{above} {own}");
+    assert!(above.bottom() <= p.rect_role("Zoom", Role::COMBO_BOX).top());
+}
+
 /// The menu of a font in the open Composite Font list renames and deletes that font. The font picked stays picked, a
 /// name another font has is refused with its reason, and OK sets the fonts left as one undo step.
 #[test]

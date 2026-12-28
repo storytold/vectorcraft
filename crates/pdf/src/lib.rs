@@ -87,7 +87,7 @@ mod tags;
 mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use excerpt::excerpt;
+pub use excerpt::{excerpt, page_count};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
@@ -169,6 +169,8 @@ impl PdfOptions {
 /// Import options.
 #[derive(Clone, Debug)]
 pub struct ImportOptions {
+    /// The length in bytes of the file that the input bytes are an excerpt of.
+    pub original_len: Option<u64>,
     /// Import at most this many pages (of those picked); `None` = all of them.
     pub max_pages: Option<usize>,
     /// Horizontal gap in points between the artboards created for consecutive pages (on trim
@@ -214,6 +216,7 @@ pub struct ImportOptions {
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
+            original_len: None,
             max_pages: None,
             artboard_gap: 36.0,
             pages: None,
