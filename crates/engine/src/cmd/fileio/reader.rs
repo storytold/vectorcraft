@@ -68,19 +68,19 @@ pub struct Read {
     pub restored: bool,
     /// The settings of [`Reading::through`], when inks of the file became RGB with them.
     pub(crate) inks: Option<InkSource>,
-    /// What an SVG says about itself.
-    pub(crate) svg: Option<Svg>,
+    /// What an SVG says about itself. The default for a file of another format.
+    pub(crate) svg: Svg,
 }
 
 impl Read {
     /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
     pub(super) fn of(doc: Document, warnings: Vec<String>) -> Self {
-        Self { doc, warnings, native: None, restored: false, inks: None, svg: None }
+        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default() }
     }
 }
 
 /// What an SVG says about itself.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Svg {
     /// Its root declares a physical size beside the native document it carries.
     pub(super) physical_size: bool,

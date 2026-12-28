@@ -1715,9 +1715,7 @@ fn load_through(
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
-            if let Some(svg) = svg {
-                (svg_physical_size, svg_placeholders) = (svg.physical_size, svg.placeholders);
-            }
+            (svg_physical_size, svg_placeholders) = (svg.physical_size, svg.placeholders);
             (doc, warnings, restored)
         }
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.

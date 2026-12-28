@@ -50,7 +50,7 @@ pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> crate::Result<R
     // A point-sized root also establishes provenance for older embedded documents.
     // Responsive roots have no size, so retain the provenance the document carries.
     doc.svg_size_in_points |= size_in_points;
-    Ok(Read { restored, inks, svg: Some(Svg { physical_size, placeholders }), ..Read::of(doc, warnings) })
+    Ok(Read { restored, inks, svg: Svg { physical_size, placeholders }, ..Read::of(doc, warnings) })
 }
 
 /// The options `document.formats` lists for SVG (the defaults are [`ExportOptions::default`]'s).
