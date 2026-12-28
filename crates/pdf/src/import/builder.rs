@@ -2753,7 +2753,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
-        self.file_glyphs.license_line(std::mem::take(&mut line.programs), conflict);
+        let programs = std::mem::take(&mut line.programs);
         let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
@@ -2776,6 +2776,7 @@ impl<'p> Builder<'p> {
                 None
             };
             let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
+            self.license_text_line(programs, note);
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -2802,6 +2803,14 @@ impl<'p> Builder<'p> {
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
             self.push_node(n);
+        }
+    }
+
+    /// Count the programs of live type. A reshaped line can also become type on a second reading
+    /// with the fonts kept on the first.
+    fn license_text_line(&mut self, programs: HashSet<FileProgram>, note: Option<&str>) {
+        if matches!(note, None | Some(RESHAPED_TEXT_NOTE)) {
+            self.file_glyphs.license_line(programs);
         }
     }
 
@@ -4224,7 +4233,7 @@ impl<'p> Builder<'p> {
             };
             let kept = self.file_glyphs.gather_or_match(program, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.note_file_glyph(program, &outline, kept);
+                line.note_file_glyph(program, &outline, !kept);
                 if kept && top.is_none() {
                     line.remember_file_glyph_text(logical);
                 }

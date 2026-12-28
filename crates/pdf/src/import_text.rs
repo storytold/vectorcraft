@@ -452,8 +452,9 @@ pub(crate) struct TextLine {
     pub has_type3: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
-    /// The font programs of its glyphs with ink that their kept fonts hold ([`Self::note_file_glyph`]):
-    /// their licenses count when the line comes in as type.
+    /// The font programs of its glyphs with ink, including invisible glyphs and ones the kept font
+    /// cannot draw ([`Self::note_file_glyph`]). Their licenses count when the line comes in as type
+    /// or may become type on a second reading.
     pub programs: HashSet<FileProgram>,
     /// At least one glyph has both a paint operation and an outline.
     pub has_painted_ink: bool,
@@ -1193,12 +1194,12 @@ impl TextLine {
         self.upright.is_none() && !self.column && !self.has_actual_text()
     }
 
-    /// A glyph of the line, drawn as `outline`, is one of `program`, whose kept font holds it for its
-    /// characters or not (`kept`).
-    pub fn note_file_glyph(&mut self, program: FileProgram, outline: &BezPath, kept: bool) {
+    /// Record the program of a glyph with ink, and whether the glyph conflicts with its kept font
+    /// or the characters it must draw.
+    pub fn note_file_glyph(&mut self, program: FileProgram, outline: &BezPath, conflict: bool) {
         self.file_font = true;
-        self.file_conflict |= !kept;
-        if kept && !outline.elements().is_empty() {
+        self.file_conflict |= conflict;
+        if !outline.elements().is_empty() {
             self.programs.insert(program);
         }
     }
