@@ -4,7 +4,8 @@ A color set in the Gray model is written as black ink in PDF/X-3 and PDF/X-4 fil
 
 - It applies where the file writes CMYK colors as plain CMYK: with a CMYK output intent that is the document's own profile (the default), or with `profiles` set to `none`. Otherwise grays stay tagged, as CMYK colors do.
 - Fills, strokes, type, gradients, meshes, patterns and symbols follow it. In a CMYK document, a gradient between a gray and a CMYK color keeps its gray in black ink. In an RGB document, one between a gray and another color is still written in RGB, unless colors are converted to a CMYK destination.
-- A gray image without a profile of its own is written in DeviceGray, which prints on the black plate too. One that carries a gray profile keeps it, as a CMYK image with another profile does.
+- Not covered: in an RGB document, transparency groups (art with an opacity or a blending mode of its own that is drawn as one) blend in RGB, so a gray in one can still print in four inks. A CMYK document blends in CMYK.
+- A gray image without a profile of its own is written in DeviceGray, which prints on the black plate too. So is a gradient between grays that is drawn as an image, as a Perceptual one or one with Dither is. One that carries a gray profile keeps it, as a CMYK image with another profile does.
 - Grays and gray images in an opacity mask stay as they were: they mask by their brightness.
 
 Other files don't change: the default PDF, PDF/X-1a, PDF/A and files with `profiles` set to `all` are written as before. A PDF/X file opened without its editing data now gives these colors as CMYK, not Gray.

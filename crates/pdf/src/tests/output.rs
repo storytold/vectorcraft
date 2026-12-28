@@ -1569,15 +1569,17 @@ fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
         assert!(t.contains("/ColorSpace/DeviceCMYK") && icc_profiles(&r.bytes).is_empty(), "{mode:?} to {to:?}");
         assert!(t.contains("[0 0 0 0.8]") && t.contains(&format!("[{end}]")), "{mode:?} to {to:?}");
     }
-    // The stop that stands for a midpoint between two grays is black ink too. A Perceptual gradient is
-    // written as an image, here a gray one.
+    // The stop that stands for a midpoint between two grays is black ink too. A Perceptual or dithered
+    // gradient is written as an image, here a gray one.
     for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
-        for perceptual in [false, true] {
+        let mut images = vec![];
+        for (perceptual, dither) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut d = ramp(mode, Color::gray(1.0), Color::gray(0.0));
             let id = d.layers[0].children().unwrap()[0].id;
             {
                 let n = d.node_mut(id).unwrap();
                 let Paint::Gradient(g) = n.appearance.items[0].paint_mut() else { panic!("a gradient") };
+                g.gradient.dither = dither;
                 if perceptual {
                     g.gradient.method = GradientMethod::Perceptual;
                 } else {
@@ -1586,8 +1588,10 @@ fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
             }
             let r = standard_pdf(&d, x4.clone());
             let t = String::from_utf8_lossy(&r.bytes).into_owned();
-            if perceptual {
-                assert!(t.split("/Subtype/Image").nth(1).unwrap().split("stream").next().unwrap().contains("/ColorSpace/DeviceGray"), "{mode:?}");
+            if perceptual || dither {
+                let image = t.split("/Subtype/Image").nth(1).unwrap().split("endobj").next().unwrap();
+                assert!(image.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray"), "{mode:?}, dither: {dither}");
+                images.push(image.to_string());
                 continue;
             }
             assert!(icc_profiles(&r.bytes).is_empty(), "{mode:?}");
@@ -1602,6 +1606,7 @@ fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
             assert!(inks.iter().all(|v| v[..3] == [0.0; 3]), "{mode:?}: {inks:?}");
             assert!(inks.iter().any(|v| (v[3] - 0.5).abs() < 0.01), "{mode:?}: half the ink at the midpoint, {inks:?}");
         }
+        assert_ne!(images[1], images[2], "{mode:?}: the dithered image has noise");
     }
     let r = standard_pdf(&ramp(ColorMode::Rgb, gray, red), x4);
     assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [3], "an RGB shading");
