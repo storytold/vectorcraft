@@ -9589,10 +9589,24 @@ values that are drawn. The exception is a blend whose keys have such an effect a
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
-In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members in
-their stacking order, and the parts drawn over others add no shape. `object.expand` keeps that: each such part becomes a
-clip group that adds no shape there. It is drawn only where the operation leaves the members as they are, as Trap does.
-Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip group like any other.
+In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members, and
+the parts drawn over others add no shape of their own. A compound shape and the effects Add, Intersect, Exclude,
+Subtract and Minus Back join the members into one shape, and these effects paint it as the topmost member in the
+stacking order. Outline takes the members in their stacking order. The other effects follow the parts drawn over others.
+Divide, Trim and Merge take the member drawn in front in each place. Trap adds its trap along the edges that show, and
+its options say which of the two colors spreads. Crop takes the member in front inside its cropping shape,
+which is still the topmost one in the stacking order. Soft Mix mixes the members of each place in the order they are
+drawn there. Hard Mix gives the same color in any order, with the opacity and blend mode of the member drawn in front.
+In a group or layer with a fill or stroke of its own, a member that only this fill or stroke below the contents paints
+does not hide the fill of a member that it is drawn over.
+When these effects would need more work for the parts drawn over others than one operation allows, they use the stacking
+order. `object.expand` keeps all of this: each such part becomes a clip group that adds no shape there and tells these
+effects where its member is in front. It does that while the member is below it with the same shapes, fills, strokes,
+opacity and blend mode as the art in it. An image also needs the same changes to its colors, and a symbol instance the
+same stroke scale, Repeater color and changes to the objects in it (their fill, stroke, opacity and blend mode). The clip
+group is drawn only where the operation leaves the members as they
+are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
+group like any other.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -14688,6 +14702,8 @@ the edge, or its edge lies more than 10,000 rings from its middle, the command g
 no traps. A pattern spreads into the color or
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
 `trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
+With the effect, that is the one an Intertwine raises over the other wherever their overlap shows, else the later one
+in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
 edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
 amounts: a spot color still traps next to a process color that looks the same. Two objects painted
@@ -23177,8 +23193,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one
   too. A document without one gets none, and a profile that isn't available or whose color space isn't the document's is
-  left out with a warning. RGB images aren't converted to the assigned profile's space there, with a warning when their
-  numbers aren't in it, and images of 16 bits a channel are written at 8 bits a channel, also with a warning.
+  left out with a warning. The pixels of embedded RGB images are converted to an RGB profile carried there, except in an
+  image whose pixels are all gray and in a colorized one, which is written in the color, by how dark its own pixels are.
+  The preview of a linked image is in sRGB. Images of 16 bits a channel are written at 8 bits a channel, with a warning.
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
   (default true) with false write blank pages around the native document (smaller; other apps show empty pages).
@@ -23254,8 +23271,9 @@ a pattern, fills with its average color, with one warning. So does a shape that 
 Clip regions and clip paths combine in every mode the formats have. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.
 Each of these adds one warning, with a count: images and pattern brushes whose bitmap can't be read, which are left
-out; clips that can't be applied as the file sets them; and raster operations that can't be played, such as the ones
-that invert what is below, drawn another way or left out.
+out (a TIFF image with fax or JPEG compression in an EMF+ record is one); clips that can't be applied as the file sets
+them; and raster operations that can't be played, such as the ones that invert what is below, drawn another way or left
+out.
 What the `clipboard.import…` commands load pastes with its pattern tiles moved along with the objects they fill.
 `clipboard.importEmf {dataBase64, center?}` loads an EMF or WMF picture into the clipboard for `edit.paste`; the app
 pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it.
@@ -23294,19 +23312,36 @@ another format's signature, such as a PDF header, that format's reader reads the
 
 - Lines, rectangles, rounded rectangles, ovals, arcs and wedges, polygons and regions become paths, in the order the
   picture draws them. A framed shape is stroked inside its outline at the pen's size; a line is stroked below and to
-  the right of its points. Painted, filled and erased shapes are filled with the pen, fill or background pattern, and a
-  two-color pattern with the average of its colors.
+  the right of its points. Painted, filled and erased shapes are filled with the pen, fill or background pattern: a
+  pattern of more than one color becomes a pattern swatch, and lines and frames take the average of its colors.
 - Text becomes point type in the font the picture names, at its size and style, read as Mac Roman.
 - Bitmaps and pixel maps (1 to 8 bits with their color table, 16 and 32 bits, packed or not) become images, clipped to
-  their mask region. In the OR transfer mode, a bitmap's clear bits are left transparent. A QuickTime JPEG image
-  (opcode `0x8200`) becomes an image placed by its matrix.
+  their mask region.
+- QuickTime images in JPEG, PNG, GIF, TIFF, uncompressed RGB (`raw `), Animation (`rle `), Video (`rpza`) and Graphics
+  (`smc `) format (opcode `0x8200`), and the pixel map of an uncompressed image (`0x8201`), become images placed by their
+  matrix. A TIFF image with fax or JPEG compression is left out.
 - The clip region clips what follows it.
+- Shapes, text and images are drawn in their transfer mode, as Apple describes the
+  [pen modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-75.html) and the
+  [color modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-199.html). What a mode leaves alone is
+  transparent. An inverted shape, or one in an XOR mode, is white in the Difference blending mode; a highlighted one is
+  the highlight color in Multiply; and the add and subtract modes that stop at a limit (`addPin`, `subPin`), the maximum
+  and the minimum use Screen, Multiply, Lighten and Darken. The add and subtract modes that wrap around (`addOver`,
+  `subOver`) are drawn in Normal. A white copy of a shape in Difference, Lighten or Screen goes under all of the art, as
+  the paper it is drawn on. A picture opens in an RGB document, where these blending modes give its colors, except for
+  the drawings that are only approximated (see the warnings below): those can differ in any document. Placed in a CMYK
+  document, the blending modes blend the inks, and black ink apart from the others, so the other colors can differ too.
 
-`file.place` places the picture as one group clipped to its frame. What isn't read comes back in `warnings`, once each:
-inverted shapes, transfer modes other than a copy (drawn as a copy), QuickTime images in formats other than JPEG, and
-regions or images past the reader's limits. A picture cut short keeps what came before it with a warning, and one that
-draws nothing VectorCraft reads opens empty with a warning. A file that holds no picture is refused with
-"not a PICT file".
+`file.place` places the picture as one group clipped to its frame. When one of its objects has a blending mode, the group
+has Isolate Blending on, so the picture doesn't blend with the art below it. What isn't read or is only close comes back in
+`warnings`. One warning counts the drawings in a transfer mode that blending can only approximate: `addOver` and
+`subOver`, `addPin` and `subPin` in a color with a red, green or blue part that is neither 0 nor full, a highlight while
+the picture's background color isn't white, and text whose mode also changes the cells behind the letters, among others.
+The highlight check reads only that color setting, so a highlight over colored art can differ without a warning. One
+warning counts the images left out, among them QuickTime images in other formats and TIFF images with fax or JPEG
+compression, and doesn't name the format. Regions and images past the reader's limits are reported too. The images of
+one picture hold at most 40,000,000 pixels together. A picture cut short keeps what came before it with a warning, and one that draws nothing
+VectorCraft reads opens empty with a warning. A file that holds no picture is refused with "not a PICT file".
 
 ```json
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/logo.pct","at":[300,200]}}}
@@ -24676,6 +24711,12 @@ as a pattern swatch whose first tile starts at the bottom left corner of the obj
 (up to 16,384 pixels and 4,096 rectangles) becomes a tile of paths in the file's two colors, and any other picture a
 tile of an embedded image, where a two-color picture's CMYK and spot colors become RGB with a warning; objects filled
 with the same picture and colors at similar tile sizes and proportions share the swatch, each at its own tile size.
+A vector pattern fill (version 6 and later) opens as a pattern swatch of the paths, fills and outlines of the pattern's
+drawing, clipped to the tile where they reach past it, and objects filled with the same part of one drawing at similar
+tile scales share the swatch. The part of the drawing and the placed tile are each at least 0.01 pt on a side,
+and the swatch stays within the document coordinate range. The drawings copied into these swatches share a budget of
+262,144 objects, subpaths, segments and dashes, excluding the clipping groups added around tiles. After the first
+drawing that does not fit in the rest of it, no more swatches of vector patterns are made.
 These limits are VectorCraft's own: a drawing makes at most 4,096 pattern swatches, a tile is at least
 0.01 pt on a side, one fill lays at most 10,000,000 tiles, and fills and placed bitmaps store at most
 1,073,741,824 pixels of 1-bit pictures again in other colors. A fill or bitmap past a limit is left out.
@@ -24686,6 +24727,21 @@ on a hidden layer named Hidden guides, and the other guides go on the top shown 
 transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings.
+
+The arrowheads of outlines (version 3 and later) open as custom arrowheads of the stroke, `Arrowhead 1` and so on, at
+the size the drawing gives them in outline widths, with the line stopping under them where the drawing says, or half the stroke's width from its end where a round or
+square cap needs more room. The closed
+parts of an arrowhead are filled together with the even-odd rule, and its open parts are drawn as lines one outline
+width wide with butt caps and miter joins. The rule, caps and joins are VectorCraft's own readings. Open parts without
+a length take no arrowhead. A path whose parts are all closed takes no arrowhead and gives no warning. If a path
+asks for an arrowhead and has open parts that all have no length, it gives one warning.
+On a path with several open parts with a length, the start arrowhead goes on the first and the end arrowhead on the
+last. The arrowheads of the ends between are left out with a warning. An arrowhead with an anchor or handle more than
+64 outline widths from the end of its line along the line or across it, or with more than 4,096 anchors, is left out
+with a warning. The first arrowhead that would take the arrowheads of all strokes past 4,194,304 anchors together
+(524,288 in the browser) is left out with a warning, and so is every arrowhead after it.
+Arrowheads on a stroke thinner than 0.25 pt are drawn as large as
+on one of 0.25 pt, with a warning.
 
 Artistic text (version 7 and later) opens as point type and paragraph text as area type in its frame, with each
 paragraph's alignment and each run's font, size, weight, slant, fill and outline. The line spacing of version 16 and
@@ -24699,12 +24755,14 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
-without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
+Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, and pattern, bitmap and texture fills of text or
+without a picture the reader reads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
-damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
-encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
+damaged parts or parts past the import limits were left out. A `.cdr`, `.cdt` or `.cmx` file opens with at most the
+4,194,304 objects and 33,554,432 anchor points that a saved document opens with (524,288 and 4,194,304 on the web).
+Of those objects, 10,000 are reserved for layers. Drawings of versions after 27 are refused with a message, and so
+are packages that are encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
 Public specifications cover only parts of versions 1 to 4, so for the rest the importer reads the layouts found in public sample files. A
@@ -24725,11 +24783,12 @@ the size of the drawing's bounds stored with it, centered on the art, or 612 × 
 for a `.cdr` page without one) when it stores none either. Layers keep their names, a layer without one is named by
 its place as in a `.cdr` drawing, and a layer that holds nothing is left out. Groups stay groups, and curves become
 paths with their uniform fills and outlines: colors in CMYK, CMY, RGB or gray, and library colors stored with their
-names as spot swatches; outline widths, caps, joins, dashes, an outline behind the fill and an outline scaled with the object. Text, images,
-rectangles, ellipses, clipping paths and other objects the reader doesn't read yet, fills other than uniform ones and
-outline arrowheads are left out, and lenses, canvases and containers are not applied. The objects a clipping path clips come in without it. The
+names as spot swatches; outline widths, caps, joins, dashes, an outline behind the fill and an outline scaled with the object; and outline arrowheads as in a `.cdr` drawing. Text, images,
+rectangles, ellipses, clipping paths and other objects the reader doesn't read yet and fills other than uniform ones
+are left out, and lenses, canvases and containers are not applied. The objects a clipping path clips come in without it. The
 `warnings` of `document.open` name each of these kinds the file had, and say when damaged parts or parts past the
-import limits were left out. Files in big-endian byte order and files with 16-bit coordinates are refused with a
+import limits were left out. A file that opens with arrowheads has a warning too, because CMX export writes them as
+plain shapes. Files in big-endian byte order and files with 16-bit coordinates are refused with a
 message. After a file opens with warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
 ## CMX export
