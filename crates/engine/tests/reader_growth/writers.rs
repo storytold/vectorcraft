@@ -29,6 +29,7 @@ use vectorcraft_doc::{
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
+use vectorcraft_render::effects::TILES_TOO_DETAILED;
 
 use crate::counting::Counts;
 use crate::{measuring, set_up};
@@ -175,6 +176,14 @@ fn a_panic_restores_the_limit() {
 #[test]
 fn a_pattern_fill_is_written_within_the_limit() {
     check(pattern_fill, &[]);
+    let _one = measuring();
+    for format in ["eps", "emf"] {
+        for (copies, one_color) in [(FITS, false), (PAST[0], true)] {
+            let written = with_max_generated(LIMIT, || fileio::encode_with_warnings(&pattern_fill(copies), format, &json!({})));
+            let (_, warnings) = written.unwrap();
+            assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "{format} with {copies} copies");
+        }
+    }
 }
 
 /// Flattening holds the paths of all the lines' art, which are not counted.

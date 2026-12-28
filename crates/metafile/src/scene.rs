@@ -1403,8 +1403,14 @@ mod merge_tests {
         assert!(before.is_some() && merge_tiles(&mut one, &[0]));
         assert_eq!(outline(&one), before, "the outline is the same memory");
 
-        let mut mixed = vec![fill(0.0, 1), fill(20.0, 2)];
-        assert!(!merge_tiles(&mut mixed, &[0, 1]));
-        assert_eq!(paths(&mixed), [square(0.0), square(20.0)]);
+        // Another color, another fill rule and another number of fills.
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
+        for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
+            let mut mixed = vec![fill(0.0, 1)];
+            mixed.extend(second);
+            let before = paths(&mixed);
+            assert!(!merge_tiles(&mut mixed, &[0, 1]));
+            assert_eq!(paths(&mixed), before);
+        }
     }
 }
