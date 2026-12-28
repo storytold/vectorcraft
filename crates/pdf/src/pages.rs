@@ -332,14 +332,14 @@ impl Opened {
     pub fn illustrator_data_has_distinct_raw_streams(&self) -> bool {
         let Some((private, key)) = private_streams(&self.pdf) else { return false };
         let mut seen = HashSet::new();
-        for n in 1..=MAX_PRIVATE_STREAMS {
+        for n in 1u32.. {
             let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { return n > 1 };
             let id = stream.obj_id();
             if id.obj_number == 0 || !seen.insert(id) || !matches!(stream_form(&stream), Ok(false)) {
                 return false;
             }
         }
-        true
+        false
     }
 
     /// Does the first page carry an editor's copy of the art, as [`has_illustrator_data`] says?
@@ -640,7 +640,8 @@ pub(crate) fn bleed(page: &Page<'_>) -> [f64; 4] {
 /// The `PieceInfo` key such files keep their private data under.
 const PRIVATE_DATA_OWNER: &[u8] = b"Illustrator"; // brand-ok: the key the files use
 
-/// Most bytes of an editor's private data read.
+/// Most bytes of an editor's private data joined in memory ([`illustrator_data`]). Reading it one stream
+/// after another ([`Opened::read_illustrator_data`]) has no limit here.
 const MAX_PRIVATE: usize = 256 << 20;
 
 /// The private data of an Illustrator `.ai` (its first page's `PieceInfo`): the `AIPrivateData`
@@ -737,14 +738,11 @@ fn private_streams<'a>(pdf: &'a Pdf) -> Option<(Dict<'a>, &'static str)> {
     Some((private, key))
 }
 
-/// Most private data streams read.
-const MAX_PRIVATE_STREAMS: u32 = 100_000;
-
 /// [`private_data`], with why a private data stream can't be read ([`inflated`]).
 fn read_private_data(pdf: &Pdf) -> Result<Option<Vec<u8>>, String> {
     let Some((private, key)) = private_streams(pdf) else { return Ok(None) };
     let mut data = vec![];
-    for n in 1..=MAX_PRIVATE_STREAMS {
+    for n in 1u32.. {
         let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { break };
         data.extend_from_slice(&inflated(&stream, MAX_PRIVATE - data.len()).map_err(|why| why.to_string())?);
     }
@@ -802,9 +800,6 @@ impl std::io::Read for PrivateStreams<'_> {
                     Err(_) => self.error = Some("its zlib compression is damaged".to_string()),
                 }
                 continue;
-            }
-            if self.next > MAX_PRIVATE_STREAMS {
-                return Ok(0);
             }
             let Some(stream) = self.private.get::<Stream<'_>>(format!("{}{}", self.key, self.next).as_bytes()) else { return Ok(0) };
             self.next += 1;

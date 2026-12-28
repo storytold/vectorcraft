@@ -14,6 +14,7 @@ use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
+use vectorcraft_doc::source::Room;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
@@ -819,6 +820,16 @@ pub(super) struct Saved {
 pub(super) struct Builder<'p> {
     pub(super) colors: Colors<'p>,
     pub(super) next: u64,
+    /// The first id of the import.
+    pub(super) first: u64,
+    /// The memory for objects past those of one chunk of the file; `None` for a file of one chunk.
+    pub(super) room: Option<Room>,
+    /// The most path elements of the outlines made of lines ([`Self::outlined`]).
+    pub(super) most_outlined: usize,
+    /// The memory for those past one chunk's.
+    pub(super) outline_room: Room,
+    /// What [`Self::objects_left`] and [`Self::split_objects_left`] started with, together.
+    pub(super) most_objects: usize,
     pub(super) stack: Vec<Frame>,
     /// The optional content group of each child of the root frame.
     pub(super) root_groups: Vec<Option<usize>>,

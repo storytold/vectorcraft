@@ -1185,7 +1185,11 @@ pub(super) struct OutputFiles {
 #[derive(Clone)]
 enum OutputFingerprint {
     Read(u64, String),
-    Unreadable { max_size: u64 },
+    Unreadable {
+        max_size: u64,
+    },
+    /// There was no memory for the file.
+    NoMemory,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1266,6 +1270,9 @@ impl OutputFiles {
                     OutputFingerprint::Read(size, hash) => fileio::hash_file(path, *size).as_ref() != Some(hash),
                     OutputFingerprint::Unreadable { max_size } => fileio::file_stamp(path)
                         .is_some_and(|(size, _)| can_retry_output_read(size, *max_size) && fileio::hash_file(path, size).is_some()),
+                    OutputFingerprint::NoMemory => {
+                        fileio::file_stamp(path).is_some_and(|(size, _)| vectorcraft_doc::source::need_memory(size).is_ok())
+                    }
                 }))
     }
 }
@@ -1299,11 +1306,20 @@ pub(super) fn watch_output_hash(path: &str, size: u64, hash: impl FnOnce() -> St
 
 /// Remember an unreadable candidate with a known stamp so a later content check can retry it.
 pub(super) fn watch_output_read_failure(path: &str, max_size: u64) {
+    watch_output_failure(path, OutputFingerprint::Unreadable { max_size });
+}
+
+/// Remember a file there was no memory for, so a later content check retries it once there is.
+pub(super) fn watch_output_without_memory(path: &str) {
+    watch_output_failure(path, OutputFingerprint::NoMemory);
+}
+
+fn watch_output_failure(path: &str, why: OutputFingerprint) {
     OUTPUT_FILES.with_borrow_mut(|files| {
         if let Some(files) = files
             && files.stamps.get(path).is_some_and(Option::is_some)
         {
-            files.hashes.entry(path.to_owned()).or_insert(OutputFingerprint::Unreadable { max_size });
+            files.hashes.entry(path.to_owned()).or_insert(why);
         }
     });
 }
@@ -1648,8 +1664,7 @@ fn use_raster_sources(
 /// Verify full DCS images directly against the plate identity in their stored TIFF.
 fn saved_svg_plates_match(plates: &[PlateFile], main: &str) -> bool {
     plates.iter().all(|plate| {
-        use super::place::dcs::{MAX_PLATE_FILE, plate_file_path};
-        let Some(path) = plate_file_path(main, &plate.name).filter(|_| plate.size <= MAX_PLATE_FILE) else { return false };
+        let Some(path) = super::place::dcs::plate_file_path(main, &plate.name) else { return false };
         if let Some(hash) = &plate.hash {
             fileio::hash_file(&path, plate.size).as_ref() == Some(hash)
         } else {
@@ -7076,6 +7091,19 @@ mod tests {
         files.assume_current_stamps();
         assert!(!files.changed(false));
         assert!(files.changed(true), "the saved read failure is retried");
+    }
+
+    #[test]
+    fn output_retries_a_file_there_was_no_memory_for_once_there_is() {
+        let dir = Folder::new("output-no-memory");
+        let path = dir.file("plate");
+        write(&path, b"plate");
+        let ((), files) = OutputFiles::capture(|| {
+            watch_output_file(&path);
+            watch_output_without_memory(&path);
+        });
+        let changed = |free| vectorcraft_doc::source::with_free(free, None, || files.changed(true));
+        assert_eq!([Some(0), Some(1 << 40)].map(changed), [false, true]);
     }
 
     /// A large linked document with unchanged metadata can be retried once it fits in free memory.

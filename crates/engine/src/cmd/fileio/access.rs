@@ -592,7 +592,10 @@ pub(super) fn read_file_with(path: &str, document: bool, mode: Option<Mode>) -> 
     let bytes = if document && cap.is_none_or(|n| n > limit.min(import::MAX_INPUT_BYTES)) {
         read_document_stream_for(path, stream, limit, mode).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else {
+        // One more than the file holds, so the read that finds its end doesn't grow the buffer.
         let mut bytes = Vec::new();
+        let space = usize::try_from(meta.len()).unwrap_or(usize::MAX).saturating_add(1);
+        bytes.try_reserve_exact(space).map_err(|_| EngineError::Other(format!("{path}: {}", vectorcraft_doc::source::SourceError::Memory)))?;
         stream.read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         bytes
     };

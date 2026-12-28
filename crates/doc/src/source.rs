@@ -10,7 +10,8 @@
 //! mix two versions of it.
 //!
 //! Readers can use [`Chunks`] to scale selected limits by chunk count. Format-specific and
-//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room.
+//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room, and [`Room`]
+//! checks it while what a file makes is counted.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -23,10 +24,10 @@ use crate::cancel;
 mod chunks;
 mod detached;
 
+pub use chunks::{Chunks, Room, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
 #[cfg(any(test, feature = "image-room"))]
 #[doc(hidden)]
-pub use chunks::with_free;
-pub use chunks::{Chunks, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
+pub use chunks::{with_art_chunk, with_free};
 pub use detached::DetachedReader;
 
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
