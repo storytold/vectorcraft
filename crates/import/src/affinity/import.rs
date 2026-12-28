@@ -56,3 +56,23 @@ fn preview(name: &str, file: &Ranges<'_>, native: &vectorcraft_affinity::Error) 
         ),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    use vectorcraft_engine_base::EngineError;
+
+    /// Neither read of a file that can't be read gives the preview or the message of the reader.
+    #[test]
+    fn a_source_that_isnt_read_gives_its_own_error() {
+        let file = vectorcraft_affinity::synth::container(&[], None);
+        let token = CancelToken::new();
+        token.cancel();
+        let document = scope(&token, None, || import("art.af", Source::Borrowed(&file)).map(|i| i.preview_only));
+        assert!(matches!(document, Err(EngineError::Cancelled)), "{document:?}");
+        let native = vectorcraft_affinity::Error::Malformed("no document");
+        let shown = scope(&token, None, || preview("art.af", &Ranges::new(Source::Borrowed(&file)), &native).map(|(_, w)| w));
+        assert!(matches!(shown, Err(EngineError::Cancelled)), "{shown:?}");
+    }
+}

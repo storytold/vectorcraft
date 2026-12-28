@@ -51,8 +51,9 @@ pub(super) fn image_within(bytes: &[u8], limits: &Limits, max_work: u64) -> Resu
 }
 
 /// The image of the `.pcraft` bundle `file`, as [`image`] gives it, and whether its document is RGB and
-/// names no color profile: the image can lack the profile the document has. The parts of the file that
-/// the image doesn't use are not read.
+/// names no color profile: the image can lack the profile the document has. Of a file with a full-size
+/// image, neither the layers nor the preview are read. The preview is read before the layers are
+/// combined.
 pub fn image_of(file: Source<'_>) -> Result<(RasterImage, bool)> {
     source_within(file, &limits(), MAX_WORK)
 }

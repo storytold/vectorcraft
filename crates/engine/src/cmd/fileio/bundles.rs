@@ -1,5 +1,5 @@
-//! Affinity and `.pcraft` files, which list their parts and pack each one on its own. Only the parts
-//! that the document uses are read.
+//! Affinity and `.pcraft` files, which list their parts and pack each one on its own. Their
+//! readers take the parts they need, not the whole file.
 
 use vectorcraft_import::load::image_doc;
 

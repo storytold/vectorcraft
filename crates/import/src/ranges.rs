@@ -16,6 +16,7 @@ pub(crate) struct Ranges<'a> {
 }
 
 impl<'a> Ranges<'a> {
+    /// The ranges of `source`, of which none has been read or has failed.
     pub(crate) fn new(source: Source<'a>) -> Self {
         Self { source, failed: Mutex::new(None) }
     }
