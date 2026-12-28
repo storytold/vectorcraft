@@ -4228,7 +4228,7 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
     if reading.options.import_slices
         && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
     {
-        let (slices, notes) = super::psd_slices(&file, canvas);
+        let (slices, notes) = super::psd_slices(&file, canvas)?;
         for (rect, options) in slices {
             crate::cmd::slices::add_slice(&mut doc, rect, options);
         }

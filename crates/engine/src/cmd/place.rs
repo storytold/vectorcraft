@@ -524,7 +524,7 @@ fn load_psd_art(
                 if fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0) {
                     warnings.push(fileio::PSD_KEEP_SPOTS.into());
                 }
-                psd.slices = psd_slices(slices_from, natural, &mut warnings);
+                psd.slices = psd_slices(slices_from, natural, &mut warnings)?;
                 let clip = img.clip.clone().map(|(p, _)| p);
                 return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
             }
@@ -555,7 +555,7 @@ fn load_psd_art(
                         if comp.is_some() {
                             warnings.extend(fileio::psd_comp_spot_note(&src.bytes));
                         }
-                        psd.slices = psd_slices(slices_from, natural, &mut warnings);
+                        psd.slices = psd_slices(slices_from, natural, &mut warnings)?;
                         return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
                     }
                     None if comp.is_some() => {
@@ -588,7 +588,7 @@ fn load_psd_art(
         unread.push(note.clone());
     }
     let mut warnings: Vec<String> = unread.into_iter().chain(fileio::size_note(&img.blob.bytes)).collect();
-    psd.slices = psd_slices(slices_from, natural, &mut warnings);
+    psd.slices = psd_slices(slices_from, natural, &mut warnings)?;
     let clip = img.clip.clone().map(|(path, _)| path);
     Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None })
 }
@@ -1140,13 +1140,13 @@ fn psd_groups(mut doc: Document) -> Option<(Art, Rect)> {
     Some((Art::Vector { src: Box::new(doc), nodes, clip: past.then_some(canvas) }, canvas))
 }
 
-/// The slices of the PSD or PSB file `bytes` (none without it) laid over `canvas`, the natural box
-/// of its art; their warnings go to `warnings`.
-fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) -> Slices {
-    let Some(bytes) = bytes else { return vec![] };
-    let (slices, notes) = fileio::psd_slices(bytes, canvas);
+/// Lays the slices of the PSD or PSB file over `canvas` and appends any warnings.
+/// Returns an error if the read is canceled.
+fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) -> Result<Slices, vectorcraft_doc::cancel::Cancelled> {
+    let Some(bytes) = bytes else { return Ok(vec![]) };
+    let (slices, notes) = fileio::psd_slices(bytes, canvas)?;
     warnings.extend(notes);
-    slices
+    Ok(slices)
 }
 
 /// The bounds of `n` and every object inside it, hidden ones included.

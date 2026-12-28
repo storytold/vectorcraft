@@ -24780,19 +24780,21 @@ The rest are VectorCraft's own rules:
   read are not applied; the `warnings` count them. A vector mask that can't be read isn't counted when the file stores a
   mask drawn from it that is enabled: that mask is used instead.
 - Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits.
-- A file without layers opens as its merged image. A file whose layers can't be read opens as its merged image
-  with a warning, and when the merged image can't be read either, the file is refused with an error.
+- A file without layers opens as its merged image. When no layer comp is selected and the layers can't be read,
+  the importer opens the merged image with a warning. If the merged image can't be read either, the import returns an error.
 
 Each layer's pixels must fit the memory allowed for one image, and the pixels of all the layers and masks, with the
 canvases the merges make, must together fit eight times that for each chunk of them. A file has as many chunks as
-data of its size can hold, one in the web app. Past the first chunk, each layer read, including CMYK transparency,
-and each canvas allocation requires known free memory. Visibility scans have their own allowance of the same
+data of its size can hold, one in the web app. Past the first chunk, the importer checks free memory for layer
+reads, including CMYK transparency, and for canvas and raster buffer allocations. When free memory is unknown,
+a merge trial can still use its own first chunk. Visibility scans have their own allowance of the same
 size. Past their first chunk, they also require known free memory for each read. When these scans run out of
 room, the importer treats the remaining layers as drawing and warns that adjustments and knockouts may be
 affected. When the layer data or canvases exceed their limits or available memory, the file opens as its merged
-image with a warning. A merge being tried may use the whole of that limit beyond what was read before it. The pixels and
+image with a warning if the merged image can be read. An import with a selected layer comp returns an error
+when its layers cannot be read. A merge being tried may use the whole of that limit beyond what was read before it. The pixels and
 canvases of merges that aren't made, including knockouts that turn out to cut nothing, then count against a second
-limit of the same size instead. The
+limit of the same size instead. That second limit is one chunk when free memory is unknown. The
 canvases one step of a merge holds at once must also fit the memory allowed for one image; when they don't, the
 layer that needed the merge comes in alone, with a warning: in the Normal mode, as a layer of its own instead of
 clipped, or without its knockout. A merge that would read a layer's pixels past that memory isn't made either; the

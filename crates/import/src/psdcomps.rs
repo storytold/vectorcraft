@@ -13,8 +13,9 @@
 //! applies a layer's offset to its stored pixel and mask positions. A group's offset moves only
 //! its mask. Each child uses its own offset, if recorded. Layers keep their stored values for
 //! settings the comp omits. Placed layers keep their stored pixels when the comp picks an
-//! internal layer comp for them. The descriptor of each comp has limits on nesting and item count, and a
-//! file lists any number of comps that there is memory for. The importer
+//! internal layer comp for them. Each comp descriptor has limits on nesting and item count. Desktop
+//! reads can continue into additional chunks when free memory permits. The web app limits the file
+//! to one chunk. The importer
 //! reports an error if the comp list is unreadable. It warns and keeps the layer as stored when the
 //! selected comp's settings are unreadable or its recorded move exceeds the coordinate range.
 
@@ -87,15 +88,20 @@ pub(super) struct Settings {
 pub fn comps<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<LayerComp>, String> {
     let file = file.into();
     let Some(data) = resource(&file.header()?.resources, COMPS)? else { return Ok(vec![]) };
-    let (mut out, mut room) = (vec![], Room::new::<LayerComp>(MAX_COMPS));
+    let (mut out, room) = (vec![], Room::new::<LayerComp>(MAX_COMPS));
     // Why there is no room for more comps.
     let mut full = None;
-    let listed = versioned_list(data, "list", |c| {
-        let comp = listed_comp(&c).ok_or(UNREAD)?;
-        room.take(comp.name.len() + comp.comment.len()).inspect_err(|e| full = Some(e.clone()))?;
-        out.push(comp);
-        Ok(())
-    });
+    let listed = versioned_list(
+        data,
+        "list",
+        |i| room.before(i, "layer comps").inspect_err(|e| full = Some(e.clone())),
+        |c| {
+            let comp = listed_comp(&c).ok_or(UNREAD)?;
+            room.retain_text(comp.name.len() + comp.comment.len());
+            out.push(comp);
+            Ok(())
+        },
+    );
     match (listed, full) {
         (_, Some(e)) => Err(e),
         (Ok(true), None) => Ok(out),
@@ -138,14 +144,19 @@ pub fn chosen<'a>(file: impl Into<PsdSource<'a>>, choice: Option<&CompChoice>) -
     }
 }
 
-/// Reads a version (16), then a descriptor, and gives `each` the items of its list `key`, as
-/// [`each_in_list`] does. `false` for another version, too.
-fn versioned_list(data: &[u8], key: &str, each: impl FnMut(Value) -> Result<(), String>) -> Result<bool, String> {
+/// Reads a version 16 descriptor with [`each_in_list`].
+/// Returns `false` for other versions.
+fn versioned_list(
+    data: &[u8],
+    key: &str,
+    before: impl FnMut(usize) -> Result<(), String>,
+    each: impl FnMut(Value) -> Result<(), String>,
+) -> Result<bool, String> {
     let mut r = Reader::new(data);
     if r.u32()? != 16 {
         return Ok(false);
     }
-    each_in_list(&mut r, key, each)
+    each_in_list(&mut r, key, before, each)
 }
 
 /// Reads a layer's settings for `comp` from its metadata block.
@@ -158,15 +169,20 @@ pub(super) fn layer_settings(data: &[u8], comp: &LayerComp) -> Result<Option<Set
         let (_, key, _, item) = (r.array::<4>()?, r.array::<4>()?, r.take(4)?, r.section(false)?);
         if &key == b"cmls" {
             let (mut found, mut unread) = (None, false);
-            let listed = versioned_list(item, "layerSettings", |entry| {
-                if found.is_none() {
-                    match entry_for(&entry, comp) {
-                        Ok(entry) => found = entry.map(|entry| settings(entry, comp)),
-                        Err(()) => unread = true,
+            let listed = versioned_list(
+                item,
+                "layerSettings",
+                |_| Ok(()),
+                |entry| {
+                    if found.is_none() {
+                        match entry_for(&entry, comp) {
+                            Ok(entry) => found = entry.map(|entry| settings(entry, comp)),
+                            Err(()) => unread = true,
+                        }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                },
+            );
             return match (listed, found) {
                 (Ok(true), Some(settings)) => settings.map(Some).map_err(|()| UNREAD_SETTINGS.into()),
                 (Ok(true), None) if !unread => Ok(None),

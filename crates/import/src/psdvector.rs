@@ -255,15 +255,17 @@ fn subpath(outline: &mut BezPath, knots: &[PsdKnot], closed: bool, frame: Frame)
     Ok(())
 }
 
-/// Takes the `knots` of one mask from `allowance`. When too little is left, it starts again at
-/// [`MAX_COMBINED`] if that much memory is known to be free, which it never is in the web app. An error
-/// when it can't, and for a mask of more knots.
+/// Charges one mask's knots to the allowance.
+/// Starts a new chunk only when the mask fits in it and free memory is sufficient.
 fn take(knots: usize, allowance: &mut usize) -> Result<(), ()> {
+    if knots > MAX_COMBINED {
+        return Err(());
+    }
     if knots > *allowance {
         need_memory(COMBINED_MEMORY).map_err(|_| ())?;
         *allowance = MAX_COMBINED;
     }
-    *allowance = allowance.checked_sub(knots).ok_or(())?;
+    *allowance -= knots;
     Ok(())
 }
 

@@ -13,11 +13,14 @@
 //! rectangle the file stores for it. Each slice keeps its name, its type (Image or No Image), its
 //! link, target, message, alternative text, cell text and background color; text alignment isn't
 //! read. The file is untrusted: every read is checked, and the strings and the nesting and item count
-//! of each slice's descriptor are capped. A file has any number of slices that there is memory for.
+//! of each slice's descriptor are capped. Desktop reads can continue into additional chunks when
+//! free memory permits. The web app limits the file to one chunk.
+
+use std::cell::Cell;
 
 use craft_geom::Rect;
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::{Chunks, SourceError, need_memory};
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{SliceKind, SliceOptions};
 
 use super::psdread::{Reader, TRUNCATED, resource};
@@ -50,39 +53,40 @@ const MISREAD: &str = "too much of the data after the slices isn't a descriptor"
 /// The bytes of text that the items of one chunk past the first hold.
 const CHUNK_TEXT: usize = 64 << 20;
 
-/// The room for the items of a list that is read a chunk at a time. The first chunk always has room, and
-/// each later one needs free memory.
+/// Tracks room for the items of a list that is read a chunk at a time.
 pub(super) struct Room {
     /// The most items of a chunk.
     most: usize,
     /// The bytes one item takes beside its texts.
     item: usize,
-    /// How many items were taken.
-    taken: usize,
     /// The bytes of the texts taken since the memory was last asked for.
-    text: usize,
+    text: Cell<usize>,
 }
 
 impl Room {
-    /// Room for `T`s in chunks of `most`.
+    /// Creates room for items of type `T` in chunks of up to `most` items.
     pub(super) fn new<T>(most: usize) -> Self {
-        Self { most, item: size_of::<T>(), taken: 0, text: 0 }
+        Self { most, item: size_of::<T>(), text: Cell::new(0) }
     }
 
-    /// Takes the next item, which holds `text` bytes of text. Past the first chunk, there must be memory
-    /// for another chunk's items and [`CHUNK_TEXT`] whenever one of those is used up. The error says that
-    /// memory ran out.
-    pub(super) fn take(&mut self, text: usize) -> Result<(), String> {
-        if cfg!(target_family = "wasm") && self.taken >= self.most {
-            return Err(SourceError::Memory.to_string());
+    /// Checks room before decoding the item at `index`.
+    pub(super) fn before(&self, index: usize, items: &str) -> Result<(), String> {
+        if index < self.most {
+            return Ok(());
         }
-        self.text = self.text.saturating_add(text);
-        if self.taken >= self.most && (self.taken.is_multiple_of(self.most) || self.text > CHUNK_TEXT) {
+        if cfg!(target_family = "wasm") {
+            return Err(format!("the file exceeds the web app limit of {} {items}", self.most));
+        }
+        if index.is_multiple_of(self.most) || self.text.get() >= CHUNK_TEXT {
             need_memory((self.most * self.item + CHUNK_TEXT) as u64).map_err(|e| e.to_string())?;
-            self.text = text;
+            self.text.set(0);
         }
-        self.taken += 1;
         Ok(())
+    }
+
+    /// Counts the retained text bytes of a decoded item.
+    pub(super) fn retain_text(&self, bytes: usize) {
+        self.text.set(self.text.get().saturating_add(bytes));
     }
 }
 
@@ -95,10 +99,10 @@ struct PsdSlice {
 }
 
 impl PsdSlice {
-    /// The bytes its texts take.
+    /// Returns the number of bytes in the slice's retained strings.
     fn text_bytes(&self) -> usize {
         let o = &self.options;
-        [&o.name, &o.url, &o.target, &o.message, &o.alt, &o.text].map(|text| text.len()).iter().sum()
+        [&o.name, &o.url, &o.target, &o.message, &o.alt, &o.text, &o.background].map(|text| text.len()).iter().sum()
     }
 }
 
@@ -143,9 +147,10 @@ fn version_6(r: &mut Reader<'_>) -> Result<Vec<PsdSlice>, String> {
     }
     let one_after_another = records_one_after_another(Reader::new(r.rest()), count)?;
     let mut after = After { values: MAX_VALUES, misread: Chunks::of(r.rest().len() as u64, MAX_MISREAD).most(MAX_MISREAD) };
-    let (mut out, mut room) = (vec![], Room::new::<PsdSlice>(MAX_SLICES));
+    let (mut out, room) = (vec![], Room::new::<PsdSlice>(MAX_SLICES));
     for i in 0..count {
         cancel::check().map_err(|e| e.to_string())?;
+        room.before(i, "slices")?;
         // The ID and group ID.
         r.take(8)?;
         let origin = r.u32()?;
@@ -183,7 +188,7 @@ fn version_6(r: &mut Reader<'_>) -> Result<Vec<PsdSlice>, String> {
             let options = SliceOptions { kind, name, url, target, message, alt, text: cell_text(cell, html), background, ..Default::default() };
             PsdSlice { rect, options: for_kind(options) }
         });
-        room.take(slice.as_ref().map_or(0, PsdSlice::text_bytes))?;
+        room.retain_text(slice.as_ref().map_or(0, PsdSlice::text_bytes));
         out.extend(slice);
     }
     Ok(out)
@@ -253,15 +258,20 @@ fn skip_record(r: &mut Reader<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Versions 7 and 8: the `slices` list of the descriptor at `r`, each slice an object.
+/// Reads slices from a version 7 or 8 resource descriptor.
 fn from_descriptor(r: &mut Reader<'_>) -> Result<Vec<PsdSlice>, String> {
-    let (mut out, mut room) = (vec![], Room::new::<PsdSlice>(MAX_SLICES));
-    let listed = each_in_list(r, "slices", |slice| {
-        let slice = from_value(&slice)?;
-        room.take(slice.as_ref().map_or(0, PsdSlice::text_bytes))?;
-        out.extend(slice);
-        Ok(())
-    })?;
+    let (mut out, room) = (vec![], Room::new::<PsdSlice>(MAX_SLICES));
+    let listed = each_in_list(
+        r,
+        "slices",
+        |i| room.before(i, "slices"),
+        |slice| {
+            let slice = from_value(&slice)?;
+            room.retain_text(slice.as_ref().map_or(0, PsdSlice::text_bytes));
+            out.extend(slice);
+            Ok(())
+        },
+    )?;
     if listed { Ok(out) } else { Err("the slices' descriptor has no list of slices".into()) }
 }
 
@@ -410,9 +420,15 @@ fn descriptor(r: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<Ve
 }
 
 /// Passes each item of the first list with the given key to `each`.
+/// Calls `before` with the item's index before decoding it.
 /// Returns `false` if the key is missing or its first value has another type.
-/// Stops on cancellation, a descriptor error, or an error from `each`.
-pub(super) fn each_in_list(r: &mut Reader<'_>, key: &str, mut each: impl FnMut(Value) -> Result<(), String>) -> Result<bool, String> {
+/// Stops on cancellation, a descriptor error, or an error from either callback.
+pub(super) fn each_in_list(
+    r: &mut Reader<'_>,
+    key: &str,
+    mut before: impl FnMut(usize) -> Result<(), String>,
+    mut each: impl FnMut(Value) -> Result<(), String>,
+) -> Result<bool, String> {
     class(r)?;
     let mut listed = None;
     // The values beside the list; in the web app, those in it too.
@@ -432,8 +448,9 @@ pub(super) fn each_in_list(r: &mut Reader<'_>, key: &str, mut each: impl FnMut(V
         if cfg!(target_family = "wasm") {
             budget = budget.checked_sub(1).ok_or(TOO_MANY_VALUES)?;
         }
-        for _ in 0..r.u32()? {
+        for i in 0..r.u32()? as usize {
             cancel::check().map_err(|e| e.to_string())?;
+            before(i)?;
             let kind = r.array::<4>()?;
             let mut own = MAX_VALUES;
             let budget = if cfg!(target_family = "wasm") { &mut budget } else { &mut own };
@@ -521,15 +538,16 @@ fn value(r: &mut Reader<'_>, kind: &[u8; 4], depth: usize, budget: &mut usize) -
     })
 }
 
-/// The slices of a PSD or PSB file laid over `canvas`, the box its canvas takes (points), each
-/// clipped to the canvas, with warnings: for slices that lie wholly outside it or have no size, and
-/// for slices that can't be read (the file comes in without them). Empty, without a warning, when
-/// the file stores no slices.
-pub fn over<'a>(file: impl Into<PsdSource<'a>>, canvas: Rect) -> (Vec<(Rect, SliceOptions)>, Vec<String>) {
+type LaidSlices = (Vec<(Rect, SliceOptions)>, Vec<String>);
+
+/// Returns the PSD or PSB file's slices clipped to `canvas` in points, along with any warnings.
+/// Returns an error if the read is canceled.
+pub fn over<'a>(file: impl Into<PsdSource<'a>>, canvas: Rect) -> Result<LaidSlices, cancel::Cancelled> {
     match read(&file.into()) {
-        Ok(None) => (vec![], vec![]),
-        Ok(Some(s)) => laid_over(s.slices, s.size, canvas),
-        Err(e) => (vec![], vec![format!("the slices can't be read ({e}) and were left out")]),
+        Ok(None) => Ok((vec![], vec![])),
+        Ok(Some(s)) => Ok(laid_over(s.slices, s.size, canvas)),
+        Err(e) if e == cancel::Cancelled.to_string() => Err(cancel::Cancelled),
+        Err(e) => Ok((vec![], vec![format!("the slices can't be read ({e}) and were left out")])),
     }
 }
 
@@ -585,16 +603,42 @@ mod tests {
         b
     }
 
-    /// Past the first chunk, memory for another chunk is needed when its items or its texts are used up.
+    /// Checks the item and text limits before decoding the next item.
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn another_chunk_needs_memory_for_its_items_and_their_texts() {
         let needed = SPARE_MEMORY + 80 + CHUNK_TEXT as u64;
-        let take = |taken, text, free| with_free(Some(free), None, || Room { most: 10, item: 8, taken, text }.take(1).is_ok());
+        let take = |index, text, free| {
+            let room = Room::new::<u64>(10);
+            room.retain_text(text);
+            with_free(Some(free), None, || room.before(index, "items").is_ok())
+        };
         assert_eq!([needed - 1, needed].map(|free| take(10, 0, free)), [false, true], "the second chunk's first item");
         assert_eq!([needed - 1, needed].map(|free| take(11, CHUNK_TEXT, free)), [false, true], "its text is used up");
         assert!(take(9, CHUNK_TEXT, 0), "the first chunk");
         assert!(take(11, CHUNK_TEXT - 1, 0), "within the second chunk");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_descriptor_item_is_checked_before_it_is_decoded() {
+        let data = holding(&[("list", b"VlLs\0\0\0\x02long\0\0\0\x01????")]);
+        let read = |free| {
+            let room = Room::new::<u64>(1);
+            with_free(Some(free), None, || each_in_list(&mut Reader::new(&data), "list", |i| room.before(i, "items"), |_| Ok(())))
+        };
+        assert_eq!(read(0), Err(vectorcraft_doc::source::SourceError::Memory.to_string()));
+        assert!(read(u64::MAX).unwrap_err().contains("unknown type"));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_version_6_record_is_checked_before_it_is_decoded() {
+        let mut data = [&[0; 20][..], &((MAX_SLICES + 1) as u32).to_be_bytes()].concat();
+        data.resize(data.len() + 69 * MAX_SLICES, 0);
+        let read = |free| with_free(Some(free), None, || version_6(&mut Reader::new(&data)));
+        assert_eq!(read(0), Err(vectorcraft_doc::source::SourceError::Memory.to_string()));
+        assert_eq!(read(u64::MAX), Err(TRUNCATED.to_string()));
     }
 
     /// Data after a record that turns out not to be a descriptor is left where it is, and takes what was
@@ -616,11 +660,16 @@ mod tests {
         let token = CancelToken::new();
         let mut items = vec![];
         let listed = scope(&token, None, || {
-            each_in_list(&mut Reader::new(&data), "list", |item| {
-                items.push(item);
-                token.cancel();
-                Ok(())
-            })
+            each_in_list(
+                &mut Reader::new(&data),
+                "list",
+                |_| Ok(()),
+                |item| {
+                    items.push(item);
+                    token.cancel();
+                    Ok(())
+                },
+            )
         });
         assert_eq!(listed, Err(Cancelled.to_string()));
         assert_eq!(items, [Value::Long(1)]);
@@ -643,8 +692,6 @@ mod tests {
         let data = [&[0; 20][..], &(count as u32).to_be_bytes()].concat();
         let result = with_free(Some(u64::MAX), None, || version_6(&mut Reader::new(&data)));
         assert_eq!(result, Err(format!("the file has {count} slices, more than the {MAX_SLICES} read")));
-        let mut room = Room { most: MAX_SLICES, item: 8, taken: MAX_SLICES, text: 0 };
-        assert!(with_free(Some(u64::MAX), None, || room.take(0)).is_err());
     }
 
     /// The first value with the key is the list. A later one with that key is read past, and a first one
@@ -654,10 +701,15 @@ mod tests {
         let list = |n: u8| [&b"VlLs\0\0\0\x01long\0\0\0"[..], &[n]].concat();
         let read = |items: &[(&str, &[u8])]| {
             let (data, mut got) = (holding(items), vec![]);
-            let listed = each_in_list(&mut Reader::new(&data), "list", |item| {
-                got.push(item);
-                Ok(())
-            });
+            let listed = each_in_list(
+                &mut Reader::new(&data),
+                "list",
+                |_| Ok(()),
+                |item| {
+                    got.push(item);
+                    Ok(())
+                },
+            );
             (listed, got)
         };
         assert_eq!(read(&[("else", &list(1)), ("list", &list(2)), ("list", &list(3))]), (Ok(true), vec![Value::Long(2)]));

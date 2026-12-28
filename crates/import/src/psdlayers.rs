@@ -1186,18 +1186,23 @@ impl Canvas {
         }
         self.px.get(y * self.width + x).copied()
     }
-    /// The canvas as an image, cropped to its painted pixels; `None` when nothing is painted.
-    fn to_image(&self) -> Option<(i64, i64, RgbaImage)> {
+    /// Returns the canvas as an image cropped to its painted pixels after checking room for it.
+    /// Returns `None` when nothing is painted.
+    fn to_image(&self, check: impl FnOnce(u64) -> Result<(), String>) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         let painted = |x: usize, y: usize| self.px.get(y * self.width + x).is_some_and(|p| p[3] > 0.0);
-        let rows: Vec<usize> = (0..self.height).filter(|&y| (0..self.width).any(|x| painted(x, y))).collect();
-        let (&y0, &y1) = (rows.first()?, rows.last()?);
-        let cols: Vec<usize> = (0..self.width).filter(|&x| (y0..=y1).any(|y| painted(x, y))).collect();
-        let (&x0, &x1) = (cols.first()?, cols.last()?);
-        let img = RgbaImage::from_fn((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32, |x, y| {
+        let mut rows = (0..self.height).filter(|&y| (0..self.width).any(|x| painted(x, y)));
+        let Some(y0) = rows.next() else { return Ok(None) };
+        let y1 = rows.next_back().unwrap_or(y0);
+        let mut cols = (0..self.width).filter(|&x| (y0..=y1).any(|y| painted(x, y)));
+        let Some(x0) = cols.next() else { return Ok(None) };
+        let x1 = cols.next_back().unwrap_or(x0);
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        check(16 * self.px.len() as u64 + 4 * w as u64 * h as u64)?;
+        let img = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
             let p = self.px.get((y0 + y as usize) * self.width + x0 + x as usize).copied().unwrap_or_default();
             image::Rgba(p.map(byte))
         });
-        Some((self.left + x0 as i64, self.top + y0 as i64, img))
+        Ok(Some((self.left + x0 as i64, self.top + y0 as i64, img)))
     }
 }
 
@@ -1630,6 +1635,12 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         self.check_reading(total, held)
     }
 
+    /// Checks room for a buffer made from pixels that are already counted.
+    fn check_buffer(&self, held: u64) -> Result<(), String> {
+        cancel::check().map_err(|e| e.to_string())?;
+        self.check_reading(self.spent.get(), held)
+    }
+
     /// Checks the projected decoded total and the peak bytes held by the read.
     /// A merge trial counts only its own decoded bytes against the import allowance.
     fn check_reading(&self, total: u64, held: u64) -> Result<(), String> {
@@ -1662,15 +1673,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if made { self.spend(0) } else { Ok(()) }
     }
 
-    /// Move the bytes spent since `spent` was the count to [`Self::wasted`], which has an allowance
-    /// of its own as large: what a merge that isn't made decoded doesn't take the room for reading
-    /// the layers apart.
+    /// Moves the bytes spent since `spent` to the discarded-merge budget.
+    /// Limits discarded work to one chunk when free memory is unknown.
     fn refund(&self, spent: u64) -> Result<(), String> {
         let since = self.spent.get().saturating_sub(spent);
         self.spent.set(self.spent.get().min(spent));
         let total = self.wasted.get().saturating_add(since);
         self.wasted.set(total);
-        if total > self.allowance() {
+        let chunk = decoded_chunk(self.max_alloc);
+        if total > chunk && (total > self.allowance() || free_memory().is_none()) {
             return Err(OVER_ALLOWANCE.into());
         }
         Ok(())
@@ -1979,12 +1990,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let area = self.vector_area(rec);
         let bytes = pixels(vector.region(area));
         self.fits(bytes)?;
-        self.spend(bytes)?;
+        let user_bytes = user.as_ref().map_or(0, |gray| gray.2.as_raw().len() as u64);
+        self.spend_reading(bytes, bytes.saturating_add(user_bytes))?;
         let vector = vector.gray(area)?;
         let Some(user) = user else { return Ok(Some(vector)) };
         let place = overlap((placed(&user), user.3), (placed(&vector), vector.3));
-        self.fits(pixels(place))?;
-        self.spend(pixels(place))?;
+        let both = user_bytes.saturating_add(vector.2.as_raw().len() as u64);
+        let bytes = pixels(place);
+        self.fits(bytes)?;
+        self.spend_reading(bytes, bytes.saturating_add(both))?;
         let [left, top, right, bottom] = place;
         let (Ok(w), Ok(h)) = (u32::try_from(right - left), u32::try_from(bottom - top)) else { return Err(DAMAGED.into()) };
         let product = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
@@ -3678,6 +3692,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// `img` at `left`, `top` on the canvas as an image of the document named `name`, with the ICC
     /// profile `icc`.
     fn png_node(&mut self, name: &str, left: i64, top: i64, img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>) -> Result<Node, String> {
+        let img: image::DynamicImage = img.into();
+        let samples = img.as_bytes().len() as u64;
+        let profile = icc.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        self.check_buffer(samples.saturating_add(profile).saturating_mul(2))?;
         let raster = as_png(img, icc, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
     }
@@ -3691,9 +3709,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         img.meta.dpi = self.ppi.map(|(x, y)| (x as f32, y as f32));
         let size = img.dimensions();
         let mut opts = craft_image_codecs::EncodeOptions::default();
-        if ink_tiff_writer_bytes(img.data().len() as u64, self.icc.map_or(0, |p| p.len() as u64), 3) <= self.max_alloc {
+        let (inks, profile) = (img.data().len() as u64, self.icc.map_or(0, |p| p.len() as u64));
+        let compressed = ink_tiff_writer_bytes(inks, profile, 3);
+        let held = if compressed <= self.max_alloc {
             opts.tiff_compression = craft_image_codecs::TiffCompression::Deflate;
-        }
+            compressed
+        } else {
+            ink_tiff_bytes(inks, profile)
+        };
+        self.check_buffer(held)?;
         let tiff = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &opts).map_err(|e| e.to_string())?;
         let raster = stored(tiff, "image/tiff", size, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
@@ -3762,7 +3786,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     },
                 },
             },
-            Body::Merged(c) => match c.to_image() {
+            Body::Merged(c) => match c.to_image(|held| self.check_buffer(held))? {
                 Some((left, top, img)) => {
                     self.notes.converted |= c.inks;
                     let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
@@ -3869,8 +3893,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         // An opacity mask hides or shows all of what is outside its art: art over all of the layer
         // gives another value there.
         if !matches!(gray.3, 0 | 255) {
-            self.fits(pixels(area))?;
-            self.spend(pixels(area))?;
+            let bytes = pixels(area);
+            self.fits(bytes)?;
+            self.spend_reading(bytes, bytes.saturating_add(gray.2.as_raw().len() as u64))?;
             let [left, top, right, bottom] = area;
             let (Ok(w), Ok(h)) = (u32::try_from(right - left), u32::try_from(bottom - top)) else { return Err(DAMAGED.into()) };
             let whole = image::GrayImage::from_fn(w, h, |x, y| image::Luma([value_at(&gray, left + i64::from(x), top + i64::from(y))]));
@@ -3885,11 +3910,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             let black = RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
             (self.png_node("Layer Mask", left, top, black, None)?, true)
         } else {
-            self.fits(5 * u64::from(gray.width()) * u64::from(gray.height()))?;
+            let held = 5 * u64::from(gray.width()) * u64::from(gray.height());
+            self.fits(held)?;
+            self.check_buffer(held)?;
             let rgba = RgbaImage::from_fn(gray.width(), gray.height(), |x, y| {
                 let v = gray.get_pixel(x, y).0[0];
                 image::Rgba([v, v, v, 255])
             });
+            drop(gray);
             (self.png_node("Layer Mask", left, top, rgba, None)?, default == 0)
         };
         Ok(Some(OpacityMask { disabled, linked, ..OpacityMask::new(art, clip) }))
