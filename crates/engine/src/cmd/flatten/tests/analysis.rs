@@ -120,6 +120,64 @@ fn flatten_placed_patterns_are_prepared_once_in_a_shared_scratch() {
     assert_eq!(sc.prepared_placements.len(), 1);
 }
 
+/// The type in a pattern tile of a placed document becomes the same outlines whether the placement that
+/// prepares the tile is in a group with a stroke of its own, which takes the paths of its members, or not.
+#[test]
+fn the_type_of_a_placed_pattern_tile_does_not_follow_the_groups_around_the_placement() {
+    use crate::tests_links::{Folder, session, write};
+    use serde_json::json;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, CharStyle, PatternDef};
+
+    let dir = Folder::new("flatten-tile-type");
+    let path = dir.file("type tile.vectorcraft");
+    let mut source = Document::new(100.0, 100.0);
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke_width: 4.0,
+        ..CharStyle::default()
+    };
+    // The two letters run opposite ways and overlap, so a fill of its own keeps all four contours.
+    let text = vectorcraft_text::test_fonts::crossed_type(craft_geom::Point::new(0.0, 90.0), false, style).unwrap();
+    let tile = Node::new(source.alloc_id(), NodeKind::Text(Box::new(text)));
+    source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let shape = Node::path(
+        source.alloc_id(),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0),
+    );
+    source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+    write(&path, &vectorcraft_format::save_file(&source));
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path, "at": [50, 50]})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.with_placed_art().into_owned();
+    let alone = d.node(id).unwrap().clone();
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(alone.clone())]);
+    *group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+
+    // The contours and the paints of each path of the tile, from the bottom up.
+    let tile_after = |first: &Node| {
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        sc.plain(first);
+        let tile = sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap();
+        let mut paths = vec![];
+        for art in &tile.art {
+            art.walk(&mut |n| {
+                if let Some(path) = n.path_data() {
+                    paths.push((path.subpaths.len(), n.appearance.items.iter().map(|item| item.paint().clone()).collect::<Vec<_>>()));
+                }
+            });
+        }
+        paths
+    };
+    let plain = tile_after(&alone);
+    assert_eq!(plain.first(), Some(&(4, vec![Paint::solid(Color::BLACK)])), "the fill is a path of its own");
+    assert_eq!(tile_after(&group), plain);
+}
+
 /// A pattern fill of a placed document whose tile holds a 3D object in Rendered mode gives its
 /// tiles, for the see-through pixels of their images, where the file has no transparency. With
 /// shaded faces in the tile, or without that option, the pattern fill stays.

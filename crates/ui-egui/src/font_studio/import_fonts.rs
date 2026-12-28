@@ -43,7 +43,7 @@ const GLYPH_ROWS: std::ops::RangeInclusive<u16> = 3..=6;
 const FACE_ROWS: usize = 6;
 
 /// The columns of a line with a control at its end.
-const LINE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
+pub(super) const LINE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 
 /// The store of the pictures of the glyphs.
 const STORE: &str = "create-font-import";

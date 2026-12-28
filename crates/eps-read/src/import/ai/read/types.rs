@@ -357,6 +357,8 @@ pub(super) struct AddedParts {
     pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    pub(super) only_paths: bool,
 }
 
 #[derive(Debug)]
