@@ -57,8 +57,10 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
 /// ([`crate::RenderOptions::smooth_images`]) and whether black-and-white colorized images keep
 /// hard pixels ([`crate::RenderOptions::hard_image_masks`]), plus the color settings and profile generation and
-/// the stroke trimming setting in effect.
-type BitmapKey = (String, u64, Images, u64, bool);
+/// the stroke trimming setting in effect, and the file-access scope of the caller that asked
+/// ([`set_scope_id`]): a bitmap drawn from a file only that scope could read is never shown to
+/// another.
+type BitmapKey = (String, u64, Images, u64, bool, u64);
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed, image masks kept hard).
 type Images = (bool, bool, bool);
@@ -390,12 +392,6 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// The placed documents inside placed documents this thread has drawn from their files.
-    pub(crate) static EXPANDED: Cell<u64> = const { Cell::new(0) };
-}
-
-#[cfg(test)]
-thread_local! {
     /// The deepest this thread has drawn inside placed documents since [`reset_deepest`].
     static DEEPEST: Cell<usize> = const { Cell::new(0) };
 }
@@ -719,7 +715,7 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, true, true), crate::color_settings_key(&cms), trims_inner_lobes());
+    let key = (object.key.clone(), step.to_bits(), (false, true, true), crate::color_settings_key(&cms), trims_inner_lobes(), scope_id());
     lock(&PENDING).insert(key.clone());
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
 }
@@ -863,17 +859,6 @@ impl Renderer {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
-        // Placed documents inside placed documents are drawn only within [`MAX_PLACED_EXPANSIONS`]
-        // a frame; past it, from their saved previews, as at the depth limit.
-        let spent = depth() > 0 && {
-            self.placed_expanded = self.placed_expanded.saturating_add(1);
-            self.placed_expanded > MAX_PLACED_EXPANSIONS
-        };
-        #[cfg(test)]
-        if depth() > 0 {
-            EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
-        }
-        let mounted = mounted.filter(|_| !spent);
         // A draft draws the file exactly, read again now when it is no longer kept read, rather
         // than from its bitmap or its preview. A file that could not be read is tried once a draft.
         let read_again = || {
@@ -987,7 +972,7 @@ impl Renderer {
         let cms = vectorcraft_color::cms::active();
         let colors = crate::color_settings_key(&cms);
         let trim = trims_inner_lobes();
-        let key = (p.key.clone(), step.to_bits(), images, colors, trim);
+        let key = (p.key.clone(), step.to_bits(), images, colors, trim, scope_id());
         // Not kept past [`MAX_BYTES`]: drawn exactly.
         if lock(&UNKEPT).contains(&key) {
             return false;
