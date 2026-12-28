@@ -1289,7 +1289,7 @@ fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
         opts.settings.compatibility = Standard::PdfX4.version();
         let pdf = text(&export_with_report(&d, &opts).unwrap());
         assert!(pdf.contains("/OP true"), "{pdf}");
-        let written = |op: &str| pdf.lines().any(|l| l.trim() == op);
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
         assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }
