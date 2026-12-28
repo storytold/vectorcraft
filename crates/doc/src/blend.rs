@@ -4841,7 +4841,7 @@ pub(crate) fn kind_weight(kind: &NodeKind) -> usize {
                 let template =
                     grid.template.as_ref().map_or(0, |t| t.areas().iter().map(|a| a.name.len()).fold(t.areas().len(), usize::saturating_add));
                 let effects = grid.boundary_distortion.as_ref().map_or(0, |d| effects_weight(&d.effects));
-                template.saturating_add(effects).saturating_add(grid.boundary_outline_anchors())
+                grid.boundary_outlines().map(anchors).fold(template.saturating_add(effects), usize::saturating_add)
             }
             _ => 0,
         },
@@ -19172,6 +19172,21 @@ mod tests {
     fn zigzag(x: f64, n: usize) -> Node {
         let points: Vec<Point> = (0..n).map(|i| Point::new(x + i as f64, (i % 2) as f64)).collect();
         Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    }
+
+    /// The letters saved for a Repeater's boundary weigh as those of a path do: one for each anchor
+    /// and one for each contour.
+    #[test]
+    fn the_letters_saved_for_a_repeater_weigh_as_a_path_does() {
+        let letters = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let (anchors, contours) = (letters.anchor_count(), letters.subpaths.len());
+        let repeater = |region: Option<PathData>| {
+            let mut grid = crate::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 2.0, 2.0));
+            grid.boundary_region = region.map(|path| Box::new((path, FillRule::NonZero)));
+            NodeKind::Repeat(crate::RepeatSpec { kind: crate::RepeatKind::Repeater(Box::new(grid)), source: vec![] })
+        };
+        let bare = kind_weight(&repeater(None));
+        assert_eq!(kind_weight(&repeater(Some(letters))), bare + anchors + contours);
     }
 
     /// An open path shared among closed ones runs out and back in every pair, which counts toward

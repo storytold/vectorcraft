@@ -1246,8 +1246,11 @@ impl Session {
         }
     }
 
-    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    /// The hyphenation exceptions changed, and with them every text object's line breaks: type is measured
+    /// again, and Repeaters fill the letters where they are now, as after a change of the fonts
+    /// ([`super::fonts::fonts_changed`]).
     fn hyphenation_changed(&mut self) {
+        super::fonts::fonts_changed();
         for st in &mut self.docs {
             st.revision += 1;
         }

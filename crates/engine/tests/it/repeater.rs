@@ -661,6 +661,39 @@ fn opening_a_drawing_lays_out_its_repeater_boundary_text_again() {
     assert!(close(filled(&s, id), letters));
 }
 
+/// A brush of the file can hold the only Repeater that fills type.
+#[test]
+fn opening_a_drawing_lays_out_the_boundary_text_of_a_brush_again() {
+    use craft_geom::{FillRule, Rect, shapes};
+
+    /// The Repeater of the brush "Band" in `brushes`.
+    fn band(brushes: &mut [vectorcraft_brush::Brush]) -> &mut vectorcraft_doc::RepeatSpec {
+        let brush = brushes.iter_mut().find(|brush| brush.name == "Band").unwrap();
+        let NodeKind::Repeat(spec) = &mut brush.art_mut().remove(0).kind else { panic!("a Repeat") };
+        spec
+    }
+    let bounds = |doc: &Document| band(&mut vectorcraft_brush::library(doc)).boundary_area().unwrap().geometric_bounds().unwrap();
+
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({"boundary": text.0})).unwrap());
+    s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [id.0]})).unwrap();
+    select(&mut s, &[id]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    let mut saved = Document::clone(&s.doc().unwrap().doc);
+    let letters = bounds(&saved);
+    let stale = Rect::new(1.0, 1.0, 3.0, 3.0);
+    let mut brushes = vectorcraft_brush::library(&saved);
+    let RepeatKind::Repeater(grid) = &mut band(&mut brushes).kind else { panic!("a Repeater") };
+    grid.boundary_region = Some(Box::new((shapes::rectangle(stale), FillRule::NonZero)));
+    vectorcraft_brush::store(&mut saved, &brushes);
+    assert!(close(bounds(&saved), stale) && !close(letters, stale));
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&saved));
+    s.execute("document.open", &json!({"name": "brush.vectorcraft", "dataBase64": data})).unwrap();
+    let opened = bounds(&s.doc().unwrap().doc);
+    assert!(close(opened, letters), "{opened:?} {letters:?}");
+}
+
 /// The boundary's letters go around an inline symbol, whose size a file does not hold.
 #[test]
 fn opening_a_drawing_keeps_the_copies_in_reshaped_letters_beside_a_symbol() {

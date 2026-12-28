@@ -1622,7 +1622,8 @@ pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<(Document, Option
             || n.children().is_some_and(|children| children.iter().any(|child| holds_text_boundary(child)))
     }
 
-    if !text_trees(&doc).any(|tree| holds_text_boundary(tree)) {
+    let in_brushes = || vectorcraft_brush::library(&doc).iter().any(|brush| brush.art().into_iter().any(holds_text_boundary));
+    if !text_trees(&doc).any(|tree| holds_text_boundary(tree)) && !in_brushes() {
         return Ok((doc, None));
     }
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
