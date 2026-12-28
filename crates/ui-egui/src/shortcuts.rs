@@ -22,6 +22,9 @@ pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 pub(crate) use switches::end as end_held_switches;
 
+/// The commands that the repeats of a held key do not run again.
+const ONCE_PER_PRESS: [&str; 3] = [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND];
+
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
@@ -177,8 +180,8 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if fired.phase == FirePhase::Release {
         return;
     }
-    // A held action or preference key plays the action or toggles the preference once.
-    if fired.phase == FirePhase::Repeat && (command.id == crate::panels::actions::PLAY_ACTION || command.id == switches::TOGGLE) {
+    // A held action, preference or script key plays the action, toggles the preference or runs the script once.
+    if fired.phase == FirePhase::Repeat && ONCE_PER_PRESS.contains(&command.id.as_str()) {
         return;
     }
     // A panel's pick shows the panel, where `window.panel` would put a showing one away.
