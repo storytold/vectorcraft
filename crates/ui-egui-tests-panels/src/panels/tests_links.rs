@@ -49,6 +49,13 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
     assert!(app.run("links.editOriginal", json!({})).is_err());
     app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
     assert!(crate::menus::enabled(&app, "links.editOriginal"));
+    for command in ["links.reveal", "links.editOriginal"] {
+        for id in [json!("1"), json!(-1), json!(1.5)] {
+            let error = app.run(command, json!({"id": id})).unwrap_err();
+            assert!(error.contains(&format!("`id` is {id},")), "{command}: {error}");
+        }
+    }
+    assert!(opened.borrow().is_empty());
     let r = app.run("links.editOriginal", json!({})).unwrap();
     let path = r["path"].as_str().unwrap().to_string();
     assert!(path.ends_with("linked.png"));
@@ -58,6 +65,86 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
     (app.services.open_file, app.services.reveal) = (None, None);
     assert!(app.run("links.reveal", json!({"id": linked})).is_err());
     assert!(app.run("links.editOriginal", json!({"id": linked})).is_err());
+}
+
+/// Show in Folder and Edit Original hand over the file beside the document that the link's status is
+/// about, and nothing when there is none, whatever path the link stores.
+#[test]
+fn edit_original_and_show_in_folder_use_the_file_the_link_was_found_at() {
+    let dir = Folder::new("found");
+    let (mut app, linked, _) = app(&dir);
+    let handed: Rc<RefCell<Vec<std::path::PathBuf>>> = Rc::default();
+    let (o, r) = (handed.clone(), handed.clone());
+    app.services.open_file = Some(Box::new(move |p: &str| {
+        o.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    app.services.reveal = Some(Box::new(move |p: &str| {
+        r.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    app.session.doc_mut().unwrap().path = Some(dir.0.join("doc.vectorcraft").to_string_lossy().into_owned());
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    let found = dir.0.join("linked.png");
+    let url = format!("file:///{}", found.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    let gone = dir.0.join("gone").join("linked.png").to_string_lossy().into_owned();
+    let stored = [r"\\192.0.2.1\share\linked.png".to_string(), "file://192.0.2.1/share/linked.png".to_string(), "linked.png".to_string(), url, gone];
+    let store = |app: &mut VectorcraftApp, path: &str| {
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let node = doc.node_mut(vectorcraft_doc::NodeId(linked)).unwrap();
+        let vectorcraft_doc::NodeKind::Image(image) = &mut node.kind else { panic!("not an image") };
+        image.link = Some(vectorcraft_doc::LinkInfo::new(path));
+    };
+    for path in &stored {
+        store(&mut app, path);
+        assert!(crate::menus::enabled(&app, "links.editOriginal"), "{path}");
+        for command in ["links.reveal", "links.editOriginal"] {
+            let reply = app.run(command, json!({"id": linked})).unwrap();
+            assert_eq!(reply["path"].as_str().map(std::path::Path::new), Some(found.as_path()), "{command} {path}");
+            assert_eq!(handed.borrow_mut().pop(), Some(found.clone()), "{command} {path}");
+        }
+    }
+    std::fs::remove_file(&found).unwrap();
+    for path in &stored {
+        store(&mut app, path);
+        assert!(!crate::menus::enabled(&app, "links.editOriginal"), "{path}");
+        for command in ["links.reveal", "links.editOriginal"] {
+            let error = app.run(command, json!({"id": linked})).unwrap_err();
+            assert!(error.contains("relink it first"), "{command} {path}: {error}");
+        }
+    }
+    assert!(handed.borrow().is_empty(), "nothing is handed over without a file");
+}
+
+/// Edit Original of a placed document opens the file found beside the document in a tab.
+#[test]
+fn edit_original_opens_a_placed_document_where_it_was_found() {
+    let dir = Folder::new("found-document");
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    source.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    let badge = dir.file("badge.vectorcraft", &vectorcraft_format::save_file(&source.active().unwrap().doc));
+    let (mut app, ..) = app(&dir);
+    let placed = app.run("file.place", json!({"path": badge, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    app.session.doc_mut().unwrap().path = Some(dir.0.join("doc.vectorcraft").to_string_lossy().into_owned());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::PlacedDocument(document) = &mut doc.node_mut(vectorcraft_doc::NodeId(placed)).unwrap().kind else {
+        panic!("not a placed document")
+    };
+    document.link.path = r"\\192.0.2.1\share\badge.vectorcraft".into();
+    let reply = app.run("links.editOriginal", json!({"id": placed})).unwrap();
+    assert_eq!(reply["path"].as_str().map(std::path::Path::new), Some(std::path::Path::new(&badge)));
+    assert_eq!(app.session.active().unwrap().path.as_deref().map(std::path::Path::new), Some(std::path::Path::new(&badge)));
+    // Saving it there updates the document that places it.
+    let shown = |app: &VectorcraftApp| {
+        let node = app.session.documents()[0].doc.node(vectorcraft_doc::NodeId(placed)).unwrap();
+        let vectorcraft_doc::NodeKind::PlacedDocument(document) = &node.kind else { panic!("not a placed document") };
+        document.key.clone()
+    };
+    let before = shown(&app);
+    app.run("shape.ellipse", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.session.execute("document.save", &json!({})).unwrap();
+    assert_ne!(shown(&app), before, "the placed art is read again");
 }
 
 #[test]

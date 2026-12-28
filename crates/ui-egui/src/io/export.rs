@@ -1137,7 +1137,7 @@ fn export_files_remembering(
         asking.checking(app, |app| app.session.prepare_screen_export(id, &params)).map(|export| Prepared::Screens(Box::new(export)))
     }
     .map_err(|e| e.to_string())
-    .inspect_err(|e| app.ui.status = e.clone())?;
+    .inspect_err(|e| app.status(e.clone()))?;
     // Take the provisional entry back before other commands can run. Cancellation or a worker
     // collision leaves no export in the journal and cannot remove an unrelated command.
     let recorded = take_back_step(app, at, id, None);

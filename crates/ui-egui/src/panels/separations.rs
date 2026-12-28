@@ -66,7 +66,7 @@ fn act(app: &mut VectorcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(v) => Some(v),
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             None
         }
     }
