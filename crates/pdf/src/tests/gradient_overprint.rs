@@ -1360,7 +1360,8 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
         let style = CharStyle { size: 8.0, fill: p, ..Default::default() };
         Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(2.0, 8.0), "A", style))))
     };
-    let kinds: [(&str, &dyn Fn(Paint) -> Node, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
+    type Art<'a> = &'a dyn Fn(Paint) -> Node;
+    let kinds: [(&str, Art, &str); _] = [("fill", &fill, "k"), ("stroke", &stroke, "K"), ("type", &letter, "k")];
     // Each white with whether it is written in a spot ink where it does not knock out, and whether it can.
     let whites = [
         (Paint::solid(NONE), false, true),
