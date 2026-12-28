@@ -4337,9 +4337,12 @@ from the `textAs` a place gives; else a `.ai` or `.ait` file and a PDF saved wit
 Preserve Editing start from Editable (an encrypted one once it is unlocked), and another PDF starts from the
 `textAsDefault` a place gives, else from `pdfTextAs`. OK keeps a PDF's choice in
 `pdfTextAs` only when it was picked in the dialog or set with `ui.dialog.set`. Outlines clears Import PDF pages as
-links, and a linked place dims the choice: a linked page shows the file's own text. `file.revert` reads a PDF with the
-text choice it was opened with (its `warnings` include the notes of reading the file, as `document.open` gives them),
-until the document is saved; a recovered document keeps that choice. When a PDF read from its PDF content with its
+links, and a linked place dims the choice: a linked page shows the file's own text. When the page shown can't be
+read, both dialogs show the reason under the choices, and their `previewError` field gives it.
+After a refused OK, the dialog shows the answer to that OK in its place. `previewError` still gives the preview's reason.
+`file.revert` reads a PDF with the text choice it was opened with (its `warnings` include the notes of reading the
+file, as `document.open` gives them), until the document is saved; a recovered document keeps that choice. When a
+PDF read from its PDF content with its
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
 the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left

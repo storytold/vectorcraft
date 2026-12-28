@@ -1350,31 +1350,34 @@ pub(crate) fn pdf_art(
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
 /// A `file` the caller shares is read without a copy of it.
+/// If a page in the file can't be read, this returns the error File Place gives when it reads that page.
 pub fn pdf_preview_document<'a>(
     name: &str,
     file: impl Into<fileio::FileBytes<'a>>,
     path: Option<&str>,
     page: usize,
     opts: &fileio::LoadOptions,
-) -> Option<Document> {
+) -> Result<Document> {
+    const C: &str = "file.place";
+    let page_number = page.checked_add(1).ok_or_else(|| bad(C, "page must be a whole number from 1"))?;
     let art = pdf_art(
         name,
         (file.into(), None, true),
         Some(super::links::LinkBase::file(path)),
-        page.checked_add(1)?,
+        page_number,
         opts.clone(),
         opts.crop == CropTo::Bounding,
-        "file.place",
-    )
-    .ok()?;
+        C,
+    )?;
     let mut doc = art.doc;
-    let mut board = doc.artboards.get(if art.editing_data { page } else { 0 })?.clone();
+    let board = doc.artboards.get(if art.editing_data { page } else { 0 });
+    let mut board = board.ok_or_else(|| bad(C, "the document has no artboards"))?.clone();
     board.rect = art.frame;
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
-    doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
+    doc.children_mut(Some(layer))?.extend(art.nodes.into_iter().map(Arc::new));
     // The frame is measured without these sublayers.
-    Some(match doc.without_template_sublayers() {
+    Ok(match doc.without_template_sublayers() {
         Cow::Owned(drawn) => drawn,
         Cow::Borrowed(_) => doc,
     })
