@@ -1382,17 +1382,47 @@ impl Writer<'_> {
                     flood(color, *opacity)
                 ),
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
+                    // Remove only the solid fill's paint opacity. Saturating SourceAlpha would
+                    // also saturate the fractional coverage of antialiased pixels at its edge.
+                    // Don't normalize images, patterns or the pixels of a preceding raster effect.
+                    let mut paints = n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i));
+                    let fill_opacity = match paints.next() {
+                        Some(vectorcraft_doc::AppearanceItem::Fill(fill))
+                            if k == 0
+                                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                                && matches!(fill.paint, Paint::Solid { .. })
+                                && fill.opacity > 0.0
+                                && fill.opacity < 1.0
+                                && (!std::ptr::eq(effects, n.appearance.effects.as_slice()) || !has_raster(&fill.effects))
+                                && paints.next().is_none() =>
+                        {
+                            // Match the fill-opacity written by fill_props, including its rounding.
+                            fmt_num(f64::from(fill.opacity), 3).parse::<f64>().ok().filter(|o| *o > 0.0 && *o < 1.0)
+                        }
+                        _ => None,
+                    };
+                    let (silhouette, alpha) = if let Some(opacity) = fill_opacity {
+                        (
+                            format!(
+                                "<feComponentTransfer in=\"SourceAlpha\" result=\"silhouette\"><feFuncA type=\"linear\" slope=\"{}\"/></feComponentTransfer>",
+                                fmt_num(1.0 / opacity, 6)
+                            ),
+                            "silhouette",
+                        )
+                    } else {
+                        (String::new(), "SourceAlpha")
+                    };
                     // Edge: the blurred inverse silhouette; Center: the blurred silhouette; both clipped to the shape.
                     let src = if *center {
-                        "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"SD\" result=\"glow\"/>".replace("SD", &sd(*blur))
+                        format!("<feGaussianBlur in=\"{alpha}\" stdDeviation=\"{}\" result=\"glow\"/>", sd(*blur))
                     } else {
                         format!(
-                            "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
+                            "<feComponentTransfer in=\"{alpha}\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
                             sd(*blur)
                         )
                     };
                     format!(
-                        "{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"SourceAlpha\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
+                        "{silhouette}{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
                         flood(color, *opacity)
                     )
                 }

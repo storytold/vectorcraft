@@ -1104,6 +1104,113 @@ fn an_exported_outer_glow_round_faint_art_draws_as_the_canvas_does() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 40.0, 0.02);
 }
 
+#[test]
+fn exported_inner_glows_follow_the_shape_of_translucent_fill() {
+    for (source, opacity) in [("edge", 0.5), ("center", 0.5), ("edge", 1.0), ("center", 1.0)] {
+        for on_fill in [false, true] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+            );
+            let effect = Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            };
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = opacity;
+            if on_fill {
+                fill.effects.push(effect.clone());
+            } else {
+                n.appearance.effects.push(effect.clone());
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let out = export(&d, &ExportOptions::default());
+            let canvas = render_artboard(&d);
+            let exported = resvg_render(&out, 200, 120);
+            for (name, img) in [("canvas", &canvas), ("SVG", &exported)] {
+                let blue = img.over_white(100, 60)[2];
+                let edge = img.over_white(51, 60)[2];
+                if source == "edge" {
+                    assert!(blue > 245, "{name}, {source}, fill {opacity}, row {on_fill}: glow tints the interior: {blue}");
+                    assert!(edge.saturating_add(10) < blue, "{name}, {source}, fill {opacity}, row {on_fill}: no glow at the edge: {edge}");
+                } else {
+                    assert!(blue < 10, "{name}, {source}, fill {opacity}, row {on_fill}: weak center glow: {blue}");
+                    assert!(edge > blue.saturating_add(10), "{name}, {source}, fill {opacity}, row {on_fill}: no falloff at the edge: {edge}");
+                }
+                assert_eq!(img.over_white(20, 60), [255; 3], "{name}, {source}, fill {opacity}: outside the shape");
+            }
+            if !on_fill {
+                let (back, w) = import_with_report(&out).unwrap();
+                assert!(w.is_empty(), "{w:?}");
+                assert_eq!(vectorcraft_effects::raster_effects(&effects(&back)), vectorcraft_effects::raster_effects(&[effect]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
+    for source in ["center", "edge"] {
+        let mut exported = Vec::new();
+        let mut translucent = String::new();
+        for opacity in [1.0, 0.5, 0.33333] {
+            let mut d = Document::new(200.0, 120.0);
+            let mut n = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(50.75, 20.0, 150.75, 100.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+            );
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n.appearance.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: json!({"blur": 12.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": source}),
+                visible: true,
+            });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let out = export(&d, &ExportOptions::default());
+            let image = resvg_render(&out, 200, 120);
+            // White and blue both have a full blue channel, so blue lost here measures only
+            // yellow glow coverage, which should not depend on opacity of the blue fill.
+            exported.push(image.over_white(50, 60)[2]);
+            assert_eq!(image.over_white(49, 60), [255; 3]);
+            if opacity == 0.5 {
+                translucent = out;
+            }
+        }
+        assert!(
+            exported[0] < 255 && exported[1..].iter().all(|&v| exported[0].abs_diff(v) <= 12),
+            "{source}: blue at the fractionally covered pixel, opaque vs. translucent: {exported:?}"
+        );
+        let (back, w) = import_with_report(&translucent).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(effects(&back).iter().any(|e| e.id == "stylize.innerGlow"));
+        // A second clip multiplies fractional coverage again, so it is not a native Inner Glow.
+        let repeated = translucent.replace(
+            r#"<feComposite in2="silhouette" operator="in" result="paint"/>"#,
+            r#"<feComposite in2="silhouette" operator="in" result="once"/><feComposite in="once" in2="silhouette" operator="in" result="paint"/>"#,
+        );
+        assert_ne!(repeated, translucent);
+        assert!(resvg_render(&repeated, 200, 120).over_white(50, 60)[2] > exported[1]);
+        // Arbitrary gains, mixed or repeated clips aren't our Inner Glow.
+        for other in [
+            translucent.replace("slope=\"2\"", "slope=\"3\""),
+            translucent.replace("in2=\"silhouette\" operator=\"in\" result=\"paint\"", "in2=\"SourceAlpha\" operator=\"in\" result=\"paint\""),
+            repeated,
+        ] {
+            assert_ne!(other, translucent);
+            let (back, w) = import_with_report(&other).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            assert!(art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "svg.filter")));
+            assert!(!art(&back).iter().any(|n| n.appearance.effects.iter().any(|e| e.id == "stylize.innerGlow")));
+        }
+    }
+}
+
 /// A blue square of `opacity` and `blend` with `effects`, over a yellow square as large as it when
 /// `backdrop`.
 fn faded_square(opacity: f32, blend: BlendMode, effects: &[Effect], backdrop: bool) -> Document {
