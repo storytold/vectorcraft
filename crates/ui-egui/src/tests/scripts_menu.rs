@@ -121,7 +121,7 @@ fn the_key_of_a_renamed_script_runs_nothing_until_the_file_is_back() {
     let ids: Vec<String> = listed(&mut app).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, [ROW.replace("Draw", "Renamed"), ROW.to_string()], "the row stays while it has a key");
     assert!(menu_bar_items().find(ROW).is_some());
-    assert!(!search_entries(Lang::EN).iter().any(|entry| entry.command().key() == ROW));
+    assert!(!search_entries(Lang::EN, false).iter().any(|entry| entry.command().key() == ROW));
     assert_eq!(press(&mut app, &ctx), 0);
     assert_eq!(app.ui.status, NOT_LISTED);
     std::fs::rename(&renamed, &file).unwrap();
@@ -283,14 +283,14 @@ fn a_toolbar_button_runs_its_script_and_stays_while_the_file_is_away() {
     read(&mut app, &ctx);
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     app.run("toolbar.addCommand", json!({"command": id, "toolbar": "Mine"})).unwrap();
-    assert_eq!(button_text(id, None).unwrap().label, "Draw…");
+    assert_eq!(button_text(id, None, false).unwrap().label, "Draw…");
     let in_add_menu = || {
         let items = menu_bar_items();
         let at = items.items.iter().position(|item| item.command.key() == id).expect("the button's item");
         holds(&items.rows, at)
     };
     let in_search = |app: &mut VectorcraftApp, visible| {
-        assert_eq!(search_entries(Lang::EN).iter().any(|entry| entry.command().key() == id), visible);
+        assert_eq!(search_entries(Lang::EN, false).iter().any(|entry| entry.command().key() == id), visible);
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let found = crate::palette::command_matches(app, ui, "Draw", 100);
             assert_eq!(found.iter().any(|(key, _)| key == id), visible);

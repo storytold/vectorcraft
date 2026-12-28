@@ -18,6 +18,10 @@ It has three ways to run:
 
 Logs go to stderr; stdout carries only protocol messages.
 
+Window menu paths on this page are those of the default layout. With Window › Show All Panels in One List on
+(`windowPanelsInOneList`), the panels, bars and libraries are in Window itself, except the type panels other than Fonts
+and Retype, which stay in Window › Type. `ui.menu.list` gives the paths in use.
+
 ## Agents in the open window
 
 The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
@@ -8927,7 +8931,7 @@ cannot run either command.
 vectorcraft-cli run --cmd script.grants --params '{}'
 ```
 
-Window › Script Console shows the session's script lines, oldest first: each run's start, its `$.write` and
+Window › Web and Scripting › Script Console shows the session's script lines, oldest first: each run's start, its `$.write` and
 `$.writeln` output, its `vc.log` entries, its uncaught error as `name:line:column: message` (or `name: file:line:column: message` when the error is in another
 file), its end, and a report of
 its time, host calls and slowest commands. An uncaught error that a `finally` block passes on unchanged has the line
@@ -18859,7 +18863,7 @@ The command returns an error and changes nothing for a length under 0.01 pt, a s
 a path with only some anchors or segments selected, or a length the scale search cannot reach within tolerance, as when
 edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
 
-Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
+Window › Object Tools › Path Length shows the length in the document's unit. Committing a value scales the selection about the
 Transform panel's reference point. A press on the canvas commits a typed value first. The selection tools, Free
 Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize.
 When `object.setLength` scales a path whose points are all picked, it leaves the path selected as a whole object. When the
@@ -19312,7 +19316,11 @@ on, a tool group torn off a toolbar opens as one row of tools; strips already op
 (off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
 and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
-For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
+For example, Show Grid stays labeled Show Grid while the grid is visible), `windowPanelsInOneList` (Show All Panels in
+One List, off by default: the Window menu keeps specialized panels in the submenus Color Tools, Object Tools, Images,
+Output, Web and Scripting and Type, the Document Bar, Status Bar, Help Bar, Contextual Task Bar and Quick Pen Toolbar in
+Toolbars, and the library menus in Artwork Libraries. On, all of them are at the top level of the menu, except the
+type panels that are always in Type), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -20446,7 +20454,13 @@ While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAll
 fails while it is on. A full screen mode does not use this setting until the mode ends. Each command returns its saved
 setting, and both are saved with the preferences. On other platforms, and when the app draws its window with OpenGL,
 both fail and the Window menu does not list them.
-`window.documentBar {}` (desktop app, Window › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
+`window.panelsInOneList {}` (desktop app, Window › Show All Panels in One List) turns the preference
+`windowPanelsInOneList` on or off and returns the new value. It makes no undo step. The setting changes the menu path that
+`ui.menu.list` gives for some panels, bars and libraries: Color Guide is in Window › Color Tools while the setting is off
+and in Window while it is on. `ui.menu.invoke` takes a command id and its params, not a menu path, so the same call works
+with either setting. The groups in Edit › Keyboard Shortcuts are the paths with the setting on.
+
+`window.documentBar {}` (desktop app, Window › Toolbars › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
 controls in larger targets at the bottom of the window, and returns the new setting. Each workspace keeps its own: until
 the command sets it, the bar is on in Touch and in the workspaces saved from it, and off in the others. The bar is
 hidden while the Home screen shows, whatever the setting.
@@ -24200,7 +24214,7 @@ nothing, and keeps the dialog open; `ui.dialogReset` does the same.
 
 ## Asset Export
 
-Assets are pieces of art collected for export on their own (Window › Asset Export, Object › Collect for Export, the
+Assets are pieces of art collected for export on their own (Window › Output › Asset Export, Object › Collect for Export, the
 Layers panel ≡ menu and row menu, File › Export Selection… and Export Selection as Multiple Assets…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
@@ -24422,7 +24436,7 @@ the 3D asset's Format is picked in Asset Export, with USDA first; the file layou
 ## CSS Properties
 
 `css.selection {ids?, units?, position?, dimensions?, unnamed?, rasterize?}` returns the CSS web pages style the
-selected objects (or `ids`) with, one rule per object, as Window › CSS Properties shows it: a rectangle's or ellipse's
+selected objects (or `ids`) with, one rule per object, as Window › Web and Scripting › CSS Properties shows it: a rectangle's or ellipse's
 fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its stroke as `border`, its corners as
 `border-radius`; type's font, `color`, spacing and alignment; opacity, blend mode, shadows and glows (`box-shadow`,
 `text-shadow`) and blur (`filter`). Layers and plain groups stand for what they hold. Properties SVG export writes too
@@ -27691,7 +27705,7 @@ at once.
 {"name":"run_command","arguments":{"command":"type.retype","params":{"installed":false}}}
 ```
 
-Window › Retype shows the Retype panel. Find Matching Fonts searches as `retype.find {}` does, reading the installed
+Window › Type › Retype shows the Retype panel. Find Matching Fonts searches as `retype.find {}` does, reading the installed
 fonts in the background (see Retype installed fonts); `retype.find {}` shows the panel, ranks up to 96 fonts for the
 group of words in one font that has the largest border, by the shapes of all of that group's words (see
 [Retype scan mode](#retype-scan-mode)), and lists the first ten, and `retype.find {installed: false}` compares the loaded fonts only. Find more font matches, at the end of the list when `more` is true, runs
@@ -31858,7 +31872,7 @@ Swatch choice lists the document's global and spot swatches.
 
 ### SVG Source
 
-Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
+Window › Web and Scripting › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
 an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
 of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
 attribute to restore full opacity. The element that holds it must show the object's native opacity. By default it is the

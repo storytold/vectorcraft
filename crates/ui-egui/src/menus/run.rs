@@ -699,6 +699,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             app.ui.document_bar = Some(on);
             Ok(json!(on))
         }
+        // The preference itself (User Interface › Menus › Show All Panels in One List), as view.preciseCursors does.
+        super::window_menu::ONE_LIST => {
+            let on = !app.session.prefs.window_panels_in_one_list;
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "windowPanelsInOneList", on)).map(|()| json!(on))
+        }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
         "window.control.dock" => {
