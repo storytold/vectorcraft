@@ -729,6 +729,9 @@ pub struct Session {
     /// [`Session::deferred_transform_box`]); cleared when the preview params change or the
     /// interaction ends.
     pub(crate) deferred_overlay_cache: Option<tooling::DeferredFeedback>,
+    /// The outlines of the art as it was before the drag in progress, kept between frames
+    /// ([`Session::overlays`]).
+    pub(crate) original_outlines: Option<tooling::OriginalOutlines>,
     /// The walker threads a folder search starts; `None`: [`cmd::findfiles::threads`]. Tests set
     /// it.
     pub search_threads: Option<usize>,

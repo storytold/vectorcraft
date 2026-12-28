@@ -455,6 +455,9 @@ pub struct ToolContext<'a> {
     /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
     /// or came in the batch of samples being handled now.
     pub copy_shown: bool,
+    /// Selection & Anchor Display → Draw the Reflect Axis with One Drag (off by default): on, a drag
+    /// with the Reflect tool draws the axis from the point it starts on, not from the reference point.
+    pub reflect_drag_draws_axis: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
