@@ -401,13 +401,13 @@ fn a_stroke_continues_joins_and_closes_paths_that_are_not_selected() {
 }
 
 /// A stroke that starts away from any path and ends on a path's end is added to that path from there: its
-/// points, with their pressure, go in reverse.
+/// points go in reverse, with their pressure in the Paintbrush, which is the one of the two that keeps it.
 #[test]
 fn a_stroke_that_only_ends_on_a_path_goes_to_it_in_reverse() {
     let (d, [_, b]) = two_paths();
     let (s, p) = (Selection::default(), paint());
     let cx = plain(&d, &s, &p);
-    for id in ["pencil", "paintbrush"] {
+    for (id, pressures) in [("pencil", (None, None)), ("paintbrush", (Some(800), Some(200)))] {
         let mut t = tool(id, true);
         let mut acts = vec![];
         for (kind, x, y, pressure) in [
@@ -423,7 +423,8 @@ fn a_stroke_that_only_ends_on_a_path_goes_to_it_in_reverse() {
         let points = v["points"].as_array().unwrap();
         let xy = |i: usize| [points[i][0].as_f64().unwrap(), points[i][1].as_f64().unwrap()];
         assert_eq!((xy(0), xy(points.len() - 1)), ([300.0, 200.0], [400.0, 300.0]), "{id}: {v}");
-        assert!(points[0][2].as_f64() > points[points.len() - 1][2].as_f64(), "{id}: the pressure stays with its points: {v}");
+        let thousandths = |i: usize| points[i].get(2).and_then(Value::as_f64).map(|p| (p * 1000.0).round() as i32);
+        assert_eq!((thousandths(0), thousandths(points.len() - 1)), pressures, "{id}: the pressure stays with its points: {v}");
     }
 }
 
