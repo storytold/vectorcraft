@@ -35,6 +35,8 @@ test-access = []
 
 [dev-dependencies]
 vectorcraft-doc = { workspace = true, features = ["image-room"] }
+# So that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-format = { path = ".", features = ["test-access"] }
 vectorcraft-testkit = { workspace = true }
 tempfile = "3"
 proptest = { workspace = true }
