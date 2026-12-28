@@ -93,7 +93,7 @@ fn moving_completely_off_drawing_area_alerts_user_with_message_dialog() {
     crate::menus::invoke(&mut app, "object.move", json!({"dx": 30_000.0, "dy": 0.0}));
     pass(&mut app);
     assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
-    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    assert!(confirm::open_message(&app).is_some_and(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
     close_top(&mut app, false);
     assert!(keys(&app).is_empty());
 
@@ -107,17 +107,16 @@ fn moving_completely_off_drawing_area_alerts_user_with_message_dialog() {
     crate::canvas::dispatch(&mut app, &vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 30_000.0, 125.0), view);
     pass(&mut app);
     assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
-    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    assert!(confirm::open_message(&app).is_some_and(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
     close_top(&mut app, false);
     assert!(keys(&app).is_empty());
 
     // 3. Via panel live edit (`try_live_run` with `Live::Released`):
-    app.told.0.clear();
-    let res = crate::panels::try_live_run(&mut app, "Move", "object.move", json!({"dx": 30_000.0, "dy": 0.0}), crate::panels::Live::Released);
+    let res = crate::panels::released_live_run(&mut app, "Move", "object.move", json!({"dx": 30_000.0, "dy": 0.0}));
     assert!(res.is_err());
     pass(&mut app);
     assert_eq!(keys(&app), [Some(MESSAGE.to_string())]);
-    assert!(app.told.0.iter().any(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
+    assert!(confirm::open_message(&app).is_some_and(|(m, _)| m.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR)));
     close_top(&mut app, false);
     assert!(keys(&app).is_empty());
 }
