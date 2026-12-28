@@ -6405,7 +6405,7 @@ fn soft_mix_mixes_in_the_order_that_shows() {
     let g = with_effect(Node::group(NodeId(10), vec![Arc::new(red_under_blue(Some(UPPER_HALF)))]), effect("pathfinder.softMix", params));
     let pieces = pathfinder_children(None, &g, None).unwrap();
     assert_eq!(pieces.len(), 4);
-    for (what, shade) in [("blue over red", Color::cmyk(0.25, 0.75, 0.75, 0.0)), ("red over blue", Color::cmyk(0.75, 0.25, 0.25, 0.0))] {
+    for (what, shade) in [("blue over red", Color::cmyk(0.8, 0.2, 0.2, 0.0)), ("red over blue", Color::cmyk(0.2, 0.8, 0.8, 0.0))] {
         assert_eq!(area_of(&pieces, shade), 25.0, "{what}: {pieces:?}");
     }
 }

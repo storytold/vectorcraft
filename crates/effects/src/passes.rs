@@ -8,7 +8,7 @@
 use craft_geom::Rect;
 use vectorcraft_doc::color::BlendMode;
 
-use crate::pixel::{PixelFx, SmartBlurMode};
+use crate::pixel::PixelFx;
 use crate::raster::RasterFx;
 
 /// The part of a list that one pass can draw, read from its last effect to its first.
@@ -89,8 +89,7 @@ fn reshapes(fx: &RasterFx) -> bool {
         RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } => *opacity > 0.0,
         RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
         RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::DeInterlace { .. }) => true,
-        // It draws in black and white within the art's coverage.
-        RasterFx::Pixel(PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }) => false,
+        // Smart Blur is among those that keep the art's coverage.
         RasterFx::Pixel(p) => p.outset(Rect::new(0.0, 0.0, 100.0, 100.0)) > 0.0,
         RasterFx::InnerGlow { .. } | RasterFx::Rasterize(_) => false,
     }
@@ -202,10 +201,10 @@ mod tests {
         let blurred = plain(&[BLUR, INNER, INNER]);
         assert_eq!(last_pass(false, &blurred), 2);
         assert_eq!(last_pass(false, blurred.get(..2).unwrap()), 1);
-        // The edges that Smart Blur draws alone stay within the art's own coverage.
-        for (mode, start) in [("edgeOnly", 0), ("normal", 2)] {
+        // Smart Blur keeps the art's own coverage in each of its modes.
+        for mode in ["edgeOnly", "normal", "overlayEdge"] {
             let smart = read(&[("blur.smart", json!({"blurMode": mode})), (INNER, json!({})), (INNER, json!({}))]);
-            assert_eq!(last_pass(false, &smart), start, "{mode}");
+            assert_eq!(last_pass(false, &smart), 0, "{mode}");
         }
     }
 
