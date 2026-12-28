@@ -9,7 +9,9 @@ use craft_gzip::Gz;
 
 /// Counts the bytes written to `w`: those of the file, after compression.
 pub(crate) struct Counted<'a, W> {
+    /// The underlying writer that receives the file bytes.
     pub(crate) w: W,
+    /// The number of bytes the underlying writer accepted, after compression.
     pub(crate) written: &'a Cell<u64>,
 }
 

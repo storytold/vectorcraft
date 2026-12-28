@@ -178,12 +178,7 @@ pub enum FormatError {
     CompressedTooOld(u32),
     #[error("an infinite canvas can't be saved as version {0}: only version {INFINITE_CANVAS_SINCE} and later open it")]
     InfiniteCanvasTooOld(u32),
-    #[error(
-        "the compressed file unpacks to more than VectorCraft reads from a file of its size ({} MB of document and {} MB per image for each {} MB of it)",
-        MAX_JSON >> 20,
-        MAX_BLOB >> 20,
-        COMPRESSED_CHUNK >> 20
-    )]
+    #[error("the file exceeds VectorCraft's read size limit")]
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
@@ -845,11 +840,40 @@ impl Room {
         Self { most, short: most < all }
     }
 
-    /// Is `why` the error of a read that found more of `what` than the free memory has room for?
-    fn ran_out(&self, why: &str, what: &str) -> bool {
-        self.short && why.contains(&format!("more than {} {what}", self.most))
+    /// Checks whether this guard refused a read at a limit set by available memory.
+    fn ran_out(&self, why: &str, message: impl FnOnce(usize) -> String) -> bool {
+        self.short && guard_error(why, &message(self.most))
     }
 }
+
+/// Serde's tagged variants propagate the guard errors through their fields. Buffered fields
+/// pass the same error text through `Error::custom`. JSON locations can follow the message.
+fn guard_error(why: &str, message: &str) -> bool {
+    why.strip_prefix(message).is_some_and(|rest| rest.is_empty() || rest.starts_with(" at line "))
+}
+
+/// The error of a document that could not be read: [`SourceError::Memory`] when a file of several
+/// `chunks` has more in it than the free memory has room for.
+fn document_read_error(error: ReadError, chunks: Chunks, anchors: &Room, values: &Room) -> FormatError {
+    match error {
+        ReadError::Json(e) => {
+            let why = e.to_string();
+            if chunks != Chunks::default()
+                && (guard_error(&why, &SourceError::Memory.to_string())
+                    || anchors.ran_out(&why, |max| format!("the paths have more than {max} anchors"))
+                    || values.ran_out(&why, |max| format!("an object has more than {max} values before its type")))
+            {
+                return FormatError::Source(SourceError::Memory);
+            }
+            FormatError::NotVectorcraft(if why.contains("recursion limit") { format!("its objects are nested too deep ({why})") } else { why })
+        }
+        ReadError::Envelope(e) => e.into(),
+        e => FormatError::NotVectorcraft(e.to_string()),
+    }
+}
+
+/// A document read from its JSON, with the saved PDF preference.
+type DocumentRead = Result<(Contents<Document>, bool), ReadError>;
 
 /// The document of `file`, each chunk of it within `budget`.
 fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFile, FormatError> {
@@ -861,24 +885,14 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
     // fields read before an object's type at `MAX_BUFFERED_VALUES` values, each for every chunk of
     // the JSON. The preview and the PDF are skipped without being kept.
-    let within_budgets = |read: &dyn Fn(&[u8]) -> Result<(Contents<Document>, bool), ReadError>| {
+    let within_budgets = |read: &dyn Fn(&[u8]) -> DocumentRead| {
         #[cfg(test)]
         DOCUMENT_READS.with(|n| n.set(n.get() + 1));
         vectorcraft_doc::geom::path::with_anchor_budget(anchors.most, || {
             with_node_budget_in_chunks(budget.nodes, chunks, || vectorcraft_doc::node::with_buffered_value_budget(values.most, || read(file.json())))
         })
     };
-    let read_error = |e| match e {
-        ReadError::Json(e) => {
-            let why = e.to_string();
-            if why.contains(&SourceError::Memory.to_string()) || anchors.ran_out(&why, "anchors") || values.ran_out(&why, "values") {
-                return FormatError::Source(SourceError::Memory);
-            }
-            FormatError::NotVectorcraft(if why.contains("recursion limit") { format!("its objects are nested too deep ({why})") } else { why })
-        }
-        ReadError::Envelope(e) => e.into(),
-        e => FormatError::NotVectorcraft(e.to_string()),
-    };
+    let read_error = |e| document_read_error(e, chunks, &anchors, &values);
     // The document and the saved PDF preference come from one pass over the JSON.
     let (mut f, pdf_compatible) = match within_budgets(&|json: &[u8]| Contents::<Document>::read_with_pdf_preference(json)) {
         Ok(read) => read,
@@ -1336,7 +1350,8 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
     let png = match img.blob {
         Some([offset, length]) => {
             let per_chunk = !cfg!(target_family = "wasm") && caps == ReadCaps::default() && is_compressed(bytes);
-            if !per_chunk && offset.saturating_add(length) > caps.blobs {
+            let max_blobs = if per_chunk { file.blob_cap() } else { caps.blobs };
+            if offset.saturating_add(length) > max_blobs {
                 return Err(FormatError::TooBig);
             }
             file.entries(&[[offset, length]])?.pop().flatten().map(Arc::unwrap_or_clone)
@@ -1840,6 +1855,11 @@ mod tests {
         .unwrap();
         distant.extend_from_slice(BLOB_MAGIC);
         assert!(matches!(preview_checked(&distant), Err(FormatError::TooBig)));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&distant).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert_eq!(Chunks::of(compressed.len() as u64, COMPRESSED_CHUNK), Chunks::default());
+        assert!(matches!(preview_checked(&compressed), Err(FormatError::TooBig)));
         // Caps past the defaults are the defaults.
         let huge = ReadCaps { json: u64::MAX, blobs: u64::MAX };
         assert_eq!(huge.within_defaults(), ReadCaps::default());
@@ -2564,9 +2584,45 @@ mod tests {
         assert_eq!(of(&room(3, SPARE_MEMORY + 2 * 32 * 400)), (300, false));
         let short = room(3, SPARE_MEMORY + 2 * 32 * 150);
         assert_eq!(of(&short), (150, true));
-        assert!(short.ran_out("an object has more than 150 values before its type", "values"));
-        assert!(!short.ran_out("an object has more than 1500 values before its type", "values"));
-        assert!(!room(1, 0).ran_out("an object has more than 100 values before its type", "values"));
+        let message = |max| format!("an object has more than {max} values before its type");
+        assert!(short.ran_out("an object has more than 150 values before its type at line 1 column 9", message));
+        assert!(!short.ran_out("an object has more than 1500 values before its type", message));
+        assert!(!short.ran_out("invalid type: string \"an object has more than 150 values before its type\"", message));
+        assert!(!room(1, 0).ran_out("an object has more than 100 values before its type", message));
+    }
+
+    #[test]
+    fn a_quoted_memory_error_is_invalid_document_data() {
+        let mut wire = serde_json::to_value(Document::new(100.0, 100.0)).unwrap();
+        let message = SourceError::Memory.to_string();
+        wire["layers"][0]["kind"]["type"] = serde_json::json!(message);
+        let bytes = serde_json::to_vec(&serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": wire})).unwrap();
+        for chunk in [u64::MAX, (bytes.len() as u64).div_ceil(4)] {
+            let file = unpack::Unpacked::new(&bytes).unwrap();
+            let Err(FormatError::NotVectorcraft(why)) = load_unpacked(file, Budget { chunk, ..Budget::default() }) else {
+                panic!("the object type must be refused as invalid document data");
+            };
+            assert!(why.contains(&message), "{why}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn buffered_values_past_the_first_chunk_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+        let mut wire = serde_json::to_value(Document::new(100.0, 100.0)).unwrap();
+        wire["layers"][0]["kind"]["children"] = serde_json::json!([
+            {"id": 90, "kind": {"padding": vec![0; 48], "type": "group", "children": []}},
+        ]);
+        let bytes = serde_json::to_vec(&serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": wire})).unwrap();
+        let chunk = (bytes.len() as u64).div_ceil(4);
+        assert_eq!(Chunks::of(bytes.len() as u64, chunk).count(1), 4);
+        let budget = Budget { values: 32, chunk, ..Budget::default() };
+        let free_for = |values| SPARE_MEMORY + 2 * (values * size_of::<serde_json::Value>()) as u64;
+        let read = |budget, free| with_free(Some(free), None, || load_unpacked(unpack::Unpacked::new(&bytes).unwrap(), budget));
+        assert!(matches!(read(budget, free_for(40)), Err(FormatError::Source(SourceError::Memory))));
+        assert!(read(budget, free_for(128)).is_ok());
+        assert!(matches!(read(Budget { chunk: u64::MAX, ..budget }, free_for(128)), Err(FormatError::NotVectorcraft(_))));
     }
 
     /// A compressed save takes as many chunks as its reader finds in the file, so a document past one

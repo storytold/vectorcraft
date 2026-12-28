@@ -84,6 +84,7 @@ impl Most {
 /// The most bytes that one chunk of a compressed file may unpack to.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
+    /// The JSON before the blob marker.
     pub(crate) json: u64,
     /// All of a file without the marker after its JSON.
     pub(crate) whole: u64,
@@ -296,6 +297,11 @@ impl<'a> Unpacked<'a> {
             Json::Owned(j) => j,
             Json::Whole { buf, json, .. } => buf.get(..*json).unwrap_or_default(),
         }
+    }
+
+    /// The byte limit for the data after the JSON across all chunks.
+    pub(crate) fn blob_cap(&self) -> u64 {
+        self.max_blobs.all
     }
 
     /// The entries `[offset, length]` of the data after the JSON → each one's bytes, `None` for

@@ -200,6 +200,7 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
 /// than one chunk is saved, exported, imported and read again.
 #[test]
 fn a_library_too_large_to_read_again_is_not_written() {
+    use crate::cmd::library::FILE_TEXT_BUILDS;
     use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
     let no_memory = SourceError::Memory.to_string();
     let dir = std::env::temp_dir().join(format!("vc-libraries-size-{}", std::process::id()));
@@ -225,8 +226,10 @@ fn a_library_too_large_to_read_again_is_not_written() {
     let e = refused(&mut t, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
     assert!(e.contains(&no_memory), "{e}");
     max.set(before.len() as u64 - 1);
+    let builds = FILE_TEXT_BUILDS.get();
     let e = refused(&mut s, "library.export", json!({}));
     assert!(e.contains(&no_memory), "{e}");
+    assert_eq!(FILE_TEXT_BUILDS.get(), builds);
     let e = refused(&mut t, "library.import", json!({"path": file}));
     assert!(e.contains(&no_memory), "{e}");
     with_free(Some(SPARE_MEMORY + (1 << 20)), None, || {
@@ -248,4 +251,29 @@ fn a_library_too_large_to_read_again_is_not_written() {
     });
     max.set(usual);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn base64_library_import_needs_room_for_decoding() {
+    use crate::cmd::library::MAX_FILE_IN_TEST;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let mut s = session();
+    let text = json!({"name": "Brand", "padding": "x".repeat(32 << 10)}).to_string();
+    let len = text.len() as u64;
+    let b64 = json!({"dataBase64": vectorcraft_format::base64_encode(text.as_bytes())});
+    let plain = json!({"data": text});
+    let usual = MAX_FILE_IN_TEST.replace(1024);
+    // This leaves room to parse the borrowed text but falls one byte short of the allowance
+    // for decoding the base64 and reading the library.
+    let enough = SPARE_MEMORY + 2 * len;
+    let refused = with_free(Some(enough - 1), None, || s.execute("library.import", &b64));
+    let borrowed = with_free(Some(enough - 1), None, || s.execute("library.import", &plain));
+    let decoded = with_free(Some(enough), None, || s.execute("library.import", &b64));
+    MAX_FILE_IN_TEST.set(usual);
+
+    assert!(refused.unwrap_err().to_string().contains(&SourceError::Memory.to_string()));
+    assert_eq!(borrowed.unwrap()["name"], "Brand");
+    assert_eq!(decoded.unwrap()["name"], "Brand (2)");
 }

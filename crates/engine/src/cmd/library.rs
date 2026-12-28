@@ -479,13 +479,9 @@ impl Libraries {
     fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
         let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
-            let mut length = Length(0);
-            serde_json::to_writer(&mut length, lib).map_err(|e| EngineError::Other(e.to_string()))?;
-            if !fits(length.0) {
-                return Err(EngineError::Other(too_large()).into());
-            }
-            if length.0 > max_file() {
-                file_text(lib).map_err(EngineError::Other)?;
+            let length = checked_file_len(lib).map_err(EngineError::Other)?;
+            if length > max_file() {
+                build_file_text(lib).map_err(EngineError::Other)?;
             }
             return Ok(None);
         };
@@ -999,6 +995,8 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 thread_local! {
     /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many times a library's text was built.
+    pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The bytes one chunk of a library's file may have: [`MAX_FILE`], or fewer in a test.
@@ -1060,8 +1058,23 @@ fn too_large() -> String {
 
 /// The text of `lib`'s file. An error when the file could not be read again ([`fits`], [`parses`]).
 fn file_text(lib: &Library) -> std::result::Result<String, String> {
+    checked_file_len(lib)?;
+    build_file_text(lib)
+}
+
+/// Measures the serialized file and checks that memory has room for it.
+fn checked_file_len(lib: &Library) -> std::result::Result<u64, String> {
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, lib).map_err(|e| e.to_string())?;
+    if fits(length.0) { Ok(length.0) } else { Err(too_large()) }
+}
+
+/// Builds the library text after its length was checked, then checks that its values can be read.
+fn build_file_text(lib: &Library) -> std::result::Result<String, String> {
+    #[cfg(test)]
+    FILE_TEXT_BUILDS.set(FILE_TEXT_BUILDS.get() + 1);
     let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
-    if fits(text.len() as u64) && parses(text.as_bytes()) { Ok(text) } else { Err(too_large()) }
+    if parses(text.as_bytes()) { Ok(text) } else { Err(too_large()) }
 }
 
 /// Counts the bytes written to it and keeps none: measures a library's file without its text.
@@ -3207,7 +3220,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             super::fileio::read_file(path)?.into()
         }
         (None, Some(text), _) => text.as_bytes().into(),
-        (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into(),
+        (None, None, Some(b64)) => {
+            if !fits(vectorcraft_format::base64_decoded_len(b64)) {
+                return Err(too_big());
+            }
+            vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into()
+        }
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
     if !parses(&bytes) {

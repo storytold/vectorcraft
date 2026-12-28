@@ -53,6 +53,7 @@ pub(crate) struct LinkSearch {
     pub(crate) folder: String,
     /// The path of the document the links were taken from, which a relative link path starts from.
     pub(crate) doc: Option<String>,
+    /// The walker visitor and its records of files found so far.
     pub(crate) files: Arc<LinkFiles>,
     pub(crate) search: findfiles::Search,
 }
@@ -434,6 +435,51 @@ mod tests {
             let found = finished_search(&root, files, visitor);
             assert_eq!((&found["links"][0]["files"][0]["match"], &found["links"][0]["files"][0]["size"]), (&json!(kind), &json!(200_000)), "{found}");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_walker_visitor_sees_the_search_stop_during_a_file() {
+        use std::sync::{OnceLock, atomic::AtomicBool};
+        use vectorcraft_testkit::{TempDir, wait_until};
+
+        #[derive(Default)]
+        struct Paused {
+            before_stop: OnceLock<bool>,
+            resume: AtomicBool,
+            after_stop: OnceLock<bool>,
+        }
+
+        impl Visitor for Paused {
+            fn wants(&self, name: &str) -> bool {
+                name == "a.png"
+            }
+
+            fn items(&self, _: &Path) -> Vec<usize> {
+                vec![]
+            }
+
+            fn items_until(&self, _: &Path, stop: &dyn Fn() -> bool) -> Vec<usize> {
+                self.before_stop.get_or_init(stop);
+                wait_until("the test to resume the visitor", || self.resume.load(Ordering::Acquire));
+                self.after_stop.get_or_init(stop);
+                vec![]
+            }
+        }
+
+        let dir = TempDir::new("linkfiles-walker-stop");
+        let root = findfiles::plain(std::fs::canonicalize(&*dir).unwrap());
+        std::fs::write(root.join("a.png"), b"image").unwrap();
+        let rules = findfiles::Rules { user_content: vec![root.clone()], ..Default::default() };
+        let visitor = Arc::new(Paused::default());
+        let limits = Limits { seconds: 600.0, ..Limits::default() };
+        let search = findfiles::start(root, Some(rules), limits, 1, 1, visitor.clone()).unwrap();
+        wait_until("the visitor to begin reading the file", || visitor.before_stop.get().is_some());
+        search.stop();
+        visitor.resume.store(true, Ordering::Release);
+        wait_until("the visitor to check whether the search stopped", || visitor.after_stop.get().is_some());
+        assert_eq!(visitor.before_stop.get(), Some(&false));
+        assert_eq!(visitor.after_stop.get(), Some(&true));
     }
 
     /// Files added late stay within the most files a search keeps of a name.

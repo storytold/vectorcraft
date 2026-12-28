@@ -85,8 +85,8 @@ const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
 const TOO_LARGE_TO_SAVE: &str =
     "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
-/// The most objects and anchors a saved document may have to open again: those of one chunk in the web
-/// app. The desktop app reads back every document it saves.
+/// The object and anchor limits for a saved document in the web app. Desktop saves stay within
+/// the file's per-chunk limits, and opening them requires enough free memory for the read.
 const SAVE_BUDGET: Option<(usize, usize)> = if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, MAX_READ_ANCHORS)) } else { None };
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
 const UNCHECKED_COLUMNS: &str =
@@ -2345,7 +2345,7 @@ mod tests {
         let built = run(Some((MAX_READ_NODES, 1)));
         assert!(built.document.native_read_size().1 > 1);
         assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
-        // The desktop app opens every document it saves, so it has no budget to warn about.
+        // Desktop saves use the file's per-chunk limits.
         assert_eq!(SAVE_BUDGET.is_none(), !cfg!(target_family = "wasm"));
         assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
