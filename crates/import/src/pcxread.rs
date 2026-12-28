@@ -7,7 +7,7 @@
 //! 8-bit planes. A file on disk is read in order, a part at a time. The file is untrusted: every
 //! read is checked.
 
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::source::Source;
 
 use super::Result;
 use super::load::err;
@@ -62,7 +62,7 @@ pub(super) fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
 /// Is every color of PCX file `file`, which [`decode`] reads, a gray? The format has no gray type:
 /// a gray image has a palette of grays, or gray levels without a palette. They are read as RGB.
 /// Decodes no pixels.
-pub fn is_gray(file: Source<'_>) -> Result<bool, SourceError> {
+pub fn is_gray(file: Source<'_>) -> Result<bool> {
     let Some(head) = file.head().get(..HEADER) else { return Ok(false) };
     let le = |at: usize| u64::from(u16::from_le_bytes([head[at], head[at + 1]]));
     let gray = |[r, g, b]: &[u8; 3]| r == g && g == b;
@@ -105,7 +105,7 @@ fn header_palette(head: &[u8]) -> Vec<[u8; 3]> {
 /// gray levels. The palette is the file's last 769 bytes, `0x0C` and then the colors, and the image
 /// data ends before it. A `0x0C` there is image data instead when the image data runs to the end of
 /// the file, which the caller checks.
-fn palette_marker(bytes: &mut Window<'_>) -> Result<Option<u64>, SourceError> {
+fn palette_marker(bytes: &mut Window<'_>) -> Result<Option<u64>> {
     let Some(at) = bytes.len().checked_sub(1 + PALETTE as u64).filter(|at| *at >= HEADER as u64) else { return Ok(None) };
     Ok((bytes.byte(at)? == Some(0x0c)).then_some(at))
 }
@@ -253,7 +253,7 @@ fn cga(background: u8, settings: u8) -> Vec<[u8; 3]> {
 
 /// Where the image data of the file `bytes`, `len` bytes once [`Packed`] unpacks it, ends; `None`
 /// when the file ends before it.
-fn packed_end(bytes: &mut Window<'_>, len: u64) -> Result<Option<u64>, SourceError> {
+fn packed_end(bytes: &mut Window<'_>, len: u64) -> Result<Option<u64>> {
     let (mut at, mut unpacked) = (HEADER as u64, 0);
     while unpacked < len {
         let Some(b) = bytes.byte(at)? else { return Ok(None) };

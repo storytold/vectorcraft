@@ -23,6 +23,8 @@ pub(crate) struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
+    /// One at the start of `source`. It holds the source's first bytes and reads nothing until a range
+    /// past them is asked for.
     pub(crate) fn new(source: Source<'a>) -> Self {
         Self { source, held: Cow::Borrowed(source.head()), at: 0, taken: 0 }
     }
@@ -127,7 +129,7 @@ mod tests {
         let crossing = reads(&mut (5..file.len() - (1 << 10)).step_by(1 << 10));
         assert!(crossing.len() < 16, "{} reads in order", crossing.len());
 
-        let backward = reads(&mut (0..file.len()).step_by(1 << 10).rev());
+        let backward = reads(&mut (1..=file.len() >> 10).map(|i| file.len() - (i << 10)));
         assert_eq!(backward.iter().map(|(_, len)| *len as u64).sum::<u64>(), file.len() + HEAD as u64, "the first bytes are read twice");
 
         let jumps = reads(&mut (0..64).map(|i| ((i * 37 + 1) % 64) << 17));

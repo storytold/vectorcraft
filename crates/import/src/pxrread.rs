@@ -144,10 +144,8 @@ pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImag
         return Err(err(TRUNCATED));
     }
     let count = u32::try_from(count).map_err(|_| err(TRUNCATED))?;
-    let no_memory = || err("the Pixar tile table is too large to read");
-    let capacity = usize::try_from(count).map_err(|_| no_memory())?;
+    // Where each stored tile is and which one it is: no more bytes than the table takes in the file.
     let mut tiles = Vec::new();
-    tiles.try_reserve_exact(capacity).map_err(|_| no_memory())?;
     let mut bytes = Window::new(file);
     for n in 0..count {
         let [p0, p1, p2, p3, l0, l1, l2, l3] = bytes.array(HEADER as u64 + u64::from(n) * 8)?.ok_or_else(|| err(TRUNCATED))?;
@@ -165,6 +163,7 @@ pub(super) fn decode(file: Source<'_>, max_alloc: u64) -> Result<image::RgbaImag
         if u64::from(pointer) < table_end {
             return Err(err(BAD_DATA));
         }
+        tiles.try_reserve(1).map_err(|_| err("the Pixar tile table is too large to read"))?;
         tiles.push((pointer, n));
     }
     tiles.sort_unstable();

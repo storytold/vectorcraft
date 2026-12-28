@@ -26,7 +26,7 @@ use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Intent, Policy, ProfileKind};
 use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagged_cmyk_tiff, valid_icc};
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
@@ -79,7 +79,7 @@ impl ImageProfile {
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
     /// one. `None` for a file without images. Decodes no pixels. A file on disk is one of a format
     /// whose first bytes tell about its colors, or of which this reads the parts that do.
-    pub(super) fn of(d: &Document, format: &str, source: Source<'_>) -> Result<Option<Self>, SourceError> {
+    pub(super) fn of(d: &Document, format: &str, source: Source<'_>) -> Result<Option<Self>> {
         if d.images.is_empty() {
             return Ok(None);
         }

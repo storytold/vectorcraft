@@ -1,5 +1,5 @@
 //! The image formats whose files are read in order: BMP, Targa, PCX and Pixar pictures. Their images
-//! are stored as PNG, so the file is never held in memory as a whole.
+//! are stored as PNG, so a file of one of them is never held in memory as a whole.
 
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 
@@ -38,11 +38,12 @@ impl Kind {
 }
 
 /// The image of the BMP, Targa, PCX or Pixar file `file`, as [`raster_image`] gives it.
+/// A file of another format is read whole and gives what [`raster_image`] does. The caller calls
+/// [`Source::finish`] afterwards, also when this fails.
 pub fn image(file: Source<'_>) -> Result<RasterImage> {
     if let Some(kind) = Kind::of(file.head()) {
         return read(kind, file, u64::MAX);
     }
-    // A file with the name of one of the formats and other contents.
     match file.whole()? {
         Source::Shared(bytes) => raster_image_shared(bytes),
         memory => raster_image(memory.head()),
@@ -282,6 +283,46 @@ mod tests {
             let read = scope(&token, None, || image(Source::File(&file)));
             assert!(matches!(read, Err(EngineError::Cancelled)), "{kind:?}: {:?}", read.err());
         }
+    }
+
+    #[test]
+    fn a_file_cut_short_after_it_was_opened_is_a_changed_file() {
+        for (kind, bytes) in files() {
+            let (dir, file) = on_disk(&bytes);
+            std::fs::File::options().write(true).open(dir.path().join("art.bin")).unwrap().set_len(HEAD as u64).unwrap();
+            let read = image(Source::File(&file)).err().map(|e| e.to_string());
+            assert_eq!(read, Some(SourceError::Changed.to_string()), "{kind:?}");
+        }
+    }
+
+    /// The extension area and the footer are at the end of a Targa file.
+    #[test]
+    fn a_targa_file_on_disk_is_shown_with_the_attributes_type_at_its_end() {
+        let mut bytes = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 0, 200, 0, 32, 0x28];
+        // Blue, green and red multiplied by an alpha of 51.
+        bytes.extend([51, 0, 51, 51].repeat(40_000));
+        let at = bytes.len() as u32;
+        let mut area = vec![0; 495];
+        area[..2].copy_from_slice(&495u16.to_le_bytes());
+        area[494] = 4;
+        bytes.extend(area);
+        bytes.extend(at.to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(b"TRUEVISION-XFILE.\0");
+        let (_dir, file) = on_disk(&bytes);
+        let read = image(Source::File(&file)).unwrap();
+        assert!(!file.is_held_whole());
+        let pixels = image::load_from_memory(&read.blob.bytes).unwrap().to_rgba8();
+        assert_eq!(pixels.get_pixel(199, 199).0, [255, 0, 255, 51]);
+    }
+
+    #[test]
+    fn a_file_of_another_format_is_read_whole() {
+        let bytes = encoded(image::ImageFormat::Png);
+        let (_dir, file) = on_disk(&bytes);
+        let read = image(Source::File(&file)).unwrap();
+        assert!(file.is_held_whole());
+        assert_eq!((read.blob.mime.as_str(), read.blob.bytes.as_slice()), ("image/png", bytes.as_slice()));
     }
 
     /// A short file that declares many pixels is refused before memory is reserved for them.

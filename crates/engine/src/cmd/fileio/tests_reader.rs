@@ -180,7 +180,9 @@ fn only_a_targa_header_opens_a_file_of_that_name_in_parts() {
 fn a_pcx_file_on_disk_is_asked_about_as_one_in_memory() {
     use super::imagepolicy::ImageProfile;
     let dir = TempDir::new("reader-pcx");
-    for (what, colors, asked) in [("grays", (|i| [i; 3]) as fn(u8) -> [u8; 3], false), ("colors", |i| [i, 0, 255 - i], true)] {
+    type Palette = fn(u8) -> [u8; 3];
+    let cases: [(&str, Palette, bool); 2] = [("grays", |i| [i; 3], false), ("colors", |i| [i, 0, 255 - i], true)];
+    for (what, colors, asked) in cases {
         let path = dir.join("art.pcx");
         std::fs::write(&path, pcx_with_palette(colors)).unwrap();
         let file = OpenFile::open(&path).unwrap();
@@ -210,6 +212,32 @@ fn a_file_that_changes_while_it_opens_opens_no_document() {
         assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
         assert_eq!(s.documents().len(), 0);
     }
+}
+
+/// What an image file says about its profile is read after its pixels, and the file is checked again
+/// after that.
+#[test]
+fn an_image_file_that_changes_after_its_pixels_are_read_opens_no_document() {
+    let dir = TempDir::new("reader-changed-image");
+    let path = dir.join("art.bmp");
+    let mut out = std::io::Cursor::new(vec![]);
+    image::RgbImage::new(300, 300).write_to(&mut out, image::ImageFormat::Bmp).unwrap();
+    let mut bytes = out.into_inner();
+    // The reader leaves these out, so only the check at the end of the read reports all of the file.
+    bytes.resize(bytes.len() + (1 << 20), 0);
+    std::fs::write(&path, bytes).unwrap();
+    let (changes, at) = (std::rc::Rc::new(std::cell::Cell::new(0)), path.clone());
+    let changed = changes.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done == total && changed.replace(1) == 0 {
+            std::fs::File::options().write(true).open(&at).unwrap().set_len(1 << 10).unwrap();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&CancelToken::new(), Some(sink), || s.execute("document.open", &json!({"path": path.to_string_lossy()})));
+    assert_eq!(changes.get(), 1, "the file was changed");
+    assert_eq!(opened.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.documents().len(), 0);
 }
 
 #[test]
