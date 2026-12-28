@@ -29,6 +29,19 @@ fn filled(d: &mut Document, p: PathData, c: Color) -> Node {
     Node::path(d.alloc_id(), p, Appearance::basic(Paint::solid(c), Paint::None, 1.0))
 }
 
+fn placed_image(d: &mut Document) -> Node {
+    let image = vectorcraft_doc::ImageObject {
+        key: "raster-1".into(),
+        width: 4,
+        height: 2,
+        xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+}
+
 /// The pieces made to see whether a brushed stroke draws come off what the plot may look at. A stroke
 /// with more of them counts as drawing, so its blur is reported.
 #[test]
@@ -293,35 +306,11 @@ fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
             },
             true,
         ),
-        (
-            "image",
-            |d| {
-                let image = vectorcraft_doc::ImageObject {
-                    key: "raster-1".into(),
-                    width: 4,
-                    height: 2,
-                    xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
-                    link: None,
-                    placement: Default::default(),
-                    pixels: None,
-                };
-                Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
-            },
-            true,
-        ),
+        ("image", placed_image, true),
         (
             "image with Crop Marks",
             |d| {
-                let image = vectorcraft_doc::ImageObject {
-                    key: "raster-1".into(),
-                    width: 4,
-                    height: 2,
-                    xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
-                    link: None,
-                    placement: Default::default(),
-                    pixels: None,
-                };
-                let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+                let mut n = placed_image(d);
                 n.appearance.effects.push(vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true });
                 n
             },
@@ -542,7 +531,268 @@ fn hidden_and_non_printing_art_is_left_out() {
     let art = stroked(&mut d, rect(50.0, 10.0, 60.0, 20.0), Color::BLACK);
     layer.children_mut().unwrap().push(Arc::new(art));
     d.layers.push(Arc::new(layer));
-    assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
+    let out = plot(&d, &opts(&d));
+    assert_eq!(text(&out), "IN;PU;SP0;");
+    assert_eq!((out.empty, out.left_out), (true, LeftOut { off: false, hidden: true, unpainted: true }));
+}
+
+/// A plot says whether it draws lines, and why art of the document is not in it. Art on another
+/// artboard is only reported by a plot without lines, and a clipping path without paint not at all.
+#[test]
+fn a_plot_tells_why_art_is_left_out() {
+    fn hidden(d: &mut Document) -> Node {
+        let mut n = stroked(d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+        n.visible = false;
+        n
+    }
+    fn bare(d: &mut Document, r: PathData) -> Node {
+        Node::path(d.alloc_id(), r, Appearance::basic(Paint::None, Paint::None, 1.0))
+    }
+    fn on(d: &mut Document) -> Node {
+        stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK)
+    }
+    fn off(d: &mut Document) -> Node {
+        stroked(d, rect(300.0, 10.0, 360.0, 40.0), Color::BLACK)
+    }
+    fn group(d: &mut Document, members: Vec<Node>, clip: bool) -> Node {
+        Node::new(d.alloc_id(), NodeKind::Group { children: members.into_iter().map(Arc::new).collect(), clip })
+    }
+    let none = LeftOut::default();
+    let second = Rect::new(280.0, 0.0, 480.0, 100.0);
+    /// What is drawn, the art, whether there is a second artboard, whether the plot is empty, and why.
+    type Case = (&'static str, fn(&mut Document) -> Vec<Node>, bool, bool, LeftOut);
+    let cases: [Case; _] = [
+        ("art on the artboard", |d| vec![on(d)], false, false, none),
+        ("no art", |_| vec![], false, true, none),
+        ("art off the artboard", |d| vec![off(d)], false, true, LeftOut { off: true, ..none }),
+        ("art on and off it", |d| vec![on(d), off(d)], false, false, LeftOut { off: true, ..none }),
+        (
+            "a symbol without paint off the artboard",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+                vec![on(d), Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            },
+            false,
+            false,
+            none,
+        ),
+        (
+            "a member off it",
+            |d| {
+                let members = vec![on(d), off(d)];
+                vec![group(d, members, false)]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        ("art on another artboard", |d| vec![on(d), off(d)], true, false, none),
+        (
+            "a filled path whose closing segment crosses another artboard",
+            |d| {
+                let mut bp = BezPath::new();
+                bp.move_to((270.0, 50.0));
+                bp.line_to((270.0, -10.0));
+                bp.line_to((490.0, -10.0));
+                bp.line_to((490.0, 50.0));
+                vec![on(d), filled(d, PathData::from_bezpath(&bp), Color::BLACK)]
+            },
+            true,
+            false,
+            none,
+        ),
+        (
+            "a frame around another artboard",
+            |d| vec![on(d), stroked(d, rect(270.0, -10.0, 490.0, 110.0), Color::BLACK)],
+            true,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "a compound frame around another artboard",
+            |d| {
+                let outer = stroked(d, rect(260.0, -20.0, 500.0, 120.0), Color::BLACK);
+                let inner = stroked(d, rect(270.0, -10.0, 490.0, 110.0), Color::BLACK);
+                let look = outer.appearance.clone();
+                let mut frame =
+                    Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: FillRule::EvenOdd });
+                frame.appearance = look;
+                vec![on(d), frame]
+            },
+            true,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        ("only art on another artboard", |d| vec![off(d)], true, true, LeftOut { off: true, ..none }),
+        (
+            "a frame around the artboard",
+            |d| vec![stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)],
+            false,
+            true,
+            LeftOut { off: true, ..none },
+        ),
+        ("hidden art", |d| vec![hidden(d)], false, true, LeftOut { hidden: true, ..none }),
+        (
+            "a hidden image",
+            |d| {
+                let mut image = placed_image(d);
+                image.visible = false;
+                vec![image]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "art on the artboard and a frame around it",
+            |d| vec![on(d), stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)],
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "a frame that a clipping mask hides",
+            |d| {
+                let members = vec![bare(d, rect(50.0, 20.0, 80.0, 60.0)), stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)];
+                vec![group(d, members, true)]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "a path without paint in a group with a hidden fill",
+            |d| {
+                let path = bare(d, rect(10.0, 10.0, 20.0, 20.0));
+                let mut g = group(d, vec![path], false);
+                let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+                if let Some(AppearanceItem::Fill(f)) = look.items.first_mut() {
+                    f.visible = false;
+                }
+                g.appearance = look.into();
+                vec![g]
+            },
+            false,
+            true,
+            LeftOut { unpainted: true, ..none },
+        ),
+        (
+            "an empty hidden group",
+            |d| {
+                let mut empty = group(d, vec![], false);
+                empty.visible = false;
+                vec![on(d), empty]
+            },
+            false,
+            false,
+            none,
+        ),
+        ("a path without paint", |d| vec![bare(d, rect(10.0, 10.0, 20.0, 20.0))], false, true, LeftOut { unpainted: true, ..none }),
+        ("a point without paint", |d| vec![on(d), bare(d, line((10.0, 10.0), (10.0, 10.0)))], false, false, none),
+        (
+            "a path that only moves between two points",
+            |d| {
+                let mut bp = BezPath::new();
+                bp.move_to((10.0, 10.0));
+                bp.move_to((20.0, 20.0));
+                vec![bare(d, PathData::from_bezpath(&bp))]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "a clipping path without paint",
+            |d| {
+                let members = vec![bare(d, rect(0.0, 0.0, 30.0, 30.0)), on(d), off(d)];
+                vec![group(d, members, true)]
+            },
+            false,
+            false,
+            none,
+        ),
+    ];
+    for (what, nodes, two, empty, left_out) in cases {
+        let mut d = doc_with(nodes);
+        if two {
+            let board = vectorcraft_doc::Artboard { id: 2, rect: second, ..d.artboards[0].clone() };
+            d.artboards.push(board);
+        }
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (empty, left_out), "{what}: {}", text(&out));
+    }
+}
+
+/// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
+/// path once, open or closed, also where the envelope is in a symbol or in another envelope.
+#[test]
+fn a_stroke_in_an_envelope_is_its_center_line() {
+    fn envelope(d: &mut Document, content: Vec<Node>) -> Node {
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let content = content.into_iter().map(Arc::new).collect();
+        let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
+        Node::new(
+            d.alloc_id(),
+            NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 100.0, editing: false, options, frame: Default::default() },
+        )
+    }
+    fn art(d: &mut Document) -> Node {
+        let mut square = stroked(d, rect(60.0, 40.0, 90.0, 70.0), Color::BLACK);
+        square.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0).into();
+        let open = stroked(d, line((100.0, 40.0), (130.0, 70.0)), Color::BLACK);
+        envelope(d, vec![square, open])
+    }
+    let alone = doc_with(|d| vec![art(d)]);
+    let nested = doc_with(|d| {
+        let inner = art(d);
+        vec![envelope(d, vec![inner])]
+    });
+    let mut in_symbol = symbol_doc(Node::group(NodeId(900), vec![]), |_| {});
+    let content = art(&mut in_symbol);
+    in_symbol.symbols[0].art = Arc::new(content);
+    for (what, d) in [("alone", alone), ("nested", nested), ("in a symbol", in_symbol)] {
+        let ends: Vec<bool> = polylines_of(&text(&plot(&d, &opts(&d)))).iter().map(|l| l.first() == l.last()).collect();
+        assert_eq!(ends, [true, false], "{what}: the square closes and the line stays open");
+    }
+}
+
+/// The points of each pen-down line of the plot `t`, in the order they are drawn.
+fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
+    let mut lines: Vec<Vec<(i64, i64)>> = vec![];
+    for i in t.split_terminator(';') {
+        let (op, params) = i.split_at(2);
+        if !matches!(op, "PU" | "PD") || params.is_empty() {
+            continue;
+        }
+        let numbers: Vec<i64> = params.split(',').map(|v| v.parse().unwrap()).collect();
+        let points = numbers.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y));
+        match lines.last_mut().filter(|_| op == "PD") {
+            Some(line) => line.extend(points),
+            None => lines.push(points.collect()),
+        }
+    }
+    lines
+}
+
+/// The moves of a long path are split over several `PD` instructions of at most 255 bytes, with the pen
+/// down throughout, so that a reader with a short buffer takes each one whole.
+#[test]
+fn a_long_path_takes_short_instructions() {
+    let points: Vec<Point> = (0..600).map(|i| Point::new(10.0 + f64::from(i) * 0.25, if i % 2 == 0 { 10.0 } else { 90.0 })).collect();
+    let d = doc_with(|d| {
+        let mut bp = BezPath::new();
+        for (i, p) in points.iter().enumerate() {
+            if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+        }
+        vec![stroked(d, PathData::from_bezpath(&bp), Color::BLACK)]
+    });
+    let t = text(&plot(&d, &opts(&d)));
+    let longest = t.split_inclusive(';').map(str::len).max();
+    assert!(longest.is_some_and(|n| n <= 255), "{longest:?}");
+    assert!(t.matches("PD").count() > 1, "{t}");
+    let drawn: Vec<(i64, i64)> = points.iter().map(|p| to_plu(*p, Point::new(0.0, 100.0))).collect();
+    assert_eq!(polylines_of(&t), [drawn]);
 }
 
 /// Hidden and template layers, guides of either kind and placed images draw nothing; an image
