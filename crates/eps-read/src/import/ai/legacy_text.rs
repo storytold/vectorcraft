@@ -1745,8 +1745,8 @@ impl Reader<'_> {
         // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
         // what shows.
         if !(t.hidden || hidden) || self.in_mask() {
-            let line_breaking =
-                self.type_state.line_breaking && t.runs.iter().any(|run| run.text.chars().any(vectorcraft_text::is_east_asian_character));
+            let line_breaking = self.type_state.line_breaking
+                && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
                 (line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
@@ -1894,7 +1894,11 @@ impl Reader<'_> {
 /// Does type `n` paint its characters, or its frame?
 pub(super) fn is_painted(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
-    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
+    t.type_path_paint.is_some() || t.runs.iter().any(run_paints)
+}
+
+fn run_paints(run: &TextRun) -> bool {
+    !(run.style.fill.is_none() && run.style.stroke.is_none())
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space
