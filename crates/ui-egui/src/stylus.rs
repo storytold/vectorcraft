@@ -130,7 +130,8 @@ pub(crate) fn sync_eraser_tool(app: &mut VectorcraftApp) -> bool {
 /// Tells the host what the active tool takes from a pen ([`crate::Services::pen_use`]): any of its
 /// readings, as the Paintbrush, the Blob Brush or the Eraser with a value that varies with the pen
 /// and a tool with its pen pressure option on do, and an airbrush pen's finger wheel, as the
-/// Paintbrush with a brush on Stylus Wheel and the Blob Brush or the Eraser with a value on it do.
+/// Paintbrush with a brush on Stylus Wheel (its own, or that of a path it can continue) and the Blob
+/// Brush or the Eraser with a value on it do.
 /// The host is told at the first call and then each time the answer changes; the tool is asked again
 /// only when the document, its current brush, the tool, its options or whether the eraser end stands
 /// in for a tool change.

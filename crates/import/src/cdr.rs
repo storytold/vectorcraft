@@ -17,7 +17,7 @@ use craft_cdr::{Limits, ReadAt, ReadError, Warning};
 use kurbo::{Affine, Rect};
 use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
 use vectorcraft_doc::node::MAX_READ_NODES;
-use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+use vectorcraft_doc::source::{Chunks, OpenFile, Source, SourceError};
 use vectorcraft_doc::{Artboard, ColorMode, Document, Guide, LayerColor, Node, NodeKind};
 
 use super::load::err;
@@ -158,6 +158,18 @@ const MAX_GUIDES: usize = 100_000;
 const MAX_LAYERS: usize = 10_000;
 /// The most spot colors kept as swatches: VectorCraft's own limit. The others become process colors.
 const MAX_SPOTS: usize = 10_000;
+/// The bytes of one point of a curve in a `.cmx` file: two coordinates of 4 bytes and its type.
+const CMX_POINT_BYTES: usize = 9;
+/// The fewest bytes a curve or group takes in a `.cmx` file: a curve has a header of 4 bytes and at
+/// least two points, and a group takes more.
+const CMX_OBJECT_BYTES: usize = 4 + 2 * CMX_POINT_BYTES;
+/// The points of one coordinate unit, 0.1 µm, of the `.cmx` files that `craft_cdr::write_cmx` writes.
+const CMX_UNIT: f64 = 1e-7 / 0.0254 * 72.0;
+
+/// The length or coordinate `v` as it is read back from a written `.cmx` file: in whole units.
+fn as_written(v: f64) -> f64 {
+    (v / CMX_UNIT).round() * CMX_UNIT
+}
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
 pub fn is_cdr(bytes: &[u8]) -> bool {
@@ -330,6 +342,51 @@ pub(crate) fn import_cmx_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result
     Ok((doc, warnings))
 }
 
+/// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
+/// layer, and has all the art in the document's range. `d` holds only what the file will hold: no hidden
+/// layers, and only curves and groups of curves. This frees its art.
+pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+    // The rounded widths of many pages can add up to more than the document has room for.
+    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()) {
+        (*w, *h) = (as_written(*w), as_written(*h));
+    }
+    // The import of the pages without their art finds a page that has no place here.
+    let placed = place_pages(&d).placed;
+    let mut art = d.pages.iter().zip(&placed).flat_map(|(page, p)| page.layers.iter().map(move |l| (&l.objects, p.to_doc)));
+    if !art.all(|(objects, to_doc)| shapes::all_written_in_range(objects, to_doc)) {
+        return false;
+    }
+    for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
+        l.objects = Vec::new();
+    }
+    let mut b = shapes::Builder::in_chunks(Chunks::default());
+    b.document(&d);
+    !b.notes.contains(&Warning::TooDeep)
+}
+
+/// Whether [`import_cmx`] has room for every object and anchor of `bytes`, a `.cmx` file that
+/// `craft_cdr::write_cmx` wrote within the default [`Limits`].
+pub fn cmx_opens_whole(bytes: &[u8]) -> bool {
+    cmx_opens_within(bytes, room::Room::FULL.anchors, room::Room::FULL.objects)
+}
+
+/// [`cmx_opens_whole`] for a document that may hold `anchors` anchors and `objects` objects besides its
+/// layers. `bytes` is only read when it is long enough to hold more than that; when it is read and is not
+/// a valid `.cmx` file, this is false.
+pub fn cmx_opens_within(bytes: &[u8], anchors: usize, objects: usize) -> bool {
+    let limits = Limits::default();
+    // The file's length bounds its anchors and objects, so a small file is not read.
+    let most_anchors = limits.coordinates.min(bytes.len() / CMX_POINT_BYTES);
+    let most_objects = limits.objects.min(bytes.len() / CMX_OBJECT_BYTES);
+    if most_anchors <= anchors && most_objects <= objects {
+        return true;
+    }
+    craft_cdr::read_cmx(bytes, limits).is_ok_and(|d| {
+        let takes = room::Room::of_curves(d.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.objects));
+        takes.anchors <= anchors && takes.objects <= objects
+    })
+}
+
 /// Maps a `.cdr` file within the given limits and returns the document and the mapping's own notes.
 /// Reader warnings are excluded. The `objects` limit excludes layers.
 #[cfg(test)]
@@ -432,7 +489,6 @@ fn may_have_left_more_out(portion: Portion, warnings: &[Warning], b: &shapes::Bu
 #[test]
 fn a_drawing_short_on_chunks_warns_when_it_may_have_left_more_out() {
     use vectorcraft_doc::pattern::PatternDef;
-    use vectorcraft_doc::source::Chunks;
 
     let mut portion = Portion::default();
     portion.chunks = Chunks::of(2, 1);
