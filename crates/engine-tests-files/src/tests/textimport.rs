@@ -2905,12 +2905,12 @@ fn doc_property_runs_paragraphs_and_properties_read_are_limited() {
         let e = place(&mut s, &Word97 { pieces: vec![(text.leak(), true)], chpx, ..Word97::default() }).unwrap_err();
         assert!(e.contains("at most 100000 paragraphs"), "{e}");
     }
-    // 270 character styles of 64,800 bytes of properties each: more than 16 MB.
+    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    // 270 character styles of 64,800 bytes of properties each: more than 16 MB, which a file that long
+    // may have.
     let filler = prls(&[(0x0835, &[0])]).repeat(21_600);
     let styles = (0..270).map(|_| Some((2, 0x0FFF, vec![], filler.clone()))).collect();
-    let e = place(&mut s, &Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() }).unwrap_err();
-    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
-    assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    place(&mut s, &Word97 { pieces: vec![("words\r", true)], styles, ..Word97::default() }).unwrap();
 }
 
 #[test]

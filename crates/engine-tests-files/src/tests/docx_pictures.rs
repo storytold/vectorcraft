@@ -3,6 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::source::{SourceError, with_free};
 use vectorcraft_doc::{ImageObject, Node, NodeKind, TextObject};
 
 use super::links::png;
@@ -795,14 +796,19 @@ fn text_boxes_count_towards_the_limits() {
     let half = |end: &str| [paragraph("").repeat(50_001), end.to_string()].concat();
     let e = refused(&half(&paragraph(&[words("Text"), run(&boxed(&half(&paragraph(&words("Box")))))].concat())));
     assert!(e.contains("too much text or formatting"), "{e}");
-    // More than is placed of paragraphs, of text and of runs, in two blank text boxes, and of
-    // paragraphs in the blank ends of the text and of a text box with text.
+    // More than is placed of paragraphs and of runs, in two blank text boxes, and of paragraphs in the
+    // blank ends of the text and of a text box with text.
+    let twice = |blank: &str| paragraph(&[words("Text"), run(&boxed(blank)), run(&boxed(blank))].concat());
     let bold = run("<w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t>");
-    let blanks = [half(""), paragraph(&words(&"\u{A0}".repeat(1_100_000))), paragraph(&[bold, words("\u{A0}")].concat().repeat(25_001))];
-    for blank in &blanks {
-        let e = refused(&paragraph(&[words("Text"), run(&boxed(blank)), run(&boxed(blank))].concat()));
+    let plain = run("<w:t>\u{A0}</w:t>");
+    for blank in [half(""), paragraph(&[bold, plain].concat().repeat(25_001))] {
+        let e = refused(&twice(&blank));
         assert!(e.contains("too much text or formatting"), "{e}");
     }
+    // More text than one chunk may have, which needs the memory of a second one.
+    let text = twice(&paragraph(&words(&"\u{A0}".repeat(1_100_000))));
+    let e = with_free(Some(0), None, || refused(&text));
+    assert_eq!(e, SourceError::Memory.to_string());
     let ended = [paragraph(&words("Box")), half("")].concat();
     let e = refused(&[paragraph(&[words("Text"), run(&boxed(&ended))].concat()), half("")].concat());
     assert!(e.contains("too much text or formatting"), "{e}");

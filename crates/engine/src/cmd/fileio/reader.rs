@@ -184,16 +184,17 @@ impl FileInput {
 
 /// Whether the file `name`, which starts with `head`, opens with `document.open`'s params `p` through
 /// a built-in reader that accepts the file on disk ([`FileInput::File`]). The reader can still read the
-/// whole file, as with `pages: "all"`. Text and RTF readers check the size on disk first.
+/// whole file, as with `pages: "all"`. Text and RTF readers check that a large file fits in the free memory
+/// before they read it.
 ///
 /// `false` for a named importer plug-in ([`imports_in_parts`] tells whether that one reads parts), linked
-/// pages and a text file with import options, which need the whole file, and for a file of another
-/// format with the name of a text file. For a [`Reader::Excerpt`] reader, the caller leaves the file on
+/// pages and a text file with import options other than `text`, which need the whole file, and for a file
+/// of another format with the name of a text file. For a [`Reader::Excerpt`] reader, the caller leaves the file on
 /// disk when `p` picks pages.
 pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
     use crate::cmd::place::{opens_as_text, text_in_parts};
     if opens_as_text(name, head) {
-        return !load::gives_import_options(p) && text_in_parts(name, head);
+        return !load::gives_options_besides_text(p) && text_in_parts(name, head);
     }
     match load::read_in_parts(name, head).map(|format| load::reader_of(format, head)) {
         Some(Reader::Excerpt(_)) => load::picks_pages(p),

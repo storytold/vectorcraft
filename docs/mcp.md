@@ -21748,6 +21748,14 @@ margin.
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/notes.txt","text":{"removeLineReturns":true,"removeParagraphReturns":true}}}}
 ```
 
+A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. The limits on
+its text, paragraphs, runs of one formatting, list markers and automatic numbers given below are for each 4 MB of the
+file, begun or whole, and so are those of a `.doc` file's streams and records. For a `.docx` document they are for each
+4 MB of its XML parts unpacked, its files and pictures are counted for each 4 MB of the package, and what its parts can
+unpack to is for each 64 KB of the package. A file that needs more memory than is free is refused with an error that
+says so, and a picture that does is left out with a warning. In the web app the limits are for the whole file, and a
+text or RTF file can be 4 MB at most.
+
 An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same way, without `text` options, and keeps
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.

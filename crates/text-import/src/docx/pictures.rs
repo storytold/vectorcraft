@@ -53,6 +53,7 @@ use std::io::Read as _;
 
 use craft_geom::Anchor;
 use flate2::bufread::GzDecoder;
+use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
 use vectorcraft_import::load::{kept_unread, raster_image, readable};
 
@@ -61,7 +62,8 @@ use super::super::{Affine, Format, Rect, file_name, pt_per_px};
 use super::shape_text::{has_text, table_has_text};
 use super::{Archive, El, Result, Room, attr, font_name, local, measure, parse, rels_part, resolve, sized_part};
 
-/// The most bytes one picture's file may unpack to, and the most the gzip data in it may.
+/// The most bytes one picture's file may unpack to, and the most the gzip data in it may, for each chunk
+/// of the document. More than this needs free memory.
 pub(crate) const MAX_PICTURE: usize = 64 << 20;
 /// How many bytes of gzip data are unpacked to tell whether it is a metafile. The signature of an
 /// EMF file ends here, and that of a WMF file before it.
@@ -79,15 +81,25 @@ pub(crate) struct Limits {
     /// The most pictures placed, the most picture bullets besides them, and the most of the document's
     /// files read for them all.
     pub(crate) pictures: usize,
+    /// The most bytes one picture's file may unpack to.
+    pub(crate) picture: usize,
     /// The most bytes the files read and their decoded pixels take together.
     pub(crate) bytes: u64,
 }
 
 impl Default for Limits {
-    /// The pictures of one document take at most what the pixels of one placed image may on
+    /// The pictures of one chunk of a document take at most what the pixels of one placed image may on
     /// any computer.
     fn default() -> Self {
-        Self { pictures: 1000, bytes: MAX_RASTER_ALLOC }
+        Self { pictures: 1000, picture: MAX_PICTURE, bytes: MAX_RASTER_ALLOC }
+    }
+}
+
+impl Limits {
+    /// The limits of a document of `chunks`.
+    pub(crate) fn of(chunks: Chunks) -> Self {
+        let one = Self::default();
+        Self { pictures: chunks.count(one.pictures), picture: chunks.count(one.picture), bytes: chunks.most(one.bytes) }
     }
 }
 
@@ -106,10 +118,12 @@ pub enum LeftOut {
     Unreadable,
     /// It is past the limits on a document's pictures.
     Limit,
+    /// It is past the limits of one chunk of the document, and there isn't enough free memory for it.
+    Memory,
 }
 
 impl LeftOut {
-    const ALL: [Self; 6] = [Self::Linked, Self::Format, Self::Tiled, Self::Fitted, Self::Unreadable, Self::Limit];
+    const ALL: [Self; 7] = [Self::Linked, Self::Format, Self::Tiled, Self::Fitted, Self::Unreadable, Self::Limit, Self::Memory];
 
     /// What the picture is, for a warning. It is within `limits` unless it is past them.
     fn reason(self, limits: Limits) -> String {
@@ -122,9 +136,10 @@ impl LeftOut {
             Self::Limit => format!(
                 "past the limits for a Word document (at most {} pictures, {} MB in a picture's file and {} MB in all of them unpacked)",
                 limits.pictures,
-                MAX_PICTURE >> 20,
+                limits.picture >> 20,
                 limits.bytes >> 20
             ),
+            Self::Memory => "too large for the free memory".to_string(),
         }
     }
 
@@ -913,14 +928,28 @@ impl<'a> Drawings<'a> {
         self.found.art.len() - 1
     }
 
-    /// Takes `bytes` of the limit on all pictures.
+    /// Takes `bytes` of the limit on all pictures. They need free memory past the limit of one chunk.
     pub(crate) fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
             return Err(LeftOut::Limit);
         }
+        if spent > MAX_RASTER_ALLOC {
+            need_memory(bytes).map_err(|_| LeftOut::Memory)?;
+        }
         self.spent = spent;
         Ok(())
+    }
+
+    /// Takes the `bytes` that a picture's file unpacks to of the limits on one file and on all pictures.
+    pub(crate) fn spend_file(&mut self, bytes: usize) -> std::result::Result<(), LeftOut> {
+        if bytes > self.limits.picture {
+            return Err(LeftOut::Limit);
+        }
+        if bytes > MAX_PICTURE {
+            need_memory(bytes as u64).map_err(|_| LeftOut::Memory)?;
+        }
+        self.spend(bytes as u64)
     }
 
     /// Gives back `bytes` taken for the pixels of an image that proved damaged, or for compressed
@@ -940,17 +969,14 @@ impl<'a> Drawings<'a> {
         cancel::check().map_err(|_| LeftOut::Unreadable)?;
         let Some(zip) = self.package else { return Err(LeftOut::Unreadable) };
         let size = zip.size(name).ok_or(LeftOut::Unreadable)?;
-        if size > MAX_PICTURE {
-            return Err(LeftOut::Limit);
-        }
-        self.spend(size as u64)?;
+        self.spend_file(size)?;
         // A part that unpacks to more than the size it gives is damaged, and isn't unpacked further.
         let bytes = zip.read(name, size).ok().flatten().ok_or(LeftOut::Unreadable)?;
         self.read_file(name, &bytes)
     }
 
-    /// The picture in the file `name` that holds `bytes`, at most [`MAX_PICTURE`] of them, already
-    /// taken of the limit on all pictures.
+    /// The picture in the file `name` that holds `bytes`, already taken of the limits
+    /// ([`Self::spend_file`]).
     pub(crate) fn read_file(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
         // The placed picture's name, kept as short as a font's.
         let file = font_name(&file_name(name));
@@ -1002,7 +1028,7 @@ impl<'a> Drawings<'a> {
             return Err(LeftOut::Limit);
         }
         let left = self.limits.bytes.saturating_sub(self.spent);
-        let (bytes, why) = unpack(packed, left.min(MAX_PICTURE as u64));
+        let (bytes, why) = unpack(packed, left.min(self.limits.picture as u64));
         let size = bytes.len() as u64;
         if size > left {
             // What gzip data unpacks to is known only once it is unpacked, so none is after this.
@@ -1173,7 +1199,8 @@ pub(super) fn has_fill(props: &El) -> bool {
 
 /// The bytes unpacked of the EMF or WMF file in the gzip data `packed`, and why the file can't be
 /// used, if it can't. It is unpacked no further than its first [`HEAD`] bytes when they are not a
-/// metafile's, and no further than the first byte past `most` when it is larger.
+/// metafile's, and no further than the first byte past `most` when it is larger. Growing the buffer
+/// past the first chunk of [`MAX_PICTURE`] bytes needs free memory.
 ///
 /// Gzip data can hold several files, one after the other (RFC 1952 §2.2): data with a second one is
 /// refused, since the first would be part of a picture. Other bytes after the file are ignored.
@@ -1187,7 +1214,29 @@ fn unpack(packed: &[u8], most: u64) -> (Vec<u8>, Option<LeftOut>) {
     }
     if intact {
         let more = most_read.saturating_sub(bytes.len() as u64);
-        intact = gzip.by_ref().take(more).read_to_end(&mut bytes).is_ok();
+        let mut read = more.min(MAX_PICTURE as u64);
+        intact = gzip.by_ref().take(read).read_to_end(&mut bytes).is_ok();
+        // How much it unpacks to isn't known, so each further chunk is checked once it has a byte.
+        while intact && more > read {
+            let mut probe = [0];
+            match gzip.read(&mut probe) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    intact = false;
+                    break;
+                }
+            }
+            let next = (more - read).min(MAX_PICTURE as u64) as usize;
+            let capacity = bytes.len().saturating_add(next);
+            let memory = (bytes.capacity() as u64).saturating_add(capacity as u64);
+            if capacity > bytes.capacity() && (need_memory(memory).is_err() || bytes.try_reserve_exact(next).is_err()) {
+                return (bytes, Some(LeftOut::Memory));
+            }
+            bytes.push(probe[0]);
+            intact = std::io::copy(&mut gzip.by_ref().take(next as u64 - 1), &mut bytes).is_ok();
+            read += next as u64;
+        }
     }
     let why = if bytes.len() as u64 > most {
         Some(LeftOut::Limit)
@@ -1517,6 +1566,8 @@ fn vml_fraction(v: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
     use vectorcraft_zip as zip;
 
     use super::super::{FileSource, import_within};
@@ -1876,6 +1927,41 @@ mod tests {
         assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Err(LeftOut::Limit)));
         assert!(d.no_metafiles, "no other metafile is read");
         assert_eq!(d.spent, wmf.len() as u64, "the rest of the limit is left for images");
+    }
+
+    /// The pictures of a document of two chunks may take twice as much, when there is the memory for them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_document_may_have_more_pictures() {
+        let limits = Limits::of(Chunks::of(2, 1));
+        assert_eq!((limits.pictures, limits.picture, limits.bytes), (2000, 2 * MAX_PICTURE, 2 * MAX_RASTER_ALLOC));
+        let mut d = Drawings::within(limits, READERS);
+        let free = |free: u64| Some(SPARE_MEMORY + free);
+        with_free(Some(0), None, || assert_eq!(d.spend(MAX_RASTER_ALLOC), Ok(()), "one chunk asks for no memory"));
+        with_free(free(9), None, || assert_eq!((d.spend(10), d.spend(9)), (Err(LeftOut::Memory), Ok(()))));
+        assert_eq!(d.spent, MAX_RASTER_ALLOC + 9);
+        with_free(free(u64::MAX / 2), None, || assert_eq!(d.spend(MAX_RASTER_ALLOC), Err(LeftOut::Limit)));
+
+        let mut d = Drawings::within(limits, READERS);
+        with_free(Some(0), None, || {
+            assert_eq!(d.spend_file(MAX_PICTURE), Ok(()));
+            assert_eq!(d.spend_file(MAX_PICTURE + 1), Err(LeftOut::Memory));
+            assert_eq!(d.spend_file(2 * MAX_PICTURE + 1), Err(LeftOut::Limit));
+        });
+        with_free(free(MAX_PICTURE as u64 + 1), None, || assert_eq!(d.spend_file(MAX_PICTURE + 1), Ok(())));
+
+        // What gzip data unpacks to isn't known before it is unpacked.
+        let mut large = wmf();
+        large.resize(MAX_PICTURE + HEAD as usize + 1, 0);
+        let packed = gzip(&large);
+        let unpacked = |free: u64| with_free(Some(free), None, || unpack(&packed, limits.picture as u64));
+        let (bytes, why) = unpacked(SPARE_MEMORY + MAX_PICTURE as u64);
+        assert_eq!((bytes.len(), why), (large.len() - 1, Some(LeftOut::Memory)));
+        drop(bytes);
+        assert!(unpacked(1 << 40) == (large.clone(), None));
+        large.pop();
+        let whole = with_free(Some(0), None, || unpack(&gzip(&large), limits.picture as u64));
+        assert!(whole == (large, None), "it ends where the first chunk does");
     }
 
     /// `bytes` as gzip data.

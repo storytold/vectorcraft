@@ -1151,15 +1151,15 @@ fn document_in_parts(path: &str, file: &OpenFile, p: &Value) -> Result<bool, Str
 
 /// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
 /// or an importer plug-in takes it in parts ([`probe`]). If `ask_options` is true, a text file that needs
-/// import options and a DXF or DWG drawing up to [`fileio::MAX_HELD_DRAWING`] are read whole so the dialog can
-/// keep their bytes.
+/// import options and a DXF or DWG drawing, each up to [`fileio::MAX_HELD_DRAWING`], are read whole so the
+/// dialog can keep their bytes.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     // An importer that was named reads the file whatever else it could open as.
     let named = p.get("importer").is_some_and(|importer| !importer.is_null());
     probe(app, path, |file| {
         let head = file.head();
         if ask_options && dialogs::text_import::asks(app, path, head, p) {
-            return Ok(false);
+            return Ok(dialogs::text_import::stays_on_disk(file) && document_in_parts(path, file, p)?);
         }
         let imports = (named || opens_as_content(path, head).is_none()) && fileio::imports_in_parts(path, head, file.len(), p);
         let held = || ask_options && dialogs::dxf_import::is_drawing(path, head) && !dialogs::dxf_import::stays_on_disk(path, file);
@@ -1274,7 +1274,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
             dialogs::dxf_import::convert_in_background(app, path, &Held::OnDisk(Arc::new(file)), from, None);
             return Ok(Value::Null);
         }
-        // A large drawing, and a PSD file with several layers or with slices, ask for their import options first.
+        // A large drawing or text file, and a PSD file with several layers or with slices, ask for their
+        // import options first.
         let Some(file) = dialogs::import_opens::offer_on_disk(app, path, file, p) else { return Ok(Value::Null) };
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);

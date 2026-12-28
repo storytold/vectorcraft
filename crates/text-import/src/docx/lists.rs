@@ -5,7 +5,8 @@
 //! ([`ParaList`]): a number in Arabic digits, letters, roman numerals or two or three digits with
 //! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
 //! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
-//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes for each chunk of the
+//! document.
 //!
 //! The marker of a level with a picture bullet (`w:lvlPicBulletId`, §17.9.9) is the text that its
 //! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
@@ -20,9 +21,10 @@ use craft_xml::El;
 use vectorcraft_doc::text::{Bullet, LIST_LEVELS, ListCounts, MAX_LIST_START, NumberStyle, ParaList};
 use vectorcraft_doc::{TabAlign, TabStop};
 
+use super::super::limits::{self, past};
 use super::{MAX_STYLE_ID, NumProps, ParaProps, Reader, RunProps, attr, child, local, on, para_props};
 
-/// The most bytes the list definitions kept from one Word document take, counting every
+/// The most bytes the list definitions kept from one chunk of a Word document take, counting every
 /// definition, number instance and level and their text; the ones after that are ignored.
 const MAX_LISTS: usize = 16 << 20;
 /// The most bytes of a list level's text read, and of the marker written from it.
@@ -158,10 +160,10 @@ pub(crate) struct Marker {
 }
 
 impl Lists {
-    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`].
+    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`] for each chunk of the file.
     pub(crate) fn keep(&mut self, bytes: usize) -> bool {
         let kept = self.kept.saturating_add(bytes);
-        if kept > MAX_LISTS {
+        if past(kept, MAX_LISTS) {
             self.left_out = true;
             return false;
         }
@@ -195,7 +197,7 @@ impl Lists {
     /// What the markers written changed, and that lists were left out, in the words for `file` ("RTF
     /// file").
     pub(crate) fn warnings(&self, file: &str) -> Vec<String> {
-        let most = MAX_LISTS >> 20;
+        let most = limits::count(MAX_LISTS) >> 20;
         [
             (self.changed.number, format!("the {file}'s list numbers in a format VectorCraft doesn't have were written in Arabic digits")),
             (self.changed.bullet, format!("the {file}'s list bullets from a symbol font that no list bullet is like were placed as dots")),

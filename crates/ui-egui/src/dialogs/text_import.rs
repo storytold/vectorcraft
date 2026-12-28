@@ -13,12 +13,15 @@
 //! PLAN: no `pump`: `open_held`'s `ok` closure runs the import, so fl.A9's `text_import::pump`
 //! line has no work to call.
 
+use std::sync::Arc;
+
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::FileBytes;
+use vectorcraft_engine::cmd::fileio::{FileBytes, OpenFile};
 
+use super::dxf_import;
 use super::host::open_held;
 use crate::VectorcraftApp;
 
@@ -132,13 +135,42 @@ pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, file: FileBytes<'
     if !asks(app, name, file.bytes(), p) {
         return false;
     }
-    let (name, bytes, params) = (name.to_string(), file.to_shared(), p.clone());
+    let (name, bytes) = (name.to_string(), file.to_shared());
+    ask_to_open(app, p, move |app, p| crate::io::open_document(app, &name, &bytes, path.clone(), p))
+}
+
+/// [`offer_open`] of `file`, opened at `path` and left on disk until OK, which reads it off the UI thread
+/// where that is available. An error is then reported as that of another file read there.
+pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Arc<OpenFile>, p: &Value) -> bool {
+    if !asks(app, path, file.head(), p) {
+        return false;
+    }
+    let (path, file) = (path.to_string(), Arc::clone(file));
+    ask_to_open(app, p, move |app, p| {
+        if !crate::opening::available() {
+            return crate::io::open_document_on_disk(app, &path, &file, p);
+        }
+        let file = file.again().map_err(|e| e.to_string())?;
+        Ok(crate::opening::start_with(app, &path, file, p.clone()))
+    })
+}
+
+/// Whether Text Import Options leaves a text file on disk while it asks about it
+/// ([`dxf_import::MAX_HELD`]).
+pub(crate) fn stays_on_disk(file: &OpenFile) -> bool {
+    file.len() > dxf_import::MAX_HELD
+}
+
+/// Asks how to read a text file, whose OK calls `open` with the params `p` and the options, and remembers
+/// them.
+fn ask_to_open(app: &mut VectorcraftApp, p: &Value, open: impl Fn(&mut VectorcraftApp, &Value) -> Result<Value, String> + 'static) -> bool {
+    let params = p.clone();
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
     open_held(app, dialog, move |app, result| {
         let mut p = params.clone();
         p["text"] = options(&result.fields);
-        crate::io::open_document(app, &name, &bytes, path.clone(), &p)?;
+        open(app, &p)?;
         app.ui.text_import = p["text"].clone();
         Ok(())
     })
@@ -196,6 +228,61 @@ mod tests {
     use vectorcraft_engine::doc::NodeKind;
 
     include!("../tests/support/dialogs/text_import/tests.rs");
+
+    /// A text file larger than the dialog holds in memory stays on disk until OK, also when it waits for
+    /// another dialog to close, and opens from there. One that changes meanwhile doesn't open.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_large_text_file_is_asked_about_and_opened_on_disk() {
+        let folder = vectorcraft_testkit::TempDir::new("text-import-large");
+        let file = folder.join("notes.txt");
+        // The spaces become one tab when the options say so.
+        let words = format!("words{}end", " ".repeat(dxf_import::MAX_HELD as usize));
+        std::fs::write(&file, &words).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut app = host::app();
+        app.services.read = Some(Box::new(|_| panic!("the text file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+        let ctx = app.ui_ctx.clone().unwrap();
+        for background in [false, true] {
+            let other = crate::dialogs::circle_options::open(&mut app);
+            let other = other["dialog"].as_str().expect("dialog kind").to_string();
+            crate::io::open_file(&mut app, &path, background).unwrap();
+            assert!(!host::is_open(&app, KIND), "it waits for the other dialog");
+            host::cancel(&app, &other);
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert!(host::is_open(&app, KIND));
+            host::cancel(&app, KIND);
+            crate::dialogs::host::pump(&mut app, &ctx);
+        }
+        assert_eq!(app.session.documents().len(), 0);
+
+        crate::io::open_file(&mut app, &path, true).unwrap();
+        host::set(&app, KIND, "replaceSpaces", json!(true));
+        host::confirm(&mut app, KIND).unwrap();
+        assert_eq!(placed_text(&app).as_deref(), Some("words\tend"));
+
+        let other = folder.join("other.txt");
+        std::fs::write(&other, &words).unwrap();
+        crate::io::open_file(&mut app, &other.to_string_lossy(), false).unwrap();
+        std::fs::write(&other, b"other words").unwrap();
+        let refused = host::confirm(&mut app, KIND).unwrap_err();
+        assert!(refused.contains(&vectorcraft_doc::source::SourceError::Changed.to_string()), "{refused}");
+        assert_eq!(app.session.documents().len(), 1);
+        host::cancel(&app, KIND);
+
+        // OK reads it off the UI thread where that is available.
+        std::fs::write(&other, &words).unwrap();
+        crate::opening::tests::with_threads(|| {
+            crate::io::open_file(&mut app, &other.to_string_lossy(), false).unwrap();
+            host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.opening.pending.len(), 1);
+            crate::opening::wait_read(&mut app);
+            crate::opening::poll(&mut app);
+        });
+        assert_eq!(app.session.documents().len(), 2);
+        assert_eq!(placed_text(&app).as_deref(), Some("words\tend"));
+    }
 
     /// A text file opened while another dialog is open waits for that dialog to close before
     /// Text Import Options asks about it.
