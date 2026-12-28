@@ -1257,3 +1257,17 @@ fn flat_colors_and_stroke_slices_of_every_ink_warn_in_pdf_a_when_converted_to_rg
         assert_eq!(count(&r, PDFA_KNOCKS_OUT), 1, "slices: {slices}: {:?}", r.warnings);
     }
 }
+
+/// In a PDF/X-4 file, where grays are black ink, a gray piece of a mesh in all four process inks sets their
+/// plates too: as black ink alone it would keep the inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let mut opts = PdfOptions { created: Some(0), ..options() };
+    opts.settings.standard = Standard::PdfX4;
+    opts.settings.compatibility = Standard::PdfX4.version();
+    let pdf = text(&export_with_report(&d, &opts).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+}
