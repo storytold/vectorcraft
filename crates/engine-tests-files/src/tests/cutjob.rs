@@ -375,6 +375,50 @@ fn ids_of(v: &Value) -> Vec<u64> {
 }
 
 #[test]
+fn paired_marks_rename_only_the_tagged_layer_with_a_builtin_name() {
+    let mut s = session();
+    let art = line(&mut s, &[(150., 120.), (500., 420.)]);
+    let initial = s.execute("cut.marks", &json!({})).unwrap();
+    let layer = NodeId(initial["layer"].as_u64().unwrap());
+    for (system, expected) in [("paired", "Regmark"), ("silhouette", "Registration Marks"), ("paired", "Regmark")] {
+        s.execute("select.set", &json!({"ids":[art]})).unwrap();
+        let out = s.execute("cut.marks", &json!({"system":system})).unwrap();
+        assert_eq!(out["layer"], initial["layer"]);
+        assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().name.as_deref(), Some(expected));
+    }
+    s.execute("layer.setProps", &json!({"id":layer.0,"name":"Shop marks"})).unwrap();
+    s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().name.as_deref(), Some("Shop marks"));
+}
+
+#[test]
+fn paired_marks_follow_the_layer_and_refuse_unregistered_dmpl_output() {
+    let mut s = session();
+    let art = line(&mut s, &[(150., 120.), (500., 420.)]);
+    let before = undo_len(&s);
+    let options = json!({"system":"paired","pairs":4,"side":"left","bar":true});
+    let out = s.execute("cut.marks", &options).unwrap();
+    let layer = NodeId(out["layer"].as_u64().unwrap());
+    assert_eq!(ids_of(&out).len(), 9);
+    assert_eq!(undo_len(&s), before + 1);
+    assert!(s.doc().unwrap().doc.node(layer).unwrap().locked);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    s.execute("select.set", &json!({"ids":[art]})).unwrap();
+    let out = s.execute("cut.marks", &options).unwrap();
+    let job = json!({"ids":[art],"machine":"summa-s2-160"});
+    let preview = s.execute("cut.preview", &job).unwrap();
+    assert!(preview["warnings"].to_string().contains("DMPL"));
+    s.execute("layer.setProps", &json!({"id":out["layer"],"locked":false})).unwrap();
+    s.execute("select.set", &json!({"ids":out["ids"]})).unwrap();
+    s.execute("object.move", &json!({"dx":pt(2.),"dy":0})).unwrap();
+    let moved = s.execute("cut.preview", &job).unwrap();
+    assert!(point(&moved["registration"]["origin"]).0 > point(&preview["registration"]["origin"]).0);
+    let error = s.execute("cut.export", &job).unwrap_err().to_string();
+    assert!(error.contains("DMPL") && error.contains("cannot search"), "{error}");
+}
+
+#[test]
 fn registration_marks_go_on_a_locked_layer_and_unchanged_marks_make_no_step() {
     let mut s = session();
     let before = undo_len(&s);

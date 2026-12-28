@@ -23962,14 +23962,14 @@ dry-run and export a cut job but not run a machine.
 ### Registration marks for print and cut
 
 `cut.marks` (Object › Cutting › Add Registration Marks) adds the marks a cutter's optical sensor finds on a printed
-page, so that the cut lands on the print. They go around the artboard `artboard` (default the active one),
+page, so that the cut lands on the print. Except for paired squares, they go around the artboard `artboard` (default the active one),
 `margin` mm in from each of its edges (default 10, from 0.25 to 100), on the locked top-level marks layer that
 `cut.marks` made, or on a new layer named Registration Marks above the other layers when there is none. The marks
 layer carries the data key `vectorcraft-registration-marks` with the artboard's id; another layer that only has the
 name is ordinary art, which `cut.marks` leaves alone and the cut commands cut. A layer with the key is the marks layer
 whatever the key's value. When a layer with the key lies inside another layer, or more than one layer has it (for
 example after Duplicate Layer), `cut.marks`, `cut.preview`, `cut.dryRun` and `cut.export` return an error that says to move the
-layer back to the top level or delete the extra ones. The marks are filled or stroked in [Registration], so they
+layer back to the top level or delete the extra ones. Except for the black paired squares and their bar, marks use [Registration], so they
 print on every plate. `system` picks the marks:
 
 - `"silhouette"` (the default): a 5 mm filled square at the top-left corner, and corner marks with 20 mm arms at the
@@ -23979,6 +23979,21 @@ print on every plate. `system` picks the marks:
   can.
 - `"roland-3"`: filled 10 mm circles at the bottom-left, bottom-right, and top-left for the GX-24.
 - `"roland-4"`: filled 10 mm circles at all four corners for the GX-300 through GX-640.
+- `"paired"` surrounds the visible selection inside the chosen artboard. Its default layer name is `Regmark`.
+  Switching systems updates the built-in layer name and preserves custom names. The square side `size` defaults to 3 mm
+  (1–20 mm). The gap from the artwork to each square, `clearance`, defaults to 12 mm (9–100 mm).
+  Pairs run along the feed direction. Set `side` to the edge that enters first, `"bottom"` (default), `"top"`,
+  `"left"` or `"right"`. The last pair lines up with the far edge of the pattern. The intervening pairs divide
+  the distance evenly, with maximum centre spacing `pitch` of 200 mm (50–400 mm). An explicit `pairs` count
+  (2–491) overrides that spacing. Marks must fit on the page without touching.
+  Set `bar: true` to fill the space between the leading squares except for a 10 mm gap at each end.
+  The bar is as thick as the squares and is off by default.
+
+For example, select the artwork and run `cut.marks` with
+`{"system":"paired","side":"bottom","pitch":100,"clearance":12,"bar":true}`.
+The squares and bar are printable geometry. Moving the pattern moves its origin in `cut.preview`.
+The preview warns that no cutter output supports searching for these marks. Both `cut.export` and
+`cut.dryRun` refuse the job, including for DMPL. Use external registration software for the printed sheet.
 
 The Silhouette shapes follow the published layout of these marks in the
 [inkscape-silhouette mark renderer](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/render_silhouette_regmarks.py),
