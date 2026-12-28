@@ -920,13 +920,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
+    /// and checking envelopes, aligned dashes and style items ([`Reader::take_back_budgets`] takes back what is
     /// left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.style_items = self.style_items;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -935,6 +936,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.style_items = sub.style_items;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1202,6 +1204,21 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definition_readers_share_the_imports_style_item_count() {
+        let mut parent = Reader::new(b"");
+        parent.style_items = 1;
+        for used in [1, 2] {
+            let mut definition = Reader::new(b"");
+            parent.lend_budgets(&mut definition);
+            assert_eq!(definition.style_items, used);
+            definition.style_items += 1;
+            parent.take_back_budgets(&mut definition);
+        }
+        assert_eq!(parent.style_items, 3);
+        assert_eq!(Reader::new(b"").style_items, 0);
+    }
 
     #[test]
     fn postscript_strings_read_their_escapes_and_end_on_the_line() {
