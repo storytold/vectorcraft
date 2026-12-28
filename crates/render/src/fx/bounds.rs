@@ -1,5 +1,6 @@
 use super::brush_reach::{
-    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, images_around, made_brush_art_bounds, path_brush_bounds, stroke_outline,
+    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds, path_brush_bounds,
+    stroke_outline,
 };
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
 use super::raster::doc_raster_ppi;
@@ -654,6 +655,20 @@ pub(crate) fn brush_art_bounds_without(symbols: &SymbolBoxes, n: &Node, items: V
     measured_without(symbols, n, items, brush_art_bounds)
 }
 
+/// Test brush art independently for each visible member of a plain group. No other artwork is measured.
+pub(crate) fn brush_art_meets_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, meets_area: impl Fn(Rect) -> bool) -> bool {
+    fn meets(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node, meets_area: &impl Fn(Rect) -> bool) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return false;
+        }
+        if let Some(mut members) = plain_paint_members(n) {
+            return members.any(|member| meets(measure, member, meets_area));
+        }
+        measure(n).is_some_and(meets_area)
+    }
+    measured_without(symbols, n, items, |symbols, n| brush_art_bounds_each(symbols, |measure| meets(measure, n, &meets_area)))
+}
+
 /// [`brush_art_bounds_before_raster`] of `n` without the view `items` in it.
 pub(super) fn brush_art_bounds_before_raster_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, n, items, brush_art_bounds_before_raster)
@@ -677,17 +692,24 @@ fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
     if ViewItems::leave_out(n) {
         return false;
     }
-    match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
-            let source = usize::from(n.extras().shaper.is_some());
-            children.iter().skip(source).any(|c| c.visible && paints_in(symbols, c, area))
-        }
-        _ => {
-            painted_reach(symbols, n).is_some_and(meets)
-                || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets)
-                || brush_art_bounds(symbols, n).is_some_and(meets)
-        }
+    if let Some(mut members) = plain_paint_members(n) {
+        return members.any(|c| paints_in(symbols, c, area));
     }
+    painted_reach(symbols, n).is_some_and(meets)
+        || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets)
+        || brush_art_bounds(symbols, n).is_some_and(meets)
+}
+
+/// Visible members of a group or layer that paints without joining or changing their artwork.
+fn plain_paint_members(n: &Node) -> Option<impl Iterator<Item = &Node>> {
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
+            children
+        }
+        _ => return None,
+    };
+    let source = usize::from(n.extras().shaper.is_some());
+    Some(children.iter().skip(source).filter(|c| c.visible).map(Arc::as_ref))
 }
 
 /// `n` without what a group or layer in it does not draw: its hidden members, other than a clipping

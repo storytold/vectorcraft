@@ -31372,6 +31372,7 @@ envelopes, graphs, symbols), are left out.
 
 `offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw. A
 clip group in it counts by the region it shows, with the effects on its clipping path, and type clips by its glyphs.
+`offArtboard` also keeps artwork whose painted brush strokes reach an artboard, including strokes on a clipping path.
 Both leave an object alone when it holds a clip group whose clipping path has type, a blend, a compound shape or effects
 in it, inside a symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. A clip group in the
 art that another clip group clips does not count for this: its art shows only in the outer region, so `offArtboard`
