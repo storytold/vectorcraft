@@ -156,8 +156,7 @@ pub(crate) fn locate_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
         crate::toolbar::set_shown(app, true);
     }
     if let Some(panel) = &found.panel {
-        panel_docking::reveal_panel(app, panel)?;
-        panel_docking::expand_group(app, panel)?;
+        panel_docking::reveal_tool_panel(app, panel)?;
     } else if found.target == Target::Tools {
         panel_docking::expand_group(app, crate::toolbar::TOOLS)?;
     }
@@ -227,8 +226,8 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
     let layout = panel_docking::layout_of(&app.ui);
     let custom = app.ui.custom_toolbars.iter().find_map(|bar| {
         let panel = crate::custom_toolbars::panel_id(bar.id);
-        let minimized = panel_docking::panels_shown(app) && panel_docking::group_minimized(layout, &panel);
-        if !minimized && !panel_docking::visible(app, &panel) {
+        // Shift+Tab hides the panels and leaves the toolbars.
+        if !panel_docking::group_minimized(layout, &panel) && !panel_docking::showing(&app.ui, &panel) {
             return None;
         }
         let slot = bar.slots.iter().find(|s| s.iter().any(|t| t == tool))?;

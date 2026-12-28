@@ -81,6 +81,39 @@ fn learn_locate_tool_expands_a_minimized_toolbar_or_strip() {
     }
 }
 
+/// Shift+Tab hides the panels and leaves the toolbars, so a tool on one of them is found there.
+#[test]
+fn learn_locate_tool_finds_a_toolbar_that_shift_tab_leaves() {
+    use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+
+    for minimized in [false, true] {
+        let mut app = app();
+        let ctx = app.ui_ctx.clone().expect("a window");
+        app.run("file.new", json!({})).unwrap();
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
+        let mine = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&app.ui, "Mine").unwrap().id);
+        app.run("window.panel.minimize", json!({"panel": mine, "minimized": minimized})).unwrap();
+        request_chrome_toggle(&ctx, egui::ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+        shell_frame(&mut app, &ctx, vec![]);
+        assert!(!crate::panel_docking::panels_shown(&app) && !crate::panel_docking::tab_hidden(&app));
+        let reply = app.run("learn.locateTool", json!({"tool": "artboard"})).unwrap();
+        assert_eq!(reply, json!({"tool": "artboard", "location": "toolbar", "toolbar": "Mine"}), "minimized: {minimized}");
+        assert!(!crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), &mine));
+    }
+}
+
+/// Floating windows stay hidden while a panel's flyout is open, so the flyout closes for a tool on a strip.
+#[test]
+fn learn_locate_tool_closes_a_flyout_that_hides_the_strip() {
+    let mut app = app();
+    app.run("file.new", json!({})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
+    app.ui.open_panel = Some("color".into());
+    assert_eq!(app.run("learn.locateTool", json!({"tool": "addAnchor"})).unwrap()["location"], "strip");
+    assert_eq!(app.ui.open_panel, None);
+}
+
 /// With the toolbars hidden by Presentation Mode or by Tab, nothing can be marked: the reply says
 /// so and the screen stays as it is.
 #[test]
