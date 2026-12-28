@@ -74,7 +74,13 @@ pub(super) fn drop_art_clip_copies(n: &Node) -> Option<Node> {
 struct Clips {
     /// Whether to look into opacity masks.
     masks: bool,
-    seen: HashMap<(*const Node, bool), (Arc<Node>, Option<Arc<Node>>)>,
+    seen: HashMap<(*const Node, bool), Settled>,
+}
+
+/// An object looked into, and what takes its place when it changes.
+struct Settled {
+    _held: Arc<Node>,
+    by: Option<Arc<Node>>,
 }
 
 impl Clips {
@@ -92,12 +98,12 @@ impl Clips {
             return None;
         }
         let key = (Arc::as_ptr(n), clipping);
-        if let Some((_, settled)) = self.seen.get(&key) {
-            return settled.clone();
+        if let Some(settled) = self.seen.get(&key) {
+            return settled.by.clone();
         }
-        let settled = self.make(n, clipping).map(Arc::new);
-        self.seen.insert(key, (n.clone(), settled.clone()));
-        settled
+        let by = self.make(n, clipping).map(Arc::new);
+        self.seen.insert(key, Settled { _held: n.clone(), by: by.clone() });
+        by
     }
 
     fn make(&mut self, n: &Node, clipping: bool) -> Option<Node> {
