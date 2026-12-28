@@ -29,7 +29,7 @@ impl Directory {
     /// The directory that the end record `record`, at `end` in `zip`, gives. Each value that the
     /// record has no room for comes from the ZIP64 end record. `None` when a record is cut short,
     /// can't be read, isn't where the locator says, or gives a length that doesn't fit before it, and
-    /// when the locator is that of an archive split over several disks.
+    /// when the ZIP64 records are those of an archive split over several disks.
     pub(super) fn read(zip: &Input<'_>, record: &[u8], end: usize) -> Option<Self> {
         let (count, size, start) = (u16_at(record, 10)?, u32_at(record, 12)?, u32_at(record, 16)?);
         let mut directory = Self { count: count.into(), size: size.into(), start: start.into(), end };
@@ -37,6 +37,11 @@ impl Directory {
             return Some(directory);
         }
         let Some(locator_at) = end.checked_sub(LOCATOR) else { return Some(directory) };
+        // A directory that goes past the place of the locator leaves no room for ZIP64 records: the bytes
+        // there are its own, and its count is one of 65,535 files.
+        if size != u32::MAX && start != u32::MAX && u64::from(start) + u64::from(size) > locator_at as u64 {
+            return Some(directory);
+        }
         let locator = zip.get(locator_at, LOCATOR)?;
         if u32_at(&locator, 0) != Some(0x0706_4b50) {
             return Some(directory);
@@ -53,8 +58,16 @@ impl Directory {
             .get(directory.end, END)
             .filter(|record| u32_at(record, 0) == Some(0x0606_4b50))
             .filter(|record| u64_at(record, 4).is_some_and(|len| (END as u64 - 12..=room).contains(&len)))?;
+        // This disk and the one that the directory starts on.
+        if u32_at(&record, 16)? != 0 || u32_at(&record, 20)? != 0 {
+            return None;
+        }
         if count == u16::MAX {
             directory.count = u64_at(&record, 32)?;
+            // The files on this disk are all there are.
+            if u64_at(&record, 24)? != directory.count {
+                return None;
+            }
         }
         if size == u32::MAX {
             directory.size = u64_at(&record, 40)?;
@@ -189,6 +202,23 @@ mod tests {
         }
     }
 
+    /// The comment of the last of 65,535 files can hold the bytes of a ZIP64 locator. They are no locator
+    /// inside the directory.
+    #[test]
+    fn a_file_comment_like_a_zip64_locator_is_a_comment() {
+        let mut zip = listed(65_535);
+        let end = zip.len() - 22;
+        let size = u32_at(&zip, end + 12).unwrap() + LOCATOR as u32;
+        zip[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+        // The last record, of 46 bytes and a name of 1, gets the comment.
+        zip[end - 47 + 32..end - 47 + 34].copy_from_slice(&(LOCATOR as u16).to_le_bytes());
+        let comment = [&0x0706_4b50_u32.to_le_bytes()[..], &[0; 12], &1_u32.to_le_bytes()].concat();
+        zip.splice(end..end, comment);
+        let archive = Archive::open(&zip, 65_535).unwrap();
+        assert_eq!(archive.entries.len(), 65_535);
+        assert_eq!(archive.read("a", 5), Ok(Some(b"first".to_vec())));
+    }
+
     /// The end record's own values hold where it has room for them, whatever the ZIP64 record says.
     #[test]
     fn only_values_without_room_come_from_the_zip64_end_record() {
@@ -241,12 +271,27 @@ mod tests {
     fn a_split_zip64_archive_is_refused() {
         let zip = with_zip64_records(&store(&[("a", "first")]).unwrap(), 0).unwrap();
         let locator = zip.len() - 22 - LOCATOR;
-        // The disk of the ZIP64 end record, and the number of disks, which some writers leave at 0.
-        for (at, value, refused) in [(4, 1, true), (16, 2, true), (16, 0, false)] {
+        let record = locator - END;
+        for (at, value, refused) in [
+            // The disk of the ZIP64 end record, and the number of disks, which some writers leave at 0.
+            (locator + 4, 1, true),
+            (locator + 16, 2, true),
+            (locator + 16, 0, false),
+            // In the ZIP64 end record, its disk, the directory's disk and the number of files on its disk.
+            (record + 16, 1, true),
+            (record + 20, 1, true),
+            (record + 24, 0, true),
+        ] {
             let mut zip = zip.clone();
-            zip[locator + at] = value;
-            assert_eq!(Archive::open(&zip, 1).err(), refused.then(|| ReadError::Damaged(String::new())), "{at} {value}");
+            zip[at] = value;
+            assert_eq!(Archive::open(&zip, 1).err(), refused.then(|| ReadError::Damaged(String::new())), "{} {value}", at - record);
         }
+        // The number of files on the disk counts only where the one in all comes from this record.
+        let mut own = zip;
+        let end = own.len() - 22;
+        own[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
+        own[record + 24] = 7;
+        assert_eq!(Archive::open(&own, 1).err(), None);
     }
 
     /// Data can follow the fixed part of the ZIP64 end record, up to the locator.
@@ -278,8 +323,8 @@ mod tests {
         // The unpacked size: the first value of the field at the end of the only directory record.
         zip[record - 24..record - 16].fill(0xFF);
         assert_eq!(Archive::open(&zip, 1).unwrap().read("a", usize::MAX), Err(ReadError::Damaged("a".into())));
-        // The number of files in all.
-        zip[record + 32..record + 40].copy_from_slice(&(1_u64 << 30).to_le_bytes());
+        // The number of files on this disk and in all.
+        zip[record + 24..record + 40].copy_from_slice(&[1_u64 << 30; 2].map(u64::to_le_bytes).concat());
         let checked = Archive::open_checked(&zip, usize::MAX, |count, _| panic!("{count} files asked for memory"));
         assert_eq!(checked.err(), Some(ReadError::Damaged(String::new())));
     }
