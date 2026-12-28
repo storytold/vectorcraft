@@ -1,0 +1,265 @@
+//! Library graphics placed linked (`library.use` with `place: "linked"`): the link follows its graphic,
+//! and no other graphic takes it over.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use vectorcraft_testkit::TempDir;
+
+use crate::file_access::{AutomationRoots, confine};
+use crate::*;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// A session with an empty document, over the libraries in `dir`.
+fn session(dir: &TempDir) -> Session {
+    let mut s = Session::new();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    s
+}
+
+/// A square of `size` added to the current library as `name` → the graphic's id.
+fn add(s: &mut Session, name: &str, size: f64) -> String {
+    let id = run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": size, "height": size}))["id"].clone();
+    run(s, "select.set", json!({"ids": [id]}));
+    let g = run(s, "library.add", json!({"kind": "graphic", "name": name}))["id"].as_str().unwrap().to_string();
+    run(s, "edit.clear", json!({"ids": [id]}));
+    g
+}
+
+/// A session whose library Brand holds the graphic Logo, placed linked in its document.
+fn placed(dir: &TempDir) -> (Session, String) {
+    let mut s = session(dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked", "center": [100, 90]}));
+    (s, g)
+}
+
+/// The files of linked graphics.
+fn files(dir: &TempDir) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir.join("Linked Graphics")) else { return vec![] };
+    entries.map(|e| e.unwrap().path()).collect()
+}
+
+/// The status of the one link of the active document.
+fn status(s: &mut Session) -> String {
+    let list = run(s, "links.list", json!({}));
+    let links = list["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    links[0]["status"].as_str().unwrap().to_string()
+}
+
+/// The bounds of the one object of the active document.
+fn bounds(s: &Session) -> craft_geom::Rect {
+    let d = &s.doc().unwrap().doc;
+    let objects = d.layers[0].children().unwrap();
+    assert_eq!(objects.len(), 1);
+    objects[0].geometric_bounds().unwrap()
+}
+
+/// The key of the file's content that the one object of the active document shows.
+fn content(s: &Session) -> String {
+    match &s.doc().unwrap().doc.layers[0].children().unwrap()[0].kind {
+        vectorcraft_doc::NodeKind::PlacedDocument(p) => p.key.to_string(),
+        other => panic!("not a placed document: {other:?}"),
+    }
+}
+
+/// Graphic `item` of `library` made wider and saved, the document in front before in front again.
+fn widen(s: &mut Session, library: &str, item: &str) -> Value {
+    let front = s.active_index().unwrap();
+    run(s, "library.editGraphic", json!({"library": library, "item": item}));
+    run(s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    let saved = run(s, "document.save", json!({}));
+    s.set_active(front);
+    saved
+}
+
+#[test]
+fn a_linked_graphic_shows_the_librarys_edits_after_an_update() {
+    let dir = TempDir::new("library-linked-edit");
+    let (mut s, g) = placed(&dir);
+    let before = bounds(&s);
+    let shown = content(&s);
+    assert!((before.center() - craft_geom::Point::new(100.0, 90.0)).hypot() < 0.01, "{before:?}");
+    assert_eq!(status(&mut s), "ok");
+    let name = s.doc().unwrap().doc.layers[0].children().unwrap()[0].name.clone();
+    assert_eq!(name.as_deref(), Some("Logo"));
+
+    let saved = widen(&mut s, "Brand", &g);
+    assert_eq!(saved["warnings"], json!([]));
+    assert_eq!(status(&mut s), "modified");
+    assert_eq!(content(&s), shown, "the art changes with an update only");
+    run(&mut s, "links.update", json!({}));
+    assert_eq!(status(&mut s), "ok");
+    assert_ne!(content(&s), shown);
+    assert_eq!(bounds(&s), before, "an updated link keeps its bounds");
+
+    // A second placement shares the file.
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    assert_eq!(files(&dir).len(), 1);
+}
+
+#[test]
+fn placing_linked_is_one_undo_step() {
+    let dir = TempDir::new("library-linked-undo");
+    let (mut s, _) = placed(&dir);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.layers[0].children().unwrap().is_empty());
+}
+
+/// A new session finds the graphic's file again after a rename and a move, and a deletion leaves the link
+/// missing: a new graphic that takes the name and the id gets a file of its own.
+#[test]
+fn a_link_follows_its_graphic_until_the_graphic_is_deleted() {
+    let dir = TempDir::new("library-linked-follow");
+    let (mut s, g) = placed(&dir);
+    let drawing = dir.join("drawing.vectorcraft").to_string_lossy().to_string();
+    run(&mut s, "document.save", json!({"path": drawing}));
+
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    run(&mut s, "library.renameItem", json!({"library": "Brand", "kind": "graphic", "item": g, "name": "Mark"}));
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let g = moved["items"][0]["item"].as_str().unwrap().to_string();
+    run(&mut s, "document.open", json!({"path": drawing}));
+    assert_eq!(status(&mut s), "ok");
+    widen(&mut s, "Client", &g);
+    assert_eq!(status(&mut s), "modified");
+
+    run(&mut s, "library.removeItem", json!({"library": "Client", "kind": "graphic", "item": g}));
+    assert_eq!((status(&mut s).as_str(), files(&dir).len()), ("missing", 0));
+    run(&mut s, "library.setCurrent", json!({"library": "Client"}));
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let again = add(&mut s, "Mark", 30.0);
+    assert_eq!(again, g, "a free id is used again");
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": again, "place": "linked"}));
+    assert_eq!(status(&mut s), "ok");
+    run(&mut s, "document.open", json!({"path": drawing}));
+    assert_eq!(status(&mut s), "missing", "the old link does not show the new graphic");
+    run(&mut s, "library.delete", json!({"library": "Client"}));
+    assert!(files(&dir).is_empty());
+}
+
+/// A move to a library that has the same art already leaves the links on the graphic there.
+#[test]
+fn a_move_onto_the_same_graphic_keeps_the_link() {
+    let dir = TempDir::new("library-linked-merge");
+    let (mut s, g) = placed(&dir);
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    let items = json!([{"kind": "graphic", "item": g}]);
+    let copy = run(&mut s, "library.copyItems", json!({"library": "Brand", "items": items, "to": "Client"}));
+    let there = copy["items"][0]["item"].as_str().unwrap().to_string();
+    let moved = run(&mut s, "library.moveItems", json!({"library": "Brand", "items": items, "to": "Client"}));
+    assert_eq!(moved["items"][0]["existing"], true);
+    assert_eq!(status(&mut s), "ok");
+    // Another linked graphic with the same art brings its own file.
+    let copy = run(&mut s, "library.copyItems", json!({"library": "Client", "items": [{"kind": "graphic", "item": there}], "to": "Brand"}));
+    let g = copy["items"][0]["item"].as_str().unwrap().to_string();
+    let front = s.active_index().unwrap();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "library.use", json!({"library": "Brand", "kind": "graphic", "item": g, "place": "linked"}));
+    assert_eq!(files(&dir).len(), 2);
+    let second = s.active_index().unwrap();
+    run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    widen(&mut s, "Client", &there);
+    for document in [front, second] {
+        s.set_active(document);
+        assert_eq!(status(&mut s), "modified");
+    }
+}
+
+/// A save that can't write the linked file says so, and the next save writes it although nothing changed.
+#[test]
+fn a_linked_file_that_could_not_be_written_is_written_by_the_next_save() {
+    let dir = TempDir::new("library-linked-retry");
+    let (mut s, g) = placed(&dir);
+    let file = files(&dir).remove(0);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!(saved["warnings"].as_array().unwrap().len(), 1, "{saved}");
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    assert!(file.is_file());
+}
+
+/// A save keeps the linked file that another window gave the graphic since this one read the library.
+#[test]
+fn a_save_keeps_the_link_another_session_made() {
+    let dir = TempDir::new("library-linked-sessions");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    let mut other = session(&dir);
+    run(&mut other, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    widen(&mut s, "Brand", &g);
+    assert_eq!(status(&mut other), "modified");
+}
+
+/// A copy, an export and an import of the graphic are other graphics: neither their edits nor their
+/// deletion reach the link.
+#[test]
+fn copies_of_a_linked_graphic_leave_its_link_alone() {
+    let dir = TempDir::new("library-linked-copy");
+    let (mut s, g) = placed(&dir);
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    run(&mut s, "library.copyItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let exported = run(&mut s, "library.export", json!({"library": "Brand"}))["data"].as_str().unwrap().to_string();
+    assert!(!exported.contains("linkedFile"));
+    // A copy of the library's own file names the linked file.
+    let own = std::fs::read_to_string(dir.join("Brand.vclibrary")).unwrap();
+    assert!(own.contains("linkedFile"));
+    let imported = run(&mut s, "library.import", json!({"data": own}))["id"].as_str().unwrap().to_string();
+    for library in ["Client", &imported] {
+        widen(&mut s, library, "Logo");
+        assert_eq!(status(&mut s), "ok", "{library}");
+        run(&mut s, "library.delete", json!({"library": library}));
+        assert_eq!(status(&mut s), "ok", "{library}");
+    }
+}
+
+/// A library file from elsewhere can name any file: only one in the linked graphics' folder is written
+/// or deleted.
+#[test]
+fn a_library_file_cannot_name_a_file_outside_the_folder() {
+    let dir = TempDir::new("library-linked-names");
+    drop(placed(&dir));
+    let own = files(&dir)[0].file_name().unwrap().to_string_lossy().to_string();
+    let library = std::fs::read_to_string(dir.join("Brand.vclibrary")).unwrap();
+    let victim = dir.join("kept.vectorcraft");
+    std::fs::write(&victim, b"kept").unwrap();
+    std::fs::write(dir.join("Brand.vclibrary"), library.replace(&own, "../kept.vectorcraft")).unwrap();
+    let mut s = session(&dir);
+    widen(&mut s, "Brand", "Logo");
+    run(&mut s, "library.delete", json!({"library": "Brand"}));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"kept");
+}
+
+/// What can't be placed linked is an error that places and writes nothing.
+#[test]
+fn linked_placing_is_refused_where_the_file_cannot_be_kept_or_read() {
+    let dir = TempDir::new("library-linked-refused");
+    let mut s = session(&dir);
+    let g = add(&mut s, "Logo", 20.0);
+    run(&mut s, "library.add", json!({"kind": "fillColor", "color": "#336699", "name": "Blue"}));
+    let linked = json!({"kind": "graphic", "item": g, "place": "linked"});
+    assert!(s.execute("library.use", &json!({"kind": "fillColor", "item": "Blue", "place": "linked"})).is_err());
+    let other = TempDir::new("library-linked-root");
+    let roots = AutomationRoots::new(&[&*other], &[&*other]).unwrap();
+    assert!(confine(roots.as_ref(), || s.execute("library.use", &linked)).is_err());
+    s.libraries.set_dir(None);
+    run(&mut s, "library.create", json!({"name": "Session"}));
+    add(&mut s, "Logo", 20.0);
+    let e = s.execute("library.use", &json!({"kind": "graphic", "item": "Logo", "place": "linked"})).unwrap_err().to_string();
+    assert!(e.contains("folder"), "{e}");
+    assert!(s.doc().unwrap().doc.layers[0].children().unwrap().is_empty());
+    assert!(files(&dir).is_empty());
+}

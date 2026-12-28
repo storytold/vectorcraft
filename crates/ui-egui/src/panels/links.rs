@@ -758,6 +758,17 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
     };
     // A placed document's file opens here, in a new tab: saving it updates this document.
     if !reveal && info["document"] == true {
+        // The file of a linked library graphic is written from the library: the graphic opens, and saving
+        // it writes both.
+        let graphic = app.session.libraries.linked_graphic(&path).map(|(library, item)| json!({ "library": library, "item": item }));
+        if let Some(graphic) = graphic {
+            let opened = app.run("library.editGraphic", graphic)?;
+            // As the Libraries panel's Edit asks about missing links and fonts.
+            if !opened["missingLinks"].is_null() {
+                crate::io::opened(app, &opened);
+            }
+            return Ok(json!({ "path": path }));
+        }
         let opened = app.run("document.open", json!({ "path": path }))?;
         // Its missing fonts are asked about as for a document opened with File › Open.
         crate::dialogs::missing_fonts::after_open(app, &opened);
