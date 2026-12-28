@@ -487,7 +487,7 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
                 def[format!("{art}_swatch")] = Value::Null;
             } else if let Some(name) = pattern_choice(f, &choice)
                 && let Some(pattern) = json_field(f, "__patterns").and_then(Value::as_array).and_then(|a| a.iter().find(|p| p["name"] == name))
-                && let Ok(pattern) = serde_json::from_value::<PatternDef>(pattern.clone())
+                && let Ok(pattern) = PatternDef::from_value(pattern.clone())
             {
                 def[art] = vectorcraft_brush::art_json(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false }));
                 def[format!("{art}_frame")] = json!(pattern.tile);
@@ -738,8 +738,7 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                     choices.iter().map(|(id, label)| Entry::new(id.clone(), label.clone()).enabled(id != "original" || original_enabled)).collect();
                 // A tile that shows no art says what it is instead.
                 let shown = (choice != "original" && pattern_choice(f, &choice).is_none()).then_some(choice.as_str());
-                let art =
-                    drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
+                let art = drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| Node::from_value(v.clone()).ok());
                 let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
                 let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
                 Stack::new().show(ui, |ui, _| {
@@ -905,7 +904,7 @@ pub(super) fn tip_art(doc: &Document, def: &Value, ty: &str, method: Colorizatio
     def.insert("name".into(), json!("tip"));
     def.insert("type".into(), json!(ty));
     def.insert("colorization".into(), serde_json::to_value(method).ok()?);
-    let brush: Brush = serde_json::from_value(Value::Object(def)).ok()?;
+    let brush = Brush::from_value(Value::Object(def)).ok()?;
     let ap = Appearance::basic(Paint::None, Paint::solid(TIP_STROKE), 1.0);
     let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 20.0));

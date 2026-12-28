@@ -25,7 +25,7 @@ fn place_embedded(s: &mut Session, path: &str) -> NodeId {
 #[test]
 fn an_image_too_large_to_draw_is_reported() {
     const NOTE: &str = "an image of 40000 × 40000 pixels is shown at reduced size";
-    const UNDRAWN: &str = "an image of 30000 × 30000 pixels is too large to draw";
+    const UNDRAWN: &str = "an image of 30000 × 30000 pixels is too large to draw: it needs 3.4 GB of memory, and one image can use up to 2 GB";
     let dir = Folder::new("huge");
     let (big, small, laced) = (dir.file("wall.png"), dir.file("small.png"), dir.file("laced.png"));
     write(&big, &png_header(40_000, 40_000));
@@ -41,7 +41,8 @@ fn an_image_too_large_to_draw_is_reported() {
     // Opened as a document: said too. An image that decodes (16,000 px square) has no note.
     assert_eq!(crate::cmd::fileio::load("wall.png", &png_header(40_000, 40_000)).unwrap().warnings, [NOTE]);
     let more = crate::cmd::fileio::load("more.png", &png_header(200_000, 200_000)).unwrap().warnings;
-    assert_eq!(more, ["an image of 200000 × 200000 pixels is too large to draw"], "more pixels than the allowance has bytes");
+    const MORE: &str = "an image of 200000 × 200000 pixels is too large to draw: it needs 149.1 GB of memory, and one image can use up to 2 GB";
+    assert_eq!(more, [MORE], "more pixels than the allowance has bytes");
     assert!(crate::cmd::fileio::load("fine.png", &png_header(16_000, 16_000)).unwrap().warnings.is_empty());
     // 20,000 px square at 16 bits a sample is 3.2 GB decoded and 1.6 GB as RGBA: read a row at a
     // time at its own size, so nothing is said of it.

@@ -3471,9 +3471,9 @@ fn planes_of_a_cmyk_image_are_left_out_without_the_memory_for_its_inks() {
     let before = decode_failures();
     let mip = images::ImageKey { mip: 1, ..key.clone() };
     vectorcraft_doc::cmyk::with_image_room(1, || {
-        assert!(ink::sized_key_inks(&key, Some(&blob), (4, 4)).unwrap().is_none());
+        assert!(ink::sized_key_inks(&key, Some(&blob), (4, 4), &key).unwrap().is_none());
         assert_eq!(decode_failures(), before);
-        assert!(ink::sized_key_inks(&mip, Some(&blob), (4, 4)).is_err());
+        assert!(ink::sized_key_inks(&mip, Some(&blob), (4, 4), &mip).is_err());
     });
     let k = plane(Ink::K).unwrap();
     // 40% black ink leaves 60% of the paper: 153 of 255.

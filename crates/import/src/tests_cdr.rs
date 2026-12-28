@@ -7,6 +7,23 @@ include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_readers.rs");
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_import.rs");
 
 #[test]
+fn bitmap_limits_follow_the_larger_raster_allowance_for_long_files() {
+    use super::cdr::limits_for_len;
+    use vectorcraft_doc::{MAX_RASTER_ALLOC, with_max_raster_alloc};
+
+    let defaults = craft_cdr::Limits::default();
+    let long = 2 << 20;
+    let large = 4u64 << 30;
+    assert_eq!(with_max_raster_alloc(MAX_RASTER_ALLOC, || limits_for_len(long)), defaults);
+    with_max_raster_alloc(large, || {
+        let raised = |bytes| craft_cdr::Limits { image_bytes: bytes, bitmap_bytes: bytes, tile_bytes: bytes, ..defaults };
+        let expected = usize::try_from(large).map_or(defaults, raised);
+        assert_eq!(limits_for_len(long), expected);
+        assert_eq!(limits_for_len(100), defaults);
+    });
+}
+
+#[test]
 fn objects_keep_the_file_order_front_to_back() {
     let v = V(1100);
     let rect =
@@ -966,12 +983,12 @@ fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
             Tx16Text { paras, ..plain }
         };
         let along = Tx16Text { on_path: true, ..styled("along", true, None) };
-        let along = synth::named(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
+        let along = synth::numbered(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
         let framed = styled("framed", false, Some(1_500_000));
         let framed = synth::text_object16(v, 6, &[synth::frame_arg(v, 200.0, 100.0)], Some([2.0, 0.0, 0.0, 3.0, 0.0, 0.0]), &framed);
         let points = v.points(&[(0.0, 0.0, 0x00), (50.0, 0.0, 0x40), (50.0, 80.0, 0x40)]);
-        let curve = synth::named(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
-        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[(0x40, 1, 2)])]);
+        let curve = synth::numbered(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
+        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[[0x40, 1, 2]])]);
         let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![along, curve, framed])]);
         let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![doc, page])).unwrap();
         assert!(warnings.is_empty(), "{version}: {warnings:?}");
