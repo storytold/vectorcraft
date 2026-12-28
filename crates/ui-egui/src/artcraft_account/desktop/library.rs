@@ -12,7 +12,7 @@
 //! A picture is placed as an embedded image named [`NAME`], from memory and in one undo step. No address, account name,
 //! identifier or title goes into the document, a recorded action, the status bar or the log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft::artcraft_account::{
     CancelToken, Error, ErrorKind, Folder, FolderId, Library, LibraryPage, LibraryView as Listed, NextPage, Picture, PictureFormat, Secret,
@@ -22,7 +22,7 @@ use craft::artcraft_ui::{
     Account, AccountAction, Balance, LibraryAction, LibraryFolder, LibraryFolderId, LibraryFolders, LibraryPanel, LibraryPicture, LibraryPictureId,
     LibraryPlacing, LibraryShown, LibraryStage, LibraryState, LibraryTrouble, LibraryView, PlaceProblem, SignedIn, SmallPicture,
 };
-use craft::automation::access::{AMBIGUOUS, MAX_INDEX};
+use craft::automation::access::{AMBIGUOUS, Target, describe};
 use craft::behavior::IconId;
 use craft::i18n::{DateTime, TimeZone};
 use craft::theme::variant::Tone;
@@ -138,6 +138,8 @@ pub(super) struct Shelf {
     folder_keys: HashMap<FolderId, LibraryFolderId>,
     /// Where the list goes on.
     next: Option<NextPage>,
+    /// Refresh was pressed: the lists are read again once the reading of the sign-in that it started has the session.
+    awaits_reading: bool,
     list: Option<Task>,
     folders: Option<Task>,
     small: Vec<(LibraryPictureId, Task)>,
@@ -173,19 +175,42 @@ impl Shelf {
         }
         if self.opened.as_ref().is_none_or(|before| before.id != opened.id || before.session != opened.session) {
             if self.of.as_ref() == Some(&opened.id) {
-                self.clear_lists()
+                let shown = std::mem::take(&mut self.view.shown);
+                let folders = std::mem::take(&mut self.view.folders);
+                let folder_keys = std::mem::take(&mut self.folder_keys);
+                self.clear_lists();
+                (self.view.shown, self.view.folders, self.folder_keys) = (shown, folders, folder_keys);
             } else {
                 self.clear()
             }
             self.opened = Some(opened);
         }
+        self.awaits_reading = false;
         true
     }
 
-    /// [`Self::clear`] for another session of the same account: the picture that is being placed goes on.
+    /// The shown list and the folders are read again after the sign-in. What is there stays until then.
+    fn await_reading(&mut self) {
+        self.view.stage = LibraryStage::Loading;
+        self.next = None;
+        self.list = None;
+        self.folders = None;
+        self.retry_folder_names();
+        self.awaits_reading = true;
+    }
+
+    fn retry_folder_names(&mut self) {
+        if self.view.folders == LibraryFolders::Failed {
+            self.view.folders = LibraryFolders::Loading;
+        }
+    }
+
+    /// Clears the lists while a sign-in reading or a picture being placed goes on.
     fn clear_lists(&mut self) {
+        let awaits_reading = self.awaits_reading;
         let (placing, shown) = (self.placing.take(), std::mem::take(&mut self.view.placing));
         self.clear();
+        self.awaits_reading = awaits_reading;
         (self.placing, self.view.placing) = (placing, shown);
     }
 
@@ -286,11 +311,6 @@ impl Shelf {
         self.view.folders == LibraryFolders::Failed
     }
 
-    /// The last pass had injected input.
-    pub(super) fn note_injected_input(&mut self) {
-        self.lead.injected = true;
-    }
-
     /// Where the panel was last drawn in the main window.
     pub(super) fn stands_at(&self) -> Option<Rect> {
         self.body.map(|(_, body)| body)
@@ -338,6 +358,7 @@ impl Runtime {
         let (Some(library), Some(list)) = (self.library.library(), self.library.listed()) else { return };
         self.library.view.stage = LibraryStage::Loading;
         self.library.next = None;
+        self.library.awaits_reading = false;
         self.library.list = Some(self.library_task(ctx, move |cancel| Answer::List(Box::new(library.first_page(&list, cancel)))));
     }
 
@@ -353,9 +374,7 @@ impl Runtime {
         if self.library.folders.is_some() {
             return;
         }
-        if self.library.view.folders == LibraryFolders::Failed {
-            self.library.view.folders = LibraryFolders::Loading;
-        }
+        self.library.retry_folder_names();
         self.library.folders = Some(self.library_task(ctx, move |cancel| Answer::Folders(library.folders(cancel))));
     }
 
@@ -512,26 +531,38 @@ fn lies_in_panel(app: &VectorcraftApp, ctx: &Context, center: Pos2) -> bool {
     app.artcraft_account.library.body.is_some_and(|(layer, body)| body.contains(center) && ctx.layer_id_at(center).is_none_or(|top| top == layer))
 }
 
-/// How a request of automation is answered when controls of the shown panel match it.
+/// How a request of automation is answered when hidden controls match it.
 pub(crate) enum Reach {
     /// As when no control matches.
     Missing,
-    /// With the one control outside the panel, which this names in the request's place.
+    /// With this description of the one control that is not hidden, for `ui.find`.
+    Found(Value),
+    /// With the one control that is not hidden, which this names in the request's place.
     Outside(Value),
-    /// With this error about the controls outside the panel.
+    /// With this error about the controls that are not hidden.
     Refused(String),
 }
 
-/// How a request of automation that names a control with `target` (`name`, `role`, `within` and `index`, or `label` or
-/// `id`) is answered, so that it neither reaches a control of the shown panel nor tells that there is one. `clicks` is
-/// whether it is a click. `None` when no control of the panel matches: the request goes on as it is.
-pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks: bool) -> Option<Reach> {
-    let names_control = ["name", "label", "id"].iter().any(|field| !target[*field].is_null());
-    // The lookup refuses an index past its limit whatever matches.
-    if !names_control || !is_in_tree(app) || target["index"].as_u64().is_some_and(|index| index > MAX_INDEX as u64) {
+/// How the request `method` of automation that names a control with `target` (`name`, `role`, `within` and `index`, or
+/// `label` or `id`) is answered, so that it neither reaches a hidden control nor tells that there is one. The controls of
+/// the shown panel are hidden, and for `ui.find` also those of the Generate Image panel. `None` when no hidden control
+/// matches: the request goes on as it is.
+pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, method: &str) -> Option<Reach> {
+    let (finds, clicks) = (method == "ui.find", method == "ui.click");
+    // `ui.find` takes only a name, and refuses the other two whatever matches.
+    let fields: &[&str] = if finds { &["name"] } else { &["name", "label", "id"] };
+    let names_control = fields.iter().any(|field| !target[*field].is_null());
+    let in_library = is_in_tree(app);
+    if !names_control || !(in_library || finds) {
         return None;
     }
+    // The lookup refuses a wrong field, such as an index past its limit, whatever matches.
+    let index = if target["name"].is_null() { None } else { Target::from_params(target).ok()?.index };
     let tree = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT)?;
+    let is_in_generate = if finds { crate::artcraft_generate::hidden_in(app, &tree) } else { None };
+    if !in_library && is_in_generate.is_none() {
+        return None;
+    }
     let lies_in = |key: NodeKey| tree.bounds_of(key).is_some_and(|rect| lies_in_panel(app, ctx, rect.center()));
     let is_part = |key: NodeKey| {
         // A picture that is scrolled out of view lies outside the panel, in a list that lies in it.
@@ -539,9 +570,16 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
         let holds = |above: NodeKey| lies_in(above) && tree.bounds_of(above).zip(body).is_some_and(|(rect, body)| body.contains_rect(rect));
         lies_in(key) || std::iter::successors(tree.parent_of_key(key), |above| tree.parent_of_key(*above)).take(DEEPEST).any(holds)
     };
-    // While the Show menu is open, its rows name folders and lie over other parts of the window.
-    let menu_is_open = tree.keys().into_iter().any(|key| tree.expanded_of(key) == Some(true) && is_part(key));
-    let is_row = |key: NodeKey| menu_is_open && tree.role_of(key) == Some(Role::Node(NodeRole::ListBoxOption));
+    // The open Show menu lies over other parts of the window. The control that opened it names it in the tree.
+    let opened = tree.update().nodes.iter().map(|(id, node)| (NodeKey::from_raw(id.0), node));
+    let opened = opened.filter(|(key, _)| tree.expanded_of(*key) == Some(true) && is_part(*key));
+    let mut pending: Vec<NodeKey> = opened.flat_map(|(_, node)| node.controls()).map(|id| NodeKey::from_raw(id.0)).collect();
+    let mut menu = HashSet::new();
+    while let Some(key) = pending.pop() {
+        if menu.insert(key) {
+            pending.extend(tree.children_of(key));
+        }
+    }
     // Another panel can lie over this one, whose words then stay in the tree.
     let is_below =
         |key: NodeKey| app.artcraft_account.library.body.zip(tree.bounds_of(key)).is_some_and(|((_, body), rect)| body.contains(rect.center()));
@@ -552,10 +590,12 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
         let is_tooltip = |key: NodeKey| tree.role_of(key) == Some(Role::Node(NodeRole::Tooltip));
         std::iter::successors(Some(key), |above| tree.parent_of_key(*above)).take(DEEPEST).any(is_tooltip)
     };
-    let shows_library = |key: NodeKey| is_row(key) || is_below(key) || (has_tooltip && in_tooltip(key));
+    let shows_library = |key: NodeKey| is_below(key) || (has_tooltip && in_tooltip(key));
     // A control elsewhere can have the name of a picture or of the account by chance.
     let names_own = |name: &str| names_account(app, name) || is_listed(app, name);
-    let is_hidden = |key: NodeKey| is_part(key) || name(&tree, key).is_some_and(|name| names_own(name) && shows_library(key));
+    let is_of_library =
+        |key: NodeKey| is_part(key) || menu.contains(&key) || name(&tree, key).is_some_and(|name| names_own(name) && shows_library(key));
+    let is_hidden = |key: NodeKey| (in_library && is_of_library(key)) || is_in_generate.as_ref().is_some_and(|is_in| is_in(key));
     let text = |field: &str| target[field].as_str();
     let is_named = |key: NodeKey, wanted: &str| name(&tree, key).is_some_and(|name| plain(name) == plain(wanted));
     let has_role =
@@ -584,12 +624,16 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
     if text("name").is_some() {
         // The place of the control among all that match, which the lookup counts.
         let at = |key: NodeKey| matching.iter().position(|other| *other == key);
-        let named = |key: NodeKey| at(key).map_or(Reach::Missing, |at| Reach::Outside(with(target, "index", json!(at))));
-        return Some(match (target["index"].as_u64(), outside.as_slice()) {
+        let named = |key: NodeKey| match at(key) {
+            _ if finds => Reach::Found(describe(&tree, key)),
+            Some(at) => Reach::Outside(with(target, "index", json!(at))),
+            None => Reach::Missing,
+        };
+        return Some(match (index, outside.as_slice()) {
             (_, []) => Reach::Missing,
             (None, [only]) => named(*only),
             (None, several) => Reach::Refused(format!("{AMBIGUOUS} ({}): add `role`, `within` or `index`", several.len())),
-            (Some(index), several) => match several.get(index as usize) {
+            (Some(index), several) => match several.get(index) {
                 Some(key) => named(*key),
                 None => Reach::Refused(format!("index {index} is past the {} matching controls", several.len())),
             },
@@ -716,7 +760,8 @@ fn follow(app: &mut VectorcraftApp) {
     runtime.library.follow(id);
 }
 
-/// Starts the first reading of the lists, once the way to them is known.
+/// Starts the first reading of the lists, once the way to them is known. After Refresh it waits for the sign-in that is
+/// being read, and goes on with the open session when that reading ends without one.
 fn load_first(app: &mut VectorcraftApp, ctx: &Context) {
     let runtime = &mut app.artcraft_account;
     let shelf = &runtime.library;
@@ -724,6 +769,9 @@ fn load_first(app: &mut VectorcraftApp, ctx: &Context) {
         return;
     }
     let (opened, reading) = (shelf.library().is_some(), runtime.read.is_some());
+    if shelf.awaits_reading && reading {
+        return;
+    }
     if opened && by_person(app) {
         app.artcraft_account.first_page(ctx);
         app.artcraft_account.read_folders(ctx);
@@ -739,13 +787,25 @@ pub(super) fn forget_closed(app: &mut VectorcraftApp) {
         return;
     }
     let shelf = &mut app.artcraft_account.library;
-    let listed = shelf.list.is_some() || shelf.folders.is_some() || shelf.view.stage != LibraryStage::Loading;
+    let listed = shelf.list.is_some()
+        || shelf.folders.is_some()
+        || shelf.view.stage != LibraryStage::Loading
+        || !shelf.view.pictures.is_empty()
+        || shelf.view.unreadable != 0
+        || !matches!(shelf.view.shown, LibraryShown::AllPictures)
+        || matches!(shelf.view.folders, LibraryFolders::Ready(_));
     let told = shelf.placing.is_none() && shelf.view.placing != LibraryPlacing::No;
     if told {
-        shelf.clear();
-    } else if listed {
+        shelf.view.placing = LibraryPlacing::No;
+    }
+    if listed || told {
         shelf.clear_lists();
     }
+}
+
+/// Once a frame, also in a window without an ArtCraft account: keeps whether this pass has injected input.
+pub(super) fn note_input(app: &mut VectorcraftApp) {
+    app.artcraft_account.library.lead.injected |= !by_person(app);
 }
 
 /// Forgets the small pictures, which were uploaded to a graphics context that was replaced. The panel lists the ones in
@@ -758,7 +818,6 @@ pub(crate) fn context_replaced(app: &mut VectorcraftApp) {
 
 /// Once a frame: follows the account and goes on with a picture that is being placed.
 pub(super) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
-    app.artcraft_account.library.lead.injected |= !by_person(app);
     follow(app);
     go_on_placing(app, ctx);
 }
@@ -821,6 +880,9 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<Librar
                 runtime.login.take_if(|login| login.person.id != who.id);
                 runtime.shown = Some(who.id);
                 runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Unknown(None))));
+                // The reading that gave this session would bring back the account that the store names for it. One that has
+                // not come to its session yet may have another one.
+                runtime.read.take_if(|read| read.opened);
             }
             if other {
                 // Reuse the first page of All Pictures when switching accounts.
@@ -884,19 +946,20 @@ fn act(app: &mut VectorcraftApp, ctx: &Context, action: LibraryAction) {
     match action {
         LibraryAction::Account(action) => act_on_account(app, ctx, action),
         LibraryAction::Refresh => {
+            // Another Craft app can have signed someone else in while the session here still works. A reading that runs
+            // already may have the sign-in from before that.
             runtime.library.view.folder_gone = false;
-            if runtime.library.library().is_some() {
-                runtime.first_page(ctx);
-                runtime.read_folders(ctx);
-            } else {
-                runtime.library.view.stage = LibraryStage::Loading;
-                start_reading(app, ctx, true);
-            }
+            runtime.library.await_reading();
+            runtime.read = None;
+            start_reading(app, ctx, true);
         }
         LibraryAction::Show(shown) => {
             runtime.library.view.folder_gone = false;
             runtime.library.list_anew(shown);
-            runtime.first_page(ctx);
+            // After Refresh the list waits for the sign-in ([`load_first`]).
+            if !runtime.library.awaits_reading {
+                runtime.first_page(ctx);
+            }
         }
         LibraryAction::LoadMore => runtime.next_page(ctx),
         LibraryAction::RetryFolders => runtime.read_folders(ctx),
@@ -966,14 +1029,14 @@ fn go_on_placing(app: &mut VectorcraftApp, ctx: &Context) {
 /// Places the decoded picture in the active document, at its own size or made smaller to fit the first artboard.
 fn finish(app: &mut VectorcraftApp, id: LibraryPictureId, insertion: Insertion, read: PlaceRead) {
     let board = app.session.active().and_then(|st| st.doc.artboards.first()).map(|board| board.rect);
-    let read = if let Some(board) = board { read.shrunk_into(board) } else { read };
+    let read = if let Some(board) = board { read.shrunk_into(board) } else { Ok(read) };
     // A picture placed into the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
     // It goes where new art went when the person pressed Place, as a file does, and what they changed meanwhile is kept.
     let current = Insertion::of(app);
     let insertion = insertion.or_now(current.as_ref(), app, false);
     insertion.clone().set(app);
-    let placed = app.session.place_read(read);
+    let placed = read.and_then(|read| app.session.place_read(read));
     let report = placed.as_ref().ok().map(|reply| Placed::of(app, reply));
     if let Some(current) = current {
         current.restore_changed(&insertion, app);

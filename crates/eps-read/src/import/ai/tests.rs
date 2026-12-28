@@ -13075,6 +13075,7 @@ fn assert_left_out(r: &Structure, kept: usize, what: &str) {
 fn an_instance_stays_live_without_a_change_that_isnt_read() {
     assert!(crate::is_loss(INSTANCE_CHANGES_LEFT_OUT), "writing over the file would lose them");
     assert!(crate::is_loss(&format!("a placed EPS file: {INSTANCE_CHANGES_LEFT_OUT}")), "in an EPS file it places too");
+    assert!(crate::is_loss(&format!("a placed EPS file: {} (Tag)", crate::import::native::SYMBOLS_LEFT_OUT)));
     let green = format!("{GREEN}0 1 Xd\n");
     let overprint = format!("{GREEN}1 O\n0 1 Xd\n");
     let shape = format!("{RED}0 1 0 0 1 Xy\n0 1 Xd\n");
@@ -13242,28 +13243,29 @@ fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
         assert!(r.doc.symbols.is_empty(), "{what}");
         assert_unread(&r, "symbols");
     }
-    // Large Canvas scaling leaves the symbol out unless its art is already at its own size.
-    let large = stream(&body(story, template)).replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
-    let r = read(large.as_bytes()).unwrap();
-    assert!(r.doc.symbols.is_empty());
-    assert_unread(&r, "symbols");
-    let own = large.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
-    let r = read(own.as_bytes()).unwrap();
-    assert_eq!(r.doc.symbols.len(), 1);
-    assert!(r.unread.is_empty());
-    // So it does when the file gives the scale after the definitions, with the symbols that show the
-    // one left out.
+    // A Large Canvas scale leaves the slots in the symbols, for the importer to fill at that scale,
+    // whether the file gives it in the header or after the definitions. In data whose symbols are at
+    // their own size, that scale is 1.
     let shows = symbol("Outer", &instance("Typed", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), 5);
     let defs = symbols(&(symbol("Typed", &(dot() + &typed(story)), 5) + &symbol("Dot", &dot(), 5) + &shows));
     let shown = layer(&["Typed", "Dot"].map(|s| instance(s, [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])).concat());
     let scale = "%AI24_LargeCanvasScale: 10\n";
-    let late = stream(&format!("{template}{defs}{scale}{shown}"));
-    let r = read(late.as_bytes()).unwrap();
-    assert_eq!(r.doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot"]);
-    assert_unread(&r, "symbols");
-    let r = read(late.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1).as_bytes()).unwrap();
-    assert_eq!(r.doc.symbols.len(), 3);
-    // After a layer, instances of the symbol are already made: the layers aren't read.
+    for (what, data) in [
+        ("the header", stream(&format!("{template}{defs}{shown}")).replacen("%%EndComments", &format!("{scale}%%EndComments"), 1)),
+        ("after the definitions", stream(&format!("{template}{defs}{scale}{shown}"))),
+    ] {
+        let own = data.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+        assert_ne!(own, data, "{what}");
+        for (data, made_at) in [(data, 10.0), (own, 1.0)] {
+            let r = read(data.as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(r.doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Typed", "Dot", "Outer"], "{what}");
+            assert!(r.unread.is_empty(), "{what}: {:?}", r.unread);
+            assert_eq!(r.symbol_scale, made_at, "{what}");
+            let slots: Vec<_> = r.doc.symbols[0].art.children().unwrap().iter().filter_map(|n| slot_of(n.name.as_deref())).collect();
+            assert_eq!(slots, [Some(3)], "{what}");
+        }
+    }
+    // After a layer, the layers are already made at their size in the data: they aren't read.
     let e = read(stream(&format!("{template}{defs}{shown}{scale}")).as_bytes()).err().unwrap_or_default();
     assert!(e.contains("large canvas scale"), "{e}");
     // Another operator the reader doesn't know in the frame leaves the symbols unread.
@@ -16248,8 +16250,8 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
     let a = art(&r.doc);
     assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
-    let [(_, look)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
-    assert_eq!((look.width(), look.height()), (8.0, 8.0), "a look drawn as a path has its box");
+    let [(id, look)] = r.restyled[..] else { panic!("a look drawn as a path has its box: {:?}", r.restyled) };
+    assert_eq!((id, look.width(), look.height()), (a[0].id, 8.0, 8.0));
     assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
@@ -16264,6 +16266,14 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let mut live = 0;
     vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
     assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// What `r` leaves out of the comparison with the page: the boxes of drawn looks, and the instances and
+/// groups whose own box is, without the objects that draw nothing on it.
+fn left_out_of_page(r: &Structure) -> (Vec<Rect>, Vec<vectorcraft_doc::NodeId>) {
+    let undrawn = undrawn(&r.doc);
+    let looks = r.restyled.iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, b)| *b).collect();
+    (looks, r.restyled_instances.iter().filter(|id| !undrawn.contains(id)).copied().collect())
 }
 
 /// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
@@ -16320,8 +16330,8 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let a = art(&r.doc);
     assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
     // The page check leaves out the boxes of what isn't in `undrawn`.
-    let undrawn = undrawn(&r.doc);
-    assert!(r.restyled.iter().all(|(id, _)| undrawn.contains(id)), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&r), (vec![], vec![]), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&whole), (vec![all], vec![]));
 }
 
 /// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
@@ -16342,7 +16352,7 @@ fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
             let a = art(&r.doc);
             let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
             assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
-            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+            assert_eq!(left_out_of_page(&r) != (vec![], vec![]), shows, "{what} at {opacity}");
         }
     }
 }
@@ -16783,7 +16793,27 @@ fn an_envelope_of_type_without_its_style_does_not_wait_beside_one_in_its_mask() 
         }
         assert_eq!(waiting, [4], "{style}: {:?}", r.warnings);
         assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{style}: {:?}", r.warnings);
+        assert_eq!(art(&r.doc).len(), 2, "{style}: {:#?}", art(&r.doc));
         assert!(art(&r.doc).iter().all(|n| n.appearance.effects.is_empty()), "{style}: {:#?}", art(&r.doc));
+    }
+}
+
+/// An envelope of type past the number that wait for their type keeps its drawn look under a style
+/// that an envelope doesn't take, as one that waits does, and its drawn art has a style of effects.
+#[test]
+fn an_envelope_of_type_past_the_limit_takes_no_style_that_envelopes_do_not_take() {
+    // GUARDS: a Pathfinder effect was read on the drawn art, as on a group.
+    let drawn = envelope_content();
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &format!("{drawn}{}", slot_object(3)), 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let before = own.repeat(super::envelope::MAX_CHECKED);
+    let shadow = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    for (styles, style, effects) in [(pathfinder_styles(0, 0.5), "PF", vec![]), (shadow, "Shadow", vec!["stylize.dropShadow"])] {
+        let r = read_ok(&(styles + &layer(&format!("{before}0 Ae\nu\n{drawn}U\n6 () XW\n{hidden}1 ({style}) XW\n"))));
+        assert_eq!(r.warped_type.envelope_count(), super::envelope::MAX_CHECKED, "{style}");
+        let a = art(&r.doc);
+        let shown = a.last().unwrap();
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}: {shown:#?}");
     }
 }
 

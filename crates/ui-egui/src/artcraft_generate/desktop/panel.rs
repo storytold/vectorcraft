@@ -35,7 +35,7 @@ pub(in crate::artcraft_generate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) 
         return off(app, ui);
     }
     // In the accessibility tree the dock leaves out the `Ui` it gives, so the panel's controls stand in one of their own
-    // ([`super::hides`]).
+    // ([`super::hidden_in`]).
     ui.scope(|ui| show_account(app, ui));
 }
 

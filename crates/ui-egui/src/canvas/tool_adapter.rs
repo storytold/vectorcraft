@@ -951,7 +951,8 @@ pub(crate) fn window_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods
 
 /// An arrow key of the canvas: the tool takes it when it claims it or while its gesture runs, else it is
 /// [`canvas_arrow`]'s. With Quick Pen, an application command bound to Up or Down runs before the tool sees the key, and
-/// Backtick (`patterns_only`) keeps the key from the tool. `space`: Space is held.
+/// Backtick (`patterns_only`) keeps the key from the tool. With no gesture running, Direct Selection and Shared Points
+/// take no arrow with Backtick held, and no tool takes one in Presentation Mode. `space`: Space is held.
 fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, patterns_only: bool, space: bool, view: ViewInfo) {
     let (key, arrow) = arrow_key(direction);
     let quick_pen_vertical = matches!(key, EngineKey::Up | EngineKey::Down) && app.session.tool_id() == vectorcraft_tools::quickpen::ID;
@@ -964,7 +965,9 @@ fn run_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keyma
         }
         return;
     }
-    if !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
+    let nudges_patterns = patterns_only && matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID);
+    let passes_idle_tool = (nudges_patterns || app.ui.screen_mode == 3) && !busy_tool(app);
+    if passes_idle_tool || !take_key(app, key, tool_mods(mods, space), view) && !take_busy_key(app, key, view) {
         canvas_arrow(app, direction, mods, arrow, patterns_only);
     }
 }
