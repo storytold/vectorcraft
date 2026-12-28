@@ -2250,7 +2250,7 @@ fn delete_empty_artboards_check_measures_a_document_once() {
 fn art_to_fit_counted(s: &Session, indices: &[usize], outside: (u64, u64, u64)) -> (bool, usize) {
     let measures = || crate::doc_state::ART_TO_FIT_MEASURES.with(std::cell::Cell::get);
     let before = measures();
-    let any = s.doc().unwrap().any_art_to_fit_with(indices, outside);
+    let any = s.doc().unwrap().any_art_to_fit_with(indices, (outside.0, outside.1), || outside.2);
     (any, measures() - before)
 }
 
@@ -2342,10 +2342,11 @@ fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {
 
     let st = s.doc().unwrap();
     assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "the file has not been read");
-    assert!(!st.any_art_to_fit(&[0]), "the unread placed box does not reach the artboard");
-    st.doc.with_placed_art();
+    assert!(st.any_art_to_fit(&[0]), "the first measurement prepares the art that reaches the artboard");
     assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the file is now read");
-    assert!(st.any_art_to_fit(&[0]), "the file's art reaches the artboard once read");
+    let before = crate::doc_state::ART_TO_FIT_MEASURES.with(std::cell::Cell::get);
+    assert!(st.any_art_to_fit(&[0]));
+    assert_eq!(crate::doc_state::ART_TO_FIT_MEASURES.with(std::cell::Cell::get), before, "reuse the prepared measurement");
 }
 
 /// A change made to the document in place (`Arc::make_mut`, with no other holder and no change

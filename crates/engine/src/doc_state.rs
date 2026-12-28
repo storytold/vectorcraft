@@ -843,13 +843,14 @@ impl DocState {
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
         self.any_art_to_fit_with(
             indices,
-            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_revision()),
+            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs()),
+            vectorcraft_doc::placed_document::reads_revision,
         )
     }
     /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins, the layout inputs
-    /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
-    /// ([`vectorcraft_doc::placed_document::reads_revision`]).
-    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
+    /// ([`vectorcraft_text::layout_inputs`]) and `reads` the placed files' current revision.
+    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64), reads: impl Fn() -> u64) -> bool {
+        let mut outside = (outside.0, outside.1, reads());
         let authority = crate::file_access::read_authority();
         let trim = vectorcraft_render::effects::stroke::trim_key();
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
@@ -873,6 +874,8 @@ impl DocState {
         ART_TO_FIT_MEASURES.with(|c| c.set(c.get() + 1));
         // One renderer measures every artboard: each object once.
         let any = measure();
+        // Preparing the placed art can itself populate or evict reads.
+        outside.2 = reads();
         *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, authority, trim, any });
         any
     }
