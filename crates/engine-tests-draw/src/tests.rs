@@ -67,6 +67,7 @@ mod reflecthit;
 mod repeat_edit;
 mod repeater;
 mod segment_nudge;
+mod shape_builder_clips;
 mod shaper;
 mod shapetools;
 mod simplify_part;

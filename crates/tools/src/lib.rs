@@ -552,6 +552,11 @@ pub trait Tool: Send {
     fn finish_edit(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Drops the edit [`Tool::editing`] reports without applying it (Escape), and tells whether
+    /// there was one to drop. A tool that cannot drop its edit returns false.
+    fn cancel_edit(&mut self) -> bool {
+        false
+    }
     /// The Shape Builder's planar map of the selection, with the outline edges, and the gap it
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.

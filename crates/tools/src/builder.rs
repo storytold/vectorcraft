@@ -28,6 +28,7 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 pub use po::SHAPE_BUILDER_MAX_GAP;
 
 mod cache;
+mod clipped;
 mod fill_area;
 mod live_paint;
 mod lookup;
@@ -37,6 +38,9 @@ mod map;
 pub mod testing;
 
 use cache::{BACKGROUND_SEGMENTS, CacheKey, RegionCache};
+pub use clipped::{
+    ShownPath, builder_takes, clip_area, clip_inputs, clips_by_own_outline, first_showing, is_clip_input, retain_shown_contours, shown_paths,
+};
 pub use fill_area::{AreaFinder, EnclosedArea, FillAreaTool, every_layer, fill_area_roots};
 #[cfg(test)]
 use live_paint::LpHover;
@@ -48,8 +52,8 @@ use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
-    is_live_paint, leaf_shapes, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint,
-    shape_builder_shapes, shapes_for, sources, visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
+    is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
+    shapes_for, sources, visible_edge_near, visible_edge_near_where, visible_edges_along, visible_face_at,
 };
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, PreparedMerge, Rest, Touched, gap_search_limited, gap_searches, hatch,
@@ -259,6 +263,7 @@ fn gaps_limited_tip(cx: &ToolContext, at: Point) -> Overlay {
 struct Deferred {
     key: CacheKey,
     shapes: Vec<po::Shape>,
+    clip_inputs: Vec<usize>,
     events: Vec<PointerEvent>,
     released: bool,
 }
@@ -452,7 +457,7 @@ impl ShapeBuilderTool {
         }
         let roots = sorted_roots(cx.doc, &cx.selection.objects);
         let (_, leaves) = shape_builder_shapes(cx.doc, &roots, self.opts.open_filled_as_closed);
-        let inputs = merge_inputs(cx.doc, &leaves, self.opts.open_filled_as_closed);
+        let inputs = merge_inputs(cx.doc, &leaves, &map.shapes, self.opts.open_filled_as_closed);
         let gap = self.gap();
         let Some(done) = spawn_merge(Arc::clone(&map), touched.clone(), gap, inputs.clone()) else { return false };
         self.merging = Some(PendingMerge { key, params: params.clone(), map, touched, gap, inputs, done });
@@ -475,7 +480,7 @@ impl ShapeBuilderTool {
         // A new revision that leaves the selection's inputs as they were (a view setting or a
         // preference that redraws the document) keeps the merge.
         if now.1 != m.key.1 {
-            if !self.inputs_are(cx, m.key.3, &m.map.shapes) {
+            if !self.inputs_are(cx, m.key.3, &m.map.shapes, &m.map.clip_inputs) {
                 return vec![];
             }
             m.key = now;
@@ -498,19 +503,18 @@ impl ShapeBuilderTool {
         self.cache.ready(cx, self.opts.open_filled_as_closed).is_none() && self.cache.pending.is_some()
     }
 
-    /// Are the inputs of the selection in `cx` `shapes`? The map, or the map being built, is filed
-    /// under the key of `cx` first when they are its inputs ([`RegionCache::rekey`]).
-    fn inputs_are(&mut self, cx: &ToolContext, open_filled_as_closed: bool, shapes: &[po::Shape]) -> bool {
+    /// Do the current shape and clip group inputs match the gesture's inputs?
+    fn inputs_are(&mut self, cx: &ToolContext, open_filled_as_closed: bool, shapes: &[po::Shape], clips: &[usize]) -> bool {
         let _ = self.cache.rekey(cx, open_filled_as_closed);
         let key = RegionCache::key_for(cx, open_filled_as_closed);
         if self.cache.key.as_ref() == Some(&key) {
-            return self.cache.shapes == shapes;
+            return self.cache.shapes == shapes && self.cache.map.clip_inputs == clips;
         }
         if let Some(p) = self.cache.pending.as_ref().filter(|p| p.key == key) {
-            return p.shapes == shapes;
+            return p.shapes == shapes && p.clip_inputs == clips;
         }
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
-        shape_builder_shapes(cx.doc, &roots, open_filled_as_closed).0 == shapes
+        let (current, _, clip_inputs) = self.cache.inputs(cx, open_filled_as_closed);
+        current == shapes && clip_inputs == clips
     }
 
     /// Is a gesture made while the map was being built released and waiting for the map?
@@ -529,7 +533,7 @@ impl ShapeBuilderTool {
         let ofac = self.opts.open_filled_as_closed;
         let now = RegionCache::key_for(cx, ofac);
         if let Some(mut d) = self.deferred.take() {
-            if (d.key.1.0, &d.key.2) != (now.1.0, &now.2) || (d.key.1 != now.1 && !self.inputs_are(cx, ofac, &d.shapes)) {
+            if (d.key.1.0, &d.key.2) != (now.1.0, &now.2) || (d.key.1 != now.1 && !self.inputs_are(cx, ofac, &d.shapes, &d.clip_inputs)) {
                 return vec![];
             }
             d.key = now;
@@ -653,11 +657,14 @@ impl Tool for ShapeBuilderTool {
                 // replayed once the map is there.
                 if self.map_building(cx) {
                     let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
-                    let shapes = match self.cache.pending.as_ref().filter(|p| p.key == key) {
-                        Some(p) => p.shapes.clone(),
-                        None => self.cache.inputs(cx, self.opts.open_filled_as_closed).0,
+                    let (shapes, clip_inputs) = match self.cache.pending.as_ref().filter(|p| p.key == key) {
+                        Some(p) => (p.shapes.clone(), p.clip_inputs.clone()),
+                        None => {
+                            let (shapes, _, clip_inputs) = self.cache.inputs(cx, self.opts.open_filled_as_closed);
+                            (shapes, clip_inputs)
+                        }
                     };
-                    self.deferred = Some(Deferred { key, shapes, events: vec![*ev], released: false });
+                    self.deferred = Some(Deferred { key, shapes, clip_inputs, events: vec![*ev], released: false });
                     return vec![];
                 }
                 self.touch(cx, None, p);
@@ -884,6 +891,18 @@ impl Tool for ShapeBuilderTool {
         acts
     }
 
+    /// Escape drops the merge being computed, or the released gesture that waits for the map. The map
+    /// itself goes on being built for the next gesture.
+    fn cancel_edit(&mut self) -> bool {
+        let canceled = self.editing();
+        if canceled {
+            self.merging = None;
+            self.deferred = None;
+            (self.hover, self.stroke) = (None, None);
+        }
+        canceled
+    }
+
     /// Choosing another tool or another document applies the merge being computed first.
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.empty_press = false;
@@ -930,10 +949,11 @@ impl Tool for ShapeBuilderTool {
     /// With Pick Color From Color Swatches, the Left and Right arrow keys pick the color swatch
     /// before or after the current fill. Escape during a drag cancels it: the release after it
     /// merges and deletes nothing, and Escape while a press with nothing selected is held keeps its
-    /// release from showing a status.
+    /// release from showing a status. Escape while a merge is being computed cancels the merge
+    /// ([`Tool::cancel_edit`]).
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         (self.opts.swatches && !self.dragging && matches!(key, ToolKey::Left | ToolKey::Right))
-            || ((self.dragging || self.empty_press) && key == ToolKey::Escape)
+            || ((self.dragging || self.empty_press || self.editing()) && key == ToolKey::Escape)
     }
 
     /// The arrows pick swatches only without modifiers; Shift, Alt and Cmd/Ctrl arrows keep their

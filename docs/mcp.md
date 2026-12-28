@@ -11817,8 +11817,10 @@ already walks Image Trace. Short agent entry points:
   `livePaint.info {group?|id?}`, `livePaint.release`, `livePaint.expand`, and `livePaint.gapOptions {ids?, detect?, size?,
   color?, closeGaps?}` (Object › Live Paint › Gap Options). Make gives each covered face the fill rows that draw of
   its front-most covering source that has one, including compound paths with shared curved boundaries, and each edge
-  the stroke rows that draw of its source. A row draws when it is shown and has paint and an opacity above 0; a
-  stroke also needs a weight above 0, and a source whose opacity is 0 has no rows that draw. The rows keep their order
+  the stroke rows that draw of its source. An edge made by a clipping mask takes the stroke rows of the front-most
+  source behind it whose own outline shows there and has a stroke that draws, if any. A row draws when it is shown
+  and has paint and an opacity above 0; a stroke also needs a weight above 0, and a source whose opacity is 0 has no
+  rows that draw. The rows keep their order
   and settings (opacity, blending mode, effects, overprint, and a stroke's weight, caps, joins, dashes and alignment),
   gradients keep their fit on the source, and the face or edge takes the source's opacity and blending mode. Where a
   path is cut into several edges, each edge runs the way the path does, its dashes go on from where it starts along
@@ -29842,7 +29844,16 @@ as a click does, so with `clickStrokeSplitsPath` on, a Shift-click on a stroke s
 however little the pointer moves: the tool sends no `splitStroke` with `rect`, and `shapeBuilder.merge` does not split
 a stroke when it has `rect`. With both `rect` and `points`, the command also touches what the points touch.
 `press_key` Escape during a Shape Builder drag, a marquee included, cancels it: the release sends no
-`shapeBuilder.merge`.
+`shapeBuilder.merge`. Escape while a merge is being computed cancels that merge and the clicks that wait for it.
+
+A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
+clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
+and keeps the art inside. A merged shape that lies in the group is a copy of the group with the shape as its
+clipping path. The paths of other clip groups and of clipped layers, and paths in a clip group that you select on
+their own, bound regions where their masks show them. When a region is merged or erased from a closed, stroked path,
+its remainder follows its own outline under the masks. Contours the masks hide completely are dropped.
+The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
+place of the front-most contributor whose surrounding masks show the whole union, if there is one.
 
 ```json
 {"name":"run_command","arguments":{"command":"shapeBuilder.merge","params":{"rect":[50,50,200,200]}}}
