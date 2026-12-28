@@ -1227,17 +1227,16 @@ fn show_preview(app: &mut VectorcraftApp, ctx: &egui::Context, key: Revision, re
             Some(image)
         })
         .unwrap_or_else(empty_preview);
-    let new_reason = windows.with(|h| {
+    let reason = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
         dialog.add_missing_xrefs(imported.as_ref());
         dialog.xref_held = held;
-        let new_reason = refused.clone().filter(|_| dialog.preview_refused != refused);
-        dialog.preview_refused = refused;
+        dialog.preview_refused = refused.clone();
         dialog.set_preview(key, image);
-        new_reason
+        refused
     });
     // The reason shows away from the control being used.
-    if let Some(reason) = new_reason {
+    if let Some(reason) = reason {
         announce(ctx, crate::i18n::msg(&reason), Politeness::Polite);
     }
 }
@@ -1625,7 +1624,21 @@ pub(super) mod tests {
         assert!(refused.contains("dxf scale must be"), "{refused}");
         panel.frame();
         assert!(panel.shows(&refused), "the preview shows the scale error");
+        assert_eq!(host::confirm(&mut panel.app(), KIND), Err(refused.clone()));
+
+        set(&panel.app(), "layout", json!("No such layout"));
+        assert_eq!(previewed(&mut panel.app()).size, [1, 1], "there is nothing to show");
+        assert_eq!(host::fields(&panel.app(), KIND)["previewError"], json!(refused));
         assert_eq!(host::confirm(&mut panel.app(), KIND), Err(refused));
+    }
+
+    #[test]
+    fn options_invalid_even_when_fitted_keep_the_first_error() {
+        let cmd = "document.open";
+        let dxf = json!({"fit": false, "scale": 1e7, "unit": "unknown"});
+        let refused = fileio::dxfimport::options(cmd, Some(&dxf)).unwrap_err().to_string();
+        let result = import_preview(FileSource::Borrowed(&outlined()), cmd, &dxf, None, None);
+        assert_eq!(result.unwrap_err(), refused);
     }
 
     #[test]
@@ -1682,6 +1695,12 @@ pub(super) mod tests {
         panel.advance(1.0);
         panel.frame();
         assert!(panel.shows(&refused), "the dialog shows the reason before OK");
+        let center = host::fields(&panel.app(), KIND)["center"].as_bool().unwrap();
+        set(&panel.app(), "center", json!(!center));
+        assert_eq!(host::fields(&panel.app(), KIND)["previewError"], Value::Null);
+        assert_eq!(previewed(&mut panel.app()).size, [1, 1], "there is still nothing to show");
+        panel.frame();
+        assert!(panel.take_said().contains(&refused), "the same reason is announced again");
         assert_eq!(host::confirm(&mut panel.app(), KIND), Err(refused.clone()), "OK gives the same reason");
         set(&panel.app(), "layout", json!("Model"));
         previewed(&mut panel.app());

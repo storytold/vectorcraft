@@ -22492,17 +22492,17 @@ reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAUL
 (`rooms.dxf`). The DXF Import Options
 dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
 found has no row. Locate… picks the drawing for a listed reference. A reference shows as found once the preview has read
-its drawing; a file the preview looks for but can't find or read shows as not found. Until the preview
-finishes, a reference's status comes only from looking for a file at its stored path, so a file that is there shows as
-found even when the preview later finds that it isn't a drawing it can read. The dialog looks for the first 256
-references when it opens and leaves the rest, and located files, to the preview. A reference whose file has not been
-looked for has `checked: false` in the dialog's `xrefs`, including one the preview left out at the fixed limits. An
-unchecked reference shows its path once the preview finishes. When the drawing can't be imported with
-the current choices or the preview job ends without a result, the preview is empty and the dialog shows the reason
-under the choices. `previewed` is true once the preview shows the current choices, and `previewError` then gives why
-they can't be imported or previewed, or `null`. A reference nested more than 8 deep, or
-one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning before its path is read, and
-neither Locate… nor `xrefPaths` brings it in, even when the dialog lists it. OK waits while a
+its drawing; a file the preview looks for but can't find or read shows as not found. Before the preview checks a
+file, the dialog can show it as found at its stored path. The dialog looks for the first 256
+references when it opens and leaves the rest, and located files, to the preview. In the dialog's `xrefs`, `checked`
+tells whether the last successful preview for the current layout and located files looked for the file. Without that
+result, `checked` comes from the dialog's own lookup. After a failed preview, a located file has `checked: false`.
+A reference that names no file and has no located file has `checked: true`. An unchecked reference shows its path
+once the preview finishes. `previewed` is true once the preview of the current choices ends, even if it fails.
+`previewError` gives the reason shown under the choices, or is `null` when there is none. The preview is empty on
+failure. When only the scale is refused, the preview shows the drawing fitted and gives the scale error. A reference
+nested more than 8 deep, or one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning
+before its path is read. Neither Locate… nor `xrefPaths` brings it in, even when the dialog lists it. OK waits while a
 Locate… picker is open, and takes the drawing it gave. The dialog reads located files in the file access scope it was
 opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
