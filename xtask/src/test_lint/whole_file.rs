@@ -19,7 +19,7 @@ use super::{File, MAX_FILE, cfg_requires_test, cfgs_at, in_regions, is_scanned, 
 /// What a problem asks for.
 const ADVICE: &str = "read this format through the shared source";
 
-/// The file with [`WHOLE`] and [`READS`].
+/// This file: the lists below are of the repository that has it.
 const LISTS: &str = "xtask/src/test_lint/whole_file.rs";
 
 /// The file with the rows of the formats.
@@ -68,8 +68,7 @@ const READS: &[(&str, usize)] = &[
 ];
 
 /// Fails when a format or the code that opens files reads a whole file that the lists don't allow.
-/// `files` are the files of the repository. The lists are about the repository that has them, so the check
-/// passes in one without them, such as the repository of a test.
+/// `files` are the files of the repository; one without [`LISTS`] has nothing to check.
 pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
     if !files.iter().any(|path| path == LISTS) {
         return Ok(());
@@ -212,7 +211,8 @@ pub static FORMATS: &[Format] = &[
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         assert!(root.join(LISTS).is_file(), "the check does nothing when {LISTS} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
-        assert!(check(&root, &[LISTS.to_owned()]).is_err_and(|told| told.contains("not in the repository")), "no listed file is among the files");
+        let found = check(&root, &[LISTS.to_owned()]);
+        assert!(found.is_err_and(|told| told.contains("no row for `svg`")), "the rows of the formats are not among the files");
     }
 
     #[test]
