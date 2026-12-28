@@ -927,6 +927,7 @@ impl Studio {
         // A field that took a value back removes only its own error, also when another one has the same text.
         self.kerning_classes.refused.clear();
         self.optical_masters.refused.clear();
+        self.localized_names.set_error = None;
         self.show_message = Some(Message::Error);
     }
 

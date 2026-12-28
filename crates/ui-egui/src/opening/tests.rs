@@ -806,6 +806,22 @@ fn a_pdf_being_opened_counts_its_pages_in_the_progress_window() {
     open_ready(&mut app);
 }
 
+/// A file read in parts fills the bar as its bytes are read. Once they all are, the bar moves until the
+/// document made of them is ready.
+#[test]
+fn a_file_read_in_parts_fills_the_bar_of_the_progress_window() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    wait_read(&mut app);
+    let report = PageCount::sink(&app.opening.pending[0].pages);
+    report(256, 1024, READ_STEP);
+    let window = shown(&mut app).unwrap();
+    assert_eq!((window.fraction, window.counts), (Some(0.25), None));
+    report(1024, 1024, READ_STEP);
+    assert_eq!(shown(&mut app).unwrap().fraction, None);
+    open_ready(&mut app);
+}
+
 /// The page count of a PDF being opened is announced through a polite live region in the frame
 /// that first shows it. Later repaints with the same count stay quiet, and the next PDF announces
 /// its count even when the window title and count match the previous PDF's.

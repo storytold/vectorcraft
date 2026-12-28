@@ -105,6 +105,43 @@ fn selected_platform_dir_with(
     platform_dir(os, false, &env)
 }
 
+/// The folder for what VectorCraft can make again on this computer: the settings folder when a
+/// nightly profile, `VECTORCRAFT_CONFIG_DIR` or a portable copy chose it, else the platform's cache
+/// folder (`~/Library/Caches/VectorCraft` on macOS, `%LOCALAPPDATA%\VectorCraft` on Windows,
+/// `$XDG_CACHE_HOME/vectorcraft` or `~/.cache/vectorcraft` elsewhere), which does not follow the user
+/// to other computers as `%APPDATA%` can. None in a run without preferences (`VECTORCRAFT_NO_PREFS`),
+/// which keeps nothing.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    cache_dir_with(std::env::consts::OS, |key| std::env::var_os(key), portable_dir, data_root())
+}
+
+/// [`cache_dir`] with [`prefs_dir_with`]'s inputs.
+fn cache_dir_with(os: &str, env: impl Fn(&str) -> Option<OsString>, portable: impl Fn() -> Option<PathBuf>, root: Option<&Path>) -> Option<PathBuf> {
+    if env("VECTORCRAFT_NO_PREFS").is_some() {
+        return None;
+    }
+    let settings = prefs_dir_with(os, false, &env, &portable, root);
+    if settings.is_some() && selected_platform_dir_with(os, &env, &portable, root).is_none() {
+        return settings;
+    }
+    // An override set to nothing keeps nothing, as in `prefs_dir_with`.
+    if env("VECTORCRAFT_CONFIG_DIR").is_some() {
+        return None;
+    }
+    platform_cache_dir(os, &env)
+}
+
+/// The platform's cache folder of VectorCraft. A path without a root in a variable is not used:
+/// the folder would be inside the one the program was started in.
+fn platform_cache_dir(os: &str, env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let rooted = |key: &str| env(key).map(PathBuf::from).filter(|path| path.has_root());
+    match os {
+        "macos" => rooted("HOME").map(|home| home.join("Library/Caches/VectorCraft")),
+        "windows" => rooted("LOCALAPPDATA").map(|local| local.join("VectorCraft")),
+        _ => rooted("XDG_CACHE_HOME").or_else(|| rooted("HOME").map(|home| home.join(".cache"))).map(|cache| cache.join("vectorcraft")),
+    }
+}
+
 /// The platform's settings folder of VectorCraft, or of DrawCraft (`legacy`).
 fn platform_dir(os: &str, legacy: bool, env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let (name, lower) = if legacy { ("DrawCraft", "drawcraft") } else { ("VectorCraft", "vectorcraft") };
@@ -350,6 +387,44 @@ mod tests {
         let portable = || -> Option<PathBuf> { panic!("the portable folder is not looked for under VECTORCRAFT_NO_PREFS") };
         assert_eq!(prefs_dir_with("windows", false, env, portable, None), Some("/roaming/VectorCraft".into()));
         assert_eq!(prefs_dir_with("windows", true, env, portable, None), Some("/roaming/DrawCraft".into()));
+    }
+
+    /// `%APPDATA%` can follow the user to other computers, so an installed copy's caches are in the
+    /// platform's cache folder.
+    #[test]
+    fn an_installed_copy_keeps_its_caches_in_the_platforms_cache_folder() {
+        let env = |key: &str| match key {
+            "LOCALAPPDATA" => Some("/local".into()),
+            "XDG_CACHE_HOME" => Some("/xdg-cache".into()),
+            _ => environment(key),
+        };
+        assert_eq!(cache_dir_with("macos", env, installed, None), Some("/user/Library/Caches/VectorCraft".into()));
+        assert_eq!(cache_dir_with("windows", env, installed, None), Some("/local/VectorCraft".into()));
+        assert_eq!(cache_dir_with("linux", env, installed, None), Some("/xdg-cache/vectorcraft".into()));
+        assert_eq!(cache_dir_with("linux", environment, installed, None), Some("/user/.cache/vectorcraft".into()));
+        // A relative path is not used, and without `%LOCALAPPDATA%` there is no folder.
+        let relative = |key: &str| if key == "XDG_CACHE_HOME" { Some("cache".into()) } else { environment(key) };
+        assert_eq!(cache_dir_with("linux", relative, installed, None), Some("/user/.cache/vectorcraft".into()));
+        assert_eq!(cache_dir_with("windows", environment, installed, None), None);
+    }
+
+    #[test]
+    fn caches_follow_a_settings_folder_of_the_copys_own() {
+        let portable = || Some(PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+        let isolated = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some("/isolated".into()) } else { environment(key) };
+        for os in ["macos", "windows", "linux"] {
+            assert_eq!(cache_dir_with(os, environment, portable, None), Some("/usb/VectorCraft/VectorCraftData".into()), "{os}");
+            assert_eq!(cache_dir_with(os, isolated, installed, None), Some("/isolated".into()), "{os}");
+            assert_eq!(cache_dir_with(os, environment, installed, Some(Path::new("/nightly"))), Some("/nightly".into()), "{os}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_keeps_nothing_has_no_cache_folder() {
+        let set = |name: &'static str, value: &'static str| move |key: &str| if key == name { Some(value.into()) } else { environment(key) };
+        let portable = || -> Option<PathBuf> { panic!("the portable folder is not looked for") };
+        assert_eq!(cache_dir_with("linux", set("VECTORCRAFT_NO_PREFS", "1"), portable, None), None);
+        assert_eq!(cache_dir_with("linux", set("VECTORCRAFT_CONFIG_DIR", ""), portable, None), None);
     }
 
     #[test]

@@ -852,6 +852,30 @@ fn the_control_bar_shows_crop_image_s_options_with_apply_and_cancel() {
     }
 }
 
+/// Crop Image's W field steps by a whole centimeter, and by 0.1 cm with Smaller Steps for X, Y, W and H in Large Units on.
+#[test]
+fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-steps");
+    // 200 points, 7.06 cm, wide.
+    let path = dir.file("crop.png", &png(200, 200, 72.0));
+    for (on, step) in [(false, 1.0), (true, 0.1)] {
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": "Centimeters"})).unwrap();
+        app.run("prefs.set", json!({"key": "transformUnitSteps", "value": on})).unwrap();
+        app.run("file.place", json!({"path": path, "link": false})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar.type_into("Width", "3");
+        bar.click_role("Width", Role::SPIN_BUTTON);
+        bar.key(Key::ArrowUp, Modifiers::NONE);
+        let width = bar.numeric_role("Width", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+        assert!((width - 3.0 - step).abs() < 1e-6, "preference {on}: {width}");
+    }
+}
+
 /// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
 /// decoded, as raster exports do.
 #[test]

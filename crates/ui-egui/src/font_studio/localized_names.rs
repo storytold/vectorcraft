@@ -10,7 +10,7 @@ pub(super) struct State {
     language: String,
     field: LocalizedField,
     text: String,
-    set_error: Option<String>,
+    pub(super) set_error: Option<String>,
 }
 
 fn field_label(field: LocalizedField) -> &'static str {
@@ -81,8 +81,8 @@ fn name_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
             (changed, text)
         }
         Err(error) => {
-            state.set_error = Some(error.clone());
-            studio.fail(error);
+            studio.fail(error.clone());
+            studio.localized_names.set_error = Some(error);
             (false, text)
         }
     }
@@ -209,6 +209,14 @@ mod tests {
         panel.app().ui.font_studio.as_mut().unwrap().error = unrelated.into();
         set(&mut panel, "fr-FR", "Affiche");
         assert_eq!(studio(&panel).error, unrelated);
+
+        // The same error of another action stays.
+        set(&mut panel, "not a language", "Plakat");
+        let error = studio(&panel).error;
+        assert!(error.ends_with("\nnot a language"), "{error}");
+        panel.app().ui.font_studio.as_mut().unwrap().fail(error.clone());
+        set(&mut panel, "fr-FR", "Affiche");
+        assert_eq!(studio(&panel).error, error);
     }
 
     #[test]

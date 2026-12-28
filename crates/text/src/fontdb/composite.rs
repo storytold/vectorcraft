@@ -349,6 +349,7 @@ impl FontDb {
         if graphemes.is_empty() {
             graphemes.push("");
         }
+        let as_typed = CharStyle::default();
         for g in graphemes {
             let class = g.chars().next().map_or(KANJI, |c| lookup.of(c));
             let found = face_of(class);
@@ -356,10 +357,10 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+            let face = found.as_ref().map(|(face, _)| &**face);
             match style {
-                Some(st) => lacking.extend(crate::cased_chars(g, st).filter(missing)),
-                None => lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control()).filter(missing)),
+                Some(st) => lacking.extend(crate::undrawn_chars(face, g, st)),
+                None => lacking.extend(crate::undrawn_chars(face, g, &as_typed).into_iter().filter(|c| !c.is_whitespace())),
             }
         }
         lacking.sort_unstable();

@@ -1022,6 +1022,24 @@ mod tests {
         Ok(())
     }
 
+    /// Half of a surrogate pair stands in the US English family name, so the readable German one is taken.
+    #[test]
+    fn an_import_passes_over_a_damaged_family_name() -> Result<(), String> {
+        let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+        let mut features = Features::default();
+        let name = LocalizedName { language: "de-DE".into(), field: LocalizedField::Family, text: "Plakat".into() };
+        assert!(features.metadata.set_localized_name(name)?);
+        features.apply(&mut letters)?;
+        let mut font = export(&letters, "Poster", "", "ttf")?;
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster");
+        let family: Vec<u8> = "Poster".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        while let Some(at) = font.windows(family.len()).position(|bytes| bytes == family) {
+            font[at..at + 2].copy_from_slice(&[0xd8, 0]);
+        }
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Plakat");
+        Ok(())
+    }
+
     /// `font` with trimmed mappings of A and B to these glyphs, and an unused table that is not on a multiple of 4 bytes.
     fn remapped(font: &[u8], mappings: &[[u16; 2]]) -> Result<Vec<u8>, String> {
         use write_fonts::{FontBuilder, types::Tag};

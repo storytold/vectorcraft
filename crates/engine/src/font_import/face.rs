@@ -169,12 +169,13 @@ impl<'a> Face<'a> {
         let table = self.font.name().ok()?;
         let names = || {
             let records = table.name_record().iter().filter(|record| record.name_id() == StringId::new(id) && record.is_unicode());
-            // A damaged name comes out empty.
-            records.map(|record| LocalizedString::new(&table, record)).filter(|name| name.chars().next().is_some())
+            records.map(|record| LocalizedString::new(&table, record))
         };
+        // A damaged name comes out empty or with replacement characters. This reads the whole name, so it is checked last.
+        let readable = |name: &LocalizedString<'_>| name.chars().next().is_some() && !name.chars().any(|ch| ch == char::REPLACEMENT_CHARACTER);
         names()
-            .find(|name| name.language().is_some_and(|language| language.eq_ignore_ascii_case("en-US")))
-            .or_else(|| names().next())
+            .find(|name| name.language().is_some_and(|language| language.eq_ignore_ascii_case("en-US")) && readable(name))
+            .or_else(|| names().find(readable))
             .map(|name| name.to_string())
     }
 
