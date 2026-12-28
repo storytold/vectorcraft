@@ -1429,7 +1429,7 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let comp = s.execute("file.place", &json!({"path": name, "layerComp": 1})).unwrap_err().to_string();
-    assert!(comp.contains("layerComp applies to a PSD file"), "{comp}");
+    assert!(comp.contains(crate::cmd::place::LAYER_COMP_ONLY), "{comp}");
     let job = || s.prepare_place(&json!({"path": name})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
     assert!(job().read().is_ok());
     let kept = job();

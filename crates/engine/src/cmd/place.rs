@@ -92,7 +92,7 @@ const NOT_ACTIVE: &str = "the document it was prepared for is no longer active";
 /// The most files one `file.place.queue` loads.
 const MAX_QUEUE: usize = 100;
 /// The error of a `layerComp` that `file.place` can't apply.
-const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD file placed with layers: true";
+pub(super) const LAYER_COMP_ONLY: &str = "layerComp applies to a PSD file placed with layers: true";
 /// The longest thumbnail side `thumbnail` may ask for (px).
 const MAX_THUMBNAIL: f64 = 512.0;
 /// A text file's natural box (`file.place.info`, the place cursor): a letter page less 1 in margins.

@@ -388,11 +388,12 @@ fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
 /// several artboards), with linked images whole when `include_linked`, and without an Export for
 /// Screens folder outside the read roots ([`super::access::with_readable_settings_folder`]).
-fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> Vec<u8> {
+fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::result::Result<Vec<u8>, vectorcraft_format::FormatError> {
     let doc = &*super::access::with_readable_settings_folder(doc);
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {
-        return vectorcraft_format::save(doc, false);
+        return vectorcraft_format::save_with(doc, &options);
     }
     let mut d = doc.clone();
     if let Some(a) = several.and_then(|b| doc.artboards.get(b)) {
@@ -404,7 +405,7 @@ fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> Vec<u8>
             blob.proxy = None;
         }
     }
-    vectorcraft_format::save(&d, false)
+    vectorcraft_format::save_with(&d, &options)
 }
 
 /// Encode `doc` as EPS: one file of the visible art, or with Use Artboards one per chosen
@@ -494,12 +495,6 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let art = filled.without_template_sublayers();
     let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
-    // The editing copy holds all of the art, whatever the pages show.
-    let warnings = if set.editable {
-        previews
-    } else {
-        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::export::HiddenArtwork::Omitted)
-    };
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
     set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
@@ -536,7 +531,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
-    let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
+    let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {
@@ -559,8 +554,11 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
+    let mut carries_editing = false;
     for (board, region, origin) in pages {
-        let editable = if set.editable {
+        let saved = native(&editing, if whole { None } else { board }, set.include_linked);
+        let native = super::encode::editing_attachment(saved, |warning| enc.add_warnings([warning.as_str()]));
+        let editable = if set.editable && native.is_some() {
             let options = vectorcraft_eps::AiEditingOptions {
                 title: doc.info_title().to_owned(),
                 created: doc.metadata.created.or(created),
@@ -575,6 +573,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
                     enc.warnings.push(w);
                 }
             }
+            carries_editing = true;
             Some(editing)
         } else {
             None
@@ -592,15 +591,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         };
         let preview = shown.as_ref().map(straight);
         drop(shown);
-        let o = EpsOptions {
-            region,
-            origin,
-            title: doc.info_title().to_owned(),
-            created,
-            native: Some(native(&editing, if whole { None } else { board }, set.include_linked)),
-            editing: editable,
-            ..set.eps.clone()
-        };
+        let o = EpsOptions { region, origin, title: doc.info_title().to_owned(), created, native, editing: editable, ..set.eps.clone() };
         let out = vectorcraft_eps::export(&drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
         enc.files.push((board, out.bytes));
         for w in out.warnings {
@@ -618,10 +609,17 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.add_warnings(prepared);
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them.
-    if !set.editable {
+    if !carries_editing {
         let hidden = super::export::HiddenArtwork::Omitted;
         enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
     }
+    let warnings = if carries_editing {
+        previews
+    } else {
+        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::export::HiddenArtwork::Omitted)
+    };
+    enc.warnings.retain(|warning| !warnings.contains(warning));
+    enc.warnings.splice(..0, warnings);
     enc.areas = Some(regions);
     Ok(enc)
 }

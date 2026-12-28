@@ -76,7 +76,7 @@ pub(crate) const MAX_EXTENT: f64 = 4.0e6;
 const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
-const TOO_MANY: &str = "the drawing has more than 2,000,000 objects for each 64 MB of it: the rest are left out";
+pub(super) const TOO_MANY: &str = "the drawing has more than 2,000,000 objects for each 64 MB of it: the rest are left out";
 const UNGROUPED: &str = "the drawing has 2,000,000 objects for each 64 MB of it: the parts of some leaders and multilines are not grouped";
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points for each 64 MB of it: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
@@ -439,8 +439,11 @@ impl<'d, 'a> Build<'d, 'a> {
     /// Whether there is memory for more objects. It is checked past the limits of one chunk only
     /// ([`MEMORY_CHECKS`]); once it ran out nothing more is made, and [`Self::run`] fails.
     fn has_memory(&mut self) -> bool {
-        if self.nodes > MAX_NODES || self.elements > MAX_ELEMENTS {
-            let made = (self.nodes / (MAX_NODES / MEMORY_CHECKS)).saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS));
+        if self.nodes > MAX_NODES || self.elements > MAX_ELEMENTS || self.text_bytes > MAX_TEXT_BYTES || self.dash_values > MAX_DASH_VALUES {
+            let made = (self.nodes / (MAX_NODES / MEMORY_CHECKS))
+                .saturating_add(self.elements / (MAX_ELEMENTS / MEMORY_CHECKS))
+                .saturating_add(self.text_bytes / (MAX_TEXT_BYTES / MEMORY_CHECKS))
+                .saturating_add(self.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS));
             if made > self.memory_checks {
                 self.memory_checks = made;
                 self.no_memory = self.no_memory || need_memory(0).is_err();
@@ -449,12 +452,12 @@ impl<'d, 'a> Build<'d, 'a> {
         !self.no_memory
     }
 
-    /// Take `bytes` of text from [`Most::text_bytes`]; false (with a warning) when they don't fit.
+    /// Charge `bytes` against the text budget and check available memory.
     fn charge_text(&mut self, bytes: usize) -> bool {
         match self.text_bytes.checked_add(bytes).filter(|t| *t <= self.most.text_bytes) {
             Some(t) => {
                 self.text_bytes = t;
-                true
+                self.has_memory()
             }
             None => {
                 self.warn(TOO_MUCH_TEXT);
@@ -623,9 +626,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if self.no_memory {
             return Err(NO_MEMORY.into());
         }
-        if self.nodes > MAX_READ_NODES || self.elements > MAX_READ_ANCHORS {
-            self.warn(TOO_LARGE_TO_SAVE);
-        }
+        let check_save = self.conv.chunks != Chunks::default() || self.nodes >= MAX_READ_NODES / 2 || self.elements >= MAX_READ_ANCHORS / 2;
         let Self { mut doc, conv, warnings: notes, .. } = self;
         if !layers.is_empty() {
             doc.layers = layers;
@@ -637,6 +638,12 @@ impl<'d, 'a> Build<'d, 'a> {
         doc.fix_next_id();
         let mut warnings = conv.warnings;
         warnings.extend(notes);
+        if check_save {
+            let (nodes, anchors) = doc.native_read_size();
+            if nodes > MAX_READ_NODES || anchors > MAX_READ_ANCHORS {
+                warnings.push(TOO_LARGE_TO_SAVE.into());
+            }
+        }
         if !conv.skipped.is_empty() {
             let list: Vec<String> = conv.skipped.iter().map(|(k, n)| format!("{n} {k}")).collect();
             warnings.push(format!("entities of these types are left out: {}", list.join(", ")));
@@ -1361,6 +1368,9 @@ impl<'d, 'a> Build<'d, 'a> {
                 match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= self.most.dash_values) {
                     Some(n) => {
                         self.dash_values = n;
+                        if !self.has_memory() {
+                            return None;
+                        }
                         s.dash = Some(dash);
                         if dots {
                             s.cap = LineCap::Round;
@@ -2253,6 +2263,50 @@ mod tests {
             ltscale: 1.0,
             alpha: Alpha::Opacity(1.0),
         }
+    }
+
+    /// Text and dash charges check memory when they cross one chunk's limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn text_and_dash_charges_check_memory_past_one_chunk() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let mut d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        d.linetypes.insert("DASHED".into(), vec![1.0, -1.0]);
+        let o = ImportOptions::default();
+        let chunks = Chunks::of(2, 1);
+        let mut text = Build::new(&d, &o).in_chunks(chunks);
+        let mut dashes = Build::new(&d, &o).in_chunks(chunks);
+        let mut p = props();
+        p.linetype = "DASHED".into();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1.0, 0.0));
+        dashes.dash_values = MAX_DASH_VALUES - 2;
+
+        vectorcraft_doc::source::with_free(Some(0), None, || {
+            assert!(text.charge_text(MAX_TEXT_BYTES));
+            assert!(!text.charge_text(1));
+            let mut draw = || dashes.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &Inherit::default());
+            assert!(draw().unwrap().appearance.stroke().unwrap().dash.is_some());
+            assert!(draw().is_none());
+        });
+    }
+
+    /// Build counters above the save limit do not trigger a warning for a small finished document.
+    #[test]
+    fn save_warning_uses_the_finished_document_size() {
+        use super::super::parts::{Room, Want};
+        use vectorcraft_doc::source::Source;
+
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let parts = Parts::read(Source::Borrowed(EMPTY), Room::default(), Want::Art).unwrap();
+        let mut build = Build::new(&d, &o);
+        build.elements = MAX_READ_ANCHORS + 1;
+        let built = build.run(d.layout("model").unwrap(), &parts, (1.0, 1.0), false).unwrap();
+        assert!(built.document.native_read_size().1 <= MAX_READ_ANCHORS);
+        assert!(!built.warnings.iter().any(|w| w == TOO_LARGE_TO_SAVE), "{:?}", built.warnings);
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.

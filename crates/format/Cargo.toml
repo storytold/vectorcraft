@@ -30,6 +30,9 @@ rustix = { workspace = true, features = ["std", "fs", "process"] }
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
 
+[features]
+test-access = []
+
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
 tempfile = "3"

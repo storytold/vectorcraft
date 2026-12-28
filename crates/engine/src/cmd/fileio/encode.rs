@@ -146,6 +146,17 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
     of(NoteKind::Loss).chain(of(NoteKind::Setting)).collect()
 }
 
+/// Return the native editing bytes, or report why they were left out.
+pub(super) fn editing_attachment(saved: std::result::Result<Vec<u8>, vectorcraft_format::FormatError>, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
+    match saved {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            warn(format!("Editing data was left out: {error}"));
+            None
+        }
+    }
+}
+
 /// Add `note` to `notes` unless a note with its text is there already.
 pub(super) fn add_note(notes: &mut Vec<Note>, note: Note) {
     if !notes.iter().any(|n| n.text == note.text) {

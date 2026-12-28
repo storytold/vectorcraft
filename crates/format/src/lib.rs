@@ -522,7 +522,31 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
 /// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
 /// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
 pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
-    save_to_within(doc, o, max, vectorcraft_doc::node::MAX_READ_NODES, vectorcraft_doc::geom::path::MAX_READ_ANCHORS, w)
+    let max_nodes = vectorcraft_doc::node::MAX_READ_NODES;
+    #[cfg(feature = "test-access")]
+    let max_nodes = SAVE_NODE_BUDGET.get().unwrap_or(max_nodes);
+    save_to_within(doc, o, max, max_nodes, vectorcraft_doc::geom::path::MAX_READ_ANCHORS, w)
+}
+
+#[cfg(feature = "test-access")]
+std::thread_local! {
+    /// The native save node limit for the current test thread.
+    static SAVE_NODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a native save node limit of `max` on this thread.
+#[cfg(feature = "test-access")]
+#[doc(hidden)]
+pub fn with_save_node_budget<T>(max: usize, f: impl FnOnce() -> T) -> T {
+    /// Restore the previous budget when the scope ends.
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SAVE_NODE_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(SAVE_NODE_BUDGET.replace(Some(max)));
+    f()
 }
 
 fn save_to_within(doc: &Document, o: &SaveOptions, max: u64, max_nodes: usize, max_anchors: usize, w: impl Write) -> Result<Limited, FormatError> {
