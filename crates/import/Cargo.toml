@@ -56,6 +56,8 @@ heic-rs = { version = "=0.1.4", default-features = false, features = ["std"], op
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
+# The parts of a large turned TIFF until its rows are put together.
+tempfile = "3"
 
 [dev-dependencies]
 vectorcraft-affinity = { workspace = true, features = ["synth"] }

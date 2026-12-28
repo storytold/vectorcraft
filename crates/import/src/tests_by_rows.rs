@@ -1,0 +1,413 @@
+//! Images past the memory one image may take: BMP, Targa, PCX and Pixar files read a band of rows at a
+//! time, and TIFFs whose orientation turns them.
+//!
+//! The pictures are 20 × 13 pixels, 1,040 bytes as RGBA. With [`LIMIT`] bytes for one image they are read
+//! in bands of three rows, the last one of one row, so a file stored from the bottom has bands that start
+//! at its rows 0, 1, 4, 7 and 10.
+
+use vectorcraft_doc::cancel::{CancelToken, scope};
+use vectorcraft_doc::source::{HEAD, SPARE_MEMORY, Source, SourceError, with_free};
+use vectorcraft_doc::with_max_raster_alloc;
+
+use super::load::{RasterImage, raster_image};
+use super::{EngineError, Result, in_order};
+
+const W: u16 = 20;
+const H: u16 = 13;
+const PIXELS: usize = 20 * 13;
+
+/// Three rows as RGBA.
+const LIMIT: u64 = 20 * 4 * 3;
+
+/// `file` opened with [`LIMIT`] bytes for one image and much free memory.
+fn in_bands(file: &[u8]) -> Result<RasterImage> {
+    with_free(Some(1 << 40), Some(1 << 40), || with_max_raster_alloc(LIMIT, || raster_image(file)))
+}
+
+fn pixels(img: &RasterImage) -> image::RgbaImage {
+    image::load_from_memory(&img.blob.bytes).unwrap().to_rgba8()
+}
+
+/// Checks that `file` gives in bands the image it gives when it is read whole, and gives that image.
+fn same_in_bands(file: &[u8], what: &str) -> image::RgbaImage {
+    let whole = raster_image(file).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let refused = with_max_raster_alloc(LIMIT, || raster_image(file)).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("too large to draw"), "{what}, free memory unknown: {refused}");
+    let bands = in_bands(file).unwrap_or_else(|e| panic!("{what} in bands: {e}"));
+    assert_eq!((bands.width, bands.height, bands.ppi), (whole.width, whole.height, whole.ppi), "{what}");
+    let whole = pixels(&whole);
+    assert!(pixels(&bands) == whole, "{what}: the pixels differ");
+    whole
+}
+
+fn picture() -> image::RgbImage {
+    image::RgbImage::from_fn(W.into(), H.into(), |x, y| image::Rgb([(x * 12) as u8, (y * 19) as u8, (x * y) as u8]))
+}
+
+fn encoded(img: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(vec![]);
+    img.write_to(&mut out, format).unwrap();
+    out.into_inner()
+}
+
+/// A BMP file of 8-bit run-length encoded pixels, whose color `i` is (`i`, 255 - `i`, 7).
+fn run_length_bmp(codes: &[u8]) -> Vec<u8> {
+    let mut out = b"BM\0\0\0\0\0\0\0\0".to_vec();
+    out.extend((54u32 + 1024).to_le_bytes());
+    out.extend([40u32, W.into(), H.into()].map(u32::to_le_bytes).concat());
+    out.extend([1u16, 8].map(u16::to_le_bytes).concat());
+    out.extend([1u32, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat());
+    out.extend((0..=255u8).flat_map(|i| [7, 255 - i, i, 0]));
+    out.extend(codes);
+    out
+}
+
+/// Rows with runs and single pixels, and codes that go to a later row: from row 2 to row 8, past the rows
+/// 4 to 6 of a band, and from row 8 to row 9. Row 11 ends the image.
+fn codes() -> Vec<u8> {
+    [
+        &[20, 5, 0, 0][..],
+        &[3, 6, 0, 5, 1, 2, 3, 4, 5, 0, 0, 0],
+        &[4, 9, 0, 2, 3, 6],
+        &[2, 10, 0, 2, 0, 1],
+        &[1, 11, 0, 0],
+        &[20, 12, 0, 0],
+        &[2, 13, 0, 1],
+    ]
+    .concat()
+}
+
+#[test]
+fn a_bmp_past_the_limit_opens_a_band_of_rows_at_a_time() {
+    let up = encoded(&picture().into(), image::ImageFormat::Bmp);
+    let whole = same_in_bands(&up, "24 bits");
+    assert_eq!(whole.get_pixel(19, 12).0, [228, 228, 228, 255]);
+    let mut down = up.clone();
+    down[22..26].copy_from_slice(&(-i32::from(H)).to_le_bytes());
+    let flipped = same_in_bands(&down, "stored from the top");
+    assert!(flipped == image::imageops::flip_vertical(&whole));
+    let gray = image::DynamicImage::from(picture()).to_luma8();
+    same_in_bands(&encoded(&gray.into(), image::ImageFormat::Bmp), "8 bits with a palette");
+}
+
+#[test]
+fn a_run_length_encoded_bmp_past_the_limit_keeps_the_places_its_codes_go_to() {
+    let whole = same_in_bands(&run_length_bmp(&codes()), "runs");
+    // The rows are counted from the bottom, and the pixels that a code passes are black.
+    let stored = |x, row| whole.get_pixel(x, u32::from(H) - 1 - row).0;
+    assert_eq!([stored(19, 0), stored(7, 1), stored(3, 2)], [[5, 250, 7, 255], [5, 250, 7, 255], [9, 246, 7, 255]]);
+    assert_eq!([stored(7, 8), stored(9, 9), stored(1, 11)], [[10, 245, 7, 255], [11, 244, 7, 255], [13, 242, 7, 255]]);
+    assert_eq!([stored(4, 2), stored(0, 5), stored(6, 8), stored(8, 9), stored(0, 12)], [[0, 0, 0, 255]; 5]);
+}
+
+#[test]
+fn a_run_length_encoded_bmp_with_damaged_data_is_an_error_in_bands() {
+    let codes = codes();
+    // The last code goes past the last row, a row has more pixels than the image is wide before a code goes
+    // to a later one, and the data ends in a band.
+    let past_the_end = [&codes[..codes.len() - 2], &[0, 2, 0, 2]].concat();
+    let too_wide = [&[20, 5, 1, 5, 0, 2, 0, 4][..], &[0, 1]].concat();
+    for damaged in [&past_the_end[..], &too_wide[..], &codes[..20]] {
+        let file = run_length_bmp(damaged);
+        assert!(raster_image(&file).is_err(), "{damaged:?}, whole");
+        assert!(in_bands(&file).is_err(), "{damaged:?}, in bands");
+    }
+}
+
+/// A Targa header for 16-bit pixels with one attribute bit, or 8-bit indices of 16-bit colors.
+fn targa(kind: u8, depth: u8, descriptor: u8) -> Vec<u8> {
+    let mapped = matches!(kind, 1 | 9);
+    // An identification of three bytes, and 32 colors of 16 bits.
+    let mut out = vec![3, mapped.into(), kind, 0, 0, if mapped { 32 } else { 0 }, 0, if mapped { 16 } else { 0 }, 0, 0, 0, 0];
+    out.extend([W, H].map(u16::to_le_bytes).concat());
+    out.extend([depth, descriptor]);
+    out.extend(b"art");
+    if mapped {
+        out.extend((0..32).flat_map(|i| color(i * 5)));
+    }
+    out
+}
+
+/// A 16-bit color whose attribute bit is clear in every third one.
+fn color(i: usize) -> [u8; 2] {
+    (((i as u16 * 97) & 0x7fff) | if i.is_multiple_of(3) { 0 } else { 0x8000 }).to_le_bytes()
+}
+
+/// Run-length encoded pixels whose packets go on in the next rows, also from one band to the next: runs of
+/// 50 and 128 pixels, and 37 and 45 pixels of their own.
+fn packets(pixel: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let own = |from: usize, len: usize| [vec![len as u8 - 1], (from..from + len).flat_map(&pixel).collect()].concat();
+    let run = |of: usize, len: usize| [vec![0x80 | (len - 1) as u8], pixel(of)].concat();
+    assert_eq!(50 + 37 + 128 + 45, PIXELS);
+    [run(1, 50), own(2, 37), run(4, 128), own(40, 45)].concat()
+}
+
+#[test]
+fn a_targa_file_past_the_limit_opens_a_band_of_rows_at_a_time() {
+    let index = |i: usize| vec![(i % 32) as u8];
+    // From the bottom, from the top, and from the top right.
+    for order in [0x01, 0x21, 0x31] {
+        let raw: Vec<u8> = (0..PIXELS).flat_map(color).collect();
+        let whole = same_in_bands(&[targa(2, 16, order), raw].concat(), "16 bits");
+        assert_eq!(whole.pixels().filter(|p| p.0[3] == 0).count(), PIXELS.div_ceil(3), "{order}: every third pixel is clear");
+        same_in_bands(&[targa(10, 16, order), packets(|i| color(i).to_vec())].concat(), "16 bits, packets");
+        same_in_bands(&[targa(1, 8, order), (0..PIXELS).flat_map(index).collect()].concat(), "colors of a map");
+        same_in_bands(&[targa(9, 8, order), packets(index)].concat(), "colors of a map, packets");
+    }
+    let cut = [targa(10, 16, 1), packets(|i| color(i).to_vec())].concat();
+    assert!(in_bands(&cut[..cut.len() - 20]).is_err(), "the last packet is cut short");
+}
+
+/// The extension area at the end of the file says that the colors are multiplied by the alpha.
+#[test]
+fn a_targa_file_past_the_limit_is_shown_with_the_attributes_type_at_its_end() {
+    let mut file = targa(2, 32, 0x28);
+    file.extend([51, 0, 51, 51].repeat(PIXELS));
+    let at = file.len() as u32;
+    let mut area = vec![0; 495];
+    area[..2].copy_from_slice(&495u16.to_le_bytes());
+    area[494] = 4;
+    file.extend(area);
+    file.extend(at.to_le_bytes());
+    file.extend([0; 4]);
+    file.extend(b"TRUEVISION-XFILE.\0");
+    assert_eq!(same_in_bands(&file, "premultiplied").get_pixel(19, 12).0, [255, 0, 255, 51]);
+}
+
+/// A PCX file of 8-bit pixels in runs of seven, which go on in the next lines, with a palette at its end
+/// or gray levels.
+fn pcx(palette: bool) -> Vec<u8> {
+    let mut out = vec![0x0a, 5, 1, 8, 0, 0, 0, 0];
+    out.extend([W - 1, H - 1, 72, 72].map(u16::to_le_bytes).concat());
+    out.resize(128, 0);
+    out[65..68].copy_from_slice(&[1, W as u8, 0]);
+    out.extend((0..PIXELS.div_ceil(7)).flat_map(|run| [0xc0 | (PIXELS - run * 7).min(7) as u8, run as u8 * 5]));
+    if palette {
+        out.push(0x0c);
+        out.extend((0..=255u8).flat_map(|i| [i, 255 - i, 9]));
+    }
+    out
+}
+
+#[test]
+fn a_pcx_file_past_the_limit_opens_a_band_of_rows_at_a_time() {
+    // The last pixel is in run 37.
+    let last = |palette| same_in_bands(&pcx(palette), "PCX").get_pixel(19, 12).0;
+    assert_eq!([last(true), last(false)], [[185, 70, 9, 255], [185, 185, 185, 255]]);
+    let file = pcx(true);
+    assert!(in_bands(&file[..file.len() - 1]).is_err(), "the palette is cut short");
+}
+
+/// A Pixar picture of 7 × 5 RGBA tiles, whose rows are not those of the bands, stored in the opposite order
+/// to that of the picture. The tile in the middle isn't stored.
+fn pixar(dumped: bool) -> Vec<u8> {
+    let tile = |n: usize| -> Vec<u8> {
+        let px = |i: usize| [(n * 20) as u8, (i * 7) as u8, i as u8, 255 - n as u8];
+        if dumped {
+            return (0..35).flat_map(px).collect();
+        }
+        // Seven pixels of their own in every other line, and a run of seven in the others.
+        let line = |y: usize| match y % 2 {
+            0 => [0x1006u16.to_le_bytes().to_vec(), (y * 7..y * 7 + 7).flat_map(px).collect()].concat(),
+            _ => [0x2000u16.to_le_bytes().to_vec(), vec![6], px(y).to_vec()].concat(),
+        };
+        (0..5).flat_map(line).collect()
+    };
+    let mut out = vec![0x80, 0xe8, 0, 0];
+    out.resize(416, 0);
+    out.extend([H, W, 5, 7, 15, if dumped { 2 } else { 0 }, 0, 1].map(u16::to_le_bytes).concat());
+    out.resize(512, 0);
+    let (mut table, mut data) = (vec![0; 9 * 8], vec![]);
+    for n in (0..9).rev().filter(|n| *n != 4) {
+        let at = (512 + table.len() + data.len()) as u32;
+        let tile = tile(n);
+        table[n * 8..n * 8 + 8].copy_from_slice(&[at, tile.len() as u32].map(u32::to_le_bytes).concat());
+        data.extend(tile);
+    }
+    [out, table, data].concat()
+}
+
+#[test]
+fn a_pixar_picture_past_the_limit_opens_a_band_of_rows_at_a_time() {
+    for dumped in [true, false] {
+        let whole = same_in_bands(&pixar(dumped), "Pixar");
+        assert_eq!(whole.get_pixel(8, 6).0, [0; 4], "a tile that isn't stored");
+        // Pixel 1 of line 1 of tile 8, whose lines of runs have the color of their line's number.
+        let i = if dumped { 8 } else { 1 };
+        assert_eq!(whole.get_pixel(15, 11).0, [160, i * 7, i, 247]);
+        // Pixel 1 of line 2 of the same tile.
+        assert_eq!(whole.get_pixel(15, 12).0, [160, 105, 15, 247]);
+    }
+    let file = pixar(false);
+    assert!(in_bands(&file[..file.len() - 1]).is_err(), "the last tile is cut short");
+}
+
+/// The decoder takes a BMP file stored from the bottom of at most 65,535 rows.
+#[test]
+fn a_bmp_of_more_rows_than_the_decoder_takes_opens() {
+    let img = image::RgbImage::from_fn(1, 66_000, |_, y| image::Rgb([(y % 251) as u8, (y >> 8) as u8, 9]));
+    let mut file = encoded(&img.clone().into(), image::ImageFormat::Bmp);
+    assert!(raster_image(&file).is_err(), "free memory unknown");
+    let read = with_free(Some(1 << 40), None, || raster_image(&file)).unwrap();
+    assert_eq!((read.width, read.height), (1, 66_000));
+    let whole = image::DynamicImage::from(img).to_rgba8();
+    assert!(pixels(&read) == whole);
+
+    file[22..26].copy_from_slice(&(-66_000i32).to_le_bytes());
+    let flipped = image::imageops::flip_vertical(&whole);
+    let read = raster_image(&file).unwrap();
+    assert!(pixels(&read) == flipped, "free memory unknown");
+    let read = with_free(Some(SPARE_MEMORY), None, || raster_image(&file)).unwrap();
+    assert!(pixels(&read) == flipped, "only the memory reserve is free");
+}
+
+/// The scan lines hold 100 bytes for the 20 pixels of a row, so the image fits the limit as RGBA only.
+#[test]
+fn a_pcx_file_whose_scan_lines_are_past_the_limit_opens() {
+    let mut file = pcx(false);
+    file[66] = 100;
+    file.truncate(128);
+    file.extend((0..1_300).map(|i| (i % 191) as u8));
+    let whole = raster_image(&file).unwrap();
+    let read = with_free(Some(1 << 40), None, || with_max_raster_alloc(1_100, || raster_image(&file))).unwrap();
+    assert!(pixels(&read) == pixels(&whole));
+    assert_eq!(pixels(&read).get_pixel(3, 2).0, [12, 12, 12, 255], "sample 203");
+}
+
+/// `file` with [`HEAD`] bytes more at `at`: `fill`, repeated.
+fn longer(mut file: Vec<u8>, at: usize, fill: [u8; 2]) -> Vec<u8> {
+    file.splice(at..at, fill.repeat(HEAD / 2));
+    file
+}
+
+/// One file of each format, whose image data starts after the first [`HEAD`] bytes, which are read when a
+/// file on disk is opened.
+fn files_with_data_far_in() -> [(&'static str, Vec<u8>); 5] {
+    let bmp = |mut file: Vec<u8>| {
+        let at = usize::from(u16::from_le_bytes([file[10], file[11]]));
+        file[10..14].copy_from_slice(&((at + HEAD) as u32).to_le_bytes());
+        longer(file, at, [0; 2])
+    };
+    // 32,768 colors more than the pixels use.
+    let mut targa = [targa(9, 8, 1), packets(|i| vec![(i % 32) as u8])].concat();
+    targa[5..7].copy_from_slice(&((32 + HEAD / 2) as u16).to_le_bytes());
+    let mut pixar = pixar(false);
+    for tile in pixar[512..584].as_chunks_mut::<8>().0 {
+        let at = u32::from_le_bytes([tile[0], tile[1], tile[2], tile[3]]);
+        if at > 0 {
+            tile[..4].copy_from_slice(&(at + HEAD as u32).to_le_bytes());
+        }
+    }
+    [
+        ("BMP", bmp(encoded(&picture().into(), image::ImageFormat::Bmp))),
+        ("run-length encoded BMP", bmp(run_length_bmp(&codes()))),
+        ("Targa", longer(targa, 18 + 3 + 64, [0; 2])),
+        // Runs of no pixels.
+        ("PCX", longer(pcx(true), 128, [0xc0, 0])),
+        ("Pixar", longer(pixar, 584, [0; 2])),
+    ]
+}
+
+/// One file of each format.
+fn files() -> [(&'static str, Vec<u8>); 5] {
+    [
+        ("BMP", encoded(&picture().into(), image::ImageFormat::Bmp)),
+        ("run-length encoded BMP", run_length_bmp(&codes())),
+        ("Targa", [targa(10, 16, 1), packets(|i| color(i).to_vec())].concat()),
+        ("PCX", pcx(true)),
+        ("Pixar", pixar(true)),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_on_disk_past_the_limit_is_not_held() {
+    let dir = tempfile::tempdir().unwrap();
+    for (what, bytes) in files_with_data_far_in() {
+        let path = dir.path().join("art.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = vectorcraft_doc::source::OpenFile::open(&path).unwrap();
+        let read = with_free(Some(1 << 40), None, || with_max_raster_alloc(LIMIT, || in_order::image(Source::File(&file)))).unwrap();
+        assert!(!file.is_held_whole(), "{what}");
+        let shown = pixels(&read);
+        assert!(shown == pixels(&raster_image(&bytes).unwrap()), "{what}");
+        assert_ne!(shown.get_pixel(0, 0), shown.get_pixel(19, 12), "{what}: more than one color");
+    }
+}
+
+#[test]
+fn a_read_in_bands_can_be_canceled_and_needs_the_memory_for_a_band() {
+    for (what, bytes) in files() {
+        let token = CancelToken::new();
+        token.cancel();
+        let canceled = scope(&token, None, || in_bands(&bytes));
+        assert!(matches!(canceled, Err(EngineError::Cancelled)), "{what}: {:?}", canceled.err());
+        let small = with_free(Some(SPARE_MEMORY), None, || with_max_raster_alloc(LIMIT, || raster_image(&bytes)));
+        assert_eq!(small.err().unwrap().to_string(), SourceError::Memory.to_string(), "{what}");
+    }
+}
+
+/// The parts of a file are found before the first band is read, and the read can be canceled then too.
+#[test]
+fn finding_the_bands_of_a_file_can_be_canceled() {
+    let token = CancelToken::new();
+    token.cancel();
+    let (palette, tiles) = (pcx(true), pixar(true));
+    let canceled = |e: Option<EngineError>| assert!(matches!(e, Some(EngineError::Cancelled)), "{e:?}");
+    scope(&token, None, || {
+        with_free(Some(1 << 40), None, || {
+            canceled(super::pcxread::Bands::new(Source::Borrowed(&palette)).err());
+            canceled(super::pxrread::Bands::new(Source::Borrowed(&tiles)).err());
+        });
+    });
+}
+
+/// An image read for its pixels within a number of bytes has to be whole, and so does one whose file is
+/// too short for the size it declares.
+#[test]
+fn a_finite_budget_or_a_short_file_still_refuses_the_image() {
+    let refused = |read: Result<RasterImage>| read.err().unwrap().to_string();
+    for (what, bytes) in files() {
+        let within = with_free(Some(1 << 40), None, || super::load::read_raster(&bytes, None, LIMIT));
+        assert!(refused(within).contains("too large to draw"), "{what}");
+    }
+    // 65,535 × 65,535 pixels of tiles that aren't stored.
+    let mut file = vec![0x80, 0xe8, 0, 0];
+    file.resize(416, 0);
+    file.extend([65_535u16, 65_535, 65_535, 65_535, 15, 2, 0, 1].map(u16::to_le_bytes).concat());
+    file.resize(520, 0);
+    assert!(refused(in_bands(&file)).contains("too large to draw"));
+}
+
+/// A 40 × 24 RGB TIFF in strips of eight rows, with another resolution across than down.
+fn turned_tiff(orientation: u16) -> Vec<u8> {
+    use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let img = image::RgbImage::from_fn(40, 24, |x, y| image::Rgb([(x * 6) as u8, (y * 10) as u8, (x + y) as u8]));
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<RGB8>(40, 24).unwrap();
+    image.rows_per_strip(8).unwrap();
+    image.resolution_unit(ResolutionUnit::Inch);
+    image.x_resolution(Rational { n: 300, d: 1 });
+    image.y_resolution(Rational { n: 150, d: 1 });
+    image.encoder().write_tag(Tag::Orientation, orientation).unwrap();
+    image.write_data(img.as_raw()).unwrap();
+    file.into_inner()
+}
+
+/// A strip takes 960 bytes, and the image 3,840 as RGBA.
+#[test]
+fn a_turned_tiff_past_the_limit_is_stored_as_it_is_shown() {
+    let open = |file: &[u8], disk| with_free(Some(1 << 40), Some(disk), || with_max_raster_alloc(1_000, || raster_image(file)));
+    for orientation in 1..=8 {
+        let file = turned_tiff(orientation);
+        let (parts, whole) = (open(&file, 1 << 40).unwrap(), raster_image(&file).unwrap());
+        let (size, ppi) = if orientation < 5 { ((40, 24), (300.0, 150.0)) } else { ((24, 40), (150.0, 300.0)) };
+        assert_eq!((parts.width, parts.height, parts.ppi), (size.0, size.1, Some(ppi)), "orientation {orientation}");
+        assert!(pixels(&parts) == pixels(&whole), "orientation {orientation}");
+        // The rows of an image that is upright or mirrored left to right are in order.
+        let full = open(&file, 2_879).err().map(|e| e.to_string());
+        assert_eq!(full, (orientation > 2).then(|| SourceError::Disk.to_string()), "orientation {orientation}");
+    }
+}

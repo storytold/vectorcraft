@@ -14,9 +14,10 @@ include!("../../engine/src/tests/support/cmd/fileio/tests_psdread_import.rs");
 #[test]
 fn layered_tiff_resource_scan_respects_allocation_allowance() {
     let bytes = layered_tiff(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255]);
-    let ((flat, _), tags) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
-    let flat = flat.to_rgb8();
-    let tags = tags.unwrap();
+    let tiff = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
+    assert!(!tiff.cut_short);
+    let flat = tiff.image.0.to_rgb8();
+    let tags = tiff.photoshop.unwrap();
     let resources = tiff_resource(true, 2000, b"Path", &[1, 2, 3]);
     let recover = |layers: &[u8], resources: Option<&[u8]>, allowance| psdread::tiff_layer_transparency(&flat, layers, resources, allowance);
     let recovered = recover(&tags.layers, Some(&resources), 1 << 30).unwrap();

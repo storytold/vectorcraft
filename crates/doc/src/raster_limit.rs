@@ -68,8 +68,13 @@ fn file_allowance(bytes: &[u8]) -> u64 {
 
 /// Checks that the build is outside the web app and that the file is long enough for `pixels` pixels.
 pub fn reads_in_parts(bytes: &[u8], pixels: u64) -> bool {
-    let held = (bytes.len() as u64).saturating_mul(pixels_per_byte(bytes) as u64);
-    !cfg!(target_family = "wasm") && pixels <= held.saturating_mul(MAX_EXPANSION / 4)
+    length_reads_in_parts((bytes.len() as u64).saturating_mul(pixels_per_byte(bytes) as u64), pixels)
+}
+
+/// [`reads_in_parts`] of a file of `len` bytes whose format has at least a byte for each pixel before
+/// it is compressed.
+pub fn length_reads_in_parts(len: u64, pixels: u64) -> bool {
+    !cfg!(target_family = "wasm") && pixels <= len.saturating_mul(MAX_EXPANSION / 4)
 }
 
 /// How many pixels a byte of the samples of image `bytes` holds: 8, 4 or 2 in a PNG, TIFF or PSD of
