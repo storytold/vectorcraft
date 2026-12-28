@@ -171,17 +171,6 @@ const OLDER_CAPTIONS: &[Older] = &[
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::assign_artboards", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::glyphs", places: 1 },
     Older { file: "crates/ui-egui/src/font_studio/window.rs", function: "Contents::spacing", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "body", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "contour_fields", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "draw_radios", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "draw_row", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "host_fields", places: 2 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "method_select", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "midpoints_select", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "presets_picker", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "spread_select", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/gradient.rs", function: "type_row", places: 1 },
-    Older { file: "crates/ui-egui/src/panels/separations.rs", function: "assign_rows", places: 1 },
 ];
 
 /// Fails when code goes around a shared method, or a function that keeps a direct call no longer has it.
