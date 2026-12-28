@@ -311,11 +311,18 @@ pub(crate) struct LeftOut {
     blend_steps: u64,
     /// [`effects::files_shown_unbaked`].
     files: u64,
+    /// [`effects::art_left_out`].
+    art: u64,
 }
 
 impl LeftOut {
     pub(crate) fn so_far() -> Self {
-        Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out(), files: effects::files_shown_unbaked() }
+        Self {
+            group_effects: effects::group_effects_left_out(),
+            blend_steps: effects::blend_steps_left_out(),
+            files: effects::files_shown_unbaked(),
+            art: effects::art_left_out(),
+        }
     }
 
     /// Whether baking has left out the steps of a blend since then.
@@ -342,18 +349,21 @@ impl LeftOut {
 /// tell already. [`effects::REPEATER_UNDISTORTED`] when placed files were taken into other art without
 /// the distortion of their Repeaters, which no writer sees, or else
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
-/// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys.
+/// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
+/// [`effects::ART_LEFT_OUT`] when the art of other live objects or of symbol instances did not fit.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
-    let mut blend_steps = now.blend_steps != before.blend_steps;
+    let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
+        art &= w != effects::ART_LEFT_OUT;
     }
     let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
-    left_out.into_iter().chain(blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT)).collect()
+    let others = [blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT), art.then_some(effects::ART_LEFT_OUT)];
+    left_out.into_iter().chain(others.into_iter().flatten()).collect()
 }
 
 /// Add [`left_out_warnings`] to `warnings`.
@@ -2541,6 +2551,21 @@ mod tests {
         {
             assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
         }
+    }
+
+    /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.
+    #[test]
+    fn art_left_out_is_warned_of_beside_a_distorted_repeater() {
+        use vectorcraft_render::effects::{ART_LEFT_OUT, REPEATER_UNDISTORTED};
+
+        use super::{LeftOut, left_out_warnings};
+
+        let now = LeftOut::so_far();
+        let before = LeftOut { art: now.art.wrapping_sub(1), ..now };
+        let warned = |before, given: &[&'static str]| left_out_warnings(before, given.iter().copied());
+        assert_eq!(warned(before, &[REPEATER_UNDISTORTED]), [ART_LEFT_OUT]);
+        assert_eq!(warned(before, &[ART_LEFT_OUT]), [""; 0]);
+        assert_eq!(warned(now, &[]), [""; 0]);
     }
 
     /// The image of a shadow on a wide brushed stroke is as large as its art, so it keeps the

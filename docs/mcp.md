@@ -14546,8 +14546,12 @@ reopen it. While another document is active, OK closes the dialog without saving
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
 objects together, with those of the envelopes, blends and repeats whose contents have geometry effects; each pass that
 flattens transparency for a print job, a PDF or an EPS, and each pass that makes the editing data for other apps in an
-`.ai`, PDF or EPS file, counts its own. A Repeater that does not fit is
-written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+`.ai`, PDF or EPS file, counts its own. Each copy that effects leave in the art counts: 100 copies of a path are 100
+objects. In an export that writes opacity masks, the objects in a mask count in each step and cell that draws it. The
+effects in the art of symbol instances outside these objects may make another 4,000,000, and a mask that several objects
+of a symbol share counts for each of them. A symbol instance, envelope, blend or repeat that does not fit can miss effects and copies, and the steps of a blend can differ from the
+canvas, with a warning in the reply. A distorted Repeater that does not fit is written without the distortion and without
+geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
 object is written without that effect too, and a compound shape as a group of its objects. Fills and strokes of the

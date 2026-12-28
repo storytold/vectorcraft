@@ -20,8 +20,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
-    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES,
+    REPEATER_LEFT, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{draws, has_plain_group_paint, member_shapes};
@@ -184,18 +184,21 @@ fn holds_members(n: &Node) -> bool {
 }
 
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
+/// effects in them ([`super::group_effects_left_out`]) and how many symbol instances and live objects were
+/// left as they are ([`super::art_left_out`]), and which blends were baked key by key
 /// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
 pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
     dropped: u64,
+    in_instances: (usize, usize),
 }
 
 impl Spent {
@@ -204,12 +207,14 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
             dropped: DROPPED_NODES.get(),
+            in_instances: super::made::in_instances(),
         }
     }
 
@@ -224,6 +229,7 @@ impl Spent {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);
             self.lost_since.1.iter().for_each(|id| lost.add(*id));
@@ -234,6 +240,7 @@ impl Spent {
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
         DROPPED_NODES.set(self.dropped);
+        super::made::set_in_instances(self.in_instances);
     }
 }
 
@@ -413,9 +420,9 @@ fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> 
 
 /// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
 /// are noted for the bake of `d` around it ([`ImageAdditions`]).
-pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
+pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
     let doc = std::ptr::from_ref::<Document>(d);
-    adjust_noting_images(d, n, None, &mut |key| {
+    adjust_noting_images(d, n, symbol_art, &mut |key| {
         ADDED_IMAGES.with_borrow_mut(|bakes| {
             if let Some(added) = bakes.iter_mut().rfind(|added| std::ptr::eq(added.doc, doc)) {
                 added.keys.insert(key.to_owned());
