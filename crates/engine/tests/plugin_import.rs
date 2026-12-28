@@ -666,6 +666,27 @@ fn a_file_that_may_be_built_in_is_read_in_parts_by_a_named_importer() {
     assert!(!fileio::imports_in_parts("art.other", b"head", 4, &named), "an extension it doesn't list");
 }
 
+/// A file that may be a plot by the bytes after its first ones isn't read further when an importer lists its
+/// extension: a canceled read isn't noticed.
+#[test]
+fn a_file_with_an_importer_s_extension_is_not_searched_for_a_plot() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let dir = tmp_dir("plotprolog");
+    let mut s = Session::new();
+    let prolog = "\x1b%-12345X@PJL COMMENT ".to_owned() + &"x".repeat(1 << 17);
+    let checked = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, &prolog).unwrap();
+        let file = fileio::OpenFile::open(&path).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        scope(&token, None, || fileio::file_opens_in_parts(&path_of(&path), &file, &json!({})))
+    };
+    echo(&mut s, "test.plotprolog", r#"["tpp"]"#);
+    assert!(matches!(checked("art.tpp"), Ok(false)));
+    assert!(matches!(checked("art.tpq"), Err(EngineError::Cancelled)));
+}
+
 /// A file past the importer's input limit whose start shows a built-in format opens as that format,
 /// whatever its extension; named, the importer's limit applies to it.
 #[test]

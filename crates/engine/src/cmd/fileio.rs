@@ -116,6 +116,7 @@ pub(crate) use export::{
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
+pub(crate) use load::format_in_parts;
 pub(crate) use load::import_svg;
 use load::is_loss_of;
 pub(crate) use load::is_placeholder;

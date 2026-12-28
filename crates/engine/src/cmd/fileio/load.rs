@@ -217,18 +217,22 @@ fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&
     if vectorcraft_freehand::is_freehand(bytes) {
         return format("freehand");
     }
-    // HP-GL has no signature: a file that starts with plotter instructions, named as one or with an
-    // extension no other format (text, the formats VectorCraft names as unsupported, and the files
-    // File › Open takes in other ways included) reads.
-    let ext = super::extension(name);
-    let other = by_name.is_some_and(|f| f.id != "hpgl")
-        || super::TEXT_EXTS.contains(&ext.as_str())
-        || super::unsupported(&ext).is_some()
-        || super::opens_as_other(&ext);
-    if !other && vectorcraft_cad::hpgl::is_hpgl(bytes) {
+    // HP-GL has no signature: a file that starts with plotter instructions.
+    if may_hold_plot(name) && vectorcraft_cad::hpgl::is_hpgl(bytes) {
         return format("hpgl");
     }
     by_name
+}
+
+/// Whether the file `name` is an HP-GL plot when it starts with plotter instructions: it is named as one or
+/// has an extension that no other format reads. Text, the formats VectorCraft names as unsupported and the
+/// files File › Open takes in other ways are other formats too.
+fn may_hold_plot(name: &str) -> bool {
+    let ext = super::extension(name);
+    super::formats::recognized_format(&ext).is_none_or(|f| f.id == "hpgl")
+        && !super::TEXT_EXTS.contains(&ext.as_str())
+        && super::unsupported(&ext).is_none()
+        && !super::opens_as_other(&ext)
 }
 
 /// The readable raster format behind a craft-image-codecs format.
@@ -1701,10 +1705,7 @@ fn readable<'a>(name: &str, file: FileSource<'a>, opts: &LoadOptions) -> Result<
 /// reader takes the parts it needs of one on disk. `None` for a file VectorCraft doesn't read.
 fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static Format>, FileSource<'a>)> {
     if let FileSource::File(open) = file {
-        let format = match read_in_parts(name, open.head()) {
-            Some(format) => Some(format),
-            None => cdr_past_head(name, open)?,
-        };
+        let format = format_in_parts(name, open)?;
         if format.is_some() {
             return Ok((format, file));
         }
@@ -1713,19 +1714,57 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
     Ok((detect(name, file.head()), file))
 }
 
+/// The format of the file `name` on disk when its reader takes parts of it: from its first bytes when they
+/// tell ([`read_in_parts`]), else from more of it ([`past_head`]).
+pub(crate) fn format_in_parts(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
+    match read_in_parts(name, file.head()) {
+        Some(format) => Ok(Some(format)),
+        None => past_head(name, file),
+    }
+}
+
+/// The format of the file `name` for one whose first bytes don't tell it, when its reader takes parts of
+/// it: a `.cdr` drawing ([`cdr_past_head`]) or an HP-GL plot ([`plot_past_head`]). `None` for any other
+/// file and for one that can't be read here, which a read of the whole file reports. An error for a file
+/// that changed, or whose read was canceled.
+pub(super) fn past_head(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
+    let found = match cdr_past_head(name, file) {
+        Ok(None) => plot_past_head(name, file),
+        found => found,
+    };
+    match found {
+        Ok(format) => Ok(format.filter(|format| format.reader.takes_parts())),
+        Err(SourceError::Memory | SourceError::Disk | SourceError::Io(_)) => Ok(None),
+        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+    }
+}
+
 /// The format of the `.cdr` drawing or `.cdt` template `name`, for one that its first bytes don't tell:
 /// a zipped drawing, whose directory is at the end of the file, and one of version 1 or 2, whose header
-/// gives offsets into the whole file. `None` for any other file and for one that can't be read here,
-/// which a read of the whole file reports.
-pub(super) fn cdr_past_head(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
+/// gives offsets into the whole file. `None` for any other file.
+fn cdr_past_head(name: &str, file: &reader::OpenFile) -> std::result::Result<Option<&'static Format>, SourceError> {
     if !file.head().starts_with(b"PK\x03\x04") && !file.head().starts_with(b"WL") {
         return Ok(None);
     }
-    match super::cdr::is_cdr_file(file) {
-        Ok(true) => Ok(cdr_format(name).filter(|format| format.reader.takes_parts())),
-        Ok(false) | Err(SourceError::Memory | SourceError::Disk | SourceError::Io(_)) => Ok(None),
-        Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
+    Ok(super::cdr::is_cdr_file(file)?.then(|| cdr_format(name)).flatten())
+}
+
+/// The HP-GL format for the plot `name` whose first bytes end before its format check does, such as one
+/// with a long prolog of printer commands. `None` for any other file.
+fn plot_past_head(name: &str, file: &reader::OpenFile) -> std::result::Result<Option<&'static Format>, SourceError> {
+    let head = file.head();
+    let is_other = |format: Option<&Format>| format.is_some_and(|format| format.id != "hpgl");
+    // A shorter head is the whole file, which `read_in_parts` checks.
+    if head.len() < vectorcraft_doc::source::HEAD
+        || !may_hold_plot(name)
+        || is_other(detect(name, head))
+        || is_other(detect_prefix(name, head))
+        || may_be_jpeg_ls(name, head)
+    {
+        return Ok(None);
     }
+    let named = super::formats::recognized_format(&super::extension(name)).is_some();
+    Ok(vectorcraft_cad::hpgl::file_is_hpgl(FileSource::File(file), named)?.then(|| format("hpgl")).flatten())
 }
 
 /// Reads a `.cdr` drawing or a `.cdt` template: of a file on disk, the parts that the drawing needs.

@@ -277,13 +277,13 @@ pub(crate) fn place_in_parts(p: &Value, cmd: &str) -> Result<Option<OpenFile>> {
     if named(p, cmd)?.is_some() {
         return Ok(None);
     }
+    let Some(file) = super::reader::in_parts(path, &Value::Null)?.filter(|file| !opens_as_text(path, file.head())) else { return Ok(None) };
     // The name alone doesn't tell a native file from a zipped `.cdr` drawing, whose directory is at its end.
-    let takes = |file: &OpenFile| {
-        let head = file.head();
-        let format = super::load::read_in_parts(path, head).filter(|_| !opens_as_text(path, head));
-        format.is_some_and(|format| if stays_on_disk(format.id) { file.len() > MAX_HELD_DRAWING } else { copy && is_native(path, head) })
-    };
-    Ok(super::reader::in_parts(path, &Value::Null)?.filter(takes))
+    let takes = super::load::format_in_parts(path, &file)?.is_some_and(|format| match format.id {
+        id if stays_on_disk(id) => file.len() > MAX_HELD_DRAWING,
+        _ => copy && is_native(path, file.head()),
+    });
+    Ok(takes.then_some(file))
 }
 
 /// The most bytes of a DXF or DWG drawing that Place, and the import options that Open and Place ask for, hold

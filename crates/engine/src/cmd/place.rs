@@ -633,7 +633,9 @@ fn load_in_parts(p: &Value, cmd: &str, board: Option<Rect>, file: &fileio::OpenF
     #[cfg(not(target_arch = "wasm32"))]
     fileio::may_read(path)?;
     let name = fileio::file_name(path);
-    let format = fileio::detect(path, file.head()).ok_or_else(|| bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads")))?;
+    // A file that can't be read far enough to tell has the format that its first bytes and its name give.
+    let format = fileio::format_in_parts(path, file)?.or_else(|| fileio::detect(path, file.head()));
+    let format = format.ok_or_else(|| bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads")))?;
     let page = page_param(p, cmd)?;
     let opts = place_options(p, cmd, board)?;
     if opts.layer_comp.is_some() {
@@ -1962,8 +1964,7 @@ impl PlaceJob {
             KeptFile::OnDisk(file) => FileSource::File(file),
         };
         let reads = if format == "hpgl" {
-            // Of a plot on disk, the first bytes told the format when it was opened.
-            vectorcraft_cad::hpgl::is_named_hpgl(source.head())
+            vectorcraft_cad::hpgl::file_is_hpgl(source, true).unwrap_or(false)
         } else {
             vectorcraft_cad::info_of(source).is_ok()
         };

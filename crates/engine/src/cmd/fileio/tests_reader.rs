@@ -1021,11 +1021,16 @@ fn a_plot_file_opens_from_disk_without_being_held_whole() {
     assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
 }
 
+/// Printer commands with a comment of `len` bytes, which end where a plot's instructions start.
+fn plot_prolog(len: usize) -> String {
+    format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\n", "x".repeat(len))
+}
+
 /// A plot has no signature. When the first bytes of a file end within the instructions that tell one,
-/// after a long prolog, the whole file tells its format.
+/// after a long prolog, the bytes after them tell its format.
 #[test]
-fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_whole_file() {
-    let prolog = |len: usize| format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\nIN;", "x".repeat(len));
+fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_bytes_after_them() {
+    let prolog = |len: usize| plot_prolog(len) + "IN;";
     let frame = prolog(0).len();
     let head = |text: String| text.into_bytes().into_iter().chain(b"SP1;PD1016,0;".repeat(HEAD)).take(HEAD).collect::<Vec<u8>>();
     let (short, long) = (head(prolog(100)), head(prolog(HEAD - frame)));
@@ -1048,12 +1053,50 @@ fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_whole_file() 
     assert!(!opens_in_parts("art.vectorcraft", b"IN;SP1;PD1016,0;", &Value::Null));
     assert!(!opens_in_parts("graph.plt", b"set terminal png\n", &Value::Null));
     let dir = TempDir::new("reader-prolog");
-    for (rest, opens) in [("SP1;PD1016,0;", true), ("Hello, world;", false)] {
-        let path = dir.join("part.prn");
-        std::fs::write(&path, [&long, rest.as_bytes()].concat()).unwrap();
-        let opened = Session::new().execute("document.open", &json!({"path": path.to_string_lossy()}));
-        assert_eq!(opened.is_ok(), opens, "{rest}: {opened:?}");
+    // The prolog ends past the first bytes in the last file.
+    let past = plot_prolog(HEAD) + "SI0.2,0.3;";
+    for (start, rest, names) in [
+        (&long[..], "SP1;PD1016,0;", &["part.plt", "part.prn"][..]),
+        (&long[..], "Hello, world;", &[][..]),
+        (past.as_bytes(), "SP1;PD1016,0;", &["part.plt"][..]),
+    ] {
+        for name in ["part.plt", "part.prn"] {
+            let path = dir.join(name);
+            std::fs::write(&path, [start, rest.as_bytes()].concat()).unwrap();
+            let opens = names.contains(&name);
+            let path = path.to_string_lossy();
+            let file = OpenFile::open(std::path::Path::new(&*path)).unwrap();
+            assert_eq!(file_opens_in_parts(&path, &file, &Value::Null).unwrap(), opens, "{name}: {rest}");
+            assert!(!file.is_held_whole(), "{name}: {rest}");
+            let on_disk = |held: Source<'_>| Ok(matches!(held, Source::File(_)));
+            assert_eq!(read_library_file(&path, None, on_disk).unwrap(), opens, "{name}: {rest}");
+            FILES_READ.with(|r| r.borrow_mut().clear());
+            let mut s = Session::new();
+            let opened = s.execute("document.open", &json!({"path": path}));
+            assert_eq!(opened.is_ok(), opens, "{name}: {rest}: {opened:?}");
+            // Only a file that isn't a plot is read whole.
+            assert_eq!(FILES_READ.with(|r| r.take()).is_empty(), opens, "{name}: {rest}");
+            // The layer and the line.
+            assert_eq!(s.doc().map_or(0, |d| d.doc.node_count()), if opens { 2 } else { 0 }, "{name}: {rest}");
+        }
     }
+}
+
+/// A plot whose format check is canceled, or whose file is cut short by then, is not taken for another file.
+#[test]
+fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
+    let dir = TempDir::new("reader-prolog-changed");
+    let path = dir.join("part.prn");
+    std::fs::write(&path, plot_prolog(HEAD) + "IN;SP1;PD1016,0;").unwrap();
+    let name = path.to_string_lossy();
+    let file = OpenFile::open(&path).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    let opens = scope(&token, None, || file_opens_in_parts(&name, &file, &Value::Null));
+    assert!(matches!(opens, Err(EngineError::Cancelled)), "{opens:?}");
+    std::fs::File::options().write(true).open(&path).unwrap().set_len(HEAD as u64).unwrap();
+    let error = file_opens_in_parts(&name, &file, &Value::Null).unwrap_err();
+    assert_eq!(error.to_string(), SourceError::Changed.to_string());
 }
 
 #[test]
@@ -1464,12 +1507,13 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
 }
 
 /// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
-/// read again for the object it replaces too.
+/// read again for the object it replaces and one whose first bytes are all prolog too.
 #[test]
 fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
     let (dir, plot) = plot_file(1 << 20);
     let plot = std::fs::read(plot).unwrap();
-    for (id, bytes) in metafiles().into_iter().chain([("plt", plot)]) {
+    let after_prolog = [plot_prolog(HEAD).as_bytes(), &plot].concat();
+    for (id, bytes) in metafiles().into_iter().chain([("plt", plot), ("prn", after_prolog)]) {
         assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{id}: {} bytes", bytes.len());
         let name = format!("art.{id}");
         let path = dir.join(&name);
