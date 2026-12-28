@@ -401,7 +401,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
-    (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "search"),
+    (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "dc-find-replace-art"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
