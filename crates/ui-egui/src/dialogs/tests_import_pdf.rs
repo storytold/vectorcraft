@@ -107,6 +107,44 @@ fn click_page_footer_ok(app: VectorcraftApp, dismiss: bool) -> egui_kittest::Har
     h
 }
 
+/// The choices stand beside the page preview, and under it in a narrow window. In a short one the dialog scrolls to
+/// them.
+#[test]
+fn the_choices_go_under_the_preview_in_a_narrow_window() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let last = "Import PDF pages as links";
+    let pages = |size: egui::Vec2| {
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.exact_window(size);
+        io::open_bytes(&mut panel.app(), "three.pdf", &three_pages(), None).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        panel
+    };
+    let is_whole = |panel: &Panel| {
+        let whole = panel.rect_role(last, Role::CHECK_BOX);
+        panel.seen_rect_role(last, Role::CHECK_BOX).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+    };
+    for (width, beside) in [(1200.0, true), (420.0, false)] {
+        let panel = pages(egui::vec2(width, 1200.0));
+        let turn = panel.rect_role("Last Page", Role::BUTTON);
+        let crop = panel.rect_role("Crop To", Role::COMBO_BOX);
+        assert_eq!(crop.left() >= turn.right(), beside, "a window {width} wide: {turn:?} {crop:?}");
+        assert_eq!(crop.top() >= turn.bottom(), !beside, "a window {width} wide: {turn:?} {crop:?}");
+        assert!(is_whole(&panel), "a window {width} wide");
+    }
+
+    let mut panel = pages(egui::vec2(420.0, 360.0));
+    assert!(!is_whole(&panel), "the check box is below the short window");
+    panel.reveal(last);
+    panel.frame();
+    assert!(is_whole(&panel), "the dialog scrolls to the check box");
+}
+
 #[test]
 fn pdf_page_footer_ok_opens_the_chosen_range() {
     let mut app = app();
