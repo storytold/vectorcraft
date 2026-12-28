@@ -156,6 +156,39 @@ fn a_placing_importer_places_one_group_as_one_undo_step() {
     assert_eq!((&undone.3["layers"], &undone.3["history"]), (&before.3["layers"], &before.3["history"]));
 }
 
+#[test]
+fn a_placing_importer_reads_a_range_in_place_mode() {
+    let mut s = with_document();
+    let manifest = placing("test.place.parts", r#"["tpp"]"#).replace(r#""place":true"#, r#""place":true,"api":10,"readsParts":true"#);
+    let head = b"header";
+    // Look for the two overlapping halves of `"mode":"place"` in the parameters.
+    let first = format!(
+        r#"(local $i i32) (local $last i32)
+    (if (i32.lt_u (local.get $pl) (i32.const 14)) (then (return (i64.const -1))))
+    (local.set $i (local.get $pp))
+    (local.set $last (i32.add (local.get $pp) (i32.sub (local.get $pl) (i32.const 14))))
+    (block $found
+      (loop $scan
+        (br_if $found (i32.and
+          (i64.eq (i64.load (local.get $i)) (i64.const {}))
+          (i64.eq (i64.load offset=6 (local.get $i)) (i64.const {}))))
+        (if (i32.eq (local.get $i) (local.get $last)) (then (return (i64.const -1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))"#,
+        i64::from_le_bytes(*b"\"mode\":\""),
+        i64::from_le_bytes(*b":\"place\""),
+    );
+    install(&mut s, &tpl::returning_part(&manifest, &first, head.len() as u64, ART.len()));
+    let bytes = [head.as_slice(), ART.as_bytes()].concat();
+    let r = place(&mut s, "Drawing.tpp", &bytes, json!({"importer": "plugin.test.place.parts"})).unwrap();
+    assert_eq!(r["format"], "plugin.test.place.parts");
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1);
+    let (name, kids, _) = object(&s, ids[0].as_u64().unwrap());
+    assert_eq!(name.as_deref(), Some("Drawing.tpp"));
+    assert_eq!(kids, [Some("A".to_string()), Some("B".to_string())]);
+}
+
 /// `rect` fits the group in with its aspect, Template puts it on a new template layer, Replace swaps
 /// the selected object at its center and stacking place, and `file.place.info` and the place cursor
 /// read the file the same way.

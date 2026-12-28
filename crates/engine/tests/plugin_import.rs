@@ -497,6 +497,70 @@ fn sparse(path: &std::path::Path, head: &[u8], at: u64) {
     file.write_all(RECT.as_bytes()).unwrap();
 }
 
+/// A file that changes after the importer's last read opens nothing, though every read succeeded.
+#[test]
+fn a_change_after_the_last_import_read_prevents_opening() {
+    use std::io::Write as _;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{HEAD, READ_STEP, SourceError};
+
+    let mut s = Session::new();
+    let dir = tmp_dir("parts-changed");
+    let path = dir.join("drawing.vcpartchange");
+    let len = 1 << 20;
+    let mut bytes = vec![b' '; HEAD + len + 1];
+    bytes[HEAD..HEAD + RECT.len()].copy_from_slice(RECT.as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    install(&mut s, &tpl::returning_part(&in_parts("test.parts.changed", "vcpartchange"), "", HEAD as u64, len));
+    let changed = path.clone();
+    let sink: ProgressSink = Rc::new(move |done, total, what| {
+        // The prefix is too short to report progress. The importer reads one range,
+        // and its report comes after that range has been read.
+        if what == READ_STEP && done < total {
+            std::fs::OpenOptions::new().append(true).open(&changed).unwrap().write_all(b"x").unwrap();
+        }
+    });
+    let e = scope(&CancelToken::new(), Some(sink), || {
+        s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.parts.changed"}))
+    })
+    .unwrap_err();
+    assert_eq!(e.to_string(), SourceError::Changed.to_string());
+    assert!(s.documents().is_empty());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64 + 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script reads no file past the input limit, also with an importer that reads it in parts, named or
+/// chosen by the extension.
+#[test]
+fn scripted_open_refuses_a_large_file_even_when_the_importer_reads_in_parts() {
+    let mut s = Session::new();
+    let dir = tmp_dir("parts-script");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let at = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 + 7;
+    let path = dir.join("big.vcpartscript");
+    // No built-in format has this start or extension, so app.open chooses the importer.
+    sparse(&path, b"TSS", at);
+    install(&mut s, &tpl::returning_part(&in_parts("test.parts.script", "vcpartscript"), "", at, RECT.len()));
+    let script = dir.join("main.jsx");
+    let quoted = serde_json::to_string(&path_of(&path)).unwrap();
+    let params = json!({"path": path_of(&script)});
+    std::fs::write(&script, format!("Folder.userData; vc.run('document.open', {{path: {quoted}, importer: 'plugin.test.parts.script'}});")).unwrap();
+    let e = s.execute("script.run", &params).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    assert!(s.documents().is_empty());
+
+    std::fs::write(&script, format!("Folder.userData; app.open(new File({quoted}));")).unwrap();
+    let e = s.execute("script.run", &params).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    assert!(s.documents().is_empty());
+
+    let opened = s.execute("document.open", &json!({"path": path_of(&path), "importer": "plugin.test.parts.script"})).unwrap();
+    assert_eq!(opened["format"], "plugin.test.parts.script");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An importer that reads its file in parts opens a file at a path past the input limit, by its
 /// extension or named. The limit applies to the same file given as data.
 #[test]

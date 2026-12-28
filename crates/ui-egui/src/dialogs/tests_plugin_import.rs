@@ -245,6 +245,48 @@ fn a_file_an_importer_reads_in_parts_stays_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Without a way to leave a file on disk, or when that fails, a file is read whole and the importer
+/// reads its ranges from memory.
+#[test]
+fn an_importer_reads_small_files_when_the_source_service_is_unavailable() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::source::SourceError;
+
+    let dir = tmp_dir("parts-fallback");
+    let mut app = app();
+    let manifest = r#"{"id":"test.ui.partsfallback","name":"Parts","version":"1","kind":"importer","api":10,"extensions":["tub"],"readsParts":true}"#;
+    let head = b"header";
+    install(&mut app, &tpl::returning_part(manifest, "", head.len() as u64, RECT.len()));
+    let bytes = [head.as_slice(), RECT.as_bytes()].concat();
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(move |path| {
+        log.borrow_mut().push(path.to_string());
+        std::fs::read(path).map_err(|e| e.to_string())
+    }));
+    for (case, count) in [("missing", 0), ("io-error", 2)] {
+        app.services.open_source =
+            if case == "missing" { None } else { Some(Box::new(|_| Err(SourceError::Io(std::io::Error::other("source unavailable"))))) };
+        let path = |kind| {
+            let path = dir.join(format!("{case}-{kind}.tub"));
+            std::fs::write(&path, &bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (named, automatic) = (path("named"), path("automatic"));
+        let r = app.run("file.openWith", json!({"importer": "plugin.test.ui.partsfallback", "path": named})).unwrap();
+        assert_eq!(r["format"], "plugin.test.ui.partsfallback");
+        assert_eq!(app.session.documents().len(), count + 1);
+        assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+        let r = crate::io::open_path(&mut app, &automatic).unwrap();
+        assert_eq!(r["format"], "plugin.test.ui.partsfallback");
+        assert_eq!(app.session.documents().len(), count + 2);
+        assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+        assert_eq!(reads.take(), [named, automatic]);
+    }
+    app.run("plugin.remove", json!({"id": "test.ui.partsfallback"})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Where only the start of a file can be read and the FreeHand limit is below the importers' (32-bit
 /// builds), here 8 bytes, a longer file of an importer's extension is read up to the importer's
 /// limit and refused past it, a FreeHand drawing is refused after the first read, and other files are read whole.

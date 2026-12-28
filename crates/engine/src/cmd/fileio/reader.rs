@@ -129,9 +129,9 @@ pub fn opens_in_parts(name: &str, head: &[u8], p: &serde_json::Value) -> bool {
 
 /// Whether the file `name` of `len` bytes, which starts with `head`, opens with `document.open`'s
 /// params `p` through an importer plug-in whose manifest sets `readsParts`, so its caller can leave it
-/// on disk ([`FileInput::File`]). Without `importer` in `p`, a file of at most the importers' input
-/// limit is read whole, which tells whether a built-in format reads it. Templates open without
-/// importers.
+/// on disk ([`FileInput::File`]). Without `importer` in `p`, a file of at most 64 KiB can stay on
+/// disk because its first bytes contain the whole file. A file over 64 KiB and up to 128 MiB is
+/// held in memory to check for a built-in format. Templates open without importers.
 pub fn imports_in_parts(name: &str, head: &[u8], len: u64, p: &serde_json::Value) -> bool {
     super::importer::takes_parts(name, head, len, p)
 }

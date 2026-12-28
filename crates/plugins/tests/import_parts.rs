@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use serde_json::json;
-use vectorcraft_doc::cancel::{CancelToken, scope};
-use vectorcraft_doc::source::{HEAD, OpenFile, Source, SourceError};
+use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+use vectorcraft_doc::source::{HEAD, OpenFile, READ_STEP, Source, SourceError};
 use vectorcraft_plugins::host::{FILE_BAD_HANDLE, FILE_BAD_OFFSET, FILE_OUTSIDE_MEMORY, FILE_TOO_LARGE};
 use vectorcraft_plugins::import::{self, MAX_INPUT_BYTES, Mode};
 use vectorcraft_plugins::picked::MAX_FILE_READ;
@@ -93,7 +93,7 @@ fn an_importer_reads_ranges_of_its_file() {
 }
 
 /// A buffer outside memory, one over the limit of a call and a negative offset are errors the plug-in
-/// sees, and so is a read from its start function, which runs before the file is given.
+/// sees. The start function and the allocator cannot read the file before `vc_run`.
 #[test]
 fn bad_reads_are_refused_with_their_own_codes() {
     let first = [
@@ -106,7 +106,11 @@ fn bad_reads_are_refused_with_their_own_codes() {
     .concat();
     let early = expect("(i64.const 0) (i32.const 0x3000) (i32.const 4)", FILE_BAD_HANDLE);
     let start = format!("{} (func $early {early}) (start $early)", tpl::IMPORT_READ);
+    // The empty input allocation asks for one byte. The parameters ask for more.
+    let alloc = "(local $old i32)";
     let text = tpl::returning_part(MANIFEST, &first, 0, LINE.len()).replacen(tpl::IMPORT_READ, &start, 1);
+    let (before, after) = text.split_once(alloc).expect("test allocator");
+    let text = format!("{before}{alloc} (if (i32.gt_u (local.get $n) (i32.const 1)) (then {early})){after}");
     assert_eq!(run(&load(&text).unwrap(), Source::Borrowed(LINE.as_bytes())), Ok(1), "every read returned what it should");
 }
 
@@ -169,6 +173,40 @@ fn a_changed_file_and_cancel_end_the_run() {
     assert_eq!(scope(&token, None, || run(&p, Source::File(&open))), Err(Error::Cancelled));
     std::fs::File::options().write(true).open(&path).unwrap().set_len(3).unwrap();
     assert_eq!(run(&p, Source::File(&open)), Err(Error::Io(SourceError::Changed.to_string())));
+}
+
+#[test]
+fn cancel_stops_a_multi_slice_read() {
+    use std::{cell::Cell, rc::Rc};
+
+    let size: usize = 5 << 20;
+    let dir = Dir::new("cancel-read");
+    let path = dir.file(&vec![0; size]);
+    // A trap after the only read detects a return to the module after cancellation.
+    let body = format!("(drop (call $vc_import_read (i64.const 0) (i32.const 0) (i32.const {size}))) unreachable");
+    let p = load(&tpl::module(MANIFEST, &body, tpl::IMPORT_READ, (size / (1 << 16)) as u32)).unwrap();
+    for cancel_on_last_slice in [false, true] {
+        let open = OpenFile::open(&path).unwrap();
+        let token = CancelToken::new();
+        let pressed = token.clone();
+        let last = Rc::new(Cell::new(0));
+        let seen = last.clone();
+        let sink: ProgressSink = Rc::new(move |done, total, what| {
+            if what == READ_STEP {
+                seen.set(done);
+                if !cancel_on_last_slice || done == total {
+                    pressed.cancel();
+                }
+            }
+        });
+        assert_eq!(scope(&token, Some(sink), || run(&p, Source::File(&open))), Err(Error::Cancelled));
+        assert!(token.is_cancelled());
+        if cancel_on_last_slice {
+            assert_eq!(last.get(), size as u64);
+        } else {
+            assert!((1..size as u64).contains(&last.get()), "the read stopped before its last slice");
+        }
+    }
 }
 
 /// The bytes a run reads cost instructions, so a run that can't pay for them ends.

@@ -598,7 +598,8 @@ defaults):
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
-| Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) ; none for a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10), 16 MiB per `vc_import_read` call | the file doesn't open; a larger file named by `path` is not read past that |
+| Import input | The limit is 128 MiB (`vectorcraft_plugins::import::MAX_INPUT_BYTES`). It does not apply to a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10). | A file over the limit does not open. If it was given by `path`, the host reads at most 128 MiB of it. |
+| Import read | Each `vc_import_read` call can request up to 16 MiB. | A request over the limit returns `-3`. |
 | Call depth | 1,024 frames | trap |
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
@@ -1189,10 +1190,11 @@ the ranges it needs with a host import from module `env`:
   document opens.
 - A read costs an instruction for each 64 bytes it copies. The time budget and Cancel are checked with each MiB. The run
   gets instructions for the size of the file as any import does, counting at most 128 MiB of it.
-- In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk, whatever its size, and
-  so do `document.open {"path"}` and File › Open for a file over 128 MiB. A smaller file is held in memory when no
-  importer is named, because all of it is searched for a built-in format first. The importer reads its ranges the same
-  way.
+- In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk at any size.
+  Without a named importer, `document.open {"path"}` and File › Open also leave a file of at most 64 KiB on disk.
+  The first bytes already contain the whole file. Files over 64 KiB and up to 128 MiB are held in memory so the whole
+  file can be checked for a built-in format. Files over 128 MiB stay on disk when the first 64 KiB are enough to choose
+  the importer. The importer reads ranges the same way in either case.
 - A file given as data (`dataBase64`), placed, or opened in the web app is held in memory, and the 128 MiB limit applies
   to it. A script's `document.open` reads no file over 128 MiB.
 - For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
@@ -1396,9 +1398,9 @@ or the document's contents.
   refused when the plug-in is installed. It asks for no permission beyond `import.read`: the importer is given the file
   and its parameters alone, and the host places what it returns. Hosts from before the key ignore it, so there the
   importer opens its files and places none.
-- `readsParts` (importers at `api` 10 only): `true` for an importer that [reads its file in
-  parts](#reading-a-file-in-parts-api-level-10); `false`, the default, hands it the whole file. A value that isn't
-  `true` or `false`, or the key on another kind or below `api` 10, is refused when the plug-in is installed.
+- `readsParts` lets an importer at `api` 10 [read its file in parts](#reading-a-file-in-parts-api-level-10) when set
+  to `true`. The default is `false`, which gives the importer the whole file. The host accepts `false` on any kind and
+  API level. It refuses `true` on another kind or below `api` 10 and refuses values that are not booleans.
 - `commands` (filters and live effects; not heavy filters): up to 32 commands of the plug-in's own
   ([Commands](#commands)), each `{"id": "grow", "label": "Grow", "params"?: {…}, "menu"?: {…}}`. An `id` is 1–32
   characters from `a-z 0-9 _` that starts with a letter, and appears once. A `label` is 1–64 printable characters;
