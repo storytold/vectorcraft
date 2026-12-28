@@ -1975,6 +1975,8 @@ impl Session {
     /// the art is placed against the artboard under `at` as it is when [`Session::place_read`]
     /// places it.
     pub fn prepare_place(&self, params: &Value) -> Result<PlaceJob> {
+        let spec = super::find_command(PLACE).ok_or_else(|| super::params::unknown_command(PLACE))?;
+        super::params::check_file_values(PLACE, spec.params, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(PLACE.into(), why))?;
         prepare(self, params)
     }

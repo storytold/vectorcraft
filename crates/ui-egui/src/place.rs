@@ -332,7 +332,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     if builtin && p.get("text").is_none() && crate::dialogs::text_import::is_text(&p) {
         return Ok(crate::dialogs::text_import::open(app, &p));
     }
-    if p.get("path").is_none() && p.get("dataBase64").is_none() {
+    // Beside a list of files, a null `path` or `dataBase64` is one left out.
+    let left_out = |key: &str| p.get(key).is_none_or(|v| v.is_null() && paths.is_some());
+    if left_out("path") && left_out("dataBase64") {
         let Some(paths) = paths else { return Ok(pick(app, &p)) };
         let files: Vec<Value> = paths.into_iter().map(|path| with_importer(json!({ "path": path }), &p)).collect();
         if files.is_empty() {

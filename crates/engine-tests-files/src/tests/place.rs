@@ -346,6 +346,10 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
         assert!(expected.contains(message), "{expected}");
         assert_eq!(s.prepare_place_queue(&q).err().map(|e| e.to_string()), Some(expected));
     }
+    let q = json!({"path": "red.png", "dataBase64": 5});
+    let expected = s.execute("file.place", &q).unwrap_err().to_string();
+    assert!(expected.contains("`dataBase64` must be a string"), "{expected}");
+    assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
 /// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with

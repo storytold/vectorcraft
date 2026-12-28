@@ -5034,7 +5034,8 @@ and `name` beside it; `paths` and `files` are lists. A value of another type, su
 (`` `path` must be a string ``) in every command, the app's own included: the command doesn't run as if the key were left
 out. Two values are left to the command: an explicit `null`, which some file commands (`document.open`) read as the key
 left out, and a plug-in parameter given at the top level of `plugin.run` or one of the plug-in's own commands. The
-plug-in's manifest defines the types of its parameters.
+plug-in's manifest defines the types of its parameters. The same types are read in the file an effect's params name
+(`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
 
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
 (`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`

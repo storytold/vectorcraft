@@ -3,7 +3,7 @@ use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
-use vectorcraft_engine::cmd::params::check_file_values;
+use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
 pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
 
 use super::invoke::open_menu_dialog;
@@ -117,7 +117,7 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
 pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Value) -> Result<(), String> {
     let id = engine_command(id);
     if UI_COMMANDS.iter().any(|c| c.0 == id) {
-        return check_files(id, params);
+        return check_files(id, params, false);
     }
     session.check_params(id, params).map_err(|e| e.to_string())
 }
@@ -131,17 +131,21 @@ fn engine_command(id: &str) -> &str {
     }
 }
 
-/// [`check_params`] for a command the app runs, in full when `full`, and only its file values ([`check_files`]) otherwise.
+/// [`check_params`] for a command the app runs, in full when `full`, and only its file values ([`check_files`]) otherwise and
+/// for a saved step that is played.
 pub(crate) fn check_call(session: &vectorcraft_engine::Session, id: &str, params: &Value, full: bool) -> Result<(), String> {
-    if full { check_params(session, id, params) } else { check_files(engine_command(id), params) }
+    let saved = session.replaying();
+    if full && !saved { check_params(session, id, params) } else { check_files(engine_command(id), params, saved) }
 }
 
-/// The files and folders `params` of command `id` name are of the type the command reads ([`check_file_values`]).
-fn check_files(id: &str, params: &Value) -> Result<(), String> {
+/// The files and folders `params` of command `id` name are of the type the command reads ([`check_file_values`], and
+/// [`check_saved_file_values`] when they are those of a `saved` step).
+fn check_files(id: &str, params: &Value, saved: bool) -> Result<(), String> {
     // `file.place` passes its params on to the engine command of that id, whose description names them all.
     let engine = vectorcraft_engine::find_command(id).map(|spec| spec.params);
     let Some(doc) = engine.or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3)) else { return Ok(()) };
-    check_file_values(id, doc, params).map_err(|e| match e {
+    let checked = if saved { check_saved_file_values(id, doc, params) } else { check_file_values(id, doc, params) };
+    checked.map_err(|e| match e {
         // As the UI's own commands word their errors.
         EngineError::BadParams { msg, .. } => msg,
         e => e.to_string(),

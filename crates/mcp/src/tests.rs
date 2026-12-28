@@ -1407,6 +1407,11 @@ fn headless_file_tools_send_paths_as_given() {
     call(&mut s, 3, "export", json!({"path": "rel/out.png"}));
     call(&mut s, 4, "export", json!({"format": "svg", "options": {"path": "rel/opt.svg"}}));
     call(&mut s, 5, "screenshot", json!({"path": "rel/shot.png"}));
+    // A path that is not a string is refused before anything is sent.
+    for tool in ["save_file", "screenshot"] {
+        let r = call(&mut s, 6, tool, json!({"path": ["rel/a.svg"]}));
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+    }
     let seen = seen.borrow();
     assert_eq!(seen.len(), 5, "{seen:?}");
     assert_eq!(seen[0]["path"], "rel/in.svg");

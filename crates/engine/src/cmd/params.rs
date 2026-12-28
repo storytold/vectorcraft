@@ -357,11 +357,22 @@ fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static st
 /// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
 /// manifests define parameter types for `plugin.run` and the plug-in's own commands.
 pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |_| true)
+}
+
+/// [`check_file_values`] for a saved step that is played: a key `doc` doesn't name is one the
+/// command no longer reads, and passes.
+pub fn check_saved_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |key| takes_key(doc, key))
+}
+
+/// [`check_file_values`] for the keys `checked` picks.
+fn check_file_values_of(id: &str, doc: &'static str, params: &Value, checked: impl Fn(&str) -> bool) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if id == "plugin.run" || super::plugin::is_command_id(id) {
         return Ok(());
     }
-    for (key, v) in given {
+    for (key, v) in given.iter().filter(|(key, _)| checked(key)) {
         let wrong = match file_value_type(id, doc, key) {
             _ if v.is_null() => None,
             Some("a list") if v.is_array() => None,

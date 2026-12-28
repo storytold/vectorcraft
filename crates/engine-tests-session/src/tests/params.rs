@@ -159,6 +159,7 @@ fn every_command_refuses_a_file_of_the_wrong_type() {
     }
 }
 
+/// `document.open` reads a null `path` as left out.
 #[test]
 fn a_null_path_opens_inline_svg() {
     let mut s = Session::new();
@@ -207,6 +208,7 @@ fn a_save_does_not_run_with_a_path_that_is_a_list() {
     }
 }
 
+/// A saved Save step with a list as its path is an error and leaves the document's own file as it was.
 #[test]
 fn a_replayed_save_with_a_path_that_is_a_list_preserves_the_file() {
     let dir = vectorcraft_testkit::TempDir::new("replay-save-path-type");
@@ -220,6 +222,8 @@ fn a_replayed_save_with_a_path_that_is_a_list_preserves_the_file() {
     let error = s.replay("document.save", &json!({"path": [dir.join("x.vectorcraft")]})).unwrap_err().to_string();
     assert!(error.contains("`path` must be a string"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A key the command doesn't read still passes.
+    s.replay("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10, "path": []})).unwrap();
 }
 
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
