@@ -66,7 +66,7 @@ fn act(app: &mut VectorcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(v) => Some(v),
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             None
         }
     }
@@ -552,7 +552,7 @@ fn load_profile(app: &mut VectorcraftApp) {
 fn gamut_check(app: &mut VectorcraftApp) {
     if let Some(r) = act(app, "color.gamutCheck", json!({})) {
         let n = r["outOfGamut"].as_array().map_or(0, Vec::len);
-        app.ui.status = gamut_check_status(n);
+        app.status(gamut_check_status(n));
     }
 }
 

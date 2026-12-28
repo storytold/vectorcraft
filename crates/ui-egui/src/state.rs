@@ -878,6 +878,10 @@ pub struct UiState {
     /// later can tell whether the line it started with is still the latest one. Not saved.
     #[serde(skip)]
     pub status_sets: u64,
+    /// `status` and `status_sets` in the last frame with no work in progress, or `None` once a command failed since.
+    /// While work runs, the status bar shows only a message set since that frame. Not saved.
+    #[serde(skip)]
+    pub status_before_work: Option<(String, u64)>,
     /// How many batches of a script's print jobs the desktop's worker has failed to send, so that a
     /// batch sent later can tell a failure from before it was submitted from one since. Not saved.
     #[serde(skip)]
@@ -936,6 +940,10 @@ pub struct UiState {
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
+    /// The status text of a failed font install and its error with the detail on a line of its own, kept for
+    /// localization at draw time.
+    #[serde(skip)]
+    pub(crate) status_font_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
@@ -1912,6 +1920,7 @@ impl Default for UiState {
             status: String::new(),
             palette_start_failed: None,
             status_sets: 0,
+            status_before_work: None,
             script_print_failures: 0,
             script_print_failure_notes: Vec::new(),
             script_print_receipt: None,
@@ -1926,6 +1935,7 @@ impl Default for UiState {
             status_command_warnings: None,
             status_print_parts: None,
             status_reveal_error: None,
+            status_font_error: None,
             startup_notes: Vec::new(),
             startup_note_text: Vec::new(),
             status_startup_note_text: Vec::new(),

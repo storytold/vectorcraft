@@ -4,6 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
+use super::profile::IntoProfile;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
@@ -15,6 +16,29 @@ use crate::import::ai::{NameEncoding, StepRoom, for_copies};
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
+
+/// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
+const SHARED_TYPE_BINDING: &str = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
+
+/// Does this visible object have wrap options and an outline that type can flow around?
+pub(super) fn is_wrap_object(n: &Node) -> bool {
+    n.visible && n.extras().wrap.is_some() && has_wrap_outline(n)
+}
+
+/// Is `n` a wrap object, or a visible group that holds one, such as the group of a linked text object's frames?
+pub(super) fn holds_wrap_object(n: &Node) -> bool {
+    is_wrap_object(n) || (n.visible && matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| holds_wrap_object(c))))
+}
+
+/// Does this object's geometry supply a wrap outline?
+fn has_wrap_outline(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().any(|sp| sp.closed || sp.anchors.len() > 2),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && has_wrap_outline(c)),
+        NodeKind::Group { clip: true, .. } => vectorcraft_doc::text::wrap_outline_units(n) != 0,
+        _ => n.geometric_bounds().is_some(),
+    }
+}
 
 /// `%AI5_RulerUnits` → [`Unit`] (Illustrator 7 spec table 3; centimeters is 4; pixels is 6 in later files).
 fn ruler_unit(v: u8) -> Option<Unit> {
@@ -135,7 +159,7 @@ fn pages_of(to_doc: Option<Affine>, artboards: &[AiArtboard], first: Option<Rect
 
 /// The number of entry `key` in `o` when it is written as one finite number of the type `ty`
 /// (`/Int`, `/Real`, `/Bool`; a whole number unless `/Real`), else `None`.
-fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
+pub(super) fn typed(o: &Obj, key: &str, ty: &str) -> Option<f64> {
     match o.get(key)? {
         [V::Num(v), V::Name(t)] if t == ty && v.is_finite() && (ty == "Real" || v.fract() == 0.0) => Some(*v),
         _ => None,
@@ -754,6 +778,7 @@ fn read_definitions(data: &[u8], mode: ColorMode, encoding: NameEncoding, large_
     let read = |mode: ColorMode, assumed: bool| {
         let mut r = Reader::boxed(data, encoding, &[], Some(mode));
         r.defs_only = true;
+        r.finishes = false;
         r.mode_assumed = assumed;
         r.large_canvas = large_canvas.then_some(1.0);
         if !for_symbols {
@@ -1578,6 +1603,32 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Record a visible wrap object other than a clipping path.
+    fn note_object_wrap(&mut self) {
+        let Some(f) = self.frames.last_mut() else { return };
+        let Some((object, before)) = f.children.split_last() else { return };
+        if f.clips.last().copied() != Some(before.len()) && is_wrap_object(object) {
+            f.wraps.note(before.len());
+        }
+    }
+
+    /// Set the object's text wrap options and record its outline the first time it gets options.
+    fn object_wrap(&mut self, o: &Obj) -> Result<(), String> {
+        // A symbol's art is scaled whole ([`Self::symbol_scale`]), and VectorCraft writes the offsets in
+        // opacity masks at their own size.
+        let own_size = self.symbol.is_some() || (self.symbols_own_size && self.in_mask());
+        if let Some(wrap) = text_wrap(o, self.large_canvas.filter(|_| !own_size).unwrap_or(1.0))
+            && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
+        {
+            if n.extras_mut().wrap.replace(wrap).is_none() {
+                self.note_object_wrap();
+            }
+            self.count_linked_frames(|_| 1)?;
+            self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
+        }
+        Ok(())
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1713,16 +1764,7 @@ impl<'a> Reader<'a> {
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
-        // A symbol's art is scaled whole ([`Self::symbol_scale`]), and VectorCraft writes the offsets in
-        // opacity masks at their own size.
-        let own_size = self.symbol.is_some() || (self.symbols_own_size && self.in_mask());
-        if let Some(wrap) = text_wrap(o, self.large_canvas.filter(|_| !own_size).unwrap_or(1.0))
-            && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
-        {
-            n.extras_mut().wrap = Some(wrap);
-            self.count_linked_frames(|_| 1)?;
-            self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
-        }
+        self.object_wrap(o)?;
         // The object's XML id, which the variable library's bindings name it by. One of an object that
         // leaves the document names nothing, and stays free for another object.
         if let Some(uid) = o.xml_uid()
@@ -1759,11 +1801,12 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, Simulate Colored Paper and the transparency grid colors, its variable
-    /// library (the first one read), its Objects on Path records, its Asset Export collection and
-    /// its perspective grid. The artboards of a version 14 file, which has no `ArtboardArray`, are
-    /// its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, Simulate Colored Paper and the transparency grid colors, its color profile
+    /// and variable library (the first ones read), its Objects on Path records, its Asset Export
+    /// collection and its perspective grid. The artboards of a version 14 file, which has no
+    /// `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
+        self.profile.document(o, &self.lex);
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
@@ -1913,6 +1956,8 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.step_copies = room.into_copies();
+        let foreign = for_copies(&self.step_copies, &self.foreign_groups);
+        self.foreign_groups.extend(foreign);
         for step in self.drawn_steps.objects_mut() {
             crate::import::place_instances_by(step, Affine::scale(1.0 / k));
         }
@@ -2370,8 +2415,41 @@ impl<'a> Reader<'a> {
         self.art_apart(brushes).for_each(|n| used.art(n));
         self.drawn_steps.objects().for_each(|n| used.art(n));
         let patterns = parts.take_patterns(&mut used, doc);
+        for p in &patterns {
+            let colors = parts.colors_of(&p.name);
+            self.foreign_tiles.extend(p.art.iter().map(|n| (n.id, colors.clone())));
+        }
         doc.patterns.extend(patterns);
         used
+    }
+
+    /// Tag `doc` with the profile in the data, and put its art into that profile ([`IntoProfile`]), with
+    /// the art of `brushes`, of the patterns of graph designs (`designs`) and the art kept beside the
+    /// layers (drawn looks and envelopes, blends' drawn steps). Returns a note when the profile isn't
+    /// used, or not for the images.
+    fn put_in_profile(
+        &mut self,
+        doc: &mut Document,
+        brushes: Option<&mut Vec<vectorcraft_brush::Brush>>,
+        designs: &mut [(String, PatternDef)],
+    ) -> Option<String> {
+        let untagged = self.profile.tag(doc);
+        // Without the entry that says they are in the profile, the samples of the images in data
+        // VectorCraft wrote may be sRGB numbers: those images stay untagged.
+        let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
+        let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
+        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let mut into = into.with_tiles(&tiles);
+        doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
+        if let Some(lib) = brushes {
+            into.brushes(lib, &self.brush_art);
+        }
+        self.art_apart(None).for_each(|n| into.node(n));
+        let steps = self.drawn_steps.objects_mut();
+        designs.iter_mut().flat_map(|(_, p)| &mut p.art).chain(steps).for_each(|n| into.node(Arc::make_mut(n)));
+        let note = into.note.map(str::to_string);
+        into.finish(doc);
+        untagged.or(note)
     }
 
     /// Links the colors of `doc`, of the art of `brushes`, of the patterns of graph designs (`designs`)
@@ -2486,9 +2564,9 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
-        // A large canvas scale given after the first layer: the symbols' instances are already made.
-        if self.scales_symbol_type() {
-            return Err("its large canvas scale comes after symbols that hold type".to_string().into());
+        // A large canvas scale given after the first layer: the layers are made at another scale.
+        if self.scales_symbol_type_alone(to_doc) {
+            return Err("its large canvas scale comes after layers, and its symbols hold type".to_string().into());
         }
         if self.has_barred_symbol() {
             return Err("its large canvas scale comes after symbols with blends that become type or patterns".to_string().into());
@@ -2517,8 +2595,9 @@ impl<'a> Reader<'a> {
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
-        // in data VectorCraft wrote.
-        if let Some(s) = self.symbol_scale() {
+        // in data VectorCraft wrote. The importer makes the type in them at the same scale.
+        let symbol_scale = self.symbol_scale();
+        if let Some(s) = symbol_scale {
             self.scale_symbols(&mut doc, s);
             crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
@@ -2683,11 +2762,13 @@ impl<'a> Reader<'a> {
         // with such an ink. The plates of inks that aren't kept take no other color's name.
         let keys = parts.name_plates(&new_names.renamed, &swatch_names(&doc), &mut doc.images);
         self.follow_names(&new_names, &keys, &mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
+        let untagged = self.put_in_profile(&mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
             warnings.extend(notes);
         }
+        warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
             warnings.push(format!(
@@ -2743,6 +2824,14 @@ impl<'a> Reader<'a> {
         let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
+        if !self.shared_type_stand_ins.is_empty()
+            && bindings
+                .iter()
+                .filter_map(|b| self.xml_ids.get(b.target.as_ref()?).copied().flatten())
+                .any(|id| self.shared_type_stand_ins.contains(&id))
+        {
+            warnings.push(SHARED_TYPE_BINDING.to_string());
+        }
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         let looks = super::super::envelope::clipped_looks(&doc, &self.restyled);
         for look in &mut self.warped_type {
@@ -2788,6 +2877,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_scale: symbol_scale.unwrap_or(1.0),
             symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
@@ -2966,14 +3056,24 @@ pub(super) fn find_entry<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o 
 const MAX_HOLDER_DEPTH: usize = 8;
 
 /// The dictionary that [`find_entry`] finds the entry `key` in: `o` or one it holds.
-fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+pub(super) fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.obj(key).is_some(), depth)
+}
+
+/// The first dictionary with an entry `key`, whatever its value is: `o` or one it holds.
+pub(super) fn find_keyed<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.get(key).is_some(), depth)
+}
+
+/// The first dictionary that `is` picks: `o` or one it holds.
+fn find_with<'o>(o: &'o Obj, is: &dyn Fn(&Obj) -> bool, depth: usize) -> Option<&'o Obj> {
     if depth > MAX_HOLDER_DEPTH {
         return None;
     }
-    if o.obj(key).is_some() {
+    if is(o) {
         return Some(o);
     }
-    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_holder(c, key, depth + 1))
+    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_with(c, is, depth + 1))
 }
 
 /// The first dictionary, `o` or one it holds, that has an entry of any of `keys`, whatever the
@@ -3591,6 +3691,23 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
+    #[test]
+    fn a_group_holds_the_wrap_objects_shown_in_it() {
+        let group = |n: Node, visible: bool| {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(n)]);
+            group.visible = visible;
+            group
+        };
+        let outline = kurbo::Shape::to_path(&Rect::new(0.0, 0.0, 10.0, 10.0), 0.1);
+        let plain = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&outline), Default::default());
+        let mut wraps = plain.clone();
+        wraps.extras_mut().wrap = Some(TextWrap::default());
+        assert!(!holds_wrap_object(&group(plain, true)));
+        assert!(holds_wrap_object(&wraps) && holds_wrap_object(&group(group(wraps.clone(), true), true)));
+        assert!(!holds_wrap_object(&group(group(wraps, false), true)), "the group in it is hidden");
+    }
 
     /// The names in art are those of its objects and of what their paints are linked to: a swatch, a
     /// gradient, the swatches of its stops, and a pattern, in a mask's art and in what a group holds

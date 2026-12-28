@@ -14,7 +14,7 @@
 //! - Groups `u` … `U`, compound paths `*u` … `*U`, clipping groups `q` … `Q` (the path painted
 //!   with `W` clips); a group's transparency and name follow its end. A wraparound group `*w` …
 //!   `*W` (version 7 specification §15.4.2) is a group whose objects other than its type wrap
-//!   area type, with no offset.
+//!   area type, with no offset. Type masks clip around a visible group and stay inside a hidden group.
 //! - Paths: `m`, `l`/`L`, `c`/`C`, `v`/`V`, `y`/`Y`, painted by `N n F f S s B b` (lower case
 //!   closes), `(op) *` for a guide. A segment's operator in lower case makes the anchor it ends on
 //!   smooth, in upper case a corner; a closed path's first anchor takes the kind of the segment
@@ -33,6 +33,8 @@
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
 //!   `AI Auto Rasterize`; the author from the header's `%%For`; swatches for the custom colors of
 //!   `%%CMYKCustomColor` and `%%RGBCustomColor` that the document has none of.
+//! - Color profile: the ICC profile the `/Document` dictionary holds for the document's color mode,
+//!   read by [`profile`].
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
@@ -186,6 +188,7 @@ mod on_path;
 mod ops;
 mod perspective;
 mod placed_pdf;
+mod profile;
 mod raster;
 mod trace;
 mod types;
@@ -193,6 +196,8 @@ mod types;
 use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::with_parts;
+#[cfg(test)]
+pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -202,6 +207,7 @@ use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
+pub(crate) use legacy_text::NESTED_MASK_LEFT_OUT;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
@@ -282,7 +288,8 @@ pub struct Structure {
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
     /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
-    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer isn't here.
+    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer or group
+    /// isn't here.
     pub restyled: Vec<(NodeId, Rect)>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
     /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
@@ -330,6 +337,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// How many times its size in the data the symbols' art is, which the importer makes the type in
+    /// it at: a Large Canvas copy's scale, else 1.
+    pub symbol_scale: f64,
     /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
     /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
     pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
@@ -489,6 +499,7 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
         let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        r.finishes = true;
         r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
         r
     }
@@ -956,6 +967,16 @@ struct Reader<'a> {
     perspective: perspective::Perspective,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
+    /// The ICC profile of the `/Document` dictionary.
+    profile: profile::ProfileRead<'a>,
+    /// The keys of the images whose samples are RGB, which have no profile of their own.
+    rgb_rasters: HashSet<String>,
+    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids, and what a compound path
+    /// has of such art without its group.
+    foreign_groups: HashMap<NodeId, profile::Foreign>,
+    /// The objects in the tiles of placed PDFs' patterns that the document takes, by their ids
+    /// ([`Self::finish`]).
+    foreign_tiles: HashMap<NodeId, profile::ForeignColors>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -1142,6 +1163,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// Whether what this reader reads goes through [`Self::finish`], which settles the colors of
+    /// non-native art ([`profile::IntoProfile`]).
+    finishes: bool,
     /// The color mode is that of another document, until the header gives one: reading stops at a
     /// header that gives the other mode ([`document::read_definitions`]).
     mode_assumed: bool,
@@ -1318,8 +1342,14 @@ struct Reader<'a> {
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
-    /// are one clipping path ([`Self::group_linked_type`]).
+    /// are one clipping path ([`Self::group_linked_type`]), or one member of a compound clipping path
+    /// ([`Self::type_shape`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The type used as a mask that went out of wraparound text ([`Self::end_wraparound`]), each with the group of the
+    /// other objects of that text, until the container around them ends.
+    wrapped_masks: HashMap<NodeId, NodeId>,
+    /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
+    shared_type_stand_ins: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
     layer_marks: HashMap<NodeId, LayerMark>,
     /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
@@ -1604,6 +1634,10 @@ impl<'a> Reader<'a> {
             placeholder_images: vec![],
             perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),
+            profile: profile::ProfileRead::default(),
+            rgb_rasters: HashSet::new(),
+            foreign_groups: HashMap::new(),
+            foreign_tiles: HashMap::new(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -1686,6 +1720,7 @@ impl<'a> Reader<'a> {
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,
             defs_only: false,
+            finishes: false,
             mode_assumed: false,
             typed_tile_left_out: false,
             warped_type: Vec::new(),
@@ -1752,6 +1787,8 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            wrapped_masks: HashMap::new(),
+            shared_type_stand_ins: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),
             waiting_groups: HashMap::new(),

@@ -35,6 +35,10 @@ pub struct Selection {
     /// `objects` with no entry here is fully selected; `segments` distinguishes segment picks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    /// Whether Direction Handles selected these anchors and made their handles visible regardless
+    /// of the multiple-anchor handle preference.
+    #[serde(skip)]
+    pub direction_handles: bool,
     /// The endpoint selected by the Pen when it appended an anchor.
     #[serde(skip)]
     pub pen_endpoint: PenEndpoint,
@@ -129,6 +133,7 @@ impl Selection {
     /// Keep the selected objects and guides while clearing individual point and segment picks.
     pub fn clear_path_picks(&mut self) {
         self.anchors.clear();
+        self.direction_handles = false;
         self.segments.clear();
         self.key_anchor = None;
         self.pen_endpoint.0 = None;
@@ -222,6 +227,7 @@ impl Selection {
         self.objects.extend(ids.into_iter().filter(|id| seen.insert(*id)));
     }
     pub fn add(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -232,6 +238,7 @@ impl Selection {
         }
     }
     pub fn remove(&mut self, id: NodeId) {
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -254,6 +261,7 @@ impl Selection {
     /// member was added, removed or numbered anew: the others may then hold another's subpaths. Any
     /// other object is selected whole.
     pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
+        let marked = self.direction_handles.then(|| self.clone());
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut segments = std::mem::take(&mut self.segments);
         let was: HashSet<NodeId> = self.objects.iter().copied().collect();
@@ -288,10 +296,28 @@ impl Selection {
         anchors.retain(|id, _| selected.contains(id));
         segments.retain(|id, _| anchors.contains_key(id));
         (self.anchors, self.segments) = (anchors, segments);
+        if let Some(marked) = marked {
+            self.keep_direction_handles(&marked);
+        }
+    }
+    /// Turn [`Self::direction_handles`] back on when it was on in `before` and the same objects, anchors, segments
+    /// and guides are selected now.
+    pub fn keep_direction_handles(&mut self, before: &Selection) {
+        if before.direction_handles
+            && self.objects == before.objects
+            && self.anchors == before.anchors
+            && self.segments == before.segments
+            && self.guides == before.guides
+        {
+            self.direction_handles = true;
+        }
     }
     /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
     /// edit renumbered its anchors. If the path was selected, it stays selected whole.
     pub fn select_path_whole(&mut self, id: NodeId) {
+        if self.anchors.contains_key(&id) {
+            self.direction_handles = false;
+        }
         self.anchors.remove(&id);
         self.segments.remove(&id);
         if self.pen_endpoint.0.is_some_and(|(path, _)| path == id) {
@@ -362,6 +388,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -533,6 +560,7 @@ impl Selection {
         if ids.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         self.symbol_part = None;
@@ -597,6 +625,7 @@ impl Selection {
     /// Add ruler guide `i` to the selection, or take it out, keeping the selected objects (a
     /// Shift-click on a guide).
     pub fn toggle_guide(&mut self, i: NodeId) {
+        self.direction_handles = false;
         self.symbol_part = None;
         self.on_path_member = None;
         if let Some(k) = self.guides.iter().position(|g| *g == i) {
@@ -679,7 +708,11 @@ impl Selection {
         let mut found = doc.index_paths(ids);
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
+        let previous_count = self.objects.len();
         self.objects.retain(|id| found.contains_key(id));
+        if self.objects.len() != previous_count {
+            self.direction_handles = false;
+        }
         // A type path stays selected while its type is and still has a type path outside
         // perspective, and while the selected objects are all type paths.
         // Share the membership set with segment pruning when several paths have selected
@@ -747,6 +780,10 @@ impl Selection {
                 .take(2)
                 .count()
         };
+        // An edit that leaves a path selected whole changes which anchors are selected.
+        if self.direction_handles && (points() == 0 || self.objects.iter().any(|id| !self.anchors.contains_key(id))) {
+            self.direction_handles = false;
+        }
         let anchor_kept = self.key_anchor.is_some_and(|(id, (si, ai))| {
             self.objects.contains(&id)
                 && !self.segments.contains_key(&id)
@@ -830,6 +867,7 @@ impl Selection {
         if gone.is_empty() {
             return;
         }
+        self.direction_handles = false;
         self.target = None;
         self.slices.clear();
         if self.symbol_part.as_ref().is_some_and(|sp| gone.contains(&sp.instance)) {

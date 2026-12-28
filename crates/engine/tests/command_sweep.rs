@@ -427,6 +427,7 @@ const DOCUMENT_PARTS: &[(&str, &str)] = &[
     ("object.pathfinder.options", "paths"),
     ("object.maskImage", "path"),
     ("text.createInPath", "path"),
+    ("type.fitTextToPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
     ("symbol.replace", "path"),

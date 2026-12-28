@@ -4,6 +4,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_plugins::permissions::TRANSFORM_API;
 use vectorcraft_plugins::wat as module;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -23,8 +24,13 @@ fn session() -> Session {
 }
 
 fn manifest(id: &str, permissions: &[&str]) -> String {
+    manifest_at(8, id, permissions)
+}
+
+/// The manifest of a tool written for plug-in API level `api`.
+fn manifest_at(api: u32, id: &str, permissions: &[&str]) -> String {
     json!({
-        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": api, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     })
     .to_string()
 }
@@ -36,9 +42,14 @@ fn install(s: &mut Session, wat: &str, permissions: &[&str]) -> Value {
 
 /// Installs tool plug-in `id` that answers each event in `answers` with its output and chooses it.
 fn choose(s: &mut Session, id: &str, answers: &[(&str, &Value)]) {
+    choose_at(s, 8, id, answers);
+}
+
+/// [`choose`] for a tool written for plug-in API level `api`.
+fn choose_at(s: &mut Session, api: u32, id: &str, answers: &[(&str, &Value)]) {
     let texts: Vec<(&str, String)> = answers.iter().map(|(e, v)| (*e, v.to_string())).collect();
     let texts: Vec<(&str, &str)> = texts.iter().map(|(e, v)| (*e, v.as_str())).collect();
-    install(s, &module::tool(&manifest(id, ALL), &texts), ALL);
+    install(s, &module::tool(&manifest_at(api, id, ALL), &texts), ALL);
     s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
 }
 
@@ -63,6 +74,13 @@ fn gesture(s: &mut Session) -> Vec<String> {
     said.extend(send(s, PointerKind::Drag, 150.0, 120.0));
     said.extend(send(s, PointerKind::Up, 150.0, 120.0));
     said
+}
+
+/// Fails with the messages in `said`, those of an event or a gesture that has to work. A plug-in's
+/// error is only shown, so without this a test fails later, at the path the plug-in did not draw.
+#[track_caller]
+fn works(said: Vec<String>) {
+    assert!(said.is_empty(), "the tool said {said:?}");
 }
 
 fn steps(s: &Session) -> Vec<String> {
@@ -108,12 +126,12 @@ fn a_gesture_is_one_undo_step_named_after_the_plugin() {
     let nothing = json!({});
     let (first, last) = (objects(&[triangle(10.0, 10.0)]), objects(&[triangle(20.0, 20.0), triangle(200.0, 200.0)]));
     choose(&mut s, "engine.tool.step", &[("down", &nothing), ("drag", &first), ("up", &last)]);
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     assert!(paths(&s).is_empty());
-    send(&mut s, PointerKind::Drag, 150.0, 120.0);
+    works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
     assert_eq!(paths(&s).len(), 1, "the drag previews what it returned");
     assert_eq!(steps(&s), before, "a preview is no step");
-    assert!(send(&mut s, PointerKind::Up, 150.0, 120.0).is_empty());
+    works(send(&mut s, PointerKind::Up, 150.0, 120.0));
     let drawn = paths(&s);
     assert_eq!(drawn.iter().map(bounds).collect::<Vec<_>>(), [Rect::new(20.0, 20.0, 50.0, 60.0), Rect::new(200.0, 200.0, 230.0, 240.0)]);
     assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
@@ -127,20 +145,98 @@ fn a_gesture_is_one_undo_step_named_after_the_plugin() {
     assert_eq!(paths(&s), drawn, "redo doesn't run the plug-in again");
 }
 
+/// A pointer over the canvas with no button held runs a tool with `ui.hover`, which shows guides and
+/// leaves the document, its history and the selection as they are.
+#[test]
+fn a_hover_shows_guides_and_changes_nothing() {
+    let mut s = session();
+    let id = square(&mut s);
+    let permissions = [ALL, &["ui.hover"][..]].concat();
+    let mut manifest: Value = serde_json::from_str(&manifest("engine.tool.hovers", &permissions)).unwrap();
+    manifest["api"] = json!(vectorcraft_plugins::permissions::HOVER_API);
+    let guide = json!({"guides": [{"points": [[0, 0], [9, 9]], "dashed": true}], "state": {"seen": 1}}).to_string();
+    install(&mut s, &module::tool(&manifest.to_string(), &[("hover", guide.as_str()), ("hoverEnd", "{}")]), &permissions);
+    s.select_tool("plugin.engine.tool.hovers", ViewInfo::default()).unwrap();
+    let before = (steps(&s), selected(&s), s.doc().unwrap().revision);
+    let guides = |s: &mut Session| {
+        s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+    };
+    assert!(send(&mut s, PointerKind::Move, 110.0, 110.0).is_empty() && !s.tool_busy());
+    assert_eq!(guides(&mut s), 1);
+    s.tool_hover_ended(ViewInfo::default());
+    assert_eq!(guides(&mut s), 0);
+    assert_eq!((steps(&s), selected(&s), s.doc().unwrap().revision), before);
+    assert_eq!(selected(&s), [id]);
+}
+
+#[test]
+fn the_plane_widget_press_clears_a_plugin_hover() {
+    use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "left"}));
+    let permissions = ["ui.tool", "ui.hover"];
+    let id = "engine.tool.widget";
+    let mut m: Value = serde_json::from_str(&manifest(id, &permissions)).unwrap();
+    m["api"] = json!(vectorcraft_plugins::permissions::HOVER_API);
+    let guide = r#"{"guides":[{"points":[[0,0],[9,9]],"dashed":true}]}"#;
+    install(&mut s, &module::tool(&m.to_string(), &[("hover", guide)]), &permissions);
+    let view = ViewInfo::default();
+    s.select_tool(&format!("plugin.{id}"), view).unwrap();
+    send(&mut s, PointerKind::Move, 110.0, 110.0);
+    let shows_guide = |s: &mut Session| s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. }));
+    assert!(shows_guide(&mut s));
+
+    let d = &s.doc().unwrap().doc;
+    let place = WidgetPlace { screen: view.screen.as_ref(), corner: s.prefs.perspective_widget.position };
+    let (faces, _) = PerspectiveGrid::current(d).widget_at(d, 1.0 / view.zoom, place);
+    let (_, face) = faces.into_iter().find(|(plane, _)| *plane == Plane::Right).unwrap();
+    let x = face.iter().map(|p| p.x).sum::<f64>() / 4.0;
+    let y = face.iter().map(|p| p.y).sum::<f64>() / 4.0;
+    s.pointer(&PointerEvent::new(PointerKind::Down, x, y), view).unwrap();
+    assert_eq!(PerspectiveGrid::current(&s.doc().unwrap().doc).plane, Plane::Right);
+    assert!(!shows_guide(&mut s));
+    s.pointer(&PointerEvent::new(PointerKind::Up, x, y), view).unwrap();
+}
+
 #[test]
 fn the_new_objects_are_selected_unless_the_preference_says_not() {
     let mut s = session();
     let old = square(&mut s);
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.selects", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
-    gesture(&mut s);
+    works(gesture(&mut s));
     let new = paths(&s).last().unwrap().id;
     assert_eq!(selected(&s), [new]);
     run(&mut s, "select.set", json!({"ids": [old.0]}));
     s.prefs.select_newly_drawn_objects = false;
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).len(), 3);
     assert_eq!(selected(&s), [old]);
+}
+
+/// A gesture longer than the app's 200 ms for each event still draws in a test build, as on a loaded
+/// machine. A release whose time runs out takes the preview back, and [`works`] fails with the plug-in's error.
+#[test]
+fn a_gesture_that_runs_out_of_time_shows_why() {
+    use vectorcraft_plugins::TIME_BUDGET;
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    let mut s = session();
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.slow", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
+    works(with_time_passed(EVENT_WALL_TIME_MS / 2, || gesture(&mut s)));
+    let (art, before) = (paths(&s), steps(&s));
+    assert_eq!(art.len(), 1);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+    works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
+    assert_eq!(paths(&s).len(), 2, "the preview");
+    let said = with_time_passed(EVENT_WALL_TIME_MS, || send(&mut s, PointerKind::Up, 150.0, 120.0));
+    assert!(said.len() == 1 && said[0].contains(TIME_BUDGET), "{said:?}");
+    assert!(paths(&s) == art && steps(&s) == before, "the preview is taken back");
+    let failed = vectorcraft_testkit::catch_quiet(|| works(said)).unwrap_err();
+    assert!(failed.contains(TIME_BUDGET), "{failed}");
 }
 
 /// Changing an object keeps what the plug-in left out of it, and a transform it computed shows in
@@ -155,13 +251,13 @@ fn a_gesture_changes_the_object_it_was_given() {
     let changed = objects(&[turned]);
     choose(&mut s, "engine.tool.changes", &[("down", &json!({})), ("drag", &changed), ("up", &changed)]);
     let before = steps(&s).len();
-    assert!(gesture(&mut s).is_empty());
+    works(gesture(&mut s));
     let now = s.doc().unwrap().doc.node(id).unwrap().clone();
     assert_eq!(bounds(&now), Rect::new(75.0, 75.0, 175.0, 175.0));
     assert_eq!(now.appearance, was.appearance, "its paint stays");
     assert_eq!((paths(&s).len(), steps(&s).len()), (1, before + 1));
     // The same objects again change nothing, so they make no step.
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(steps(&s).len(), before + 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap(), &was);
@@ -182,8 +278,8 @@ fn escape_undo_and_a_tool_switch_keep_nothing() {
     ];
     for (how, end) in ends {
         s.select_tool("plugin.engine.tool.cancels", view).unwrap();
-        send(&mut s, PointerKind::Down, 100.0, 100.0);
-        send(&mut s, PointerKind::Drag, 150.0, 120.0);
+        works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+        works(send(&mut s, PointerKind::Drag, 150.0, 120.0));
         assert_eq!(paths(&s).len(), 2, "{how}");
         end(&mut s, view);
         assert_eq!(paths(&s), art, "{how}");
@@ -202,13 +298,13 @@ fn an_outside_edit_ends_the_gesture_at_once() {
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.outside", &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
     let press = |s: &mut Session| {
-        send(s, PointerKind::Down, 100.0, 100.0);
-        send(s, PointerKind::Drag, 150.0, 120.0);
+        works(send(s, PointerKind::Down, 100.0, 100.0));
+        works(send(s, PointerKind::Drag, 150.0, 120.0));
         assert!(s.tool_busy() && s.in_interaction());
     };
     let release = |s: &mut Session| {
-        send(s, PointerKind::Drag, 160.0, 120.0);
-        send(s, PointerKind::Up, 160.0, 120.0);
+        works(send(s, PointerKind::Drag, 160.0, 120.0));
+        works(send(s, PointerKind::Up, 160.0, 120.0));
     };
     let moved = steps(&s);
     press(&mut s);
@@ -274,7 +370,10 @@ fn a_failure_on_any_event_takes_the_gesture_back_and_shows_why() {
             let (drag, up) = if on_release { (&drawn, bad) } else { (bad, &drawn) };
             choose(&mut s, "engine.tool.fails", &[("down", &drawn), ("drag", drag), ("up", up)]);
             let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
-            let said = gesture(&mut s);
+            works(send(&mut s, PointerKind::Down, 100.0, 100.0));
+            let mut said = send(&mut s, PointerKind::Drag, 150.0, 120.0);
+            assert_eq!(said.is_empty(), on_release, "{bad}: {said:?}");
+            said.extend(send(&mut s, PointerKind::Up, 150.0, 120.0));
             assert!(said.len() == 1 && said[0].contains(says), "{bad}: {said:?}");
             assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), before, "{bad}");
         }
@@ -395,6 +494,165 @@ fn the_command_refuses_what_the_tool_may_not_change() {
     assert_eq!(steps(&s), before, "no objects change nothing");
 }
 
+/// Selects a group that holds a square and a group of type, an image and a symbol instance → the
+/// outer group, and the four objects inside.
+fn nested_group(s: &mut Session) -> (NodeId, Vec<NodeId>) {
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let seed = id(run(s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 20, "height": 10})));
+    run(s, "symbol.new", json!({"name": "Mark", "ids": [seed]}));
+    let symbol = id(run(s, "symbol.place", json!({"name": "Mark", "x": 60, "y": 60})));
+    let text = id(run(s, "text.create", json!({"x": 120, "y": 80, "text": "Turn"})));
+    let image = s
+        .edit("Place", |d, _| {
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 2,
+                xf: craft_geom::Affine::translate((160.0, 40.0)) * craft_geom::Affine::scale(10.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id.0)
+        })
+        .unwrap();
+    let square = square(s).0;
+    let inner = id(run(s, "object.group", json!({"ids": [symbol, text, image]})));
+    let outer = id(run(s, "object.group", json!({"ids": [inner, square]})));
+    assert_eq!(selected(s), [NodeId(outer)]);
+    (NodeId(outer), [symbol, text, image, square].map(NodeId).to_vec())
+}
+
+/// The boxes of the objects `ids`.
+fn boxes(s: &Session, ids: &[NodeId]) -> Vec<Rect> {
+    let d = &s.doc().unwrap().doc;
+    ids.iter().map(|id| d.bounds_of(&[*id], false).unwrap()).collect()
+}
+
+/// Are the boxes `a` and `b` the same but for rounding?
+fn same_boxes(a: &[Rect], b: &[Rect]) -> bool {
+    let near = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| near(a, b))
+}
+
+/// A tool turns a group inside a group with type, an image and a symbol instance, though it is given
+/// none of them as an object: every one turns, the groups stay, and it is one undo step that
+/// Transform Again repeats, also when the canvas draws only the release.
+#[test]
+fn a_transform_turns_the_whole_selection() {
+    let turn = json!({"transform": {"matrix": [0, 1, -1, 0, 200, 0]}});
+    // A quarter turn about (100, 100).
+    let turned = |boxes: &[Rect]| boxes.iter().map(|r| Rect::new(200.0 - r.y1, r.x0, 200.0 - r.y0, r.x1)).collect::<Vec<_>>();
+    for real_time in [true, false] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": real_time}));
+        let (outer, inside) = nested_group(&mut s);
+        choose_at(&mut s, TRANSFORM_API, "engine.tool.turns", &[("down", &json!({})), ("drag", &turn), ("up", &turn)]);
+        let (before, was, layers) = (steps(&s), boxes(&s, &inside), s.doc().unwrap().doc.layers.clone());
+        send(&mut s, PointerKind::Down, 390.0, 390.0);
+        send(&mut s, PointerKind::Drag, 380.0, 390.0);
+        assert!(same_boxes(&boxes(&s, &inside), &if real_time { turned(&was) } else { was.clone() }));
+        assert_eq!(steps(&s), before, "a preview is no step");
+        assert!(send(&mut s, PointerKind::Up, 380.0, 390.0).is_empty());
+        assert!(same_boxes(&boxes(&s, &inside), &turned(&was)), "{:?} from {was:?}", boxes(&s, &inside));
+        assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
+        let doc = s.doc().unwrap().doc.clone();
+        let kept = inside.iter().filter(|id| doc.ancestry(**id).is_some_and(|a| a.contains(&outer))).count();
+        assert_eq!((kept, selected(&s)), (4, vec![outer]), "still in the group");
+        run(&mut s, "object.transformAgain", json!({}));
+        assert!(same_boxes(&boxes(&s, &inside), &turned(&turned(&was))));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), (layers, before));
+    }
+}
+
+/// With `copy` the selection stays and a transformed copy of it is selected; an answer without a
+/// transform takes the copy back.
+#[test]
+fn a_transform_of_a_copy_leaves_the_selection_where_it_is() {
+    let mut s = session();
+    let id = square(&mut s);
+    let copy = json!({"transform": {"matrix": [1, 0, 0, 1, 80, 0], "copy": true}});
+    choose_at(&mut s, TRANSFORM_API, "engine.tool.copies.all", &[("down", &json!({})), ("drag", &copy), ("key", &json!({})), ("up", &copy)]);
+    send(&mut s, PointerKind::Down, 390.0, 390.0);
+    send(&mut s, PointerKind::Drag, 380.0, 390.0);
+    assert_eq!(paths(&s).len(), 2);
+    s.tool_key(ToolKey::Up, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!((paths(&s).len(), selected(&s)), (1, vec![id]));
+    send(&mut s, PointerKind::Up, 380.0, 390.0);
+    assert_eq!(paths(&s).iter().map(bounds).collect::<Vec<_>>(), [Rect::new(100.0, 100.0, 150.0, 150.0), Rect::new(180.0, 100.0, 230.0, 150.0)]);
+    let copies = selected(&s);
+    assert!(copies.len() == 1 && copies != [id], "the copy is selected: {copies:?}");
+}
+
+#[test]
+fn a_plugin_named_move_keeps_its_undo_label_when_it_copies() {
+    let mut s = session();
+    square(&mut s);
+    let before = steps(&s);
+    let id = "engine.tool.named.move";
+    let mut manifest: Value = serde_json::from_str(&manifest_at(TRANSFORM_API, id, ALL)).unwrap();
+    manifest["name"] = json!("Move");
+    let copy = r#"{"transform":{"matrix":[1,0,0,1,80,0],"copy":true}}"#;
+    install(&mut s, &module::tool(&manifest.to_string(), &[("down", "{}"), ("drag", "{}"), ("up", copy)]), ALL);
+    s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
+
+    assert!(gesture(&mut s).is_empty());
+    assert_eq!(paths(&s).len(), 2);
+    assert_eq!(steps(&s), [before.as_slice(), &["Move".to_string()]].concat());
+}
+
+#[test]
+fn a_double_click_transforms_the_selection_in_one_step_without_doc_read() {
+    let mut s = session();
+    let square = square(&mut s);
+    let before = steps(&s);
+    let was = boxes(&s, &[square]);
+    let id = "engine.tool.double.click.transform";
+    let permissions = &["ui.tool", "doc.write"];
+    let move_right = r#"{"transform":{"matrix":[1,0,0,1,80,0]}}"#;
+    let answers = [("down", "{}"), ("up", "{}"), ("doubleClick", move_right)];
+    install(&mut s, &module::tool(&manifest_at(TRANSFORM_API, id, permissions), &answers), permissions);
+    s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
+
+    for _ in 0..2 {
+        assert!(send(&mut s, PointerKind::Down, 390.0, 390.0).is_empty());
+        assert!(send(&mut s, PointerKind::Up, 390.0, 390.0).is_empty());
+    }
+    assert_eq!(steps(&s), before);
+    assert!(send(&mut s, PointerKind::DoubleClick, 390.0, 390.0).is_empty());
+    assert_eq!(boxes(&s, &[square]), [Rect::new(180.0, 100.0, 230.0, 150.0)]);
+    assert_eq!(selected(&s), [square]);
+    assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((boxes(&s, &[square]), steps(&s)), (was, before));
+}
+
+/// A transform the document can't take ends the gesture with the reason, and after three in a row
+/// the tool stops, also when the canvas draws only the release.
+#[test]
+fn a_transform_past_the_canvas_ends_the_gesture() {
+    let far = json!({"transform": {"matrix": [4e6, 0, 0, 4e6, 0, 0]}});
+    for real_time in [true, false] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": real_time}));
+        square(&mut s);
+        choose_at(&mut s, TRANSFORM_API, "engine.tool.far", &[("down", &json!({})), ("drag", &far), ("up", &far)]);
+        let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
+        for _ in 0..vectorcraft_plugins::tool::MAX_FAILURES {
+            let said = gesture(&mut s);
+            assert!(said.len() == 1 && !said[0].contains("stopped"), "{said:?}");
+            assert!(!s.tool_busy() && !s.in_interaction());
+            assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), before);
+        }
+        let said = send(&mut s, PointerKind::Down, 100.0, 100.0);
+        assert!(said.len() == 1 && said[0].contains("stopped"), "{said:?}");
+    }
+}
+
 #[test]
 fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     let mut s = session();
@@ -405,7 +663,7 @@ fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     let other = objects(&[triangle(70.0, 70.0)]);
     let texts = [("down", other.to_string()), ("drag", other.to_string()), ("up", other.to_string())].map(|(e, v)| (e, v));
     let texts: Vec<(&str, &str)> = texts.iter().map(|(e, v)| (*e, v.as_str())).collect();
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     assert_eq!(paths(&s).len(), 1);
     install(&mut s, &module::tool(&manifest("engine.tool.gone", ALL), &texts), ALL);
     assert!(paths(&s).is_empty() && !s.tool_busy(), "the preview goes at once");
@@ -413,10 +671,10 @@ fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     assert!(said.is_empty(), "{said:?}");
     assert!(paths(&s).is_empty() && steps(&s) == before);
     // The new module draws from the next press on.
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).iter().map(bounds).collect::<Vec<_>>(), [Rect::new(70.0, 70.0, 100.0, 110.0)]);
     run(&mut s, "edit.undo", json!({}));
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     run(&mut s, "plugin.remove", json!({"id": "engine.tool.gone"}));
     assert_eq!(s.tool_id(), "selection", "its tool is gone, so another one is active");
     send(&mut s, PointerKind::Up, 150.0, 120.0);
@@ -429,14 +687,14 @@ fn a_document_switched_mid_drag_keeps_both_documents_as_they_were() {
     run(&mut s, "file.new", json!({"width": 400, "height": 400}));
     let drawn = objects(&[triangle(10.0, 10.0)]);
     choose(&mut s, "engine.tool.documents", &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
-    send(&mut s, PointerKind::Down, 100.0, 100.0);
+    works(send(&mut s, PointerKind::Down, 100.0, 100.0));
     run(&mut s, "document.activate", json!({"index": 0}));
     send(&mut s, PointerKind::Drag, 150.0, 120.0);
     send(&mut s, PointerKind::Up, 150.0, 120.0);
     assert!(paths(&s).is_empty() && steps(&s).is_empty());
     run(&mut s, "document.activate", json!({"index": 1}));
     assert!(paths(&s).is_empty() && steps(&s).is_empty());
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).len(), 1);
 }
 
@@ -449,25 +707,29 @@ fn new_objects_go_where_new_art_goes() {
     choose(&mut s, "engine.tool.places", &[("down", &json!({})), ("drag", &drawn), ("up", &drawn)]);
     run(&mut s, "select.none", json!({}));
     run(&mut s, "view.drawMode", json!({"mode": "behind"}));
-    gesture(&mut s);
+    works(gesture(&mut s));
     assert_eq!(paths(&s).iter().position(|n| n.id == first), Some(1), "behind the square");
     run(&mut s, "select.set", json!({"ids": [first.0]}));
     run(&mut s, "view.drawMode", json!({"mode": "inside"}));
-    gesture(&mut s);
+    works(gesture(&mut s));
     let d = &s.doc().unwrap().doc;
     let new = paths(&s).into_iter().map(|n| n.id).max_by_key(|id| id.0).unwrap();
     assert!(d.parent_of(new).is_some() && d.parent_of(new) == d.parent_of(first), "in the clip group of the square");
 }
 
 /// The tool is given what a filter is given: the objects near the gesture that can be edited, only
-/// with `doc.read`.
+/// with `doc.read`, and with it the selection from API level 10 on.
 #[test]
 fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
     let mut s = session();
     let near = square(&mut s);
     run(&mut s, "shape.rectangle", json!({"x": 300, "y": 300, "width": 50, "height": 50}));
-    for (id, permissions, reads) in [("engine.tool.reads", ALL, true), ("engine.tool.blind", &["ui.tool"][..], false)] {
-        install(&mut s, &module::tool_keeping_input(&manifest(id, permissions)), permissions);
+    for (id, api, permissions, reads) in [
+        ("engine.tool.reads", 8, ALL, true),
+        ("engine.tool.reads.selection", TRANSFORM_API, ALL, true),
+        ("engine.tool.blind", TRANSFORM_API, &["ui.tool"][..], false),
+    ] {
+        install(&mut s, &module::tool_keeping_input(&manifest_at(api, id, permissions)), permissions);
         let plugin = vectorcraft_plugins::registry::get(id).unwrap();
         let gesture = vectorcraft_plugins::tool::Gesture {
             kind: vectorcraft_plugins::tool::EventKind::Down,
@@ -483,10 +745,19 @@ fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
         };
         let d = &s.doc().unwrap().doc;
         let params = serde_json::Map::new();
-        let given = vectorcraft_plugins::tool::Given { gesture, state: &Value::Null, params: &params, objects: Some((d, &[near])), selection: None };
+        let selected = vectorcraft_plugins::tool::SelectedArt::new(d, &[near], |_| false, None);
+        let given = vectorcraft_plugins::tool::Given {
+            gesture,
+            state: &Value::Null,
+            params: &params,
+            objects: Some((d, &[near])),
+            selection: None,
+            selected: Some(&selected),
+        };
         let kept = vectorcraft_plugins::tool::run(&plugin, &given).unwrap().state.unwrap();
-        let listed = kept.get("objects").map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
-        assert_eq!(listed, reads.then(|| vec![json!(near.0)]), "{id}");
+        let listed = |list: Option<&Value>| list.map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
+        assert_eq!(listed(kept.get("objects")), reads.then(|| vec![json!(near.0)]), "{id}");
+        assert_eq!(listed(kept.pointer("/selection/objects")), (reads && api >= TRANSFORM_API).then(|| vec![json!(near.0)]), "{id}");
     }
 }
 
@@ -520,6 +791,34 @@ fn a_filter_installed_over_the_active_tool_ends_it() {
 }
 
 /// `plugin.install` refuses a tool until its permissions are granted, and `plugin.run` doesn't run it.
+#[test]
+fn a_script_chooses_a_plugins_tool_by_its_name_and_a_built_in_one_first() {
+    let mut s = session();
+    // By plug-in id, "names.a" and "names.b" come before "names.c".
+    for (id, name) in
+        [("names.a", "Adobe Pen Tool"), ("names.b", "Trail (Plug-in)"), ("names.c", "Trail"), ("names.d", "plugin.names.c"), ("names.e", "Star")]
+    {
+        let mut m: Value = serde_json::from_str(&manifest(id, ALL)).unwrap();
+        m["name"] = json!(name);
+        install(&mut s, &module::tool(&m.to_string(), &[("down", "{}")]), ALL);
+    }
+    for (name, tool) in [
+        ("Trail", "plugin.names.c"),
+        ("Trail (Plug-in)", "plugin.names.c"),
+        ("Trail (Plug-in) (Plug-in)", "plugin.names.b"),
+        ("plugin.names.c", "plugin.names.c"),
+        ("plugin.names.c (Plug-in)", "plugin.names.d"),
+        ("Adobe Pen Tool", "pen"),
+        ("Adobe Pen Tool (Plug-in)", "plugin.names.a"),
+        ("Star Tool", "star"),
+        ("Star (Plug-in)", "plugin.names.e"),
+    ] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        run(&mut s, "script.run", json!({"source": format!("app.selectTool({});", json!(name)), "name": "t.js"}));
+        assert_eq!(s.tool_id(), tool, "{name}");
+    }
+}
+
 #[test]
 fn a_tool_is_installed_with_its_permissions_and_is_no_filter() {
     let mut s = session();

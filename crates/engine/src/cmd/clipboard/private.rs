@@ -67,9 +67,6 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
-    /// RGB in a copy from a version that did not write it.
-    #[serde(default)]
-    source_color_mode: vectorcraft_doc::ColorMode,
     /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
     source_settings: SourceSettings,
@@ -159,7 +156,6 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
-            source_color_mode: self.source_color_mode,
             source_settings: self.source_settings.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
         };
@@ -251,7 +247,6 @@ impl Clipboard {
             type_measured: d.type_measured.clone(),
             rewrapped_designs,
             source_canvas: side.source_canvas,
-            source_color_mode: side.source_color_mode,
             source_settings,
             read_warnings: kept_shapes.into_iter().map(str::to_string).collect(),
             ..Clipboard::default()
@@ -342,7 +337,6 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
-            source_color_mode: vectorcraft_doc::ColorMode::Cmyk,
             source_settings: SourceSettings {
                 color_mode: vectorcraft_doc::ColorMode::Cmyk,
                 color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },

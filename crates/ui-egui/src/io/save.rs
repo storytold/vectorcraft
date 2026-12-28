@@ -3196,22 +3196,17 @@ pub(super) fn ask_before_losing_with(
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
-/// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
-/// active one or still be open: `source` is its [`fileio::lossy_source`], taken when the bytes were
-/// made. OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing is lost.
+/// [`ask_before_losing`] for an export, whose document need not be the active one or still be open:
+/// `source` is its [`fileio::lossy_source`], taken when the bytes were made. OK runs `then`, which
+/// writes them → `{pending}` while it asks, `None` when nothing is lost. An export holds no save
+/// flow, so a save of a document that is being written goes on.
 pub(crate) fn ask_before_losing_then(
     app: &mut VectorcraftApp,
-    uid: u64,
     source: Option<&fileio::LossySource>,
     path: &str,
     then: dialogs::confirm::Then,
 ) -> Option<Value> {
     let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
-    #[cfg(not(target_arch = "wasm32"))]
-    app.saves.release(uid);
-    // The web build runs no save flows, so it has no hold on `uid` to free.
-    #[cfg(target_arch = "wasm32")]
-    let _ = uid;
     let (message, detail) = losing_question(path, &what);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))
@@ -3410,11 +3405,11 @@ pub(crate) fn saved_status(path: &str, r: &Value) -> String {
     }
 }
 
-/// A string writer's error during a save: [`EngineError::Cancelled`] when the save was canceled and
+/// A string writer's error during a save or an export: [`EngineError::Cancelled`] when it was canceled and
 /// the writer stopped on that Cancel (its message is the Cancel's own, alone or after the path), so
 /// the file was not put in place. Any other message, such as one naming the copies a failed
 /// replacement kept, stays [`EngineError::Other`].
-fn writer_error(e: String) -> EngineError {
+pub(super) fn writer_error(e: String) -> EngineError {
     use vectorcraft_engine::cancel;
     let stopped = [EngineError::Cancelled.to_string(), cancel::Cancelled.to_string()]
         .iter()
@@ -3487,6 +3482,30 @@ fn write_queued(
 #[cfg(not(target_arch = "wasm32"))]
 fn writes(app: &VectorcraftApp, uid: u64) -> bool {
     app.saves.flows.get(&uid).and_then(SaveFlow::running_write).is_some()
+}
+
+/// The running write of document `uid`'s save flow.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn running_write(app: &VectorcraftApp, uid: u64) -> Option<WriteId> {
+    app.saves.flows.get(&uid).and_then(SaveFlow::running_write)
+}
+
+/// Starts a save of document `uid` to `path` whose write never finishes, for tests of what else happens meanwhile.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn start_unfinished_write(app: &mut VectorcraftApp, uid: u64, path: &Path) {
+    let document = SaveDocument {
+        key: save_key(uid),
+        name: "Drawing".into(),
+        path: Some(path.to_path_buf()),
+        extension: "vcraft".into(),
+        filters: Vec::new(),
+        purpose: "document".into(),
+        saved: None,
+        directory: None,
+    };
+    let flow = app.saves.flows.entry(uid).or_default();
+    let step = flow.start_comparing(app.host.files(), &app.saves.watch, document, SaveTarget::InPlace, Compare::StampOnly);
+    assert!(matches!(step, SaveStep::Write { .. }), "the save writes at once: {step:?}");
 }
 
 /// Whether document `uid`'s save flow is in progress and writes nothing yet: it picks a file, compares

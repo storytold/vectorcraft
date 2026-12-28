@@ -4,9 +4,11 @@
 //! until it closes. A DWG drawing converted off the UI thread asks after the files that wait here
 //! when its conversion ends ([`crate::opening::poll`]).
 
+use std::sync::Arc;
+
 use craft::ui::dialog::DialogId;
 use serde_json::Value;
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::{dxf_import, host, import_pdf, psd_import, text_import};
@@ -48,7 +50,7 @@ impl ImportOpens {
 #[derive(Debug)]
 struct Waiting {
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     path: Option<String>,
     /// `document.open`'s params.
     params: Value,
@@ -71,24 +73,27 @@ struct Asked {
     serial: u64,
 }
 
-/// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
+/// File › Open of the file `name` holding `file` (read from `path`) with `document.open`'s params
 /// `p` asks for its import options first (true) when it is a PDF with several pages or a password, a
 /// drawing, a text file or a layered PSD file that `p` gives no options for: OK then opens it. While
 /// another file's import options are open the file waits its turn ([`open_next`]), and so does a text
 /// file while any modal dialog or popup is open; a panel in an icon column's flyout does not count
-/// ([`VectorcraftApp::dialog_has_keys`]).
-pub(crate) fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>, p: &Value) -> bool {
+/// ([`VectorcraftApp::dialog_has_keys`]). A shared file is held without a copy unless its buffer has
+/// much spare room at the end ([`FileBytes::to_shared`]).
+pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<&str>, p: &Value) -> bool {
+    let file = file.into();
+    let bytes = file.bytes();
     let text = text_import::asks(app, name, bytes, p);
     if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
-        return ask(app, name, bytes, path, p);
+        return ask(app, name, file, path, p);
     }
-    let asks = text || import_pdf::asks_to_open(name, bytes) || dxf_import::asks(name, bytes) || (!gives_layers(p) && psd_import::asks(bytes));
+    let asks = text || import_pdf::asks_to_open(name, file) || dxf_import::asks(name, bytes) || (!gives_layers(p) && psd_import::asks(bytes));
     if !asks {
         return false;
     }
     let waiting = Waiting {
         name: name.to_string(),
-        bytes: bytes.to_vec(),
+        bytes: file.to_shared(),
         path: path.map(str::to_string),
         params: p.clone(),
         scope: ScopeHandle::capture(),
@@ -108,7 +113,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
         let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
         scope.run(|| {
             file_asks::as_automated(app, automated, |app| {
-                if ask(app, &name, &bytes, path.as_deref(), &params) {
+                if ask(app, &name, (&bytes).into(), path.as_deref(), &params) {
                     return;
                 }
                 if let Err(e) = io::open_document(app, &name, &bytes, path, &params) {
@@ -140,6 +145,11 @@ pub(crate) fn one_asks(app: &VectorcraftApp) -> bool {
     asked_now(app).is_some()
 }
 
+/// Whether the open dialog asks about a file read from a path that `same` matches.
+pub(crate) fn asks_about(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
+    asked_now(app).and_then(|a| a.path.as_deref()).is_some_and(same)
+}
+
 /// Notes that the dialog opened last asks about the file read from `path`, or about one without a path.
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
     let asked = host::top_dialog(app).and_then(|dialog| {
@@ -150,12 +160,12 @@ pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
 }
 
 /// Opens the import options of the file; false when it has none to ask for.
-fn ask(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>, p: &Value) -> bool {
+fn ask(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&str>, p: &Value) -> bool {
     let owned = || path.map(str::to_string);
-    let asks = import_pdf::offer(app, name, bytes, owned(), None)
-        || dxf_import::offer(app, name, bytes, owned(), None)
-        || text_import::offer_open(app, name, bytes, owned(), p)
-        || (!gives_layers(p) && psd_import::offer(app, name, bytes, owned(), None));
+    let asks = import_pdf::offer(app, name, file, owned(), None)
+        || dxf_import::offer(app, name, file, owned(), None)
+        || text_import::offer_open(app, name, file, owned(), p)
+        || (!gives_layers(p) && psd_import::offer(app, name, file, owned(), None));
     if asks {
         note_asked(app, path);
     }
@@ -242,6 +252,27 @@ mod tests {
             assert!(dialog::is_open(&app, kind), "{kind}: the second file asks");
             confirm(&mut app, kind);
             assert_eq!(app.session.documents().len(), 2, "{kind}: the second file opens");
+        }
+    }
+
+    /// The dialog that asks about a shared file, and the wait for that dialog, hold the file itself.
+    #[test]
+    fn a_shared_file_is_held_without_a_copy_until_its_answer() {
+        let files = [
+            (import_pdf::KIND, "a.pdf", pages(&[100.0, 200.0])),
+            (dxf_import::KIND, "a.dxf", dxf_import::tests::drawing()),
+            (psd_import::KIND, "a.psd", psd_import::tests::layered()),
+            (text_import::KIND, "a.txt", b"one two".to_vec()),
+        ];
+        for (kind, name, bytes) in files {
+            let mut app = dialog::app();
+            let bytes = fileio::share_file(bytes);
+            assert!(offer(&mut app, name, &bytes, None, &json!({})));
+            assert!(dialog::is_open(&app, kind));
+            assert_eq!(Arc::strong_count(&bytes), 2, "{kind}: the dialog holds the file");
+            assert!(offer(&mut app, name, &bytes, None, &json!({})));
+            assert_eq!(app.import_opens.len(), 1, "{kind}");
+            assert_eq!(Arc::strong_count(&bytes), 3, "{kind}: so does the second one, which waits");
         }
     }
 

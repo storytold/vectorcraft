@@ -1458,17 +1458,22 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "ids": [], "before": 0, "after": 0 }));
     }
     let ids: Vec<NodeId> = plan.iter().map(|(id, _, _)| *id).collect();
-    s.edit("Smooth", |d, sel| {
-        for (id, np, key) in plan {
-            *path_mut(d, id)? = np;
-            // The smoothed path has new anchors, so the old anchor and segment indices are
-            // dropped and the path stays selected whole.
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            sel.renumber_key_anchor(id, |_| key);
-        }
-        Ok(())
-    })?;
+    // A selected clipping group measures as its mask, so the paths smoothed in it are checked by name.
+    s.edit_with_unselected_geometry(
+        "Smooth",
+        |d, sel| {
+            for (id, np, key) in plan {
+                *path_mut(d, id)? = np;
+                // The smoothed path has new anchors, so the old anchor and segment indices are
+                // dropped and the object selection stays as it was.
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |_| key);
+            }
+            Ok(())
+        },
+        |()| ids.clone(),
+    )?;
     let mut v = ids_json(&ids);
     v["before"] = json!(before);
     v["after"] = json!(after);

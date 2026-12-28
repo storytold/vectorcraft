@@ -1799,6 +1799,91 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     drop(held);
 }
 
+/// The app takes the new connection and answers nothing (it is suspended): a canceled call stops
+/// waiting for the sign-in, and one that isn't canceled stops when its time is up. Its request is
+/// not sent, also when the app answers the sign-in later: the next call goes out on that connection,
+/// or on a new one when the app closes it instead.
+#[test]
+fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    for (canceled, app_closes) in [(true, false), (false, false), (true, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut remote, old_connection) = signed_in(&listener);
+        drop(old_connection);
+        wait_until_unusable(&remote);
+        if !canceled {
+            remote.set_sign_in_timeout(std::time::Duration::ZERO);
+        }
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let (returned, call_ended) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                (BufReader::new(stream.try_clone().unwrap()), stream)
+            };
+            let (mut reader, mut stream) = accept();
+            reader.fill_buf().unwrap();
+            if canceled {
+                raise.cancel();
+            }
+            let ended = call_ended.recv_timeout(WAIT);
+            if app_closes {
+                drop((reader, stream));
+                (reader, stream) = accept();
+            }
+            accept_sign_in(&mut reader, &stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            (ended, request["method"].clone())
+        });
+        let call = json!({"command": "shape.rectangle", "params": {}});
+        let error = cancel::scope(&token, None, || remote.call("engine.execute", call)).unwrap_err();
+        returned.send(()).ok();
+        let why = if canceled { "canceled" } else { "did not answer the sign-in in time" };
+        let case = format!("canceled: {canceled}, the app closes: {app_closes}");
+        assert!(error.contains(why) && error.contains("nothing was sent"), "{case}: {error}");
+        remote.set_sign_in_timeout(WAIT);
+        let next = cancel::scope(&CancelToken::new(), None, || remote.call("document.inspect", json!({})));
+        assert_eq!(next, Ok(json!(7)), "{case}");
+        assert_eq!(app.join().unwrap(), (Ok(()), json!("document.inspect")), "{case}");
+    }
+}
+
+/// A canceled call opens no new connection, except the one that closes an atomic batch's undo group.
+#[test]
+fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
+    drop(old_connection);
+    wait_until_unusable(&remote);
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
+    assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
+
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        accept_sign_in(&mut reader, &stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+    });
+    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    remote.set_sign_in_timeout(std::time::Duration::ZERO);
+    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
+}
+
 #[test]
 fn headless_backend_methods() {
     let mut h = Headless::new();
@@ -2085,6 +2170,43 @@ fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
     assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
     assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
     assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
+}
+
+#[test]
+fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+    for (view, split, shows_preview) in [
+        ("sourceImage", 0.5, true),
+        ("outlinesWithSourceImage", 0.5, true),
+        ("split", 0.5, true),
+        ("split", 0.0, false),
+        ("outlines", 0.5, false),
+        ("tracingResultWithOutlines", 0.5, false),
+        ("tracingResult", 0.5, false),
+    ] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": split})).unwrap();
+        for trace_views in [true, false] {
+            let r = h.call("ui.render", json!({"traceViews": trace_views})).unwrap();
+            let warns = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
+            assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
 }
 
 // ---------- workflow tools ----------

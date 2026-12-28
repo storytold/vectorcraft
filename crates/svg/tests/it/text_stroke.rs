@@ -505,3 +505,33 @@ fn an_aligned_character_stroke_keeps_the_text_live() {
         }
     }
 }
+
+/// The aligned stroke over live type follows the outside of a letter whose contours overlap: the
+/// path it is drawn on, and the one that keeps it on its side, hold one contour.
+#[test]
+fn an_aligned_character_stroke_follows_the_outside_of_overlapping_contours() {
+    for stroke_align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, stroke_align, ..Default::default() };
+        let t = vectorcraft_text::test_fonts::overlap_type(Point::new(20.0, 100.0), "H", style).unwrap();
+        let svg = export(&text_doc(t, vec![]), &ExportOptions::default());
+        assert!(svg.contains("<text"), "{svg}");
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let contours: Vec<usize> = xml.descendants().filter_map(|n| n.attribute("d")).map(|d| d.matches(['M', 'm']).count()).collect();
+        assert_eq!(contours, [1, 1], "{stroke_align:?}: {svg}");
+    }
+}
+
+/// Type written as outlines is one path with its fill and stroke. Where a letter runs against one
+/// whose contours overlap, the fill is a path of the contours of the font, under a path with the
+/// stroke.
+#[test]
+fn an_outlined_fill_has_a_path_of_its_own_only_where_opposite_letters_overlap() {
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    for (text, expected) in [("HO", vec![3]), ("Hx", vec![4, 2])] {
+        let t = vectorcraft_text::test_fonts::overlap_type(Point::new(20.0, 100.0), text, style.clone()).unwrap();
+        let svg = export(&text_doc(t, vec![]), &ExportOptions { outline_text: true, ..Default::default() });
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let contours: Vec<usize> = xml.descendants().filter_map(|n| n.attribute("d")).map(|d| d.matches(['M', 'm']).count()).collect();
+        assert_eq!(contours, expected, "{text}: {svg}");
+    }
+}

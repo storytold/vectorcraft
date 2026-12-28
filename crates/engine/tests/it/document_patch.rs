@@ -982,6 +982,32 @@ fn containers_hold_only_what_they_can() {
     assert_eq!(children(&s, compound).len(), 3);
 }
 
+/// An order that takes a path out of a compound path leaves the path's own appearance, which the
+/// patch does not name. Replaced in the same patch with the compound path's appearance, the path has
+/// that one. Undo puts it back in the compound path.
+#[test]
+fn a_path_an_order_takes_out_of_a_compound_path_has_the_appearance_the_patch_gives() {
+    let (mut s, layer, [a, b, c]) = three_rectangles();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let drawn = node(&mut s, compound)["appearance"].clone();
+    let member = node(&mut s, b);
+    assert_ne!(member["appearance"], drawn, "the compound path holds the paint");
+    let mut painted = member.clone();
+    painted["appearance"].clone_from(&drawn);
+    let before = document(&mut s);
+    let order = json!([{"parent": layer, "children": [compound, c, b]}]);
+    let cases = [(json!({ "order": order }), &member["appearance"]), (json!({"order": order, "replace": [painted]}), &drawn)];
+    for (params, expected) in cases {
+        patch(&mut s, &params).unwrap();
+        assert_eq!(children(&s, layer), [compound, c, b]);
+        assert_eq!(children(&s, compound), [a]);
+        assert_eq!(&node(&mut s, b)["appearance"], expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(document(&mut s), before);
+    }
+}
+
 /// A patch made from an older copy of the document is refused once the user changed it, unless
 /// it names what changed since (`keep`), and always after a revert: it would undo their changes.
 #[test]

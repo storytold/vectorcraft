@@ -11,6 +11,9 @@ pub mod addons;
 mod brush_fx;
 mod changed;
 mod contour;
+#[doc(hidden)]
+pub use contour::with_contour_work_limit;
+pub use contour::{contour_fallbacks, contour_reductions};
 mod dither;
 pub mod encode;
 mod freeform;
@@ -32,7 +35,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, DrawMark, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -56,7 +59,7 @@ pub use brush_fx::instance_art;
 pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
-pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
+pub use images::{IMAGE_CACHE_MAX, follow_installed_memory, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
@@ -591,7 +594,7 @@ pub struct Renderer {
     /// [`RenderOptions::isolated`]'s layers and groups, from the top layer down to it, for the
     /// frame (`stamp`) and document they were found in.
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
-    /// Drawing inside the isolated container or a dimmed object: nothing further dims.
+    /// Drawing inside the isolated object or a dimmed one, or drawing mask art: nothing further dims.
     isolation_settled: bool,
     /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
     /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines

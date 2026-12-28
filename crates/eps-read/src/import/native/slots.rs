@@ -41,7 +41,9 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
-        || note == ai::TYPE_STYLE_UNREAD
+        || note.contains(SYMBOLS_LEFT_OUT)
+        || note.ends_with(ai::TYPE_STYLE_UNREAD)
+        || note.ends_with(ai::NESTED_MASK_LEFT_OUT)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
@@ -49,7 +51,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)
         || note.ends_with(crate::import::text::UNMAPPED_CMAP)
-        || [ART_LEFT_OUT, SYMBOLS_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
+        || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
 }
