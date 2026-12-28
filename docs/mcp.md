@@ -22129,9 +22129,14 @@ FreeHand clipboard data is there too, and one
 row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
 picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
 text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the
-formats again and a worker reads the picture last: when the text was such a table, an SVG, FreeHand clipboard data or
-legacy paths from a later copy paste, and a
-PDF, EPS or EMF from one fails the paste, unless the same table text is still beside it, which pastes as the table.
+formats again and a worker reads the picture last: when the text was such a table, a
+PDF, EPS or EMF from a later copy fails the paste, unless the same table text is still beside it, which pastes as the
+table. On macOS and Linux a Paste in the app's window also fails when something else is copied before the worker has read
+the clipboard, unless the clipboard holds the same text as when the paste was given, or is empty.
+Copied files still paste. A paste into a value box that waits for a Copy or Cut reads the text on a worker once that
+is finished, and fails when something else is copied between then and the start of the read.
+Where the system can't tell that another copy was made, a value box takes the later text, and an SVG, FreeHand clipboard
+data or legacy paths from the later copy paste.
 FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
 FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
 picture gives way to an EMF or legacy paths, and pastes when neither can be read. When another app copies something
