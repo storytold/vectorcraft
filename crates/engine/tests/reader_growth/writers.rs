@@ -19,7 +19,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
@@ -193,6 +193,64 @@ fn expand_appearance_leaves_art_that_exceeds_the_object_limit() {
         assert!(n.appearance.effects.is_empty());
         assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
     });
+}
+
+/// Expand also leaves the gradient and pattern fills of art whose effects are past the object limit, with
+/// Object on, where Expand Appearance left the art before, and off. Fills whose effects fit expand.
+/// With Object on, it leaves a stroke whose effect makes the copies, and the gradient fill beside it.
+#[test]
+fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    // The fill, whether the stroke makes the copies in place of the fill, and Object.
+    let cases = [
+        (&gradient, false, true),
+        (&gradient, false, false),
+        (&pattern, false, true),
+        (&pattern, false, false),
+        (&gradient, true, true),
+        (&Paint::None, true, true),
+    ];
+    for (paint, stroked, object) in cases {
+        let expand = |copies: &[usize]| {
+            let mut d = Document::new(200.0, 200.0);
+            let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let layer = d.default_layer().unwrap();
+            let squares: Vec<Node> = copies.iter().map(|copies| square(&mut d, *copies)).collect();
+            let squares: Vec<Node> = squares
+                .into_iter()
+                .map(|mut n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    fill.paint = paint.clone();
+                    if stroked {
+                        let effects = std::mem::take(&mut fill.effects);
+                        let stroke = StrokeLayer { effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+                        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+                    }
+                    d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+                    n
+                })
+                .collect();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            s.execute("select.all", &json!({})).unwrap();
+            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object})));
+            let d = &s.doc().unwrap().doc;
+            let stays: Vec<bool> = squares.iter().map(|n| d.node(n.id) == Some(n)).collect();
+            (result, stays)
+        };
+        let (result, stays) = expand(&[400]);
+        let case = format!("{paint:?}, stroked {stroked}, object {object}");
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert_eq!(stays, [true], "{case}");
+        let (result, stays) = expand(&[400, 2]);
+        assert!(result.unwrap()["warning"].is_string(), "{case}");
+        assert_eq!(stays, [true, false], "{case}");
+    }
 }
 
 /// The limit is lowered in every thread, and back to what it was also after a panic.

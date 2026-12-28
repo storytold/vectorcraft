@@ -2048,6 +2048,8 @@ pub(crate) struct RasterBudget {
     /// Whether an expansion that takes from [`Self::objects_left`] is running
     /// ([`Self::within_object_limit`]).
     counting_objects: bool,
+    /// Whether an expansion made more objects than were left ([`Self::objects_for_fills`]).
+    objects_refused: bool,
     /// The rendering that art may still take, discarded art included. `None`: no such limit.
     pub(crate) renders: Option<Renders>,
     pub(crate) left: usize,
@@ -2131,6 +2133,7 @@ impl RasterBudget {
             pixels: MAX_RASTER_PIXELS,
             objects_left: vectorcraft_doc::live::max_generated(),
             counting_objects: false,
+            objects_refused: false,
             renders: None,
             left: 0,
             strokes_left: 0,
@@ -2140,6 +2143,12 @@ impl RasterBudget {
             wrap_dropped: false,
             contours: vec![],
         }
+    }
+
+    /// The objects that the effects of fills may still make when Expand expands those next. None once an
+    /// object stayed as it is because its effects made too many: it keeps them then too.
+    fn objects_for_fills(&self) -> usize {
+        if self.objects_refused { 0 } else { self.objects_left }
     }
 
     /// Go back to `before` for expansions that are discarded, but for what they rendered.
@@ -2208,12 +2217,15 @@ impl RasterBudget {
 
         if self.counting_objects {
             let art = evaluate(self);
-            return reserve_placement_work(|| 0).then_some(art);
+            let fits = reserve_placement_work(|| 0);
+            self.objects_refused |= !fits;
+            return fits.then_some(art);
         }
         self.counting_objects = true;
         let mut left = self.objects_left;
         let made = with_placement_work(&mut left, || (evaluate(self), 0));
         (self.objects_left, self.counting_objects) = (left, false);
+        self.objects_refused |= made.is_none();
         made.map(|(art, _)| art)
     }
 
@@ -3954,11 +3966,19 @@ fn draws_plugin_effect(d: &Document, n: &Node, seen: &mut std::collections::Hash
 }
 
 fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
-    expand_appearance_except(s, p, &mut Vec::new(), false)
+    expand_appearance_except(s, p, &mut Vec::new(), false, &mut vectorcraft_doc::live::max_generated())
 }
 
-/// Object Expand keeps sampled copies with projection or visible row effects linked.
-pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
+/// Object Expand keeps sampled copies with projection or visible row effects linked. `objects` is how many
+/// objects the effects may make, and then how many those of fills may still make
+/// ([`RasterBudget::objects_for_fills`]).
+pub(super) fn expand_appearance_except(
+    s: &mut Session,
+    p: &Value,
+    linked: &mut Vec<NodeId>,
+    select_paint: bool,
+    objects: &mut usize,
+) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
     with_trim_param(s, p, C, |s| {
         let mut roots = edit_targets(s, p, C)?;
@@ -3966,7 +3986,7 @@ pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut 
         if !named && s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        expand_appearance_of(s, roots, linked, select_paint)
+        expand_appearance_of(s, roots, linked, select_paint, objects)
     })
 }
 
@@ -3995,8 +4015,9 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
-/// adds nothing to the region expands as it does with any other symbol instance in it.
-fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
+/// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
+/// [`expand_appearance_except`].
+fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool, objects: &mut usize) -> Result<Value> {
     let doc = &s.doc()?.doc;
     // Mask art is not in the document's node index.
     let (keep, sampled_in_clip): (HashSet<_>, HashSet<_>) =
@@ -4037,8 +4058,8 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
-    let mut raster = RasterBudget::new();
-    let (ids, copies) = s.edit("Expand Appearance", |d, sel| {
+    let mut raster = RasterBudget { objects_left: *objects, ..RasterBudget::new() };
+    let expanded = s.edit("Expand Appearance", |d, sel| {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
@@ -4098,7 +4119,9 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
         Ok((out, skip.sampled_copies))
-    })?;
+    });
+    *objects = raster.objects_for_fills();
+    let (ids, copies) = expanded?;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
     // Raster effects become images rendered from the art.
