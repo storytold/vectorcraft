@@ -55,9 +55,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{
-    edit_point, edit_stop, edits_points, named, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points,
-};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -562,6 +560,8 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             *view_size = Some((if color && *tab == Tab::Color { hide_options } else { sized_for }, size));
         }
         Row::new().show(ui, |ui, _| {
+            use crate::panels::gradient::named;
+
             // The names of the Gradient panel's fields.
             filed.fields.opacity = percent_field(ui, named(tl!("Opacity:")).to_owned(), feed.opacity).or(filed.fields.opacity);
             let (label, amount) =

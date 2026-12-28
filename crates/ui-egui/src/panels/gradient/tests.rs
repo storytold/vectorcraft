@@ -2731,6 +2731,7 @@ fn the_type_buttons_keep_one_line_in_a_narrow_panel() {
     let [thumbnail, first, last] = ["Gradient Fill", "Linear Gradient", "Freeform Gradient"].map(|name| rig.target(name).rect);
     assert!((first.top() - last.top()).abs() <= 0.5, "{first:?} {last:?}");
     assert!(first.top() >= thumbnail.bottom(), "{thumbnail:?} {first:?}");
+    assert!(last.right() <= 200.0 && (last.width() - first.width()).abs() <= 0.5, "{first:?} {last:?}");
 }
 
 /// The two percent fields of a freeform gradient's point have captions.
@@ -2768,6 +2769,26 @@ fn the_type_buttons_have_the_translation_of_their_caption() {
     });
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert_eq!(shown, [[true, false]; 2]);
+}
+
+/// The Gradient section of Properties names its type buttons by their caption too, and its Draw buttons set the mode.
+#[test]
+fn the_properties_section_names_type_and_sets_draw() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.select_tool("gradient");
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    panel.click("Lines");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).freeform.unwrap().mode, FreeformMode::Lines);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    panel.frame();
+    let shown = panel.shows_role("Typ", craft::ui::contract::Role::RADIO_GROUP);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(shown);
 }
 
 /// A contour gradient has Distance in place of Spread, and Corners only while it runs outward.
