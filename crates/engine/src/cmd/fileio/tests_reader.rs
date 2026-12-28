@@ -879,12 +879,25 @@ fn noisy_bmp(side: u32) -> Vec<u8> {
     for n in [54 + pixels, 0, 54, 40, side, side, 1 | (24 << 16), 0, pixels, 0, 0, 0, 0] {
         bmp.extend(n.to_le_bytes());
     }
+    bmp.extend(noise(pixels));
+    bmp
+}
+
+/// A lossless JPEG XL codestream of `side` by `side` pixels that do not compress.
+fn noisy_jxl(side: u32) -> Vec<u8> {
+    use craft_jxl::{EncodeOptions, ImageRef, Layout, Metadata, Samples};
+    let pixels: Vec<u8> = noise(side * side * 3).collect();
+    let image = ImageRef { width: side, height: side, layout: Layout::Rgb, samples: Samples::U8(&pixels) };
+    craft_jxl::encode(&image, EncodeOptions { lossless: true, ..EncodeOptions::default() }, &Metadata::default()).unwrap()
+}
+
+/// `len` bytes that do not compress, the same ones each time.
+fn noise(len: u32) -> impl Iterator<Item = u8> {
     let mut x = 1u32;
-    bmp.extend((0..pixels).map(|_| {
+    (0..len).map(move |_| {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (x >> 24) as u8
-    }));
-    bmp
+    })
 }
 
 /// FreeHand 8 stores its records raw and later versions compress them.
@@ -1422,10 +1435,11 @@ fn an_image_file_that_changes_after_its_pixels_are_read_opens_no_document() {
 fn an_image_that_changes_during_its_partial_read_opens_no_document() {
     let dir = TempDir::new("reader-changed-image");
     let path = dir.join("art.jxl");
-    // Exif is read before decoding. The free box is skipped.
-    let mut exif = jxl_exif();
-    exif.resize(2 << 20, 0);
-    let file = [JXL_HEADER, &boxed(b"jxlc", &jxl_codestream()), &boxed(b"Exif", &exif), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
+    // Of the Exif box only the resolution is read, and the free box is skipped, so the pixels are more
+    // than the 1 MiB after which a read reports its progress. They do not compress.
+    let codestream = noisy_jxl(700);
+    assert!(codestream.len() > (1 << 20) + HEAD, "{} bytes", codestream.len());
+    let file = [JXL_HEADER, &boxed(b"jxlc", &codestream), &boxed(b"Exif", &jxl_exif()), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
     std::fs::write(&path, &file).unwrap();
     let changed = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = changed.clone();
