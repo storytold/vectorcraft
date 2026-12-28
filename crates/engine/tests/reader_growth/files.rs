@@ -65,6 +65,14 @@ pub fn svg_gradients(n: usize) -> Vec<u8> {
     svg(&format!("<defs>{gradients}</defs>{rects}"))
 }
 
+/// `n` patterns, each filling a rectangle of its own.
+pub fn svg_patterns(n: usize) -> Vec<u8> {
+    let tile = "width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"2\" height=\"2\"/>";
+    let patterns = list(n, |i| format!("<pattern id=\"p{i}\" {tile}</pattern>"));
+    let rects = list(n, |i| format!("<rect x=\"{}\" width=\"5\" height=\"5\" fill=\"url(#p{i})\"/>", at(i).0));
+    svg(&format!("<defs>{patterns}</defs>{rects}"))
+}
+
 /// One text object of `n` spans, each with its own size.
 pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))

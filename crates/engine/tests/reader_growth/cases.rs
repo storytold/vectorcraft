@@ -151,6 +151,7 @@ static CASES: &[Case] = &[
     open("svg: nested groups", "a.svg", files::svg_nested_groups, (8, 8192), 250),
     open("svg: one shape used many times", "a.svg", files::svg_uses, SMALL, 250).refused(SVG_LIMIT),
     open("svg: gradients", "a.svg", files::svg_gradients, SMALL, 250),
+    open("svg: patterns", "a.svg", files::svg_patterns, SMALL, 250).refused(SVG_LIMIT),
     open("svg: text spans", "a.svg", files::svg_text_spans, SMALL, 250),
     open("svg: long names", "a.svg", files::svg_long_names, SMALL, 250).refused(SVG_LIMIT),
     open("svgz: paths", "a.svgz", files::svgz_paths, SMALL, 700),
