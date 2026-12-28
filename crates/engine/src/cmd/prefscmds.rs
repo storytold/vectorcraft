@@ -1529,8 +1529,8 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
-/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// them is `null`, as `ui.inspect` leaves it out, the `folder` of an export preset or of the last
+/// Export for Screens outside them is left out ([`leave_out_hidden_export_folders`]), and a page background image outside them in Save for Web's settings and presets is
 /// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
@@ -1544,24 +1544,41 @@ fn shown_prefs(prefs: &Prefs) -> Value {
     if crate::file_access::current().is_none() {
         return all;
     }
-    // The app trims a folder before it uses it.
-    let hidden = |path: &str| !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err();
     for key in FOLDER_PREFS {
         let Some(path) = all[key].as_str() else {
             continue;
         };
-        if hidden(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
+        if hidden_folder(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
             all[key] = Value::Null;
         }
     }
-    if let Some(presets) = all.get_mut("screenExportPresets").and_then(Value::as_array_mut) {
-        for settings in presets.iter_mut().filter_map(|p| p.get_mut("settings").and_then(Value::as_object_mut)) {
-            if settings.get("folder").and_then(Value::as_str).is_some_and(hidden) {
-                settings.remove("folder");
-            }
-        }
+    if let Some(all) = all.as_object_mut() {
+        leave_out_hidden_export_folders(all);
     }
     all
+}
+
+/// Whether `path`, trimmed as the app trims a folder before it uses it, is a folder the request being
+/// served may not read.
+fn hidden_folder(path: &str) -> bool {
+    !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err()
+}
+
+/// Takes out of `prefs`, the preferences as JSON, the export folders the request being served may not
+/// read: the ones of the export presets and of the last Export for Screens.
+pub fn leave_out_hidden_export_folders(prefs: &mut serde_json::Map<String, Value>) {
+    let leave_out = |settings: &mut Value| {
+        if let Some(settings) = settings.as_object_mut()
+            && settings.get("folder").and_then(Value::as_str).is_some_and(hidden_folder)
+        {
+            settings.remove("folder");
+        }
+    };
+    if let Some(last) = prefs.get_mut("lastScreenExport") {
+        leave_out(last);
+    }
+    let presets = prefs.get_mut("screenExportPresets").and_then(Value::as_array_mut);
+    presets.into_iter().flatten().filter_map(|preset| preset.get_mut("settings")).for_each(leave_out);
 }
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {

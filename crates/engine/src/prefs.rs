@@ -784,6 +784,12 @@ pub struct Prefs {
     /// Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
+    /// The choices the Export for Screens window was last accepted with
+    /// ([`crate::Session::keep_screen_export`]): the window opens on them in a document that has no
+    /// export settings of its own. `tab`, `view` and `documentFolder` (Export to the Document's
+    /// Folder) hold for every document. Not a Preferences dialog field.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub last_screen_export: serde_json::Map<String, serde_json::Value>,
     /// Constrain Width and Height Proportions: the link between W and H in the Transform panel,
     /// the Properties panel and the Control bar (their size fields pass `proportional` to
     /// `object.setBounds`), and in the Pattern Options panel (to `pattern.options`).
@@ -1473,6 +1479,7 @@ impl Default for Prefs {
             print_presets: vec![],
             repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
+            last_screen_export: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,
             transform_panel_patterns: "default".to_string(),
