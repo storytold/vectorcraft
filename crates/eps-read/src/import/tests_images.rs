@@ -319,7 +319,7 @@ impl BitWriter for Written {
 
 /// A 70 × 7 picture, `true` for black: a white row and a black row (runs past 63 take a make-up
 /// code), then runs of several lengths.
-fn picture() -> Vec<Vec<bool>> {
+pub(super) fn picture() -> Vec<Vec<bool>> {
     (0..7).map(|y| (0..70).map(|x| if y < 2 { y == 1 } else { (x * (y + 2) / 5 + y) % 3 == 0 }).collect()).collect()
 }
 
@@ -345,7 +345,7 @@ fn runs(row: &[bool]) -> Vec<Bits> {
 /// above 0 every `k`th row from the first one-dimensional and the others coded against the row
 /// above, each after its tag bit. Group 3 rows follow an EOL when `eol`, and six end the data.
 /// With `aligned`, each row (its EOL first) and the six EOLs at the end start at a byte.
-fn fax_data(rows: &[Vec<bool>], k: i32, eol: bool, aligned: bool) -> Vec<u8> {
+pub(super) fn fax_data(rows: &[Vec<bool>], k: i32, eol: bool, aligned: bool) -> Vec<u8> {
     let written = Written::default();
     let mut encoder = fax::encoder::Encoder::new(written.clone());
     let mut bits: Vec<Bits> = vec![];

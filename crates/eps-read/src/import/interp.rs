@@ -319,7 +319,14 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
                           ImageType PatternType FunctionType ShadingType";
 
 impl<'a> Interp<'a> {
+    /// An interpreter of the program `src`.
+    #[cfg(test)]
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
+        Self::over(Lexer::new(src), g, out)
+    }
+
+    /// An interpreter of the program that `lex` scans.
+    pub fn over(lex: Lexer<'a>, g: GState, out: Out) -> Self {
         let made = super::obj::track();
         let live_before = super::obj::live_bytes();
         let system = new_dict();
@@ -405,7 +412,7 @@ impl<'a> Interp<'a> {
             live_before,
             names_scanned: super::obj::Names::default(),
             program_file: Rc::new(RefCell::new(Stream::Current)),
-            lex: Lexer::new(src),
+            lex,
             running: vec![],
             stack: vec![],
             dicts: vec![system.clone(), global.clone(), user.clone()],

@@ -83,6 +83,8 @@ mod tests_nesting;
 #[cfg(test)]
 mod tests_page_fonts;
 #[cfg(test)]
+mod tests_parts;
+#[cfg(test)]
 mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
@@ -91,6 +93,7 @@ mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -98,10 +101,13 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::clipnest::Drawn;
+use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
+use crate::file::{EpsFile, Marks, Parts, ReadError};
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
+use lex::Lexer;
 use obj::PsError;
 
 #[cfg(any(test, feature = "work-count"))]
@@ -325,10 +331,13 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 fn program(bytes: &[u8]) -> Result<&[u8], String> {
     let (ps, _) = crate::sections(bytes).ok_or("the file's preview header points outside the file")?;
     if !ps.starts_with(b"%!") {
-        return Err("this is not a PostScript file".into());
+        return Err(NOT_POSTSCRIPT.into());
     }
     Ok(ps)
 }
+
+/// Why a file whose program doesn't start as PostScript does isn't read.
+const NOT_POSTSCRIPT: &str = "this is not a PostScript file";
 
 /// An EPS or PostScript file's page at the origin, read from its comments without running its
 /// program: its bounding box (`%%HiResBoundingBox` when it has one), a US Letter page without
@@ -372,14 +381,28 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
     read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
 }
 
+/// [`import_names`] of a file in memory or on disk, or [`import_ai`] when `ai_file`. The program of a
+/// file on disk is read in order as it runs. One that carries an editing copy of its art, or that is in
+/// the legacy format, is held whole when that copy is read (`editing_data`): it is gone through more
+/// than once.
+pub fn import_file(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, ReadError> {
+    read_file(file, editing_data, trust, names, ai_file).map(|read| *read)
+}
+
 /// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]). An EPS file can include others,
 /// each read while the read of the one around it waits: what is read is kept on the heap, and the
 /// steps that don't read an included file are functions of their own, so that a level takes little
 /// stack.
 fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
-    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    let file = EpsFile::open(Source::Borrowed(bytes)).map_err(|e| e.to_string())?;
+    read_file(&file, editing_data, trust, names, ai_file).map_err(|e| e.to_string())
+}
+
+/// [`import_file`], what is read kept on the heap.
+fn read_file(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, ReadError> {
+    let read = read_names(file, editing_data, trust, names, ai_file);
     // The PostScript reader can fall back to the page or preview when the editing data fails.
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    vectorcraft_doc::cancel::check()?;
     let mut r = read?;
     text::drop_unshown_note(&mut r.warnings);
     r.document.limit_depth_noting(&mut r.warnings);
@@ -390,46 +413,79 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     Ok(r)
 }
 
+/// The program of `file`, whose header is `dsc`, when the read needs all of it at once: it is in memory
+/// already, or it can have an editing copy of the art to read (`editing_data`).
+fn held_program<'a>(file: &EpsFile<'a>, dsc: &Dsc, editing_data: bool) -> Result<Option<Cow<'a, [u8]>>, SourceError> {
+    if let Some(ps) = file.program_in_memory()? {
+        return Ok(Some(ps));
+    }
+    let has_copy = |marks: Marks| marks.private || marks.layers;
+    if editing_data && (dsc.own_legacy || dsc.illustrator || has_copy(file.marks()?)) { file.program().map(Some) } else { Ok(None) }
+}
+
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
-    let ps = program(bytes)?;
-    let dsc = Dsc::read(ps);
+fn read_names(file: &EpsFile<'_>, editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, ReadError> {
+    let ends = file.ends(craft_eps::MAX_EXTENDED_HEADER, craft_eps::MAX_TRAILER)?;
+    if !ends.starts_with(b"%!") {
+        return Err(NOT_POSTSCRIPT.to_string().into());
+    }
+    let dsc = Dsc::read(&ends);
+    drop(ends);
+    let held = held_program(file, &dsc, editing_data)?;
+    // The program to look for an editing copy in. One that is read in order has none.
+    let copied = held.as_deref().filter(|_| editing_data);
     // A legacy `.ai` VectorCraft wrote: its prolog prints the art plainly (gradients flat, no
     // type), and its program has all of it, which is read as the format (as before the file
     // printed).
-    if editing_data
-        && dsc.own_legacy
+    if let Some(ps) = copied.filter(|_| dsc.own_legacy)
         && let Some(Ok(read)) = native::program_alone(ps, dsc.illustrator, ai_file, names)
     {
         return Ok(read);
     }
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    vectorcraft_doc::cancel::check()?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
-    let ran = run_program(ps, &dsc, page, frame);
+    let program = held.as_deref().map_or_else(|| Program::Parts(file.parts()), Program::Held);
+    let mut ran = run_program(program, &dsc, page, frame);
+    // What was drawn of a file that can't be read to its end isn't the file's art.
+    if let Some(e) = ran.unread.take() {
+        return Err(e.into());
+    }
     let why = match &ran.result {
-        Ok(()) if ran.drew() && editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
-        Ok(()) if ran.drew() => return Ok(ran.finish()),
+        Ok(()) if ran.drew() => {
+            let Some(ps) = copied else { return Ok(ran.finish()) };
+            return Ok(native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names)?);
+        }
         Ok(()) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         Err(why) => why.clone(),
     };
     // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
     // prolog defining its operators without including it): its layers, which the program has, or
     // its art on one layer when it has none (Illustrator 3).
-    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
+    let why = match copied.and_then(|ps| native::program_alone(ps, dsc.illustrator, ai_file, names)) {
         Some(Ok(read)) => return Ok(read),
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-    preview_or_drawn(bytes, ps, frame, ran, &why)
+    vectorcraft_doc::cancel::check()?;
+    drop(held);
+    preview_or_drawn(file, frame, ran, &why)
+}
+
+/// A program to run: one in memory, or one that is read in order as it runs.
+#[derive(Clone, Copy)]
+enum Program<'a> {
+    Held(&'a [u8]),
+    Parts(Parts<'a>),
 }
 
 /// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
 struct Ran {
     /// `Err` with what stopped it ([`reason`]).
     result: Result<(), String>,
+    /// Why the program couldn't be read to where it ended.
+    unread: Option<SourceError>,
     art: Box<Art>,
 }
 
@@ -477,18 +533,18 @@ impl From<Out> for Art {
     }
 }
 
-/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep
-/// stack: its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so
-/// an EPS file that includes others takes one such thread at a time.
+/// Run `program`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep stack:
+/// its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so an EPS
+/// file that includes others takes one such thread at a time.
 #[inline(never)]
-fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
+fn run_program(program: Program<'_>, dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
     let caller = std::thread::current().id();
     #[cfg(test)]
     let limits = testing::Limits::here();
     let run = || {
         // It runs on the caller's own stack where there are no threads, or none could be started.
         let room = if std::thread::current().id() == caller { interp::STACK_ROOM } else { interp::DEEP_STACK_ROOM };
-        run_within(ps, dsc, page, frame, room)
+        run_within(program, dsc, page, frame, room)
     };
     #[cfg(not(test))]
     return vectorcraft_text::with_deep_stack(run);
@@ -501,28 +557,33 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
 }
 
 /// [`run_program`] on this thread, its procedures taking at most `stack_room` bytes of stack.
-fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
+fn run_within(program: Program<'_>, dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
-    let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
+    let lex = match program {
+        Program::Held(ps) => Lexer::new(ps),
+        Program::Parts(parts) => Lexer::in_parts(parts),
+    };
+    let mut it = Interp::over(lex, GState::default(), Out::new(doc, page, frame));
     it.stack_room = stack_room;
     it.illustrator = dsc.illustrator;
     it.own_writer = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let result = result.map_err(|e| reason(&e, it.fault.as_ref()));
+    let unread = it.lex.take_unread();
     let mut out = it.out;
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    Ran { result, art: Box::new(out.into()) }
+    Ran { result, unread, art: Box::new(out.into()) }
 }
 
-/// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
-/// preview, else what the program drew (`ran`).
+/// The file `file` whose program can't be shown whole, `why` saying what stopped it: its preview, else
+/// what the program drew (`ran`).
 #[inline(never)]
-fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, String> {
-    if let Some(p) = preview::preview(bytes, ps, frame) {
+fn preview_or_drawn(file: &EpsFile<'_>, frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, ReadError> {
+    if let Some(p) = preview::preview(file, frame)? {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
@@ -535,7 +596,7 @@ fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &st
             ran.art.warnings.push("the file draws nothing".into());
             Ok(ran.finish())
         }
-        Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
+        Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it").into()),
     }
 }
 

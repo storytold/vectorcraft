@@ -92,7 +92,7 @@ fn add(inks: &mut Option<InkSource>, more: Option<InkSource>) {
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InkSource {
     /// The settings whose CMYK space inks went through. `None` when none did.
     settings: Option<Arc<Cms>>,

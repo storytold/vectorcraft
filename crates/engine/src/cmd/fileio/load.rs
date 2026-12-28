@@ -246,7 +246,7 @@ const VARIABLE_DATA_UNREAD: &str = "the file's variable data wasn't read";
 /// file around it is unchanged (`editing`: whether it is, and how to get the document's bytes) and
 /// it reads, else `import()`'s document with a first warning saying why the editing data wasn't
 /// used → (document, warnings, restored).
-fn restore_or_import(
+pub(super) fn restore_or_import(
     editing: Option<(bool, impl FnOnce() -> Option<Vec<u8>>)>,
     import: impl FnOnce() -> Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
@@ -1418,7 +1418,7 @@ fn noting_inks<R>(inks: &mut Option<InkSource>, through: &std::sync::Arc<vectorc
 /// Runs `import`, which reads a drawing, as [`noting_inks`] does when the drawing opens as a document
 /// of its own, through the color settings `through`. The inks of one read into another document
 /// (`None`) go through that document's settings, the active ones.
-fn importing_drawing<R>(
+pub(super) fn importing_drawing<R>(
     inks: &mut Option<InkSource>,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
     import: impl FnOnce() -> R,
@@ -1663,8 +1663,15 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 /// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
-    detect("", head).filter(|format| format.reader.takes_parts())?;
-    detect(name, head).filter(|format| format.reader.takes_parts())
+    let takes_parts = |format: &&'static Format| reader_of(format, head).takes_parts();
+    detect("", head).filter(takes_parts)?;
+    detect(name, head).filter(takes_parts)
+}
+
+/// The reader of a `format` file that starts with `head`: that of EPS files for PostScript, which a
+/// `.ai` or `.ait` file can be too, else the one that the format names.
+fn reader_of(format: &Format, head: &[u8]) -> Reader {
+    if vectorcraft_pdf::is_postscript(head) { Reader::Source(super::eps::read) } else { format.reader }
 }
 
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
@@ -1693,6 +1700,7 @@ fn load_through(
     let mut converted = false;
     let mut preview_only = false;
     let mut eps_preview = false;
+    let mut native_editable_eps = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -1706,30 +1714,18 @@ fn load_through(
     let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
-        _ if let Reader::Source(read) = format.reader => {
-            let result = read(source, &Reading { name, options: opts });
+        _ if let Reader::Source(read) = reader_of(format, bytes) => {
+            let result = read(source, &Reading { name, options: opts, through });
             source.finish()?;
-            let reader::Read { doc, warnings, native } = result?;
+            let reader::Read { doc, warnings, native, restored, inks: noted, eps } = result?;
+            inks = noted;
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
-            (doc, warnings, false)
-        }
-        // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
-        _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
-            // A DCS file's plates print from its file: it is only placed linked.
-            if crate::cmd::place::dcs::is_dcs(bytes) {
-                return Err(err(format!("can't open `{}`: {}", file_name(name), crate::cmd::place::dcs::LINK_ONLY)));
+            if let Some(eps) = eps {
+                (eps_preview, native_editable_eps) = (eps.preview, eps.editable && format.id == "eps");
             }
-            let editing = vectorcraft_eps::has_native(bytes).then_some((true, || vectorcraft_eps::native(bytes)));
-            // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
-            let import = if matches!(format.id, "ai" | "ait") { vectorcraft_eps::import_ai } else { vectorcraft_eps::import_names };
-            restore_or_import(editing, || {
-                let read = || import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names);
-                let r = importing_drawing(&mut inks, through, read).map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
-                eps_preview = r.preview;
-                Ok((r.document, r.warnings))
-            })?
+            (doc, warnings, restored)
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
@@ -2115,7 +2111,6 @@ fn load_through(
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
-    let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes) } else { None };
     Ok(Loaded {
         visual_mismatch,
