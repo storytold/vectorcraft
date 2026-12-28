@@ -198,7 +198,9 @@ pub fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
 /// chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
     let (n, saved, assets) = active_doc(app)
-        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>()))
+        .map(|doc| {
+            (doc.artboards.len(), fileio::readable_screen_settings(doc.export_settings.clone()), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>())
+        })
         .unwrap_or_default();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);

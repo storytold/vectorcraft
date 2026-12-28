@@ -152,10 +152,14 @@ fn fallback_plane(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Option<Pl
     Ok(Some(plane).filter(|plane| *plane != Plane::None))
 }
 
-/// A saved move or transform with an unknown plane uses no fallback plane.
+/// A saved edit uses the active plane for a non-string value and no fallback for an unknown plane name.
 fn edit_fallback_plane(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Option<Plane>> {
-    if crate::cmd::is_reading_saved_step() && crate::cmd::text_param(p, "plane", cmd)?.is_some_and(|v| Plane::parse(v).is_none()) {
-        return Ok(None);
+    if crate::cmd::is_reading_saved_step() {
+        let plane = match p.get("plane") {
+            Some(Value::String(name)) => Plane::parse(name),
+            _ => Some(g.plane),
+        };
+        return Ok(plane.filter(|plane| *plane != Plane::None));
     }
     fallback_plane(g, p, cmd)
 }

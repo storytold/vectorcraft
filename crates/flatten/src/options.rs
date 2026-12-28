@@ -9,7 +9,6 @@ use super::apply::hidden_keys_draw;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::{
     BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
-    str_param,
 };
 
 /// The images whose see-through pixels a file without transparency writes over white
@@ -272,10 +271,11 @@ impl FlattenOptions {
     /// The options `p` asks for: `preset` (built-in or one of `saved`; default medium) adjusted by
     /// the option keys given at the top level or in `options`.
     pub fn from_params_with(p: &Value, saved: &[FlattenerPreset]) -> std::result::Result<Self, String> {
-        let base = match str_param(p, "preset") {
-            Some(name) => Self::find_preset(name, saved)
+        let base = match p.get("preset") {
+            Some(Value::String(name)) => Self::find_preset(name, saved)
                 .ok_or_else(|| format!("unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)"))?,
             None => Self::default(),
+            Some(_) => return Err("`preset` must be a string".into()),
         };
         let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
         for src in [Some(p), p.get("options")].into_iter().flatten().filter_map(Value::as_object) {

@@ -318,3 +318,18 @@ pub fn stop(s: &mut Session, id: u64) {
         l.search.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{json, seconds_param};
+    use crate::cmd::reading_saved_step;
+
+    #[test]
+    fn a_saved_search_clamps_its_time_limit() {
+        for (seconds, expected) in [(0, 1.0), (900, 600.0)] {
+            let p = json!({"maxSeconds": seconds});
+            let got = reading_saved_step(true, || seconds_param(&p, "links.findFiles")).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+}

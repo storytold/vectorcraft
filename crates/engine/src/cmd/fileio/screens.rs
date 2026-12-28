@@ -905,10 +905,8 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     }
 }
 
-/// Export settings kept in the document or a preset, without the values that [`settings_of`] and
-/// [`row_text`] refuse, such as `{"settings": {"png": "transparent"}}`. Older versions kept those and
-/// exported as if they were left out.
-pub(crate) fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value> {
+/// Removes values from stored export settings that the settings and row readers refuse.
+pub fn readable_settings(mut settings: Map<String, Value>) -> Map<String, Value> {
     match settings.get_mut("settings") {
         Some(Value::Object(all)) => all.retain(|_, own| own.is_object()),
         Some(_) => _ = settings.remove("settings"),

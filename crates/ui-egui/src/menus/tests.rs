@@ -11,10 +11,10 @@ include!("../tests/support/menus/tests.rs");
 /// without the param.
 #[test]
 fn ui_commands_refuse_an_optional_text_of_another_type() {
-    use super::run::{OPTIONAL_NAMES, OPTIONAL_TEXTS, run_ui_command};
+    use super::run::{UI_NAME_LIST_PARAMS, UI_TEXT_PARAMS, run_ui_command};
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({})).unwrap();
-    for (rows, wrong) in [(OPTIONAL_TEXTS, vec![json!(5), json!(["A"])]), (OPTIONAL_NAMES, vec![json!("A"), json!(["A", 5])])] {
+    for (rows, wrong) in [(UI_TEXT_PARAMS, vec![json!(5), json!(["A"])]), (UI_NAME_LIST_PARAMS, vec![json!("A"), json!(["A", 5])])] {
         for &(id, key) in rows {
             for value in &wrong {
                 let error = run_ui_command(&mut app, id, &json!({key: value})).and_then(Result::err).unwrap_or_else(|| panic!("{id} {key}: {value}"));

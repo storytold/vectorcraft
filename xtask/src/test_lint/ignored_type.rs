@@ -8,7 +8,8 @@
 //! In the code of the commands that ships, the rule reports a `str_param` with a literal key, and a `get`
 //! with a literal key on `p` or `params` that an `and_then(Value::as_…)` reads, when the result goes to a
 //! fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
-//! an error, including as an alternative in an arm. The rule follows adapters such as `map` and
+//! an error. It checks explicit `None` arms (including alternatives) and otherwise checks a wildcard
+//! arm. The rule follows adapters such as `map` and
 //! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns
 //! an error. It also skips a key that the same function gives to another call with the params, such
 //! as `check_numbers(p, &["size"], C)`. A `p.get("size").is_some()` does not count as such a call.
@@ -83,32 +84,37 @@ fn follows_keyword(m: &[u8], start: usize, keyword: &[u8]) -> bool {
     m[..path].trim_ascii_end().strip_suffix(keyword).is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)))
 }
 
-/// Finds a `match` arm that accepts `None` without an error.
+/// Finds a `match` arm that accepts `None` without an error, using a wildcard when there is no `None` arm.
 fn default_arm(m: &[u8], (start, end): Span) -> Option<usize> {
     if !follows_keyword(m, start, b"match") {
         return None;
     }
     let open = skip_ws(m, end);
     let close = matching(m, open).filter(|_| m[open] == b'{')?;
+    let mut wildcard = None;
     let mut i = open + 1;
     while i < close {
         if matches!(m[i], b'(' | b'[' | b'{') {
             i = matching(m, i)?;
-        } else if m[i..].starts_with(b"None") && !is_ident(m[i - 1]) {
-            let next = skip_ws(m, i + 4);
-            let arrow = if m.get(next) == Some(&b'|') { match_arm_arrow(m, next + 1, close)? } else { next };
+        } else if (m[i] == b'_' || m[i..].starts_with(b"None")) && !is_ident(m[i - 1]) {
+            let none = m[i] != b'_';
+            let next = skip_ws(m, i + if none { 4 } else { 1 });
+            let arrow = if none && m.get(next) == Some(&b'|') { match_arm_arrow(m, next + 1, close)? } else { next };
             if m[arrow..].starts_with(b"=>") {
                 let from = skip_ws(m, arrow + 2);
                 let refuses = match m[from] {
                     b'{' => m[from..=matching(m, from)?].windows(4).any(|part| part == b"Err("),
                     _ => m[from..].starts_with(b"Err(") || m[from..].starts_with(b"return Err("),
                 };
-                return (!refuses).then_some(i);
+                if none {
+                    return (!refuses).then_some(i);
+                }
+                wildcard = (!refuses).then_some(i);
             }
         }
         i += 1;
     }
-    None
+    wildcard
 }
 
 /// Checks whether the `is_none()` condition leads straight to a return of `Err`.
@@ -236,6 +242,7 @@ mod tests {
             "    let size = p.get(\"size\").filter(|v| !v.is_null()).and_then(serde_json::Value::as_f64).map_or(12.0, f64::abs);",
             "    let on = params.get(\"on\").and_then(Value::as_bool).unwrap_or(true);",
             "    let fill = match str_param(p, \"to\") {\n        Some(\"fill\") => true,\n        Some(_) => return Err(bad(C, \"x\")),\n        None => kind.fills(),\n    };",
+            "    match str_param(p, \"axis\") { Some(\"horizontal\") => x, _ => y }",
             "    match str_param(p, \"format\") { None | Some(\"json\") => false, Some(_) => true }",
             "    match str_param(p, \"format\") { Some(\"json\") | None => false, Some(_) => true }",
             "    match super::str_param(p, \"key\") {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
@@ -271,6 +278,8 @@ mod tests {
             "    text_param(p, \"name\", C)?;\n    let named = str_param(p, \"name\").is_some();",
             "    let given = p.get(\"size\").is_some();",
             "    let smooth = match str_param(p, \"to\") {\n        Some(\"smooth\") => true,\n        _ => return Err(bad(C, \"x\")),\n    };",
+            "    match str_param(p, \"axis\") { Some(\"horizontal\") => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o, match hint { None => 1, Some(n) => n }),\n        None => Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => return Err(bad(C, \"missing op\")),\n    }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o),\n        None => {\n            let known = ops();\n            return Err(bad(C, known));\n        }\n    }",

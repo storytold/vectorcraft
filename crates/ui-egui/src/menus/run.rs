@@ -126,8 +126,8 @@ pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Va
     session.check_params(id, params).map_err(|e| e.to_string())
 }
 
-/// The text params that the commands below can go without: the command and its param.
-pub(crate) const OPTIONAL_TEXTS: &[(&str, &str)] = &[
+/// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
+pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
     ("edit.preferences", "category"),
     ("print.printerSetup", "printer"),
     ("ui.brushOptions", "name"),
@@ -138,15 +138,14 @@ pub(crate) const OPTIONAL_TEXTS: &[(&str, &str)] = &[
     ("ui.perspectivePresetsDialog", "selected"),
     ("ui.printPresetsDialog", "selected"),
     ("ui.symbolOptions", "name"),
-    // These need the text, and name what is wrong with one that is not a string.
     ("tool.select", "tool"),
     ("ui.charStyleOptions", "name"),
     ("ui.paraStyleOptions", "name"),
     ("ui.swatchOptions", "name"),
 ];
 
-/// The lists of names that the commands below can go without: the command and its param.
-pub(crate) const OPTIONAL_NAMES: &[(&str, &str)] = &[
+/// Pairs of UI command IDs and params whose values must be lists of names when supplied and non-null.
+pub(crate) const UI_NAME_LIST_PARAMS: &[(&str, &str)] = &[
     ("ui.mergeGraphicStyles", "names"),
     ("ui.newColorGroup", "swatches"),
     ("ui.saveBrushLibrary", "names"),
@@ -155,12 +154,12 @@ pub(crate) const OPTIONAL_NAMES: &[(&str, &str)] = &[
     ("ui.saveSymbolLibrary", "names"),
 ];
 
-/// Refuses a param of [`OPTIONAL_TEXTS`] or [`OPTIONAL_NAMES`] that command `id` is given with a value of another type.
+/// Checks the types of non-null values listed for `id` in [`UI_TEXT_PARAMS`] and [`UI_NAME_LIST_PARAMS`].
 fn check_ui_texts(id: &str, p: &Value) -> Result<(), String> {
-    for (_, key) in OPTIONAL_TEXTS.iter().filter(|(command, _)| *command == id) {
+    for (_, key) in UI_TEXT_PARAMS.iter().filter(|(command, _)| *command == id) {
         opt_text(p, key)?;
     }
-    for (_, key) in OPTIONAL_NAMES.iter().filter(|(command, _)| *command == id) {
+    for (_, key) in UI_NAME_LIST_PARAMS.iter().filter(|(command, _)| *command == id) {
         opt_texts(p, key)?;
     }
     Ok(())

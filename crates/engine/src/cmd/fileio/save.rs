@@ -281,10 +281,14 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let st = s.doc()?;
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);
-    let format = match (mode, crate::cmd::text_param(p, "format", cmd)?, path.as_deref().and_then(format_for_name)) {
-        // `.ait` when the format or else the path's extension names it; else a native template.
+    let saved_template = mode == SaveMode::Template && crate::cmd::is_reading_saved_step();
+    let asked = if saved_template { str_param(p, "format") } else { crate::cmd::text_param(p, "format", cmd)? };
+    let format = match (mode, asked, path.as_deref().and_then(format_for_name)) {
         (SaveMode::Template, f, by_name) => match f.map_or(by_name, format).filter(|f| TEMPLATE_FORMATS.contains(&f.id)) {
             Some(f) => f,
+            None if f.is_some() && !saved_template => {
+                return Err(bad(cmd, format!("`format` must be one of {}", TEMPLATE_FORMATS.join(", "))));
+            }
             None => checked(cmd, "template")?,
         },
         (_, Some(f), _) => checked(cmd, f)?,

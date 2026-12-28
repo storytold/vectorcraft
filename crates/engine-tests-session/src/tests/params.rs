@@ -1703,6 +1703,8 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         ("view.drawMode", json!({"mode": 5}), "mode"),
         ("object.mesh.create", json!({"appearance": 5}), "appearance"),
         ("flattener.preview", json!({"highlight": 5}), "highlight"),
+        ("flattener.preview", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"preset": 5}), "preset"),
         ("text.spelling.suggest", json!({"word": "teh", "lang": 5}), "lang"),
         ("file.newPresets", json!({"category": 5}), "category"),
         ("document.exportForScreens", json!({"exportPreset": 5}), "exportPreset"),
@@ -1734,6 +1736,7 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
         ("flattener.presets.save", json!({"name": 5}), "name"),
         ("perspective.presets.save", json!({"name": 5}), "name"),
         ("command.batch", json!({"label": 5, "commands": []}), "label"),
+        ("command.batch", json!({"discard": true, "label": 5, "commands": [{"command": "edit.copy", "params": {}}]}), "label"),
         ("prefs.set", json!({"key": 5, "value": 1}), "key"),
         // Lists, objects and whole numbers.
         ("graphicStyle.delete", json!({"names": mixed}), "names"),
@@ -1748,7 +1751,7 @@ fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
     ];
     let state = |s: &Session| {
         let st = s.doc().unwrap();
-        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap())
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), s.clipboard.is_empty())
     };
     let before = state(&s);
     let mut wrong = vec![];

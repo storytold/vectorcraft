@@ -54,7 +54,9 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{ExportAsset, NodeId};
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_builtin_presets, screen_export_preset_list};
+use vectorcraft_engine::cmd::fileio::{
+    FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, readable_screen_settings, screen_export_builtin_presets, screen_export_preset_list,
+};
 
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{
@@ -235,9 +237,9 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
             .iter()
             .any(|row| row["format"].as_str().and_then(vectorcraft_engine::cmd::fileio::format).is_some_and(|f| f.id == "tiff"))
     {
-        let saved = &st.doc.export_settings;
+        let saved = readable_screen_settings(st.doc.export_settings.clone());
         let mut settings = saved.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
-        settings.insert("tiff".into(), Value::Object(screen_saved_options(app, saved, "tiff")));
+        settings.insert("tiff".into(), Value::Object(screen_saved_options(app, &saved, "tiff")));
         // Without the keys the export no longer reads, which it would refuse.
         let mut given = Map::from_iter([("settings".to_string(), Value::Object(settings))]);
         drop_unread_screen_settings(&mut given);
@@ -355,7 +357,8 @@ fn text_of(fields: &Map<String, Value>, key: &str) -> String {
 /// The document's shared export format rows, off when the panel would export 3D assets alone (`ids`, the selected
 /// assets, else all of them). Returns the change asked for.
 fn settings(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<Settings> {
-    let (rows, preset) = screen_saved_rows(&st.doc.export_settings);
+    let saved = readable_screen_settings(st.doc.export_settings.clone());
+    let (rows, preset) = screen_saved_rows(&saved);
     let preset = preset.unwrap_or_default().to_string();
     let mut fields =
         Map::from_iter([("formats".to_string(), json!(&rows)), ("preset".to_string(), json!(preset)), ("__settings".to_string(), json!(""))]);
@@ -730,10 +733,10 @@ fn preset_settings(app: &VectorcraftApp, doc: u64) -> Value {
 /// choice, with the row shown when the document has no rows or mobile/density preset of its own.
 fn shared_settings(app: &VectorcraftApp) -> Value {
     let Some(st) = app.session.active() else { return json!({}) };
-    let saved = &st.doc.export_settings;
+    let saved = readable_screen_settings(st.doc.export_settings.clone());
     let mut settings: Map<String, Value> =
         SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect();
-    let (rows, preset) = screen_saved_rows(saved);
+    let (rows, preset) = screen_saved_rows(&saved);
     if let Some(folders) = saved.get("folders").filter(|v| !v.is_null()) {
         settings.insert("folders".into(), folders.clone());
     } else if preset.is_some() && settings.get("subfolders").and_then(Value::as_bool) == Some(false) {
