@@ -32,7 +32,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
-use super::replaced::{FlattenedArt, ReplacedArt};
+use super::replaced::{ClipArea, FlattenedArt, ReplacedArt};
 use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
@@ -1142,12 +1142,11 @@ fn changed_parts(erased: Vec<ReplacedArt>, regions: &Regions, image: Option<(&mu
     let changed = regions.iter().filter(|(_, fill)| fill.changes);
     parts.extend(changed.filter_map(|(path, _)| ReplacedArt::filling(path.clone(), FillRule::NonZero)));
     if let Some((area, raster)) = image {
-        let painted = raster.painted.clone().map(Arc::new);
-        let art = std::mem::take(&mut area.replaced).into_iter();
-        parts.extend(art.filter_map(|art| match &painted {
-            Some(painted) => art.inside(painted, FillRule::NonZero),
-            None => Some(art),
-        }));
+        let art = std::mem::take(&mut area.replaced);
+        parts.extend(match raster.painted.clone() {
+            Some(painted) => ClipArea::new(painted, FillRule::NonZero).cut(art),
+            None => art,
+        });
     }
     parts
 }
