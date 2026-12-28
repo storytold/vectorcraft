@@ -1740,7 +1740,7 @@ pub(crate) fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option
 
 /// The format of the file `name` on disk when its reader takes parts of it: from its first bytes when they
 /// tell ([`read_in_parts`]), else from more of it ([`past_head`]).
-pub(crate) fn format_in_parts(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
+pub(super) fn format_in_parts(name: &str, file: &reader::OpenFile) -> Result<Option<&'static Format>> {
     match read_in_parts(name, file.head()) {
         Some(format) => Ok(Some(format)),
         None => past_head(name, file),
