@@ -4926,6 +4926,15 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
     left.spend(|| bake_art(doc, n))
 }
 
+/// Bakes art for export and drops live copies from its clipping paths after a refusal.
+pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
+    let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
+    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
+        return Some(cleaned);
+    }
+    baked
+}
+
 /// [`bake_document_leaving_files`] for one of many documents that share the limits on what baking makes,
 /// as [`bake_art_within`] does for art.
 pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowance) -> Option<Document> {

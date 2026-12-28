@@ -216,6 +216,31 @@ fn expand_appearance_leaves_art_that_exceeds_the_object_limit() {
     });
 }
 
+#[test]
+fn expand_appearance_leaves_raster_placements_that_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        n.appearance.effects = vec![Effect { id: "rasterize".into(), params, visible: true }, copying(12)];
+        n
+    });
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let before = s.doc().unwrap().doc.clone();
+    let params = json!({"ids": [id.0]});
+    let err = with_max_generated(10, || s.execute("effect.expandAppearance", &params)).unwrap_err();
+    assert!(err.to_string().contains(APPEARANCE_INCOMPLETE), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    with_max_generated(100, || s.execute("effect.expandAppearance", &params)).unwrap();
+    let mut images = 0;
+    s.doc().unwrap().doc.walk(|n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!(images, 13);
+}
+
 /// Expand also leaves the gradient and pattern fills of art whose effects are past the object limit, with
 /// Object on, where Expand Appearance left the art before, and off. Fills whose effects fit expand.
 /// With Object on, it leaves a stroke whose effect makes the copies, and the gradient fill beside it.

@@ -8063,6 +8063,56 @@ fn clipping_paths_lose_the_copies_that_do_not_fit() {
     assert_eq!(baked.node(NodeId(920)).unwrap().extras().mask.as_ref().unwrap().art, mask);
 }
 
+#[test]
+fn pattern_tile_clips_without_copies_that_do_not_fit() {
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc_with(Node::path(NodeId(900), shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0)));
+    let art = Node::path(NodeId(913), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
+    let tile = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(copied_square(912, 50)), Arc::new(art)], clip: true });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let region = |d: &Document| {
+        let clip = d.patterns[0].art[0].clipping_path().unwrap();
+        crate::clip_outline(clip).unwrap().0.bounding_box()
+    };
+    let (full, lost, _) = baked_within(&d, 1_000);
+    assert_eq!(lost, 0);
+    assert!(region(&full).width() > area.width());
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(near_rect(region(&short), area));
+}
+
+#[test]
+fn inline_symbol_keeps_its_size_when_its_clip_shrinks() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+    let mut oval = Node::path(NodeId(913), shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 30.0)), Appearance::default_art());
+    oval.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": 50})));
+    let top = path(914, Rect::new(0.0, 24.0, 40.0, 30.0));
+    let mut clip = Node::group(NodeId(912), vec![Arc::new(oval), top]);
+    clip.extras_mut().clip_intersect = true;
+    let covered = path(915, Rect::new(0.0, 0.0, 80.0, 30.0));
+    let art = Node::new(NodeId(911), NodeKind::Group { children: vec![Arc::new(clip), covered], clip: true });
+
+    let mut d = doc_with(copied_square(900, 50));
+    add_symbol(&mut d, "S", art);
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(InlineArt::new("S"), CharStyle::default()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, Node::new(NodeId(920), NodeKind::Text(Box::new(text.clone())))).unwrap();
+
+    let inline = |d: &Document, text: &TextObject| d.inline_resolved(text).runs[1].inline.as_ref().unwrap().bounds.unwrap();
+    let before = inline(&d, &text);
+    let (short, lost, _) = baked_within(&d, 10);
+    assert!(lost > 0);
+    assert!(short.symbol_art_bounds("S").unwrap().width() < before.width());
+    let NodeKind::Text(written) = &short.node(NodeId(920)).unwrap().kind else { panic!("expected inline type") };
+    assert_eq!(inline(&short, written), before);
+}
+
 /// A symbol instance's copies use the instance allowance even inside a plain object's scope. The
 /// original opacity mask of a top-level instance uses the plain-object allowance.
 #[test]

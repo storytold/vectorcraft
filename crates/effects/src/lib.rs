@@ -89,6 +89,7 @@ pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment,
     is_adjustment, is_channel, with_recolored_images,
 };
+pub use bake::bake_art_for_export_within;
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{

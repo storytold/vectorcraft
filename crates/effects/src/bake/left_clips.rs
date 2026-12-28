@@ -63,6 +63,11 @@ pub(super) fn drop_clip_copies(d: &mut Document, places: bool) {
     }
 }
 
+/// Removes copying effects from the clipping paths of one piece of art.
+pub(super) fn drop_art_clip_copies(n: &Node) -> Option<Node> {
+    Clips { masks: false, seen: HashMap::new() }.make(n, false)
+}
+
 /// The objects looked into so far, each by its address and whether it is part of a clipping path, with
 /// what takes its place. Objects that share art, such as an opacity mask, share its replacement. The
 /// objects are held so that no other takes their address.
