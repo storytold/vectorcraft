@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 
+use super::canvas;
 use super::loaded::{LOADED, LoadedTexture, texture};
-use super::pixelate::{AROUND, Around, Place, Soft, cell, gap, point_in, rand, value_noise};
+use super::pixelate::{AROUND, Around, Panes, Place, cell, gap, pane_reach, rand, value_noise};
 use super::{PixelSpace, blur_plane, pick};
 
 /// Grain's types, in its Grain Type menu's order: (label, parameter value).
@@ -181,12 +182,6 @@ pub(super) fn premultiply(c: [f32; 3], alpha: f32) -> [u8; 4] {
     [r, g, b, a as u8]
 }
 
-/// Colour `c` lit by `s`: darkened towards black below 0, lightened towards white above.
-fn lit(c: [f32; 3], s: f64) -> [f32; 3] {
-    let s = if s.is_finite() { s.clamp(-1.0, 1.0) as f32 } else { 0.0 };
-    c.map(|v| if s < 0.0 { v * (1.0 + s) } else { v + (1.0 - v) * s })
-}
-
 /// How a surface whose height rises along `slope` (height per length) faces a light from
 /// `toward`: 0 flat, positive facing it, negative turned away.
 fn facing(slope: Vec2, toward: Vec2) -> f64 {
@@ -349,35 +344,66 @@ fn add(c: &mut [f32; 3], n: impl Fn(u64) -> f64, amount: f64) {
     }
 }
 
-/// Stained Glass: the object as panes of single colours around random points about `cell_size`
-/// apart, leaded in the foreground colour (black) half a point wide per step of `border` (1..20),
-/// lit from behind at its centre as strongly as `light` (0..10) says, fading out towards its
-/// corners.
+/// How far apart (points) Stained Glass's panes lie at `cell_size`.
+fn glass_pitch(cell_size: f64) -> f64 {
+    2.0 * cell_size + 2.0
+}
+
+/// How far (points) from a pixel the content that decides Stained Glass's lies.
+pub(super) fn glass_reach(cell_size: f64) -> f64 {
+    pane_reach(glass_pitch(cell_size))
+}
+
+/// The point of Stained Glass's pane (`i`, `j`), in panes: rows of panes half a pane apart, so that
+/// most have six sides, each point a little off at random.
+fn glass_point(i: i64, j: i64) -> Point {
+    let row = if j.rem_euclid(2) == 0 { 0.25 } else { -0.25 };
+    let off = |k: u64| rand(SALT_GLASS, i, j, k) - 0.5;
+    Point::new(i as f64 + 0.5 + row + 0.5 * off(0), j as f64 + 0.5 + 0.7 * off(1))
+}
+
+/// Half the lead's width (points) per step of Stained Glass's Border Thickness, and the most of a
+/// pane's pitch it takes.
+const LEAD: f64 = 0.4;
+const LEAD_MOST: f64 = 0.35;
+/// How much a step of Stained Glass's Light Intensity adds to the center of the object.
+const GLASS_LIGHT: f64 = 0.106;
+/// How far from the center the light fades out, as a share of the shorter side of the object's bounds.
+const GLASS_LIGHT_SPREAD: f64 = 0.445;
+
+/// Stained Glass: the object as panes of single colors a little over twice `cell_size` apart, leaded
+/// in the foreground color (black) between them and along the object's bounds, 0.8 points wide per
+/// step of `border` (1..20). A light behind its center adds up to `light` (0..10) and fades out
+/// towards the sides. The object keeps its outline.
 pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64, border: f64, light: f64) {
     let Some(place) = Place::new(space, w, h) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0 && border.is_finite()) {
         return;
     }
-    let soft = Soft::new(px, w, cell_size / place.px / 4.0);
-    let half = (0.25 * border).clamp(0.0, 0.25 * cell_size);
-    let light = (light / 10.0).clamp(0.0, 1.0);
-    let extent = space.extent;
+    let pitch = glass_pitch(cell_size);
+    let half = (LEAD * border).clamp(0.0, LEAD_MOST * pitch);
+    let light = GLASS_LIGHT * light.clamp(0.0, 10.0);
+    let bounds = Some(space.size / 2.0).filter(|s| s.is_finite() && s.x > 0.0 && s.y > 0.0);
+    let mut panes = Panes::new(px, &place, pitch);
     let mut around = Around::new();
     place.each(px, |x, y, p| {
+        if p[3] == 0 {
+            return;
+        }
         let q = place.at(x, y);
-        let (u, v) = (q.x / cell_size, q.y / cell_size);
-        let Some((near, next)) = nearest_two(u, v, &mut around, |i, j| point_in(SALT_GLASS, i, j)) else { return };
-        let pane = |at: Point| soft.at(place.index(Point::new(at.x * cell_size, at.y * cell_size)));
-        let (glass, other) = (pane(near), pane(next));
-        let (e, _) = edge(u, v, near, next);
-        let lead = cover(half - e * cell_size, place.px) as f32;
-        let glow = if extent.is_finite() && extent > 0.0 { light * (1.0 - (q.to_vec2().hypot() / extent).powi(2)).max(0.0) } else { 0.0 };
-        let [r, g, b, a] = glass;
-        let c = if a > 0.0 { lit([r, g, b].map(|v| v / a), 0.6 * glow) } else { [0.0; 3] };
-        // The lead holds the panes on both sides of it, as opaque as the more opaque one.
-        let alpha = a * (1.0 - lead) + a.max(other[3]) * lead;
-        let rgb = c.map(|v| v * a * (1.0 - lead));
-        *p = if alpha > 0.0 { premultiply(rgb.map(|v| v / alpha), alpha) } else { [0; 4] };
+        let (u, v) = (q.x / pitch, q.y / pitch);
+        let Some((near, next)) = nearest_two(u, v, &mut around, glass_point) else { return };
+        let mut border = edge(u, v, near, next).0 * pitch;
+        let mut glow = 0.0;
+        if let Some(s) = bounds {
+            let (dx, dy) = (q.x.abs() - s.x, q.y.abs() - s.y);
+            let distance = if dx <= 0.0 && dy <= 0.0 { -dx.max(dy) } else { dx.max(0.0).hypot(dy.max(0.0)) };
+            border = border.min(distance);
+            glow = light * (1.0 - q.to_vec2().hypot() / (2.0 * GLASS_LIGHT_SPREAD * s.x.min(s.y))).max(0.0);
+        }
+        let glass = 1.0 - cover(half - border, place.px) as f32;
+        let c = panes.color(near).unwrap_or_else(|| straight(*p));
+        *p = premultiply(c.map(|v| (v + glow as f32).min(1.0) * glass), f32::from(p[3]) / 255.0);
     });
 }
 
@@ -445,8 +471,10 @@ pub(super) fn texturizer_with_basis(
     if !(scaling.is_finite() && scaling > 0.0) {
         return;
     }
-    // Slopes over a quarter point of the texture, or half a pixel where pixels are larger.
-    let step = (0.25f64).max(0.5 * place.px / scaling);
+    // Slopes over a quarter point of the texture each way (half a point of Canvas's threads), or
+    // half a pixel where pixels are larger.
+    let threads = matches!(texture, Texture::Canvas).then(canvas::tile);
+    let step = if threads.is_some() { 0.5f64 } else { 0.25 }.max(0.5 * place.px / scaling);
     let inverse = basis.inverse();
     if basis != Affine::IDENTITY {
         place.to_rel = inverse * place.to_rel;
@@ -454,8 +482,9 @@ pub(super) fn texturizer_with_basis(
     // Keep measuring the slopes along page axes, where the light direction is defined.
     let dx = (inverse * Point::new(step, 0.0)).to_vec2();
     let dy = (inverse * Point::new(0.0, step)).to_vec2();
-    let strength = 0.1 * relief.clamp(0.0, 50.0) * if invert { -1.0 } else { 1.0 };
+    let strength = 0.05 * relief.clamp(0.0, 50.0) * if invert { -1.0 } else { 1.0 };
     let toward = light.toward();
+    let (ahead, behind) = (dx * toward.x + dy * toward.y, -(dx * toward.x + dy * toward.y));
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
@@ -465,12 +494,19 @@ pub(super) fn texturizer_with_basis(
         if !(t.x.is_finite() && t.y.is_finite()) {
             return;
         }
-        let (left, right, up, down) = (texture.height(t - dx), texture.height(t + dx), texture.height(t - dy), texture.height(t + dy));
-        let slope = Vec2::new(right - left, down - up) / (2.0 * step);
-        // Ridges catch some light from any side and hollows stay in shade, so the surface shows
-        // whichever way it runs.
-        let ridge = (texture.height(t) - 0.25 * (left + right + up + down)) / step;
-        *p = premultiply(lit(straight(*p), strength * (facing(slope, toward) + ridge)), f32::from(p[3]) / 255.0);
+        let light = if let Some(threads) = threads {
+            threads.height(t + behind) - threads.height(t + ahead)
+        } else {
+            let (left, right, up, down) = (texture.height(t - dx), texture.height(t + dx), texture.height(t - dy), texture.height(t + dy));
+            let slope = Vec2::new(right - left, down - up) / (2.0 * step);
+            // Ridges catch some light from any side and hollows stay in shade, so the surface shows
+            // whichever way it runs.
+            let ridge = (texture.height(t) - 0.25 * (left + right + up + down)) / step;
+            facing(slope, toward) + ridge
+        };
+        // The relief adds the same light to every color and channel.
+        let light = Some(strength * light).filter(|l| l.is_finite()).unwrap_or(0.0) as f32;
+        *p = premultiply(straight(*p).map(|v| v + light), f32::from(p[3]) / 255.0);
     });
 }
 
@@ -512,7 +548,7 @@ mod nearest_tests {
         ]);
         for pattern in 0..3 {
             let point = |i: i64, j: i64| match pattern {
-                0 => point_in(SALT_GLASS, i, j),
+                0 => super::super::pixelate::jittered(SALT_GLASS, i, j, 1.0),
                 1 => Point::new(i as f64 + 0.5, j as f64 + 0.5),
                 _ => Point::new(i as f64, j as f64),
             };

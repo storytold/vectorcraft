@@ -24,13 +24,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 use vectorcraft_doc::source::READ_STEP;
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
-use vectorcraft_engine::cmd::fileio::{self, FileInput, ReadFile};
+use vectorcraft_engine::cmd::fileio::{self, FileInput, ReadFile, trimmed};
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::export_progress::Shown;
+use crate::placing::ReadOrigin;
 
 /// A file being read.
 pub struct Pending {
@@ -99,9 +100,10 @@ impl PageCount {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// How much of the file has been read, 0 to 1: of a PDF's pages, else of a file read in parts.
-    fn fraction(&self) -> Option<f32> {
-        self.step().map(PageStep::fraction).or_else(|| *self.part.lock().unwrap_or_else(PoisonError::into_inner))
+    /// How much of a file read in parts has been read, 0 to 1; `None` once all of it has been, and for
+    /// any other file.
+    fn part(&self) -> Option<f32> {
+        *self.part.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How the reading thread's lookups treat the installed fonts' first scan: as this thread's do,
@@ -140,7 +142,7 @@ pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
 
 /// What converting a DWG drawing hands back: its bytes, and its layouts and units with the
 /// conversion kept for its dialog's reads, or why it can't be read.
-pub(crate) type Conversion = (Vec<u8>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
+pub(crate) type Conversion = (Arc<Vec<u8>>, Result<(vectorcraft_cad::DxfInfo, vectorcraft_cad::dwg::Held), String>);
 
 /// A DWG drawing being converted to DXF off the UI thread before its import options open
 /// ([`convert_drawing`]).
@@ -149,6 +151,8 @@ pub struct Converting {
     pub label: String,
     /// Where it is, when it was read from a file.
     pub path: Option<String>,
+    /// What that file was when it was read, for a drawing being placed.
+    origin: ReadOrigin,
     /// Its name (or path).
     name: String,
     /// The `file.place` params when it is being placed, else `None` (it opens).
@@ -218,7 +222,7 @@ pub struct Opening {
 }
 
 /// Notes the stamp of the file at `path`, whose bytes are read next to open it: a file replaced
-/// from here on counts as changed ([`ReadFile::read_when`]). A file already being opened, such as one
+/// from here on counts as changed ([`fileio::ReadFrom`]). A file already being opened, such as one
 /// that waits for its import options, keeps its first stamp, which is no later than any read of it.
 /// The stamps of files that no longer open are dropped.
 pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
@@ -226,6 +230,13 @@ pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
     stamps.retain(|noted, _| crate::io::being_read(app, noted, None));
     stamps.entry(path.to_string()).or_insert_with(|| SourceFile::stamp_of(path));
     app.opening.read_stamps = stamps;
+}
+
+/// The file at `path` whose bytes are decoded next to open it, with the stamp [`note_read`] noted, else
+/// its stamp now.
+pub(crate) fn read_from(app: &VectorcraftApp, path: Option<String>) -> fileio::ReadFrom {
+    let stamp = path.as_deref().and_then(|path| app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path)));
+    fileio::ReadFrom { path, stamp }
 }
 
 /// A file picked with others that waits for the one before it ([`open_queued`]).
@@ -272,7 +283,7 @@ pub(crate) fn open_queued(app: &mut VectorcraftApp) {
         let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
         scope.run(|| {
             crate::file_asks::as_automated(app, automated, |app| match bytes {
-                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &bytes),
+                Some(bytes) => crate::io::open_bytes_reporting(app, &name, &fileio::share_file(bytes)),
                 None => {
                     let _ = crate::io::open_reporting(app, &name);
                 }
@@ -324,12 +335,10 @@ pub fn start(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>) 
 }
 
 /// [`start`] with the `document.open` options in `params` (`importer` and its `params`).
+/// The job keeps the buffer of shared bytes unless it has much spare room at the end
+/// ([`fileio::trimmed`]).
 pub fn start_with(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>, params: Value) -> Value {
-    start_with_visibility(app, path, input, params, false)
-}
-
-pub(crate) fn start_with_visibility(app: &mut VectorcraftApp, path: &str, input: impl Into<FileInput>, params: Value, hidden: bool) -> Value {
-    start_with_then(app, path, input.into(), params, hidden, None)
+    start_with_then(app, path, input.into(), params, false, None)
 }
 
 /// Start a read with its completion already attached to the pending file.
@@ -343,11 +352,10 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, input: FileInput, param
     let open_params = app.session.prefs.with_open_import_choices(&params);
     let scope = ScopeHandle::capture();
     // Another program may replace the file from its read on, also before the job starts.
-    let stamp = app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path));
+    let from = read_from(app, Some(path.to_string()));
     let reading = read_on_job(app, scope.clone(), move || {
         // A profile question Edit › Color Settings asks waits for the UI thread.
-        fileio::read_input_for_open(&name, input, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
-            .map(|file| file.read_when(stamp))
+        fileio::read_input_for_open(&name, input, from, &open_params, update_links, low_res_proxy_eps, true)
     });
     track(app, path, reading, scope, false, hidden, then)
 }
@@ -395,7 +403,7 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
 pub(crate) fn start_then(
     app: &mut VectorcraftApp,
     path: &str,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     params: Value,
     hidden: bool,
     then: impl FnOnce(&mut VectorcraftApp) + Send + 'static,
@@ -425,12 +433,18 @@ pub(crate) fn continue_read(
     track(app, path, reading, scope, template, hidden, then)
 }
 
-/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
-/// layouts and units on a job of its own. Its DXF Import Options open once that is done
-/// ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the `file.place` params
-/// `place` in the document active now, where new art goes now and, with `replace`, in place of the
-/// object selected now, or else to open it.
-pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u8>, path: Option<String>, place: Option<Value>) {
+/// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file, with what it was when
+/// it was read), to DXF and read its layouts and units on a job of its own. Its DXF Import Options
+/// open once that is done ([`poll`], [`crate::dialogs::dxf_import::converted`]), to place it with the
+/// `file.place` params `place` in the document active now, where new art goes now and, with
+/// `replace`, in place of the object selected now, or else to open it.
+pub(crate) fn convert_drawing(
+    app: &mut VectorcraftApp,
+    name: &str,
+    bytes: Arc<Vec<u8>>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<Value>,
+) {
     let replace = place.as_ref().is_some_and(|p| p.get("replace").and_then(Value::as_bool) == Some(true));
     let placed_in = match place {
         Some(_) => app.session.doc().ok().map(|st| Placement {
@@ -461,14 +475,14 @@ pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, bytes: Vec<u
                 })
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             // The app may have quit meanwhile: nothing to hand it to.
-            let _ = tx.send((bytes, info));
+            let _ = tx.send((trimmed(bytes), info));
         }),
     );
     // Named `{name}`, whose value `i18n::message` shows as it is, also when a file is named like a message.
     let label = format!("Converting {name}", name = fileio::file_name(name));
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
-    app.opening.converting.push(Converting { label, path, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
+    app.opening.converting.push(Converting { label, path, origin, name: name.to_string(), place, placed_in, done, scope, hidden: false, started });
 }
 
 /// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
@@ -552,7 +566,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 i += 1;
                 continue;
             }
-            Err(TryRecvError::Disconnected) => (Vec::new(), Err("the drawing stopped being converted (please report this bug)".to_string())),
+            Err(TryRecvError::Disconnected) => (Arc::default(), Err("the drawing stopped being converted (please report this bug)".to_string())),
         };
         let c = app.opening.converting.remove(i);
         // The status bar no longer says it is converting.
@@ -572,7 +586,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 continue;
             }
         }
-        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, c.path, c.place.as_ref(), c.placed_in));
+        c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in));
         if !may_switch(app) {
             return;
         }
@@ -702,15 +716,16 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     let waiting: Vec<_> = pending.chain(converting).collect();
     let &(label, started, read) = waiting.first()?;
     // A PDF of several pages counts them, and a file read in parts fills the bar as it is read; any
-    // other file shows a moving bar.
+    // other file shows a moving bar. The bar and the count are of one report.
     let pages = read.and_then(|p| p.step());
+    let fraction = pages.map(PageStep::fraction).or_else(|| read.and_then(|p| p.part()));
     let fonts = read.is_some_and(|p| p.fonts.load(Ordering::Acquire));
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: reading_step(fonts),
-        fraction: read.and_then(|p| p.fraction()),
+        fraction,
         counts: pages.map(PageStep::label),
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
         started,

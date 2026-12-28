@@ -27,10 +27,11 @@ use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{self, PsdLayerComp};
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, PsdLayerComp};
 
 use super::host::open_held;
-use super::import_pdf::{DialogFile, other_place_params, place_source, with_file};
+use super::import_pdf::{DialogFile, PlaceSource, other_place_params, place_source, with_file};
+use crate::placing::ReadOrigin;
 use crate::{VectorcraftApp, io};
 
 pub const KIND: &str = "psdImport";
@@ -136,12 +137,23 @@ pub(super) fn asks(bytes: &[u8]) -> bool {
     question(bytes).is_some()
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
+/// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
+/// is a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
 /// comps, or with unreadable layer comps. Returns false for other files
 /// (the loader then opens or places the file, or says why it can't).
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    let Some(Question { info, comps, comps_error }) = question(bytes) else { return false };
+pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    offer_read(app, name, file, (path, ReadOrigin::default()), place)
+}
+
+/// [`offer`] of a file at `path` that was `origin` when it was read.
+fn offer_read(
+    app: &mut VectorcraftApp,
+    name: &str,
+    file: FileBytes<'_>,
+    (path, origin): (Option<String>, ReadOrigin),
+    place: Option<&Value>,
+) -> bool {
+    let Some(Question { info, comps, comps_error }) = question(file.bytes()) else { return false };
     let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
@@ -158,7 +170,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
         place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "layerComp", "importSlices"])),
         name: name.to_string(),
         path,
-        file: DialogFile::new(bytes.to_vec()),
+        file: DialogFile::new(file.to_shared(), origin),
         has_slices,
     };
     let token = source.file.token;
@@ -178,8 +190,10 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     if !embedded || p.get("layers").is_some() {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
-    offer(app, &name, &bytes, path, Some(p))
+    let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else {
+        return false;
+    };
+    offer_read(app, &name, (&bytes).into(), (path, origin), Some(p))
 }
 
 /// The PSD Import Options chosen last (layers, hidden layers, slices), at first Convert Layers to
@@ -252,7 +266,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, result: &ParamResult) -> R
             if has_slices {
                 p["importSlices"] = json!(slices);
             }
-            crate::place::run_for_user(app, &p).map(|_| ())
+            crate::place::run_from_dialog(app, &p, source.path.as_deref(), &source.file)
         }
         None => {
             let mut p = json!({ "layers": layers, "hiddenLayers": hidden });
@@ -280,6 +294,24 @@ pub(super) mod tests {
     /// The options of a Place dialog that places without Link or with it.
     fn place_options(link: bool, show_import_options: bool) -> crate::place::PlaceOptions {
         crate::place::PlaceOptions { link, template: false, replace: false, show_import_options }
+    }
+
+    /// OK places the layers of the file the dialog read, also when the file was replaced since.
+    #[test]
+    fn ok_places_the_file_the_dialog_read_when_it_was_replaced() {
+        let dir = vectorcraft_testkit::TempDir::new("psd-import-replaced");
+        let path = dir.join("a.psd").to_string_lossy().into_owned();
+        std::fs::write(&path, layered()).unwrap();
+        let mut app = host::app();
+        app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": path, "link": false})).unwrap();
+        assert!(host::is_open(&app, KIND));
+        std::fs::write(&path, b"another file").unwrap();
+        host::confirm(&mut app, KIND).unwrap();
+        let st = app.session.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+        assert_eq!(st.doc.node(id).unwrap().children().unwrap().len(), 2, "the two visible layers");
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //! (`use craft_doc::pcraft_layer_rgba as layer;`), `crate::`, `self::` and `super::`. It does not follow a
 //! name that another file exports again, so a row lists each path that a function has.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::counted_rows::type_around;
@@ -348,7 +349,9 @@ impl Call {
     /// The offsets of the call, combined across shipped builds when `cfgs` is given.
     fn places(&self, file: &File, m: &[u8], functions: &[Callable], cfgs: Option<&[CfgSpan]>) -> Vec<usize> {
         let uses = |m: &[u8]| match self {
-            Call::Path(target) => Names { m, functions, module: file_module(file.path), imports: imports(m) }.uses(target),
+            Call::Path(target) => {
+                Names { m, functions, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
+            }
             Call::Method(name, count) => {
                 let has_count = |at: usize| count.is_none_or(|count| arguments(m, at).len() == count);
                 words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at) && has_count(at)).collect()
@@ -496,11 +499,19 @@ struct Names<'a> {
     functions: &'a [Callable],
     module: Vec<String>,
     imports: Vec<Import>,
+    /// The paths followed so far for the target of [`Self::uses`], with where each led. Modules that
+    /// import each other with `*` come back to the same paths.
+    followed: RefCell<HashMap<Step, bool>>,
 }
+
+/// A path to follow, as [`Names::leads`] takes it: the path, where it is written, how many more imports
+/// it may be followed through, and whether it can come through a `*` import.
+type Step = (Vec<String>, usize, usize, bool);
 
 impl Names<'_> {
     /// Where the code names the function or the constant `target`, apart from its declaration and imports.
     fn uses(&self, target: &[&str]) -> Vec<usize> {
+        self.followed.borrow_mut().clear();
         let Some(&last) = target.last() else { return vec![] };
         // An import can rename what another one renamed.
         let mut names = BTreeSet::from([last]);
@@ -554,6 +565,17 @@ impl Names<'_> {
 
     /// Whether `path`, written at `at`, names `target`. With `globs`, it can also come through a `*` import.
     fn leads(&self, path: &[String], at: usize, target: &[&str], steps: usize, globs: bool) -> bool {
+        let step = (path.to_vec(), at, steps, globs);
+        if let Some(&led) = self.followed.borrow().get(&step) {
+            return led;
+        }
+        let led = self.leads_on(path, at, target, steps, globs);
+        self.followed.borrow_mut().insert(step, led);
+        led
+    }
+
+    /// [`Self::leads`] of a path that was not followed yet.
+    fn leads_on(&self, path: &[String], at: usize, target: &[&str], steps: usize, globs: bool) -> bool {
         let (Some((first, rest)), Some(steps)) = (path.split_first(), steps.checked_sub(1)) else { return false };
         let mut module = self.module_at(at);
         match first.as_str() {
@@ -793,6 +815,25 @@ mod tests {
         for items in ["pub use craft_doc::*; pub fn layer(n: u8) {}", "pub use craft_doc::*; pub use other::layer;", "pub use other::*;"] {
             assert_eq!(lines("crates/engine/src/cmd.rs", &through(items)), [0; 0], "{items}");
         }
+    }
+
+    /// Without the paths kept, the number of paths grows as a power of the number of modules, and this
+    /// file does not finish.
+    #[test]
+    fn modules_that_import_each_other_with_globs_are_followed_once() {
+        const MODULES: usize = 12;
+        let modules: String = (0..MODULES)
+            .map(|own| {
+                let globs: String = (0..MODULES).filter(|other| *other != own).map(|other| format!("    pub use super::m{other}::*;\n")).collect();
+                format!("mod m{own} {{\n{globs}}}\n")
+            })
+            .collect();
+        let line = modules.lines().count() + 2;
+        let call = format!("{modules}fn f() {{\n    m0::layer(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call), [0; 0]);
+        let last = format!("mod m{} {{\n", MODULES - 1);
+        let call = call.replace(&last, &format!("{last}pub use craft_doc::layer;\n"));
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call), [line + 1]);
     }
 
     #[test]
