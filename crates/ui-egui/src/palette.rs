@@ -728,11 +728,13 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
-/// (the language, the menu layout, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
-/// homes follow the native menu bar, and what the settings inside windows are listed from.
+/// (the language, the menu layout, the plug-ins, the shortcuts and the fonts), the Scripts folder's
+/// listing for Add Command, whether the homes follow the native menu bar, and what the settings
+/// inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     catalog: u64,
+    scripts: u64,
     native: bool,
     /// The host state the settings inside windows are listed by, while they are (`searchFindsSettings`).
     settings: Option<crate::prefs_dialog::SettingsHost>,
@@ -743,6 +745,7 @@ impl BuildKey {
     fn of(app: &VectorcraftApp) -> BuildKey {
         BuildKey {
             catalog: app.menus.catalog_generation(),
+            scripts: crate::scripts_menu::revision(),
             native: app.services.native_menu.is_some(),
             settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
         }
@@ -821,8 +824,7 @@ fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
 /// ([`button_text`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ButtonText {
-    /// The result's label in the interface language, without the menu path in front of it and
-    /// without a closing ellipsis.
+    /// The button label in the interface language. Script labels keep the file stem's punctuation.
     pub label: String,
     /// The result's full name in the interface language: its menu path and its label.
     pub name: String,
@@ -879,7 +881,8 @@ pub(crate) fn without_ellipsis(label: &str) -> &str {
 /// What a toolbar made with New Toolbar can hold as command buttons that the query `q` matches, at
 /// most `most`: the results [`is_command`] allows, best first, then the menu bar's items that are
 /// no results of the palette, best first, which take up to half of the list. Each is its id and
-/// its name in the interface language ([`ButtonText::name`]).
+/// its name in the interface language ([`ButtonText::name`]), with its place in the Window menu's
+/// layout for a panel or a `window.` command.
 pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, most: usize) -> Vec<(String, String)> {
     if q.trim().is_empty() {
         return Vec::new();
@@ -908,7 +911,15 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
         let index = index_of(ui, &entries);
         (entries, index)
     });
-    let mut out = found(entries, index, is_command, most - items.len());
+    let in_menus = crate::custom_toolbars::items::menu_bar_items_with_panels(app.session.prefs.window_panels_in_one_list);
+    let commands = found(entries, index, is_command, most - items.len());
+    let mut out: Vec<_> = commands
+        .into_iter()
+        .map(|(id, name)| {
+            let name = in_menus.placed_name(&id, name);
+            (id, name)
+        })
+        .collect();
     out.extend(items);
     out
 }

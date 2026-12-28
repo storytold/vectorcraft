@@ -19,8 +19,8 @@ use crate::sysclip::{
     ClipboardReadError, FORMATS_ONLY, PICTURE_INSTEAD, SystemPaste, engine_flavour, import_command, imports_as_image, registered_format,
 };
 use crate::tests_sysclip::{
-    app, blue_png, busy_after_text_read, copy_after_read_of, copy_before_next_text_read, copy_elsewhere, copy_rect, count, defer_public_reads,
-    defer_reads, host_paste, pasted, run, set_busy, system_read,
+    app, blue_png, busy_after_text_read, capture_offers, copy_after_read_of, copy_before_next_text_read, copy_elsewhere, copy_rect, count,
+    defer_public_reads, defer_reads, host_paste, pasted, run, set_busy, system_read,
 };
 
 include!("../tests/support/tests/sysclip_emf.rs");
@@ -729,7 +729,8 @@ fn a_busy_check_of_the_cells_fails_only_a_picture() {
 }
 
 /// Another app copies an SVG after Paste read the cells and before the worker reads the formats. The SVG
-/// pastes whether or not the check of the cells was busy: nothing of the earlier copy pastes with it.
+/// pastes whether or not the check of the cells was busy: nothing of the earlier copy pastes with it. The
+/// host can't capture the offer here.
 #[test]
 fn an_svg_copied_before_the_worker_reads_pastes_alone() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
@@ -747,6 +748,145 @@ fn an_svg_copied_before_the_worker_reads_pastes_alone() {
             let read = work().0.expect(&at).expect("the SVG").into_flavour();
             assert_eq!((read.mime, read.data.as_slice()), (SVG, svg.as_slice()), "{at}");
         }
+    }
+}
+
+/// Where the host captures the offer, a paste fails when another copy replaced it before the worker read
+/// it. A replacement with the same text as the captured offer still pastes.
+#[test]
+fn a_paste_read_from_a_later_copy_fails_where_the_offer_is_captured() {
+    let svg = (SVG, br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#.to_vec());
+    let (words, other) = ((TEXT, b"words".to_vec()), (TEXT, b"other words".to_vec()));
+    let undecodable = (OBJECTS, b"not a bundle".to_vec());
+    let picture = (PNG, blue_png());
+    let art = vec![undecodable.clone(), svg.clone(), words.clone()];
+    for (at, copied, later, pastes) in [
+        ("nothing copied since", art.clone(), None, true),
+        ("an SVG without text", art.clone(), Some(vec![svg.clone()]), false),
+        ("an SVG beside other text", art.clone(), Some(vec![svg.clone(), other]), false),
+        ("the same copy again", art.clone(), Some(vec![svg.clone(), words]), true),
+        ("a picture after a picture", vec![picture.clone()], Some(vec![picture.clone()]), false),
+        ("the clipboard's text after the formats are gone", art, Some(vec![(TEXT, b"other words".to_vec())]), false),
+    ] {
+        let (mut app, board) = app();
+        capture_offers(&mut app, &board);
+        defer_public_reads(&board);
+        copy_elsewhere(&board, copied);
+        let work = app.adopt_system_clipboard_or_defer(true).expect(at).expect("work for the worker");
+        if let Some(later) = later {
+            copy_elsewhere(&board, later);
+        }
+        let read = work().0.map(|paste| paste.is_some());
+        let expected = if pastes { Ok(true) } else { Err("the system clipboard changed. Try pasting again.".to_string()) };
+        assert_eq!(read, expected, "{at}");
+    }
+}
+
+#[test]
+fn a_picture_read_in_place_of_its_address_checks_the_captured_offer() {
+    let (mut app, board) = app();
+    capture_offers(&mut app, &board);
+    {
+        let mut b = board.lock().unwrap();
+        b.defer_bitmap_read = true;
+        b.omit_bitmap_observation = true;
+    }
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/cat.png".to_vec()), (PNG, blue_png())]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/dog.png".to_vec()), (PNG, blue_png())]);
+
+    assert_eq!(work().0.err().as_deref(), Some("the system clipboard changed. Try pasting again."));
+}
+
+#[test]
+fn a_replacement_picture_that_empties_the_clipboard_when_read_fails_to_paste() {
+    let (mut app, board) = app();
+    capture_offers(&mut app, &board);
+    defer_public_reads(&board);
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    copy_after_read_of(&board, PNG, vec![]);
+
+    assert_eq!(work().0.err().as_deref(), Some("the system clipboard changed. Try pasting again."));
+    assert!(board.lock().unwrap().flavours.is_empty(), "emptied once the replacement was read");
+}
+
+/// A copy from another Craft app that replaced the one a paste was given for does not paste either.
+#[test]
+fn craft_objects_from_a_later_copy_fail_where_the_offer_is_captured() {
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let id = other.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    other.execute("select.set", &json!({"ids": [id]})).unwrap();
+    other.execute("edit.copy", &json!({})).unwrap();
+    let objects = vec![(OBJECTS, other.clipboard.to_objects_bundle().unwrap())];
+    for replaced in [false, true] {
+        let (mut app, board) = app();
+        capture_offers(&mut app, &board);
+        defer_reads(&board, true);
+        copy_elsewhere(&board, objects.clone());
+        let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+        if replaced {
+            copy_elsewhere(&board, objects.clone());
+        }
+        let read = work().0.map(|paste| matches!(paste, Some(SystemPaste::Copy(_))));
+        let expected = if replaced { Err("the system clipboard changed. Try pasting again.".to_string()) } else { Ok(true) };
+        assert_eq!(read, expected, "replaced: {replaced}");
+    }
+}
+
+/// An app that empties the clipboard once its copy is read, and text read as the paste was given, paste
+/// where the host captures the offer.
+#[test]
+fn an_emptied_clipboard_and_text_already_read_paste_where_the_offer_is_captured() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
+    let (mut app, board) = app();
+    capture_offers(&mut app, &board);
+    defer_public_reads(&board);
+    copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (SVG, svg.to_vec())]);
+    copy_after_read_of(&board, SVG, vec![]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    assert_eq!(work().0.unwrap().map(|paste| paste.into_flavour().mime), Some(SVG));
+    assert!(board.lock().unwrap().flavours.is_empty(), "emptied once it was read");
+
+    let (mut app, board) = self::app();
+    capture_offers(&mut app, &board);
+    copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (TEXT, b"words".to_vec())]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    assert_eq!(work().0.unwrap().map(|paste| paste.into_flavour().data), Some(b"words".to_vec()));
+}
+
+/// Text a worker reads for a value box is the text on the clipboard as the paste was given: another copy
+/// made before the read fails it, and an app that replaces or takes back its copy once it is read does not.
+#[test]
+fn text_read_later_is_from_the_offer_the_paste_captured() {
+    let text = |t: &str| (TEXT, t.as_bytes().to_vec());
+    for (at, later, expected) in [
+        ("nothing copied since", None, Ok(Some(b"12 pt".to_vec()))),
+        ("other text", Some(vec![text("90 pt")]), Err(ClipboardReadError::OfferChanged)),
+        ("a picture", Some(vec![(PNG, blue_png())]), Err(ClipboardReadError::OfferChanged)),
+    ] {
+        let (mut app, board) = app();
+        capture_offers(&mut app, &board);
+        defer_public_reads(&board);
+        copy_elsewhere(&board, vec![text("12 pt")]);
+        let mut read = app.read_text_later();
+        if let Some(later) = later {
+            copy_elsewhere(&board, later);
+        }
+        assert_eq!(read(&[TEXT]).map(|f| f.map(|f| f.data)), expected, "{at}");
+    }
+    for rewritten in [vec![], vec![text("12 pt")]] {
+        let (mut app, board) = app();
+        capture_offers(&mut app, &board);
+        defer_public_reads(&board);
+        copy_elsewhere(&board, vec![text("12 pt")]);
+        copy_after_read_of(&board, TEXT, rewritten);
+        let read = app.read_text_later()(&[TEXT]);
+        assert_eq!(read.map(|f| f.map(|f| f.data)), Ok(Some(b"12 pt".to_vec())), "rewritten once it was read");
+        assert!(board.lock().unwrap().copy_after_type.is_none(), "the worker read the text");
     }
 }
 

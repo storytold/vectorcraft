@@ -101,8 +101,7 @@ mod raster_limit;
 #[doc(hidden)]
 pub use raster_limit::with_max_raster_alloc;
 pub use raster_limit::{
-    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, file_allowance, follow_memory, max_ink_alloc, max_raster_alloc,
-    raster_allowance, too_large_to_draw,
+    MAX_RASTER_ALLOC, allowance_for_len, drawn_allowance, drawn_whole_limit, follow_memory, max_raster_alloc, raster_allowance, too_large_to_draw,
 };
 pub mod rastersettings;
 mod reach;
@@ -120,8 +119,10 @@ pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
+pub mod shape_data;
 pub mod shaper;
 pub mod slices;
+pub mod source;
 pub mod source_icc;
 mod stored_brush;
 pub use stored_brush::find_stored_brush;
@@ -175,7 +176,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ClipPaintBounds, Clipped, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras,
-    NodeId, NodeKind, OpacityMask, ShapeSource, clipping_path_in, split_clipping_path,
+    NodeId, NodeKind, OpacityMask, ShapeSource, WovenPart, clipping_path_in, split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use node::{RepeaterExtent, Scaling};

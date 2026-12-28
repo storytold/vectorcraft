@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
-    TOOL_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, HOVER_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission,
+    SCOPE_API, TOOL_API, WRITES_API,
 };
 use crate::picked::MAX_FILES;
 use crate::translations::Translations;
@@ -1092,7 +1092,8 @@ impl Manifest {
 
     /// A tool needs `api` [`TOOL_API`], lists its `permissions`, names the toolbar group it joins
     /// and may choose its icon and pointer from the host's lists; another kind gives none of those
-    /// keys. Each error names the key it is about.
+    /// keys. The permission `ui.hover` needs `api` [`HOVER_API`]. Each error names the key it is
+    /// about.
     fn validate_tool(&self) -> Result<()> {
         if self.kind != Kind::Tool {
             let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("cursor", &self.cursor)];
@@ -1107,6 +1108,10 @@ impl Manifest {
         // Installing a tool always asks the user: its manifest lists what it may do.
         if self.permissions.is_none() {
             return Err(Error::Manifest("a tool lists its `permissions`, `ui.tool` among them".into()));
+        }
+        let hovers = self.permissions.iter().flatten().any(|name| name == Permission::UiHover.name());
+        if hovers && self.api < HOVER_API {
+            return Err(Error::Manifest(format!("the permission `ui.hover` needs plug-in API level {HOVER_API}: give `api` {HOVER_API}")));
         }
         let one_of = |key: &str, what: &str, given: &str, list: &[&str]| {
             if list.contains(&given) {
@@ -2237,7 +2242,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":11}"#, "`api` is 11; this host implements plug-in API levels 1 to 10"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
@@ -2337,6 +2342,8 @@ mod tests {
         assert_eq!((&written["toolGroup"], &written["icon"], &written["cursor"]), (&json!("rectangle"), &json!("ruler"), &json!("pen")));
         assert!(tool(json!({"toolGroup": "pen"})).is_ok(), "another drawing group");
         assert!(tool(json!({"icon": "star"})).is_ok(), "another icon of the list");
+        let hovers = tool(json!({"api": HOVER_API, "permissions": ["ui.hover", "ui.tool"]})).unwrap();
+        assert_eq!(hovers.permissions(), [Permission::UiTool, Permission::UiHover]);
         for (extra, says) in [
             (json!({"toolGroup": null}), "names its toolbar group in `toolGroup`"),
             (json!({"toolGroup": "selection"}), "`toolGroup` names an unknown toolbar group `selection`"),
@@ -2347,6 +2354,8 @@ mod tests {
             (json!({"permissions": null}), "a tool lists its `permissions`"),
             (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
             (json!({"api": 7}), "a tool needs plug-in API level 8"),
+            (json!({"api": HOVER_API - 1, "permissions": ["ui.tool", "ui.hover"]}), "`ui.hover` needs plug-in API level 10"),
+            (json!({"api": HOVER_API, "permissions": ["ui.hover"]}), "needs the permission `ui.tool`"),
             (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
             (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
             (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),

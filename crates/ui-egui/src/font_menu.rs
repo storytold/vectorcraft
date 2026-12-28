@@ -120,7 +120,7 @@ pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPicke
                 crate::prefs_dialog::snapshot(app);
                 app.prefs_changed = true;
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.status(e),
         }
     }
 }
@@ -383,7 +383,7 @@ pub(crate) fn apply_style_preview(app: &mut VectorcraftApp, owner: egui::Id, pre
             };
             let Some((cmd, params)) = style_command(app, params) else { return };
             if let Err(e) = app.session.preview(cmd, &params) {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             // A failed write also replaces the previous preview. The picker still owns the interaction it opened.
             app.font_preview_owner = Some(FontPreviewOwner { widget: owner, document, interaction, preview_count: app.session.preview_count() });

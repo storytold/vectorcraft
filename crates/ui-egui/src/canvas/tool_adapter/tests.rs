@@ -279,6 +279,181 @@ fn a_finger_has_one_brush_tip() {
     assert!(shows_tip(&ctx), "the mouse again");
 }
 
+/// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.
+#[test]
+fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let (id, permissions) = ("test.ui.tool.hovers", serde_json::json!(["ui.tool", "ui.hover"]));
+    let manifest = serde_json::json!({
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+    });
+    let answers = [("hover", r#"{"guides":[{"points":[[0,0],[50,50]],"dashed":true}]}"#), ("hoverEnd", ""), ("down", "")];
+    let module = wat::parse_str(vectorcraft_plugins::wat::tool(&manifest.to_string(), &answers)).unwrap();
+    app.session.allow_plugin_grants_from_requests();
+    let data = vectorcraft_format::base64_encode(&module);
+    app.run("plugin.install", serde_json::json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+    app.run("tool.select", serde_json::json!({"tool": format!("plugin.{id}")})).unwrap();
+
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, popup: bool, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut control = None;
+        crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |app, ui| {
+            if popup {
+                Popover::new("Options", Bind::given(true)).at_point(egui::pos2(600.0, 450.0)).show(ui, |ui, _| {
+                    Text::new("Elsewhere").show(ui);
+                });
+            }
+            control = Some(ui.button("Other control"));
+            crate::canvas::show(app, ui);
+        });
+        control.unwrap()
+    };
+    let guides = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+    };
+    for _ in 0..3 {
+        step(&mut app, false, vec![]);
+    }
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let moved = |by: f32| vec![egui::Event::PointerMoved(at + egui::vec2(by, 0.0))];
+    let elsewhere = step(&mut app, false, moved(0.0)).rect.center();
+    assert_eq!(guides(&mut app), 1, "over the canvas");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    step(&mut app, false, vec![egui::Event::PointerMoved(elsewhere)]);
+    assert!(step(&mut app, false, vec![button(elsewhere, true)]).is_pointer_button_down_on());
+    step(&mut app, false, moved(1.0));
+    assert_eq!(guides(&mut app), 0, "the button is held after a press on another control");
+    step(&mut app, false, vec![button(at + egui::vec2(1.0, 0.0), false)]);
+    step(&mut app, false, moved(2.0));
+    assert_eq!(guides(&mut app), 1, "hover resumes after release");
+    for _ in 0..2 {
+        step(&mut app, true, vec![]);
+    }
+    step(&mut app, true, moved(3.0));
+    assert_eq!(guides(&mut app), 0, "a popup is open");
+    for _ in 0..3 {
+        step(&mut app, false, vec![]);
+    }
+    step(&mut app, false, moved(6.0));
+    assert_eq!(guides(&mut app), 1, "the popup closed");
+    app.ui.screen_mode = 3;
+    step(&mut app, false, moved(9.0));
+    assert_eq!(guides(&mut app), 0, "Presentation Mode");
+    app.ui.screen_mode = 0;
+    step(&mut app, false, vec![]);
+    step(&mut app, false, moved(12.0));
+    assert_eq!(guides(&mut app), 1, "back from it");
+    step(&mut app, false, vec![egui::Event::PointerGone]);
+    assert_eq!(guides(&mut app), 0, "the pointer left");
+    step(&mut app, false, moved(15.0));
+    // Two failed gestures leave the next failed hoverEnd able to stop the tool.
+    let view = app.view_info();
+    for _ in 0..2 {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 100.0, 100.0), view).unwrap();
+        }
+    }
+    step(&mut app, false, moved(18.0));
+    assert_eq!(guides(&mut app), 1);
+    app.ui.screen_mode = 3;
+    step(&mut app, false, vec![egui::Event::PointerGone]);
+    assert_eq!(guides(&mut app), 0, "Presentation Mode with the pointer gone");
+    app.ui.screen_mode = 0;
+    step(&mut app, false, vec![]);
+    step(&mut app, false, moved(21.0));
+    assert_eq!(guides(&mut app), 1, "Presentation Mode skipped hoverEnd");
+    step(&mut app, false, vec![egui::Event::PointerMoved(elsewhere), button(elsewhere, true)]);
+    assert_eq!(guides(&mut app), 0, "the pointer left with a button held");
+    step(&mut app, false, vec![button(elsewhere, false)]);
+    step(&mut app, false, moved(24.0));
+    assert_eq!(guides(&mut app), 1, "the held button skipped hoverEnd");
+    app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
+}
+
+/// The moves of one frame are one hover, at the last of them, and Shift pressed under a still pointer is another.
+#[test]
+fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
+    use serde_json::{Value, json};
+    use vectorcraft_plugins::tool::{EventKind, Gesture};
+    use vectorcraft_plugins::wat as module;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, crate::canvas::show);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let canvas = app.canvas_view().unwrap();
+    let at = canvas.to_screen(Point::new(100.0, 100.0));
+    let pos = canvas.to_doc(at);
+    let view = app.view_info();
+    let tolerance = app.session.with_tool_context(view, |cx| cx.pick_tol());
+    let expected = |shift, state: Value| {
+        let event =
+            Gesture { kind: EventKind::Hover, press: pos, pos, shift, alt: false, cmd: false, pressure: 0.0, steps: [0, 0], tolerance, moved: false };
+        json!({"event": event.to_json(), "state": state}).to_string()
+    };
+    let (id, permissions) = ("test.ui.tool.hover.frame", json!(["ui.tool", "ui.hover"]));
+    let manifest = json!({
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+    });
+    let mut data = String::new();
+    let mut run = String::new();
+    for (i, input, output) in [
+        (0, expected(false, Value::Null), r#"{"state":1,"guides":[{"points":[[0,0],[5,5]],"dashed":true}]}"#),
+        (1, expected(true, json!(1)), r#"{"state":2,"guides":[{"points":[[0,0],[5,5]],"dashed":true},{"points":[[0,0],[9,9]],"dashed":true}]}"#),
+    ] {
+        let (input_at, output_at) = (4096 + i * 1024, 4608 + i * 1024);
+        data.push_str(&format!(
+            r#"(data (i32.const {input_at}) "{}") (data (i32.const {output_at}) "{}")"#,
+            module::string(&input),
+            module::string(output),
+        ));
+        run.push_str(&format!(
+            "(if (call $matches (local.get $in) (local.get $il) (i32.const {input_at}) (i32.const {})) (then (return (i64.const {}))))",
+            input.len(),
+            ((output.len() as u64) << 32) | output_at as u64,
+        ));
+    }
+    let compare = r#"
+  (func $matches (param $in i32) (param $len i32) (param $want i32) (param $n i32) (result i32) (local $i i32)
+    (if (i32.ne (local.get $len) (local.get $n)) (then (return (i32.const 0))))
+    (loop $next
+      (if (i32.ne (i32.load8_u (i32.add (local.get $in) (local.get $i)))
+                  (i32.load8_u (i32.add (local.get $want) (local.get $i)))) (then (return (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $i) (local.get $n))))
+    (i32.const 1))"#;
+    // An unexpected event clears the guides and leaves a state that matches neither answer.
+    let fixture = module::with_imports(&manifest.to_string(), &format!("{data}{compare}"), &run, r#"{"state":-1}"#);
+    let bytes = wat::parse_str(fixture).unwrap();
+    app.session.allow_plugin_grants_from_requests();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "grant": permissions, "replace": true})).unwrap();
+    app.run("tool.select", json!({"tool": format!("plugin.{id}")})).unwrap();
+    let guides = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
+    };
+    let moves = [20.0, 10.0, 0.0].map(|dx| egui::Event::PointerMoved(at - egui::vec2(dx, 0.0))).to_vec();
+    step(&mut app, moves);
+    assert_eq!(guides(&mut app), 1, "only the last position was sent");
+    step(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+    assert_eq!(guides(&mut app), 2, "the same position was sent once with Shift");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The moves of a Pencil stroke that leaves the canvas still reach it together: no art is carried, so a pass of 4 moves
 /// off the canvas previews the stroke once, as a pass of one move does.
 #[test]
