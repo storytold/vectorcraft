@@ -16,6 +16,7 @@ use super::exporter::{
     UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
 };
 use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
+use super::parts::Whole;
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
 use super::{
@@ -80,7 +81,21 @@ pub(super) enum PaintOverprint {
     Character(bool),
 }
 
+/// Whether a character paint overprints. Plate preparation already applied Discard White Overprint.
+pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool, discards_white: impl FnOnce(&Paint) -> bool) -> bool {
+    overprints && !paint.is_none() && (plate || !discards_white(paint))
+}
+
 impl PaintOverprint {
+    /// Whether the fill or stroke is set to overprint.
+    fn asked(self) -> bool {
+        match self {
+            Self::Object(on) | Self::Character(on) => on,
+        }
+    }
+
+    /// Sets the overprint blend state for `draw` and restores it afterward.
+    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -89,9 +104,7 @@ impl PaintOverprint {
         mode: BlendMode,
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
-        let on = match self {
-            Self::Object(on) | Self::Character(on) => on,
-        };
+        let on = self.asked();
         let outer = ex.overprint_blends;
         // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
         // a whole: the paints in that keep the inks below them there.
@@ -1568,30 +1581,24 @@ impl Exporter<'_> {
         // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
         let knockout = n.knocks_out(self.knockout) || (matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(self.knockout));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        // A reader can leave out a transparency group in which nothing is painted.
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
+        let masked = match (&n.kind, mask) {
+            (NodeKind::Image(im), Some(m)) if self.shares_mask_grid(n, im, m) => Some(self.image_with_mask(n, im, m)),
+            _ => None,
+        };
+        // A mask written into its image opens no group.
+        let mask = mask.filter(|_| masked.as_ref().is_none_or(|i| i.image.is_none()));
+        // A reader can leave out a transparency group in which nothing is painted.
         let (mut pushes, isolation) = if unpainted {
             (0, Isolation::None)
         } else {
-            let grouped = (draws_members(n) && (n.isolate || n.blend != BlendMode::Normal || knockout)) || self.isolates_paints(n);
-            transparency(s, &self.symbols, n, page, grouped, knockout)
+            let whole = self.object_group(n, mask.is_some(), knockout);
+            transparency(s, &self.symbols, n, page, whole, knockout)
         };
         let outer_cover = self.inkless_covers;
         self.inkless_covers |= !matches!(isolation, Isolation::None);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
-        let masked = match (&n.kind, mask) {
-            // Only images with the same corners share a pixel grid. A separated PSD needs
-            // the mask around its entire group of process and spot images.
-            (NodeKind::Image(im), Some(m))
-                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
-            {
-                Some(self.image_with_mask(n, im, m))
-            }
-            _ => None,
-        };
-        if let Some(m) = mask
-            && masked.as_ref().is_none_or(|i| i.image.is_none())
-        {
+        if let Some(m) = mask {
             let area = measured.map_or_else(|| self.painted_box(n), |m| m.bounds).filter(|_| !self.brushed(n));
             if !self.push_soft_mask(s, m, page, area) {
                 self.knockout = enclosing;
@@ -2002,15 +2009,14 @@ impl Exporter<'_> {
     /// whose translucency is in their fills and strokes ([`Self::knockout_adds_nothing`]).
     #[inline(never)]
     fn live_art(&mut self, s: &mut Surface, n: &Node, page: Rect, masked: Option<Box<MaskedImage>>) {
+        let outer_blends = self.overprint_blends;
         match &n.kind {
             NodeKind::PlacedDocument(p) if self.doc.mounted_placement(p).is_some() => return self.mounted_document(s, p, page),
             NodeKind::Mesh(m) => {
-                // A mesh drawn with a blend mode blends in all its inks.
-                let outer = self.overprint_blends;
-                self.overprint_blends |= s.compositing().blends;
-                let written = self.mesh(s, m);
-                self.overprint_blends = outer;
-                if written {
+                // A mesh drawn with a blend mode blends in all its inks, also in a group with that mode.
+                self.overprint_blends |= s.compositing().blends || n.blend != BlendMode::Normal;
+                if self.mesh(s, m) {
+                    self.overprint_blends = outer_blends;
                     return;
                 }
             }
@@ -2042,6 +2048,7 @@ impl Exporter<'_> {
                 self.piece_image = outer;
             }
         });
+        self.overprint_blends = outer_blends;
     }
 
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
@@ -2372,7 +2379,7 @@ impl Exporter<'_> {
     /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
     /// preparation has already applied Discard White Overprint to the source paint.
     pub(super) fn char_overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
-        if overprints && self.darken_overprints && !paint.is_none() && (self.brush_plate.is_some() || !self.discards_white(paint)) {
+        if self.darken_overprints && character_overprints(overprints, paint, self.brush_plate.is_some(), |p| self.discards_white(p)) {
             s.push_blend_mode(krilla::blend::BlendMode::Darken);
             self.overprinting(s, overprints, paint, draw);
             s.pop();
@@ -3150,6 +3157,10 @@ impl Exporter<'_> {
                 if grouped {
                     self.push_paint_opacity(s, page, st.opacity, overprints);
                     pushes += 1;
+                } else if outlines.len() > 1 && self.blends_in_group(s) {
+                    // They take the blend mode of the stroke, or of its object, once too.
+                    s.push_group(krilla::blend::GroupOptions { isolated: !overprint.asked(), knockout: false });
+                    pushes += 1;
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
                 let fill = Fill { paint, opacity, rule: krilla::paint::FillRule::NonZero };
@@ -3227,6 +3238,11 @@ impl Exporter<'_> {
     /// a pattern cell marked to overprint and does not blend. Ask before opening its blend mode or clip.
     pub(super) fn overprints_on(&self, s: &Surface, mode: BlendMode) -> bool {
         self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !s.compositing().blends
+    }
+
+    /// Whether what is drawn next on `s` blends as a whole only in a group, which the file can hold.
+    fn blends_in_group(&self, s: &Surface) -> bool {
+        s.compositing().blends && self.holds_groups()
     }
 
     /// Open opacity for a paint that can use a mask over `page` when it overprints.
@@ -3495,21 +3511,24 @@ enum Isolation {
 }
 
 /// Opens the blend mode and transparency group for `n` in the document of `symbols`
-/// (`grouped` when it can need a group at full opacity too, `knockout` when its children knock each
+/// (`whole`: the group it can need at full opacity too, `knockout` when its children knock each
 /// other out). Returns the number of pushes and where isolation applies. The knockout group of an
 /// unclipped group's elements is its isolated group too.
 /// An opaque knockout group in Normal mode that does not isolate opens no group: its elements are
 /// drawn on the art below it, in a knockout group without `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, Isolation) {
+fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, whole: Whole, knockout: bool) -> (usize, Isolation) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
         pushes += 1;
     }
     let mut isolation = Isolation::None;
-    if n.opacity < 1.0 || grouped {
-        if !n.isolate && n.blends_through_in(symbols) {
+    if n.opacity < 1.0 || whole != Whole::No {
+        if whole == Whole::Open {
+            s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: false });
+            pushes += 1;
+        } else if !n.isolate && n.blends_through_in(symbols) {
             // Not isolated: blending inside reaches the art below the group.
             let alpha = constant_mask(s, page, n.opacity);
             s.push_mask(alpha);
@@ -4115,6 +4134,37 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    #[test]
+    fn a_blended_mesh_drawn_in_pieces_restores_overprint_state() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+
+        let d = Document::new(100.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let path = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let mut mesh = GradientMesh::for_path(&path, 1, 2, cyan, MeshAppearance::Flat, 0.0).unwrap();
+        for p in &mut mesh.points {
+            p.opacity = 0.5;
+        }
+        let mesh = Node { blend: BlendMode::Multiply, ..Node::new(NodeId(1), NodeKind::Mesh(mesh)) };
+        let mut paint = Node::path(NodeId(2), path, Appearance::basic(Paint::solid(cyan), Paint::None, 0.0));
+        paint.appearance.fill_mut().unwrap().overprint = true;
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &settings);
+        ex.overprint = true;
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        ex.node(&mut surface, &mesh, page, true);
+        assert!(!ex.overprint_blends);
+        assert!(!ex.overprinted);
+        ex.node(&mut surface, &paint, page, true);
+        assert!(ex.overprinted);
+        surface.finish();
+        written.finish();
+    }
 
     /// The stroke of an area type frame is the type path's own, not the object's.
     #[test]
