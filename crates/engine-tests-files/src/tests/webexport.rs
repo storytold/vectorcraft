@@ -415,14 +415,14 @@ fn user_slices_leave_out_the_auto_slices() {
     assert!(e.contains("no user slice"), "{e}");
 }
 
-/// Slices that are all No Image are an error without a page, which would be the one file holding them.
+/// A No Image slice covering the entire artboard needs an HTML page when exported as a slice.
 #[test]
 fn slices_without_an_image_need_a_page() {
     let mut s = session(300.0, 200.0);
     rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
-    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 100, "height": 50}));
+    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
     run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
-    for slices in ["user", "selected"] {
+    for slices in ["all", "user", "selected"] {
         let e = s.execute("document.exportForWeb", &json!({"slices": slices})).unwrap_err().to_string();
         assert!(e.contains("none of the slices"), "{slices}: {e}");
         assert_eq!(run(&mut s, "document.exportForWeb.preview", json!({"slices": slices}))["slices"], 0, "{slices}");

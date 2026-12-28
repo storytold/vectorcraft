@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save for Web Preview",
             [],
             None,
-            "{…the settings of document.exportForWeb (preset?, format?…), slice?: n (1-based, from slice.list; default the whole image), kbps?: 56.6 (connection speed for the download time), image?: false (also the optimised file as dataBase64)} what Save writes for the whole image (or one slice) → {format, width, height, bytes (exactly the file's size), seconds (to download at kbps), kbps, colors?: [{color: \"#rrggbb\", source: \"#rrggbb\" (the colour the reduction made, as colorTable lists it), transparent, locked, webShifted, shifted (by colorTable.shifted; also locked), webSafe}] (gif/png8: the colour table in file order), mappedToTransparent?: [\"#rrggbb\"…], slices: images an export writes, warnings (as document.exportForWeb's), dataBase64?}",
+            "{…the settings of document.exportForWeb (preset?, format?…), slice?: n (1-based, from slice.list; default the whole image), kbps?: 56.6 (connection speed for the download time), image?: false (also the optimised file as dataBase64)} what Save writes for the whole image (or one slice) → {format, width, height, bytes (exactly the file's size), seconds (to download at kbps), kbps, colors?: [{color: \"#rrggbb\", source: \"#rrggbb\" (the colour the reduction made, as colorTable lists it), transparent, locked, webShifted, shifted (by colorTable.shifted; also locked), webSafe}] (gif/png8: the colour table in file order), mappedToTransparent?: [\"#rrggbb\"…], slices: images an export writes (0 when none of its slices is an image; the picture is then still the whole image), warnings (as document.exportForWeb's), dataBase64?}",
             has_doc,
             preview
         ),
@@ -300,8 +300,10 @@ pub enum SliceScope {
 }
 
 impl SliceScope {
+    /// Lists every scope, including `None`.
     pub const ALL: [SliceScope; 4] = [SliceScope::All, SliceScope::User, SliceScope::Selected, SliceScope::None];
 
+    /// Returns the value of the `slices` setting.
     pub fn key(self) -> &'static str {
         match self {
             SliceScope::All => "all",
@@ -311,6 +313,7 @@ impl SliceScope {
         }
     }
 
+    /// Returns the name the dialog shows.
     pub fn label(self) -> &'static str {
         match self {
             SliceScope::All => "All Slices",

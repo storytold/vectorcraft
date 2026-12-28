@@ -24039,8 +24039,9 @@ kept and do not change the file. An unknown method or an amount outside 0 to 100
 file size), `seconds` to download at `kbps` (default 56.6), the size, and for palette formats the colour table
 (`colors: [{color, source, transparent, locked, webShifted, shifted, webSafe}]`). The colour table's lists name colours by
 `source` (the colour the reduction made), so a colour keeps its edits when it is web-shifted or snapped. `slice: n`
-previews one slice, and a `slice` that is not a whole number from 1 up is an error; `image: true` adds the file;
-`warnings` holds the export's warnings.
+previews one slice, and a `slice` that is not a whole number from 1 up is an error. `slices` counts the images an
+export writes and is 0 when none of the slices is an image. `image: true` adds the file. `warnings` holds the export's
+warnings.
 
 Delete Color is `colorTable.deleted: ["#rrggbb"…]`, by `source`. The deleted colors leave the table and the file, and
 their pixels take the nearest color left, with the current reduction's color distance and dither; the preview and the
