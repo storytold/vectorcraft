@@ -1378,9 +1378,12 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
                 let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
                 let knocks_out = *can && discard;
                 let case = format!("{what}, {white:?}, {standard:?}, discard: {discard}: {pdf}");
-                // A tagged gray in PDF/X-4, which has a profile of one component.
-                let gray =
-                    if standard == Some(Standard::PdfX4) { pdf.contains("/N 1") } else { pdf.contains(if op == "K" { " 1 G " } else { " 1 g " }) };
+                // A tagged gray in PDF/X-4, where nothing else here has a profile.
+                let gray = if standard == Some(Standard::PdfX4) {
+                    pdf.contains("[/ICCBased")
+                } else {
+                    pdf.contains(if op == "K" { " 1 G " } else { " 1 g " })
+                };
                 assert_eq!(gray, knocks_out, "{case}");
                 assert_eq!(pdf.contains(&format!(" 0 0 0 0 {op} ")), !in_spot && !knocks_out, "{case}");
                 assert_eq!(pdf.contains("/Separation/Opaque#20White"), *in_spot && !knocks_out, "{case}");
