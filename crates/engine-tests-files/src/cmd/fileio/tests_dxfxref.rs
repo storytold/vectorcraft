@@ -10,6 +10,7 @@ use vectorcraft_engine::file_access::{AutomationRoots, confine};
 use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref.rs");
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_dxfxref_read.rs");
 
 #[test]
 fn a_reference_is_found_from_the_drawings_folder_with_windows_separators() {
