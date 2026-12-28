@@ -461,14 +461,17 @@ pub(super) fn refit_ai_layers(
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
 /// editing data are off, or the file has no editing data, and followed by why when the file has
 /// editing data that can't be read. Its type is outlines when `opts` asks.
-pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
+pub(super) fn without_pdf_part(file: FileBytes<'_>, opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
     vectorcraft_doc::cancel::check()?;
     if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
-    let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
-        vectorcraft_eps::decode_ai_private(private)
-    })
+    let password = opts.password.as_deref();
+    let decode = |private: &mut dyn std::io::Read| vectorcraft_eps::decode_ai_private(private);
+    let read = match file {
+        FileBytes::Borrowed(bytes) => vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, password, decode),
+        FileBytes::Shared(bytes) => vectorcraft_pdf::read_shared_illustrator_data_without_pdf_part_with(bytes, password, decode),
+    }
     .and_then(|private| {
         private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
     });
@@ -481,6 +484,25 @@ pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError)
         Ok(None) => Err(e),
         Err(why) => Err(err(format!("{e}; its editing data couldn't be read either ({why})"))),
     }
+}
+
+/// Checks that `document.open` with `opts` opens `bytes`, a PDF or `.ai` that failed to open as a PDF with
+/// `e`, from its editing data ([`without_pdf_part`]). The error is the one `document.open` gives.
+pub fn check_opens_without_pdf_part(bytes: &Arc<Vec<u8>>, opts: &LoadOptions, e: vectorcraft_pdf::PdfError) -> Result<()> {
+    without_pdf_part(FileBytes::Shared(bytes), opts, err(e)).map(|_| ())
+}
+
+/// Checks that `document.open` with `opts` opens the file `name` of `bytes`, read as `opened`, when its
+/// pages may be only the placeholder of a `.ai` saved without PDF compatibility
+/// ([`vectorcraft_pdf::Opened::may_be_placeholder`]). The whole file is then read as `document.open` reads
+/// it, and the error is the one it gives.
+pub fn check_opens_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Result<()> {
+    let count = opened.page_count();
+    let picked = opts.pages.as_deref().map(|range| parse_range(range, count)).transpose().map_err(|e| err(format!("pages: {e}")))?;
+    if !opened.may_be_placeholder(picked.as_deref()) {
+        return Ok(());
+    }
+    load_shared_with(name, bytes, opts).map(|_| ())
 }
 
 /// The note on a file opened from its editing data because its PDF part can't be read (`e`).
@@ -1313,10 +1335,11 @@ pub(super) fn bind_type_left_in_flow(doc: &mut Document, flowed: &[FlowedThread]
 /// that option in the native attachment; its PDF pages can still draw backgrounds or marks. Either
 /// way the type of a VectorCraft document the file carries follows `textAs` too. `textAsDefault`
 /// never applies here. So too, read with `opts` but every page, for the first page of a `.ai` or PDF
-/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays.
+/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays. A
+/// shared `file` is read again without a copy of it.
 pub(crate) fn page_or_editing_data(
     name: &str,
-    bytes: &[u8],
+    file: FileBytes<'_>,
     opened: Option<&vectorcraft_pdf::Opened>,
     opts: &LoadOptions,
     page_index: usize,
@@ -1338,12 +1361,12 @@ pub(crate) fn page_or_editing_data(
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
-            let l = load_with(name, bytes, &whole)?;
+            let l = load_source_with(name, file.into(), &whole)?;
             // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
             let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
             Ok((doc, notes, true))
         }
-        Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
+        Err(e) if page_index == 0 => match load_source_with(name, file.into(), &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
@@ -1411,6 +1434,12 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     load_source_with(name, FileSource::Borrowed(bytes), opts)
 }
 
+/// [`load_with`] of a file the caller shares, read without a copy of the whole file
+/// ([`FileBytes::Shared`]).
+pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions) -> Result<Loaded> {
+    load_source_with(name, FileSource::Shared(bytes), opts)
+}
+
 /// [`load_with`] of a file that is on disk or that the caller shares: read without a copy of the whole
 /// file ([`FileBytes::Shared`]), and one on disk in parts when its format's reader takes them.
 pub(super) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
@@ -1423,24 +1452,84 @@ fn load_to_open(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<
     load_through(name, file, opts, Some(&vectorcraft_color::cms::working()))
 }
 
+/// Whether `bytes`, a whole file, has spare room of more than an eighth of the file.
+fn has_excess_capacity(bytes: &Vec<u8>) -> bool {
+    bytes.capacity() - bytes.len() > bytes.len() / 8
+}
+
+/// The error of a file `name` that there isn't the memory to hold a copy of.
+pub(super) fn no_memory_for(name: &str) -> EngineError {
+    err(format!("can't open `{}`: there isn't enough memory for the file", file_name(name)))
+}
+
 /// The file `bytes`, to share with what reads it ([`read_shared_for_open`]). Spare room of more than
 /// an eighth of the file at the end of its buffer is given back first: a document that keeps the
 /// buffer would keep that too.
 pub fn share_file(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
-    if bytes.capacity() - bytes.len() > bytes.len() / 8 {
+    if has_excess_capacity(&bytes) {
         bytes.shrink_to_fit();
     }
     Arc::new(bytes)
 }
 
+/// Gives back excess spare room in `bytes` by shrinking the buffer when held exclusively or
+/// copying the bytes when shared. Either can move the whole file, so the UI does this on a job.
+pub fn trimmed(bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    match Arc::try_unwrap(bytes) {
+        Ok(bytes) => share_file(bytes),
+        Err(shared) => FileBytes::Shared(&shared).to_shared(),
+    }
+}
+
 /// The bytes of a file being read. A PDF's reader, an image that keeps its file's bytes and a read
 /// that may decode the file again each hold the whole file.
-#[derive(Clone, Copy)]
-pub(super) enum FileBytes<'a> {
+#[derive(Clone, Copy, Debug)]
+pub enum FileBytes<'a> {
     /// Each of them holds a copy.
     Borrowed(&'a [u8]),
     /// Each of them holds this buffer.
     Shared(&'a Arc<Vec<u8>>),
+}
+
+impl<'a> From<&'a [u8]> for FileBytes<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for FileBytes<'a> {
+    fn from(bytes: &'a [u8; N]) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for FileBytes<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a> From<&'a Arc<Vec<u8>>> for FileBytes<'a> {
+    fn from(bytes: &'a Arc<Vec<u8>>) -> Self {
+        Self::Shared(bytes)
+    }
+}
+
+impl<'a> From<FileBytes<'a>> for FileSource<'a> {
+    fn from(file: FileBytes<'a>) -> Self {
+        match file {
+            FileBytes::Borrowed(bytes) => Self::Borrowed(bytes),
+            FileBytes::Shared(bytes) => Self::Shared(bytes),
+        }
+    }
+}
+
+/// `file` to read as [`FileBytes::compacted`] gives it. A file on disk stays there.
+fn compacted_source<'a: 'b, 'b>(name: &str, file: FileSource<'a>, compact: &'b mut Option<Arc<Vec<u8>>>) -> Result<FileSource<'b>> {
+    match file {
+        FileSource::File(_) => Ok(file),
+        _ => Ok(FileBytes::at_hand(file).compacted(name, compact)?.into()),
+    }
 }
 
 impl<'a> FileBytes<'a> {
@@ -1457,15 +1546,27 @@ impl<'a> FileBytes<'a> {
         }
     }
 
-    pub(super) fn bytes(self) -> &'a [u8] {
+    /// The file's bytes.
+    pub fn bytes(self) -> &'a [u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Shared(bytes) => bytes.as_slice(),
         }
     }
 
+    /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
+    /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
+    /// spare capacity.
+    pub fn to_shared(self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
+            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
+            Self::Shared(bytes) => Arc::clone(bytes),
+        }
+    }
+
     /// The file read as a PDF.
-    fn open_pdf(self, password: Option<&str>) -> std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError> {
+    pub fn open_pdf(self, password: Option<&str>) -> std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError> {
         match self {
             Self::Borrowed(bytes) => vectorcraft_pdf::open_pdf(bytes, password),
             Self::Shared(bytes) => vectorcraft_pdf::open_shared_pdf(bytes, password),
@@ -1473,18 +1574,35 @@ impl<'a> FileBytes<'a> {
     }
 
     /// The file read as a raster image.
-    fn raster_image(self) -> Result<RasterImage> {
+    pub(crate) fn raster_image(self) -> Result<RasterImage> {
         match self {
             Self::Borrowed(bytes) => raster_image(bytes),
             Self::Shared(bytes) => raster_image_shared(bytes),
         }
     }
 
-    /// The file, for what holds all of it. `None` when there isn't the memory for a copy of it.
+    /// The file to read so that what holds it doesn't hold much spare room: a shared buffer with more
+    /// than [`Self::to_shared`] allows is copied into `compact`, once for the whole read. Any other
+    /// file is given back as it is. An error when there isn't the memory for the copy.
+    fn compacted<'b>(self, name: &str, compact: &'b mut Option<Arc<Vec<u8>>>) -> Result<FileBytes<'b>>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Shared(bytes) if has_excess_capacity(bytes) => {
+                let copy = self.kept().ok_or_else(|| no_memory_for(name))?;
+                Ok(FileBytes::Shared(compact.insert(copy)))
+            }
+            file => Ok(file),
+        }
+    }
+
+    /// The file, for what holds all of it, as [`Self::to_shared`] gives it. `None` when there isn't the
+    /// memory for a copy of it.
     pub(super) fn kept(self) -> Option<Arc<Vec<u8>>> {
         match self {
-            Self::Borrowed(bytes) => kept_bytes(bytes).map(Arc::new),
-            Self::Shared(bytes) => Some(Arc::clone(bytes)),
+            Self::Shared(bytes) if !has_excess_capacity(bytes) => Some(Arc::clone(bytes)),
+            file => kept_bytes(file.bytes()).map(Arc::new),
         }
     }
 }
@@ -1835,7 +1953,7 @@ fn load_through(
                     // alone where it reads, else the error.
                     Err(e) => {
                         drop(layers);
-                        without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                        without_pdf_part(file, recovery_opts, e).inspect(|_| {
                             editing_data = true;
                             editor_copy = true;
                             text_as = recovery_opts.text_as;
@@ -2098,16 +2216,16 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
-    let file = read_with_prefs(s, name, FileSource::Borrowed(bytes), path, p)?;
+    let file = read_with_prefs(s, name, FileSource::Borrowed(bytes), ReadFrom::now(path), p)?;
     open_read(s, file)
 }
 
 /// The first half of [`open_bytes_with`], and of `document.open` with a file it read or left on disk:
 /// `input` read as [`read_for_open`] reads it, with the preferences of `s`.
-fn read_with_prefs(s: &Session, name: &str, input: FileSource<'_>, path: Option<String>, p: &Value) -> Result<ReadFile> {
+fn read_with_prefs(s: &Session, name: &str, input: FileSource<'_>, from: ReadFrom, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    read_file_for_open(name, input, path, &p, update_links, s.prefs.low_res_proxy_eps, false)
+    read_source_for_open(name, input, from, &p, update_links, s.prefs.low_res_proxy_eps, false)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -2598,14 +2716,21 @@ fn image_policies(loaded: &Loaded, working: &vectorcraft_color::cms::ColorSettin
     loaded.format.raster.then(|| ImagePolicies::of_settings(&loaded.doc, working))
 }
 
-impl ReadFile {
-    /// The file with `stamp` ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read:
-    /// a file replaced since then, also before it was decoded, counts as changed.
-    pub fn read_when(mut self, stamp: Option<crate::SourceStamp>) -> Self {
-        if let Some(source) = &mut self.source_file {
-            source.stamp = stamp;
-        }
-        self
+/// Where the bytes of a file being opened were read from ([`read_stamped_for_open`]).
+#[derive(Clone, Debug, Default)]
+pub struct ReadFrom {
+    pub path: Option<String>,
+    /// The file's stamp ([`crate::SourceFile::stamp_of`]), taken just before its bytes were read: a file
+    /// replaced since then, also before it was decoded, counts as changed, and so it does for pages
+    /// opened linked to it. `None` when it isn't known.
+    pub stamp: Option<crate::SourceStamp>,
+}
+
+impl ReadFrom {
+    /// The file at `path`, whose bytes were read just now.
+    fn now(path: Option<String>) -> Self {
+        let stamp = path.as_deref().and_then(source_stamp);
+        Self { path, stamp }
     }
 }
 
@@ -2633,12 +2758,14 @@ impl ReadFile {
 /// reads (`importer` in `p`, or an extension only an importer lists) is read by it
 /// ([`super::importer`]).
 pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, update_links: bool, low_res_proxy_eps: bool) -> Result<ReadFile> {
-    read_file_for_open(name, FileSource::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, false)
+    read_file_for_open(name, FileBytes::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, false)
 }
 
 /// [`read_for_open`], or with `ask` [`read_for_open_asking`], of a file the caller shares: a PDF's
 /// reader, an image that keeps its file's bytes and a read that may decode the file again hold
-/// `bytes` itself instead of a copy of the whole file each.
+/// `bytes` itself instead of a copy of the whole file each. When `bytes` has spare room of more than
+/// an eighth of the file, they hold one copy cut to size; [`share_file`] gives a buffer that is
+/// never copied.
 pub fn read_shared_for_open(
     name: &str,
     bytes: &Arc<Vec<u8>>,
@@ -2648,20 +2775,20 @@ pub fn read_shared_for_open(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    read_file_for_open(name, FileSource::Shared(bytes), path, p, update_links, low_res_proxy_eps, ask)
+    read_file_for_open(name, FileBytes::Shared(bytes), path, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_shared_for_open`] of a file that its caller read or left on disk ([`reader::opens_in_parts`]).
+/// [`read_stamped_for_open`] of a file that its caller read or left on disk ([`reader::opens_in_parts`]).
 pub fn read_input_for_open(
     name: &str,
     input: FileInput,
-    path: Option<String>,
+    from: ReadFrom,
     p: &Value,
     update_links: bool,
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    input.read(|input| read_file_for_open(name, input, path, p, update_links, low_res_proxy_eps, ask))
+    input.read(|input| read_source_for_open(name, input, from, p, update_links, low_res_proxy_eps, ask))
 }
 
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
@@ -2747,28 +2874,54 @@ pub fn read_for_open_asking(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    read_file_for_open(name, FileSource::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, ask)
+    read_file_for_open(name, FileBytes::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_for_open_asking`] of `input`.
-fn read_file_for_open(
+/// [`read_for_open_asking`] of `input`: a shared file is read as [`read_shared_for_open`] reads it.
+pub fn read_file_for_open(
     name: &str,
-    input: FileSource<'_>,
+    input: FileBytes<'_>,
     path: Option<String>,
     p: &Value,
     update_links: bool,
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
+    read_stamped_for_open(name, input, ReadFrom::now(path), p, update_links, low_res_proxy_eps, ask)
+}
+
+/// [`read_file_for_open`] of a file read earlier, with its stamp from then.
+pub fn read_stamped_for_open(
+    name: &str,
+    input: FileBytes<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
+}
+
+/// [`read_stamped_for_open`] of a file in memory or on disk.
+fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let ReadFrom { path, stamp } = from;
     // All of a file in memory, and enough of one on disk to tell what reads it.
     let head = input.head();
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
-    // Looked at before the file is decoded, which takes a while; a caller that read the file gives its
-    // stamp from before that ([`ReadFile::read_when`]). A file of another size than what was read has
-    // other contents by now, so the document doesn't stand for it.
-    let stamp = path.as_deref().and_then(source_stamp);
-    let replaced = stamp.is_some_and(|now| now.size != input.len());
+    // Looked at before the file is decoded, which takes a while. A file of another size than what was
+    // read has other contents by now, so the document doesn't stand for it.
+    let now = path.as_deref().and_then(source_stamp);
+    let replaced = now.is_some_and(|now| now.size != input.len());
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
     let psd = || detect(name, head).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, head);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
@@ -2777,10 +2930,17 @@ fn read_file_for_open(
     // The color mode `p` asks for converts the colors after the policies did, through the profiles
     // the document keeps.
     let color_mode = opts.color_mode;
+    // Cut to size for the built-in readers. Linked pages check the file's size before they keep it
+    // ([`FileBytes::kept`] cuts it to size), and a plug-in doesn't hold it.
+    let mut compact = None;
+    let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
-        let input = FileBytes::whole(input)?;
-        waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?
+        let file = FileBytes::whole(input)?;
+        let mut loaded = waiting().run(|| linked_pages(name, file, path.as_deref(), &opts))?;
+        // Before the linked files are looked for, which reports or updates a changed one.
+        crate::cmd::links::keep_page_times_read(&mut loaded.doc, stamp);
+        loaded
     } else {
         match super::importer::pick(name, head, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
@@ -2790,6 +2950,7 @@ fn read_file_for_open(
             }
             None => {
                 let kept = LoadOptions { color_mode: None, ..opts.clone() };
+                input = compacted_source(name, input, &mut compact)?;
                 text_or_load(name, input, p, &kept, &vectorcraft_color::cms::working())?
             }
         }
@@ -2892,6 +3053,8 @@ fn read_file_for_template(name: &str, input: FileSource<'_>, path: Option<&str>,
     let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
     let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
     let opts = LoadOptions { svg_sizing, load_document_fonts, path: path.map(str::to_string), ..Default::default() };
+    let mut compact = None;
+    let input = compacted_source(name, input, &mut compact)?;
     let loaded = load_to_open(name, input, &opts)?;
     if loaded.preview_only {
         return Err(err(
@@ -3853,8 +4016,9 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = given_path.map(super::absolute_path);
-    let file = input.read(|input| read_with_prefs(s, path.as_deref().unwrap_or(name), input, path.clone(), p))?;
-    open_read(s, file.read_when(stamp))
+    let from = ReadFrom { path: path.clone(), stamp };
+    let file = input.read(|input| read_with_prefs(s, path.as_deref().unwrap_or(name), input, from, p))?;
+    open_read(s, file)
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3996,7 +4160,8 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
-/// losses of `target` when it is one of its files. Checks a write after the document may have closed.
+/// losses of `target` when it is one of its files or lies in a folder that is one of them. Checks a
+/// write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
     source.losses(target)
 }
@@ -4011,9 +4176,9 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets:
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`
-/// or a list with that file. The UI asks before such a write and repeats it with `acknowledgeLoss`
-/// ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, or lies in a folder it was read from,
+/// unless `p` has `acknowledgeLoss: true` or a list with that file. The UI asks before such a write
+/// and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
@@ -4087,6 +4252,16 @@ impl<'a> ResolvedFile<'a> {
         }
     }
 
+    /// Does it lie in the folder `folder`, or can it be another name (a hard link) of a file there? A
+    /// UFO font is read from a folder.
+    pub(super) fn is_inside(&self, folder: &str) -> bool {
+        let Some((real, folder)) = self.real().zip(real_file(folder.as_ref())) else { return false };
+        if real == folder {
+            return false;
+        }
+        real.starts_with(&folder) || file_identity(real).is_some_and(|(id, names)| names > 1 && folder_has_file(&folder, id) != Some(false))
+    }
+
     /// Is `other` still a canonical name for this file?
     pub(super) fn is_canonical(&self, other: &str) -> bool {
         let other = std::path::Path::new(other);
@@ -4144,16 +4319,59 @@ impl KnownFiles {
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have
-    /// replaced them since at the same paths.
+    /// replaced them since at the same paths, or lies in a folder that is one of them, also by
+    /// another name as far as the folder can be listed.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        if self.paths.contains(&path) {
+        if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
         let Some((id, names)) = file_identity(&path) else { return false };
         // Only a file with several names can be one of them by another name.
-        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id) || folder_has_file(p, id) == Some(true)))
     }
+}
+
+/// The most files and folders [`folder_has_file`] looks at.
+const MAX_FOLDER_ENTRIES: usize = 200_000;
+
+/// Whether a file in the folder `folder`, at any depth, has the [`file_id`] `id`. `None` when it was
+/// not found and a folder can't be listed or a file can't be compared (as outside the read roots), or
+/// there are more than [`MAX_FOLDER_ENTRIES`]. Links to folders are not followed. No for a file.
+fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
+    if !folder.is_dir() {
+        return Some(false);
+    }
+    let mut folders = vec![folder.to_path_buf()];
+    let mut seen = 0_usize;
+    let mut whole = true;
+    let readable = |path: &std::path::Path| path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok());
+    while let Some(folder) = folders.pop() {
+        let Some(entries) = readable(&folder).then(|| std::fs::read_dir(&folder).ok()).flatten() else {
+            whole = false;
+            continue;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_FOLDER_ENTRIES {
+                return None;
+            }
+            let Some((path, kind)) = entry.ok().and_then(|entry| Some((entry.path(), entry.file_type().ok()?))) else {
+                whole = false;
+                continue;
+            };
+            if kind.is_file() {
+                match readable(&path).then(|| file_id(&path)).flatten() {
+                    Some(found) if found == id => return Some(true),
+                    Some(_) => {}
+                    None => whole = false,
+                }
+            } else if kind.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    whole.then_some(false)
 }
 
 /// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,

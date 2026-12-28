@@ -363,8 +363,9 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
-  `tl!` and `tl_later!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
-  error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
+  `tl!` and `tl_later!` literals and literals given to `tr`, plural forms given to `trn`, undo step names, menu labels,
+  render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
+  run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
@@ -772,6 +773,12 @@ The rule scans the whole repository and the normal run fails on every hit, inclu
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
 A method row matches the name on every type. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+
+### Clicks that fail without a message
+
+`app.run(id, params)` shows the error of an engine command in the status bar, and any refusal while a plug-in run holds the documents. The error that a command of the app gives itself is only returned. `app.run("ui.swatchOptions", params).ok();` then does nothing and shows nothing when the dialog can't open. Use `run_or_report(app, "ui.swatchOptions", params)` of `crates/ui-egui/src/panels.rs`, or `if let Err(e) = … { app.status(e); }`.
+
+The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
 ## Tests
 

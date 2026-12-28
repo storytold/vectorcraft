@@ -40,8 +40,10 @@ pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<
             return n.visible.then(|| Arc::new(Node { visible: false, ..Node::clone(n) }));
         }
         let non_printing = non_printing_in(n, non_printing);
+        // A template layer in a clipping object adds to the region it clips to.
+        let clip = n.clipping_path_index();
         let mut changed: Option<Vec<Arc<Node>>> = None;
-        for (i, c) in children.iter().enumerate() {
+        for (i, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
             if let Some(new) = hidden(c, non_printing)
                 && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
             {

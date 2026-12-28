@@ -103,6 +103,12 @@ pub fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate
     app
 }
 
+/// Opens the file at `path` as the desktop app's `open_reader` does, with the real path of the open file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_file(path: &str) -> Result<crate::OpenedFile, String> {
+    std::fs::File::open(path).map(|file| crate::OpenedFile::new(file, path)).map_err(|e| e.to_string())
+}
+
 /// Waits until the process's lookup of the installed CJK faces has ended: fontconfig's scan on Linux, which
 /// [`crate::ui_fonts`]'s loader starts the first time a CJK character has no glyph. Nothing waits on macOS and Windows.
 /// While the scan runs, Japanese, Chinese and Korean text draws without glyphs; the pass after it ends registers the

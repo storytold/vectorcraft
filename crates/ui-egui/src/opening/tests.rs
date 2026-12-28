@@ -34,6 +34,24 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The job keeps a shared buffer with little spare room and trims excess capacity regardless of
+/// who holds the buffer.
+#[test]
+fn a_read_trims_excess_capacity_even_if_the_buffer_is_shared() {
+    let compact = Arc::new(b"<svg/>".to_vec());
+    assert!(Arc::ptr_eq(&trimmed(Arc::clone(&compact)), &compact));
+
+    let mut bytes = Vec::with_capacity(4096);
+    bytes.extend_from_slice(b"<svg/>");
+    let roomy = Arc::new(bytes);
+    let shared = trimmed(Arc::clone(&roomy));
+    assert_eq!(shared.as_slice(), roomy.as_slice());
+    assert_eq!(shared.capacity(), shared.len());
+    let alone = trimmed(roomy);
+    assert_eq!(alone.as_slice(), b"<svg/>");
+    assert_eq!(alone.capacity(), alone.len());
+}
+
 /// Files picked together and read off the UI thread are read one at a time, the next once the one
 /// before it has opened, so they open in the order picked (#11373).
 #[test]

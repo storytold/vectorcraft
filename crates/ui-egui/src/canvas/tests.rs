@@ -1162,6 +1162,29 @@ fn preview_picker_samples_one_raster_pixel_for_paper() {
     output.textures_delta.clear();
 }
 
+#[test]
+fn preview_picker_samples_paper_at_a_clipping_path_outline() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    let art = app.run("shape.rectangle", json!({"x": 5, "y": 20, "width": 30, "height": 15, "align": false})).unwrap()["id"].clone();
+    let mask = app.run("shape.rectangle", json!({"x": 10.5, "y": 10, "width": 20, "height": 20, "align": false})).unwrap()["id"].clone();
+    let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    let origin = app.session.active().unwrap().doc.artboards[0].rect.origin();
+    let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0));
+    let view = CanvasView::new(rect, origin + craft_geom::Vec2::new(20.0, 20.0), 1.0);
+    let edge = origin + craft_geom::Vec2::new(10.5, 15.0);
+    let ctx = crate::testing::ui_context();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let sample = |app: &mut VectorcraftApp| raster::sample_color(app, ui, &view, edge).unwrap().to_rgba().0;
+        let paper = sample(&mut app);
+        assert_eq!(paper, [255; 4]);
+        app.run("prefs.set", json!({"key": "showClippedArtInIsolation", "value": true})).unwrap();
+        assert_eq!(sample(&mut app), paper);
+    });
+    output.textures_delta.clear();
+}
+
 /// Preferences › Performance › Use Monitor Profile for Canvas: with a display profile read, the
 /// art is drawn converted into it, and drawn again when the profile or the preference changes.
 #[test]
@@ -5728,6 +5751,45 @@ fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
     shapes(&mut app, &ctx);
     assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
     assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
+}
+
+/// General › Show Clipped Art in Isolation Mode is off by default. Turning it on draws the isolated
+/// canvas again, and an edit then draws the whole frame, since the clipped art shows past the bounds
+/// of its clip group. Outside isolation mode the preference does not change the frame.
+#[test]
+fn showing_clipped_art_redraws_the_isolated_canvas() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let art = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 400, "height": 300})).unwrap()["id"].clone();
+    let mask = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    let shows = |app: &VectorcraftApp| app.canvas.shown.as_ref().map(|(_, opts)| opts.clipped_art_in_isolation);
+    let set = |app: &mut VectorcraftApp, on: bool| app.run("prefs.set", json!({"key": "showClippedArtInIsolation", "value": on})).unwrap();
+    shapes(&mut app, &ctx); // the first frame fits the view to the artboard
+    shapes(&mut app, &ctx);
+    let before = app.canvas.key.clone();
+    set(&mut app, true);
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key, before, "nothing is isolated");
+    set(&mut app, false);
+
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    shapes(&mut app, &ctx);
+    assert_eq!(shows(&app), Some(false), "off");
+    set(&mut app, true);
+    shapes(&mut app, &ctx);
+    assert_eq!(shows(&app), Some(true), "on");
+    assert!(app.canvas.shown.as_ref().is_some_and(|(_, opts)| opts.clipped_art_outlines));
+
+    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [art]})).unwrap();
+    let shown = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let (_, mut delta) = frame_output(&mut app, &ctx);
+    let in_part = delta.set.iter().any(|(id, d)| Some(*id) == shown && d.iter().any(|d| d.pos.is_some()));
+    delta.clear();
+    assert!(!in_part, "the whole frame is drawn, not the part inside the mask");
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.revision), app.session.active().map(|st| st.revision), "the edit is drawn");
 }
 
 /// The frame kept from before isolation mode is dropped when the canvas shows another document,
