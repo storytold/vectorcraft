@@ -705,6 +705,7 @@ fn plan_keeping(
     note_regions: Option<&[Rect]>,
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
+    let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();

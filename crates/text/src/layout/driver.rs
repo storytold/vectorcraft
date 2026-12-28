@@ -509,6 +509,7 @@ struct MeasuredLayout {
 }
 
 fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLayout {
+    let _fonts = t.placed_composite_fonts.as_deref().map(|fonts| db.lend_document_composite_fonts(fonts));
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_layout();
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
