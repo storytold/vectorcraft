@@ -35,5 +35,5 @@ Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph 
 without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y
 Offset 7 pt and Blur 5 pt measures 112 pt. [Create drop shadows](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html)
-describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine/src/tests/typeglyphbounds.rs`
+describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine-tests-files/src/tests/typeglyphbounds.rs`
 and, against the painted pixels, `crates/render/src/tests/previewbounds.rs`.

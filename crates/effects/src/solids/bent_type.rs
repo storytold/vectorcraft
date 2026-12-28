@@ -28,8 +28,9 @@ fn joined_at(n: &Node, depth: usize) -> Option<Node> {
         return None;
     }
     let mut out: Option<Node> = None;
-    for (index, c) in n.children()?.iter().enumerate().skip(usize::from(n.clips())) {
-        if !c.visible {
+    let clip = n.clipping_path_index();
+    for (index, c) in n.children()?.iter().enumerate() {
+        if !c.visible || Some(index) == clip {
             continue;
         }
         let Some(one) = joined_at(c, depth + 1) else { continue };

@@ -816,7 +816,7 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
                 }
             }
             Act::Dialog(item, k, effect) => {
-                app.run("effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item}))).ok();
+                super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item})));
             }
         }
     }
@@ -920,7 +920,7 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     }
     let fill = match cx.node {
         Some(n) => indicator_paint(cx.app, &n.appearance.fill_paint()),
-        None => indicator_paint(cx.app, &cx.app.session.paint.fill),
+        None => indicator_paint(cx.app, &cx.app.session.paint.shown(true)),
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
@@ -1401,7 +1401,7 @@ impl ItemSource<RowKey> for StackRows {
 }
 
 /// The first subject's appearance owner, as the `Arc` the document holds.
-fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
+pub(crate) fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
     // A selected type path lists as a path with its own fill and stroke.
     if st.selection.is_type_paths() {
@@ -1422,14 +1422,25 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
+#[cfg(test)]
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
+    object_label_and_count(app).0
+}
+
+fn object_label_and_count(app: &VectorcraftApp) -> (&'static str, usize) {
     // A selected type path reads as a path.
     if type_paths_selected(app) {
-        return "Path";
+        return ("Path", app.session.appearance_selection().count());
     }
     let mut kinds = app.session.appearance_selection().map(Node::kind_label);
-    let Some(first) = kinds.next() else { return "No Selection" };
-    if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
+    let Some(first) = kinds.next() else { return ("No Selection", 0) };
+    let mut count = 1;
+    let mut all_same = true;
+    for kind in kinds {
+        count += 1;
+        all_same &= kind == first;
+    }
+    (if all_same { first } else { "Mixed Objects" }, count)
 }
 
 /// The selected objects the panel lists (several, at least one differing from the first in
@@ -1476,6 +1487,54 @@ struct Mixed {
     effect_targets_match: bool,
 }
 
+/// Path geometry counts across the outermost selected objects, cached on [`Summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathCounts {
+    pub anchors: usize,
+    pub closed_paths: usize,
+    pub open_paths: usize,
+}
+
+fn count_path_geometry(n: &Node, counts: &mut PathCounts, seen: &mut HashSet<NodeId>) {
+    if !seen.insert(n.id) {
+        return;
+    }
+    if let vectorcraft_doc::NodeKind::Path { path, guide: false, .. } = &n.kind {
+        for sp in &path.subpaths {
+            if sp.anchors.is_empty() {
+                continue;
+            }
+            counts.anchors += sp.anchors.len();
+            if sp.closed {
+                counts.closed_paths += 1;
+            } else {
+                counts.open_paths += 1;
+            }
+        }
+    } else if let Some(children) = n.children() {
+        for c in children {
+            count_path_geometry(c, counts, seen);
+        }
+    }
+}
+
+fn path_counts(app: &VectorcraftApp) -> PathCounts {
+    let mut counts = PathCounts::default();
+    let mut seen = HashSet::new();
+    if type_paths_selected(app) {
+        for n in app.session.appearance_selection() {
+            if let Some(tp) = type_path_node(n) {
+                count_path_geometry(&tp, &mut counts, &mut seen);
+            }
+        }
+        return counts;
+    }
+    for n in app.session.appearance_selection() {
+        count_path_geometry(n, &mut counts, &mut seen);
+    }
+    counts
+}
+
 /// The selection's [`object_label`] and [`mixed`] summary for the active document as of one
 /// revision and one list of appearance subjects ([`vectorcraft_doc::Selection::subjects`]), shared by
 /// the Control bar and the Appearance panel ([`summary`]).
@@ -1489,14 +1548,24 @@ pub(crate) struct Summary {
     type_paths: bool,
     /// [`object_label`] of these subjects.
     pub(crate) label: &'static str,
+    /// Number of appearance subjects represented by [`Self::label`] (outermost selected objects,
+    /// with a group counting as one).
+    pub(crate) count: usize,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
     mixed: OnceLock<Option<Mixed>>,
+    /// [`PathCounts`] of these subjects, worked out lazily when the Control bar tooltip asks for it.
+    path_counts: OnceLock<PathCounts>,
 }
 
 impl Summary {
     /// [`mixed`] of the subjects this summary was made for.
     fn mixed<'a>(&'a self, app: &VectorcraftApp) -> Option<&'a Mixed> {
         self.mixed.get_or_init(|| mixed(app)).as_ref()
+    }
+
+    /// Anchor point, closed path, and open path counts across these subjects.
+    pub(crate) fn path_counts(&self, app: &VectorcraftApp) -> PathCounts {
+        *self.path_counts.get_or_init(|| path_counts(app))
     }
 }
 
@@ -1516,14 +1585,17 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
     {
         return Some(s.clone());
     }
+    let (label, count) = object_label_and_count(app);
     let s = Arc::new(Summary {
         uid: st.uid,
         revision: st.revision,
         subjects: subjects.to_vec(),
         target: st.selection.target,
         type_paths,
-        label: object_label(app),
+        label,
+        count,
         mixed: OnceLock::new(),
+        path_counts: OnceLock::new(),
     });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)
@@ -1587,7 +1659,7 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
     let Some(id) = n.appearance.effects_at(item).and_then(|fx| fx.get(k)).map(|e| e.id.clone()) else { return };
     select_row(app, key.sel());
     if has_options(&id) {
-        app.run("effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item}))).ok();
+        super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": id, "index": k, "item": item})));
     } else {
         let open = &mut app.ui.appearance_panel.open;
         if !open.remove(&key) {
@@ -1714,7 +1786,8 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 }
 
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
-/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+/// comes from), with that swatch chosen, under an eyedropper that samples a color from the art into the same paint
+/// ([`sampled_paint`]); a pick, the eyedropper or a press outside puts them away, as does the row leaving the view.
 fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
@@ -1726,13 +1799,58 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
     };
     let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
+    let mut sampled = false;
     let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
         .opened_by(opener)
-        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .show(ui, |ui, _| {
+            sampled = sampled_paint(app, *target).is_some_and(|fill| super::dropper_button(app, ui, super::paint_dropper_tip(fill)));
+            swatch_picker(app, ui, *target, current.as_deref(), reveal)
+        })
         .inner;
-    if !open || picked == Some(true) {
+    if !open || sampled || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
+    if sampled {
+        sample_into(app, *target);
+    }
+}
+
+/// Returns `Some(true)` for a fill eyedropper, `Some(false)` for a stroke eyedropper, or `None` if hidden.
+/// Highlighted characters take precedence over object fill and stroke rows when sampling.
+/// Fill and stroke rows also hide the eyedropper when selected objects have different stacks,
+/// because the pick cannot skip objects without a matching row as `appearance.setItem {aligned}` does.
+/// Type path rows hide it because sampling can fall back to the topmost row of the same kind.
+/// The Characters row offers an eyedropper for type selected alone with no fill row of its own.
+/// On selected art, the eyedropper is hidden when the active tool uses the color for its own paint.
+fn sampled_paint(app: &VectorcraftApp, target: Painted) -> Option<bool> {
+    let on_art = |fill: &bool| !app.session.tool_paints(!*fill);
+    match target {
+        Painted::Item(_) if type_paths_selected(app) || app.session.proxy_text_selection().is_some() || stacks_differ(app) => None,
+        Painted::Item(index) => first_subject(app)?.appearance.items.get(index).map(AppearanceItem::is_fill).filter(on_art),
+        Painted::NewArt { fill } => Some(fill),
+        Painted::CharactersFill { node, .. } => {
+            let st = app.session.active()?;
+            let own_fill = st.doc.node(node)?.appearance.items.iter().any(AppearanceItem::is_fill);
+            (!own_fill && st.selection.subjects() == [node]).then_some(true).filter(on_art)
+        }
+    }
+}
+
+/// Arms the Eyedropper for one pick into `target`, whose row becomes the active one.
+fn sample_into(app: &mut VectorcraftApp, target: Painted) {
+    let (cmd, params) = match target {
+        Painted::Item(index) => {
+            select_row(app, Sel::Item(index));
+            // An active row stays active when the other proxy comes to the front: this brings the row's own forward.
+            ("appearance.setActiveItem", json!({ "index": index }))
+        }
+        Painted::NewArt { fill } => ("paint.toggleActive", json!({ "fill": fill })),
+        Painted::CharactersFill { .. } => {
+            select_row(app, Sel::Contents);
+            ("paint.toggleActive", json!({ "fill": true }))
+        }
+    };
+    super::gradient::arm_eyedropper(app, "paint", Some((cmd, params)));
 }
 
 /// Does the effect have a dialog (any parameters, or a Pathfinder effect's Pathfinder Options)?
@@ -2262,7 +2380,7 @@ pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
         Menu::submenu_row(ui, tl!(&g).replace('&', "&&"), |ui, _| {
             for (id, label) in &items {
                 if MenuItem::new(format!("{}…", label.replace('&', "&&"))).show(ui).ran {
-                    app.run("effect.dialog", json!({ "effect": id })).ok();
+                    super::run_or_report(app, "effect.dialog", json!({ "effect": id }));
                 }
             }
         });

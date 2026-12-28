@@ -8,9 +8,9 @@ use std::sync::Arc;
 use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
 
-use crate::{ColorMode, Document, Node, NodeKind};
+use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
 /// Ink coverage of one paint colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +59,7 @@ fn spot_swatch<'a>(doc: &'a Document, name: &str) -> Option<&'a vectorcraft_colo
 }
 
 /// The index in [`PROCESS_PLATES`] of the process plate named `name`.
-fn process_plate(name: &str) -> Option<usize> {
+pub fn process_plate(name: &str) -> Option<usize> {
     PROCESS_PLATES.iter().position(|p| *p == name)
 }
 
@@ -77,19 +77,20 @@ pub fn plates(doc: &Document) -> Vec<Plate> {
             Plate { name: (*n).into(), spot: false, rgb: c.cmyk_to_srgb(ink, false) }
         })
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    for sw in doc.swatches_iter() {
-        // Only the first swatch of a name is the one [`spot_swatch`] finds.
-        if !seen.insert(sw.name.as_str()) {
-            continue;
-        }
-        if let (true, Some(color)) = (sw.spot, sw.paint.color())
-            && !PROCESS_PLATES.contains(&sw.name.as_str())
-        {
-            v.push(Plate { name: sw.name.clone(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) });
-        }
-    }
+    v.extend(spot_plates(doc).map(|(name, color)| Plate { name: name.into(), spot: true, rgb: c.display_rgb(&doc.linked_color(color, true)) }));
     v
+}
+
+/// The names of the [`plates`] of `doc`, in their order.
+pub fn plate_names(doc: &Document) -> impl Iterator<Item = &str> {
+    PROCESS_PLATES.into_iter().chain(spot_plates(doc).map(|(name, _)| name))
+}
+
+/// The name and ink color of each spot plate of `doc`. Only the first swatch of a name is the one
+/// [`spot_swatch`] finds.
+fn spot_plates(doc: &Document) -> impl Iterator<Item = (&str, Color)> {
+    let mut seen = std::collections::HashSet::new();
+    doc.swatches_iter().filter(move |sw| seen.insert(sw.name.as_str())).filter_map(|sw| Some((sw.name.as_str(), swatch_ink(sw)?)))
 }
 
 /// The ink colour of spot swatch `name` as it shows ([`Document::linked_color`]); `None` when
@@ -144,9 +145,8 @@ pub type StopPlates = Option<[f32; 4]>;
 /// [`inks`] of a colour that may print process plates `plates` with its spot tint. The plates
 /// print only beside a spot ink: a colour without a valid spot link, or linked to Registration,
 /// prints as [`inks`] separates it. A spot ink named like a process plate prints its tint layered
-/// over that plate's amount; EPS export can't write that ink beside process plates in one DeviceN
-/// space, so it writes such a gradient in process colors with a warning. A plate amount that is
-/// not a finite number prints no ink.
+/// over that plate's amount, in print separations and in the gradients PDF and EPS export write in
+/// several inks. A plate amount that is not a finite number prints no ink.
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
     let mut ink = inks(doc, c, color, link, intent);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {
@@ -302,6 +302,75 @@ pub fn map_node_colors(n: &mut Node, f: &mut dyn FnMut(&Color, Link) -> Color) {
 /// [`map_node_colors`], with each colour's process plates ([`StopPlates`]) passed to `f` too.
 pub fn map_node_inks(n: &mut Node, f: &mut dyn FnMut(&Color, Link, StopPlates) -> Color) {
     visit_node_colors(n, &mut |c, swatch, tint, plates| *c = f(c, swatch.as_deref().map(|s| (s, *tint)), *plates));
+}
+
+/// Give node `n` (not its children, nor its opacity mask) the blending modes that spot inks blend
+/// with ([`vectorcraft_color::BlendMode::on_spot_ink`]): the object's own, those of its fills and
+/// strokes and of an area type frame's or type path's, those of its shadows and glows, and those a
+/// dynamic symbol instance keeps for objects of its art.
+///
+/// `in_source_colors` gives, for a list of effects that draws from the art's own colors before the
+/// plate is made, how many effects at its start are drawn in those colors too. These keep their
+/// modes. For the object's own list, so do its fills, strokes and overrides; a fill or stroke with
+/// such a list of its own still blends as a spot ink does. `None`: the list draws from the art as
+/// the plate shows it.
+pub fn node_blends_on_spot_ink(n: &mut Node, in_source_colors: &dyn Fn(&[Effect]) -> Option<usize>) {
+    n.blend = n.blend.on_spot_ink();
+    appearance_on_spot_ink(&mut n.appearance, in_source_colors);
+    if in_source_colors(&n.appearance.effects).is_some() {
+        return;
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        appearance_on_spot_ink(ap, in_source_colors);
+    }
+    if let Some(e) = n.extras.0.as_deref_mut() {
+        for mode in e.symbol_overrides.iter_mut().filter_map(|o| o.blend.as_mut()) {
+            *mode = mode.on_spot_ink();
+        }
+    }
+}
+
+/// [`node_blends_on_spot_ink`] of a whole node tree, none of whose effects draws from the art's own
+/// colors, as a printed spot plate takes it.
+pub fn tree_blends_on_spot_ink(n: &mut Node) {
+    node_blends_on_spot_ink(n, &|_| None);
+    for c in n.children_mut().into_iter().flatten() {
+        tree_blends_on_spot_ink(Arc::make_mut(c));
+    }
+}
+
+/// [`node_blends_on_spot_ink`] of one appearance.
+fn appearance_on_spot_ink(ap: &mut Appearance, in_source_colors: &dyn Fn(&[Effect]) -> Option<usize>) {
+    let source = in_source_colors(&ap.effects);
+    effects_on_spot_ink(&mut ap.effects, source.unwrap_or(0));
+    if source.is_some() {
+        return;
+    }
+    for item in &mut ap.items {
+        match item {
+            AppearanceItem::Fill(f) => f.blend = f.blend.on_spot_ink(),
+            AppearanceItem::Stroke(s) => s.blend = s.blend.on_spot_ink(),
+        }
+        let kept = in_source_colors(item.effects()).unwrap_or(0);
+        effects_on_spot_ink(item.effects_mut(), kept);
+    }
+}
+
+/// Change the blending modes of the shadows and glows of `effects` after the first `kept` to
+/// those spot inks blend with. One without a mode takes Multiply or Screen, which they do.
+fn effects_on_spot_ink(effects: &mut [Effect], kept: usize) {
+    // Effects read a mode's name by its letters alone.
+    let named = |s: &str| BlendMode::parse(&s.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
+    for e in effects.iter_mut().skip(kept) {
+        if matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow")
+            && let Some(mode) = e.params.get_mut("mode")
+            && mode.as_str().and_then(named).is_some_and(|m| m.on_spot_ink() != m)
+        {
+            *mode = "normal".into();
+        }
+    }
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -516,6 +585,81 @@ mod tests {
         assert_eq!(g.gradient.stops[0].plates, Some([0.25, 0.0, 0.4, 0.0]), "mapping a colour keeps its plates");
         assert!(g.gradient.stops.iter().all(|s| s.color == gray));
         assert_eq!(g.freeform.map(|f| f.points[0].color), Some(gray), "the freeform point is mapped too");
+    }
+
+    /// A shadow with the blending mode `mode`.
+    fn shadow(mode: &str) -> Effect {
+        Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"mode": mode}), visible: true }
+    }
+
+    /// A square whose object, fill, stroke, shadow and fill's shadow blend with Difference.
+    fn differing_square(id: u64) -> Node {
+        let black = Paint::solid(Color::BLACK);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut n = Node::path(NodeId(id), square, Appearance::basic(black.clone(), black, 1.0));
+        n.blend = BlendMode::Difference;
+        for item in &mut n.appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => {
+                    f.blend = BlendMode::Difference;
+                    f.effects.push(shadow("difference"));
+                }
+                AppearanceItem::Stroke(s) => s.blend = BlendMode::Difference,
+            }
+        }
+        n.appearance.effects.push(shadow("difference"));
+        n
+    }
+
+    /// The modes of `n`'s fill and stroke, in stack order.
+    fn item_modes(n: &Node) -> Vec<BlendMode> {
+        n.appearance.items.iter().map(AppearanceItem::blend).collect()
+    }
+
+    #[test]
+    fn a_tree_blends_on_a_spot_ink_with_the_modes_the_ink_takes() {
+        let mut child = differing_square(1);
+        child.appearance.effects.extend([shadow("multiply"), shadow("(Exclusion)")]);
+        child.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(differing_square(2), true)));
+        let mut inst = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], blend: Some(BlendMode::Exclusion), ..Default::default() }];
+        let mut tree = Node::group(NodeId(4), vec![Arc::new(child), Arc::new(inst)]);
+        tree.blend = BlendMode::Hue;
+
+        tree_blends_on_spot_ink(&mut tree);
+
+        assert_eq!(tree.blend, BlendMode::Normal);
+        let children = tree.children().unwrap();
+        assert_eq!(children[0].blend, BlendMode::Normal);
+        assert_eq!(item_modes(&children[0]), [BlendMode::Normal; 2]);
+        assert_eq!(children[0].appearance.effects, [shadow("normal"), shadow("multiply"), shadow("normal")], "Multiply blends spot inks");
+        assert_eq!(children[0].appearance.fill().unwrap().effects, [shadow("normal")]);
+        assert_eq!(children[1].extras().symbol_overrides[0].blend, Some(BlendMode::Normal));
+        let mask = &children[0].extras().mask.as_ref().unwrap().art;
+        assert_eq!(mask.blend, BlendMode::Difference, "an opacity mask is no plate");
+    }
+
+    #[test]
+    fn a_type_paths_paints_blend_on_a_spot_ink_with_the_modes_the_ink_takes() {
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
+        text.type_path_paint = Some(Box::new(differing_square(1).appearance.into_inner()));
+        let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        tree_blends_on_spot_ink(&mut n);
+        let NodeKind::Text(t) = &n.kind else { panic!("no text") };
+        let paint = t.type_path_paint.as_deref().unwrap();
+        assert_eq!(paint.items.iter().map(AppearanceItem::blend).collect::<Vec<_>>(), [BlendMode::Normal; 2]);
+        assert_eq!(paint.effects, [shadow("normal")]);
+    }
+
+    #[test]
+    fn art_drawn_in_its_own_colors_keeps_its_modes_on_a_spot_ink() {
+        let mut n = differing_square(1);
+        n.appearance.effects.push(shadow("exclusion"));
+        // The first shadow is drawn with the art; the second one blends with the plate.
+        node_blends_on_spot_ink(&mut n, &|effects| (effects.len() == 2).then_some(1));
+        assert_eq!(n.blend, BlendMode::Normal, "the finished picture blends with the plate");
+        assert_eq!(item_modes(&n), [BlendMode::Difference; 2]);
+        assert_eq!(n.appearance.effects, [shadow("difference"), shadow("normal")]);
     }
 
     #[test]

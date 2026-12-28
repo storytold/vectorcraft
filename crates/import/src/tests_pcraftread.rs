@@ -1,0 +1,127 @@
+//! `.pcraft` documents built here from scratch: the layers laid over each other and the work they may take.
+
+include!("../../engine/src/tests/support/cmd/fileio/tests_pcraftread_import.rs");
+
+/// Each layer may take the bytes of one read: layers that are larger together are combined, and one
+/// that is larger alone is refused, also when the layers below it took less.
+#[test]
+fn each_layer_may_take_the_bytes_of_one_read() {
+    use super::pcraftread::{image_within, limits};
+    let read = |layers: Vec<String>| {
+        let mut limits = limits();
+        limits.max_total = 280_000;
+        image_within(&Bundle::new(layers).bytes(), &limits, u64::MAX).map(|img| img.width).map_err(|e| e.to_string())
+    };
+    // A layer of the 300 × 200 canvas is 240,000 bytes, and its layer mask 60,000.
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let mask = format!(r#"{{"surface":{},"enabled":true,"linked":true,"density":1.0,"feather":0.0}}"#, surface("U8", "Grayscale", false, "ff"));
+    let masked = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
+    assert_eq!(read(vec![red(), red(), red()]), Ok(300));
+    let refused = read(vec![red(), masked]);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("limit exceeded")), "{refused:?}");
+}
+
+/// Opening the file again for a layer counts toward the file's allowance: past it the preview is
+/// read.
+#[test]
+fn reopening_a_reader_counts_against_the_work_limit() {
+    use super::pcraftread::{image_within, limits};
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let name = "n".repeat(20_000);
+    let hidden = layer(false, "Normal", 1.0, &raster(&rgba8([0; 4])), "").replacen(r#""name":"L""#, &format!(r#""name":"{name}""#), 1);
+    let file = Bundle::new(vec![red(), red(), red(), hidden]).bytes();
+    let max_work = 3 * 512 * 256 + 40_000;
+    let mut limits = limits();
+    let combined = image_within(&file, &limits, max_work).unwrap();
+    assert_eq!((combined.width, combined.note), (300, None));
+
+    // Each layer needs 240,000 bytes. The 40,000 allowance covers one opening of more than
+    // 20,000 bytes. The next opening exceeds the work limit.
+    limits.max_total = 280_000;
+    let preview = image_within(&file, &limits, max_work).unwrap();
+    assert_eq!(preview.width, 30);
+    assert!(preview.note.as_deref().is_some_and(|note| note.contains("too many to combine")));
+}
+
+/// The visible layers of a file share one allowance, checked before any of them is read: past it
+/// the preview is read, with a note that says why.
+#[test]
+fn layers_past_the_files_allowance_leave_the_preview() {
+    use super::pcraftread::{image_within, limits};
+    // Room for three layers over the two 256-pixel tiles of a 300 × 200 canvas, without the bytes
+    // that opening the file reads.
+    let allowance = 3 * 512 * 256;
+    let read = |file: &[u8]| {
+        let img = image_within(file, &limits(), allowance).unwrap();
+        (img.width, img.note.unwrap_or_default())
+    };
+    let left = |(width, note): (u32, String)| assert!(width == 30 && note.contains("too many to combine"), "{width}: {note}");
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let hidden = |name: &str| layer(false, "Normal", 1.0, &raster(&rgba8([0; 4])), "").replace(r#""name":"L""#, &format!(r#""name":"{name}""#));
+
+    let two = Bundle::new(vec![red(), red(), hidden("L"), hidden("L")]).bytes();
+    assert_eq!(read(&two), (300, String::new()), "hidden layers don't count");
+    let three = Bundle::new(vec![red(), red(), red()]).bytes();
+    left(read(&three));
+    assert_eq!(super::pcraftread::image(&three).unwrap().width, 300, "the allowance of an opened file has room for it");
+
+    // A layer whose tile is missing is an error once the layers are read, and is not met before.
+    let missing = rgba8([0; 4]).replace(r#""tiles":[]"#, &format!(r#""tiles":[{{"tx":0,"ty":0,"hash":"{}"}}]"#, "0".repeat(64)));
+    let broken = Bundle::new(vec![layer(true, "Normal", 1.0, &raster(&missing), ""), red(), red()]).bytes();
+    assert!(super::pcraftread::image(&broken).is_err());
+    left(read(&broken));
+
+    // A layer mask counts as a layer does while it is on. One that is off is not read.
+    let masked = |on: bool| {
+        let gray = surface("U8", "Grayscale", false, "00");
+        let mask = format!(r#"{{"surface":{gray},"enabled":{on},"linked":true,"density":1.0,"feather":0.0}}"#);
+        let top = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
+        read(&Bundle::new(vec![red(), top]).bytes())
+    };
+    left(masked(true));
+    assert_eq!(masked(false), (300, String::new()));
+
+    // The manifest, hidden layers included, and the archive's list of files count once for all
+    // layers. Two layers leave room for about 130,000 bytes.
+    let named = |bytes: usize| Bundle::new(vec![red(), red(), hidden(&"n".repeat(bytes))]).bytes();
+    assert_eq!(read(&named(70_000)), (300, String::new()), "twice that would be too long");
+    let long = named(140_000);
+    left(read(&long));
+    // A file named as the manifest is in another case isn't the one read.
+    let mut files = super::zip::entries(&long).unwrap();
+    files.insert(0, ("MANIFEST.JSON".into(), b"{}".to_vec()));
+    left(read(&super::zip::store(&files).unwrap()));
+    // The list is gone through twice, so one of 80,000 bytes is too long.
+    let mut files = super::zip::entries(&two).unwrap();
+    files.push(("a".repeat(40_000), vec![]));
+    assert_eq!(read(&super::zip::store(&files).unwrap()), (300, String::new()));
+    files.push(("b".repeat(40_000), vec![]));
+    left(read(&super::zip::store(&files).unwrap()));
+
+    // What the archive's files are larger packed than the archive says they are unpacked counts for
+    // each layer, as layers may share files: 80,000 bytes are too many for two layers.
+    let mut files = super::zip::entries(&two).unwrap();
+    files.push(("pad".into(), vec![0; 80_000]));
+    let mut padded = super::zip::store(&files).unwrap();
+    assert_eq!(read(&padded).0, 300);
+    // The size of the last file, 24 bytes into its record: a 46-byte header and the name.
+    let at = padded.len() - 22 - (46 + "pad".len()) + 24;
+    padded[at..at + 4].fill(0);
+    left(read(&padded));
+}
+
+/// A layer that was read is not laid over the ones below it once the read is canceled.
+#[test]
+fn a_canceled_read_stops_while_layers_are_combined() {
+    use super::pcraftread::{Levels, lay};
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let red = Levels::U8(&[255, 0, 0, 255, 255, 0, 0, 255]);
+    let mut out = [[0.0; 4]; 2];
+    let token = CancelToken::new();
+    token.cancel();
+    let laid = scope(&token, None, || lay(&mut out, 1, &red, None, 1.0));
+    assert!(matches!(laid, Err(crate::EngineError::Cancelled)));
+    assert_eq!(out, [[0.0; 4]; 2]);
+    lay(&mut out, 1, &red, None, 1.0).unwrap();
+    assert_eq!(out, [[1.0, 0.0, 0.0, 1.0]; 2]);
+}

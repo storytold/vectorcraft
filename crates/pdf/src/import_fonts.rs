@@ -22,19 +22,6 @@ use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, M
 /// a CJK document uses a few thousand characters).
 const MAX_GLYPHS: usize = 200_000;
 
-/// The licence flags (OS/2 `fsType`) of `a` and `b` that allow less: a restricted font beats one
-/// that may be embedded whole, which beats one that may be embedded as a subset. A font without
-/// flags reads as print and preview (4), as a font built from it does.
-fn stricter(a: Option<u16>, b: Option<u16>) -> Option<u16> {
-    use vectorcraft_text::embed::Embedding;
-    let rank = |f: Option<u16>| match Embedding::from_fs_type(f.unwrap_or(4)) {
-        Embedding::Subset => 0,
-        Embedding::Whole => 1,
-        Embedding::Forbidden => 2,
-    };
-    if rank(b) > rank(a) { b } else { a }
-}
-
 /// The glyphs gathered so far.
 #[derive(Default)]
 pub(crate) struct FileFontGlyphs {
@@ -84,13 +71,13 @@ impl FileFontGlyphs {
 
     /// The font of `family` and `style` (made with `info` the first time): its index.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
-        if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
+        if let Some(i) = self.font_index(family, style) {
             // Two programs of one family and style share one font here: it takes the stricter
             // of their licence flags, so a restricted one's glyphs never read as permitted, and
             // keeps the name of each.
             if let Some(g) = self.fonts.get_mut(i) {
                 let FileFontInfo { fs_type, postscript, .. } = info();
-                g.info.fs_type = stricter(g.info.fs_type, fs_type);
+                g.info.fs_type = vectorcraft_text::embed::stricter_fs_type(g.info.fs_type, fs_type);
                 if !postscript.is_empty() && postscript != g.info.postscript && g.others.len() < MAX_MERGED_NAMES && !g.others.contains(&postscript) {
                     g.others.push(postscript);
                 }
@@ -111,6 +98,11 @@ impl FileFontGlyphs {
         });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
+    }
+
+    /// The index of a font already gathered for this family and style.
+    pub fn font_index(&self, family: &str, style: &str) -> Option<usize> {
+        self.index.get(&(family.to_string(), style.to_string())).copied()
     }
 
     /// Does font `font` still want a glyph for `ch` (none gathered yet, and room for it)?
@@ -195,8 +187,10 @@ impl FileFontGlyphs {
     }
 
     /// The fonts built from gathered glyphs, stored under their content keys. Only text that
-    /// actually references one admits a runtime face, before it is respaced.
-    pub fn keep(self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+    /// actually references one admits a runtime face, before it is respaced. Each font has a PostScript
+    /// name of its own, so that a PDF saved with them opens with as many.
+    pub fn keep(mut self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
+        vectorcraft_text::separate_file_font_names(self.fonts.iter_mut().map(|f| &mut f.info));
         let mut kept = HashMap::new();
         for f in self.fonts {
             let Some(bytes) = build_merged_file_font(&f.info, &f.others, &f.glyphs, &f.ligatures) else { continue };
@@ -226,9 +220,8 @@ impl Gathered {
 /// says of the font's licence (OS/2 `fsType`) and its ascent and descent (thousandths of an em).
 pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f64, f64)>) {
     use skrifa::MetadataProvider;
-    use skrifa::raw::TableProvider;
     let Ok(f) = skrifa::FontRef::from_index(data, index) else { return (None, None) };
-    let fs_type = f.os2().ok().map(|o| o.fs_type());
+    let fs_type = vectorcraft_text::embed::fs_type_of(&f);
     let m = f.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
     let k = 1000.0 / f64::from(m.units_per_em.max(1));
     let (ascent, descent) = (f64::from(m.ascent) * k, f64::from(m.descent) * k);
@@ -239,6 +232,17 @@ pub(crate) fn program_facts(data: &[u8], index: u32) -> (Option<u16>, Option<(f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flags of a 68-byte `OS/2` table, as some old Mac fonts have, are read.
+    #[test]
+    fn a_short_os2_table_gives_the_licence() {
+        // The font's header and one table record, then the table with `fsType` 2 at byte 8.
+        let mut font = [&[0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0][..], b"OS/2", &[0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 68]].concat();
+        let mut os2 = [0; 68];
+        os2[9] = 2;
+        font.extend(os2);
+        assert_eq!(program_facts(&font, 0).0, Some(2));
+    }
 
     /// Two programs of one family and style are one font here, and its flags are the stricter
     /// of theirs whichever came first (CodeRabbit, #4569).
@@ -287,6 +291,41 @@ mod tests {
             assert_eq!(face.postscript_name(), "F-Regular");
             assert_eq!(face.merged_postscript_names(), want);
             assert_eq!("abc".chars().filter(|c| face.covers(*c)).collect::<String>(), "abc");
+        }
+    }
+
+    /// Fonts without a PostScript name keep names that no other font of the file has, also where their
+    /// families and styles or the file's name for another font spell the same, and those that spell
+    /// apart keep a readable one. Read again, the names give as many fonts.
+    #[test]
+    fn fonts_without_a_name_share_none_with_another_font_of_the_file() {
+        use kurbo::Shape;
+        for (fonts, readable) in [
+            ([("Nova Text", "Regular", ""), ("NovaText", "Regular", "NovaText-Regular")], 1),
+            ([("A-B", "C", ""), ("A", "B-C", "")], 1),
+            ([("Nova Text", "Regular", ""), ("NovaText", "Regular", "")], 1),
+            ([("Nova Text", "Regular", ""), ("Nova Text", "Bold", "")], 2),
+        ] {
+            let mut g = FileFontGlyphs::default();
+            for (family, style, postscript) in fonts {
+                let font = g.font(family, style, || FileFontInfo {
+                    family: family.into(),
+                    style: style.into(),
+                    postscript: postscript.into(),
+                    ..Default::default()
+                });
+                g.add(font, FileGlyph { ch: 'a', outline: kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1), advance: 500.0 });
+            }
+            let mut images = HashMap::new();
+            let kept = g.keep(&mut images);
+            let names = fonts.map(|(family, style, _)| {
+                let key = &kept[&(family.to_string(), style.to_string())];
+                vectorcraft_text::FontDb::with_font_dirs(vec![]).keep_file_font(&images[key]).unwrap().postscript_name()
+            });
+            let families = crate::import_text::Families::of(&[]);
+            let [a, b] = names.each_ref().map(|name| families.resolve(name, None, false));
+            assert!((&a.0, &a.1) != (&b.0, &b.1), "{names:?}");
+            assert_eq!(names.iter().filter(|name| !name.starts_with("Font")).count(), readable, "{names:?}");
         }
     }
 

@@ -310,7 +310,7 @@ struct PictureKey {
 fn pictures(ctx: &egui::Context) -> Thumbnails<PictureKey> {
     let options = ThumbnailOptions::new().max_side(MAX_PICTURE);
     // Without lanes the pictures are drawn between frames, so a test's frames do not race worker threads.
-    let options = if cfg!(test) { options.lanes(0) } else { options };
+    let options = if crate::under_test() { options.lanes(0) } else { options };
     Thumbnails::in_context(ctx, "vc-font-comparison", options)
 }
 
@@ -704,7 +704,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
 
 /// The compared text's box on the screen.
 fn original_box(comparison: &FontComparison, space: &CanvasSpace) -> Rect {
-    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_bounds(&comparison.doc, n));
+    let bounds = comparison.doc.node(comparison.comparison.id).and_then(|n| vectorcraft_render::painted_extent(&comparison.doc, n));
     bounds.map_or_else(|| Rect::from_center_size(space.view.rect.center(), Vec2::ZERO), |b| Rect::from_points(&space.view.quad(b)))
 }
 

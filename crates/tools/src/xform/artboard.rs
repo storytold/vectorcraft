@@ -45,6 +45,7 @@ use vectorcraft_doc::{ArtboardSide, NodeId, OrientedBox};
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
 use crate::guides::{DrawSnap, Leave, PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
+use crate::select::{past_box, past_mark};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +75,8 @@ enum Drag {
     Create {
         start: Point,
         cur: Point,
+        /// The pointer before snapping: the size label shows beside it.
+        raw: Point,
         /// A Shift-press inside an artboard (its index and the pressed point): released without
         /// being dragged, it toggles that artboard.
         toggle: Option<(usize, Point)>,
@@ -431,7 +434,8 @@ fn create_artboard(r: Rect) -> Vec<Action> {
 /// on the object to count as a click on that artboard.
 const SAME_AS_ARTBOARD_PX: f64 = 1.0;
 
-/// The object under the pointer and its finite visible bounds within the isolation scope.
+/// The object under the pointer within the isolation scope, and the finite bounds an artboard fits it
+/// to ([`ToolContext::fit_bounds`]).
 /// Read-only discovery includes locked art for targeting
 /// existing boards; fitting uses editable art only.
 fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Rect)> {
@@ -445,7 +449,8 @@ fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Re
         return None;
     }
     let id = hit.top_object(cx.isolation);
-    cx.doc.bounds_of(&[id], true).filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
+    let bounds = cx.fit_bounds.map_or_else(|| cx.doc.bounds_of(&[id], true), |fit| fit(id));
+    bounds.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
 }
 
 /// What a plain press on art under `p` stands for.
@@ -453,10 +458,11 @@ fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Re
 enum ArtPress {
     /// Released as a click, it fits a new artboard to these bounds.
     Fit(Rect),
-    /// An artboard already has the art's bounds (each edge within [`SAME_AS_ARTBOARD_PX`]), as an
-    /// opened PDF page's art does: the press is on that artboard (the topmost such one), which a
-    /// click selects and a drag moves (unless it is locked), instead of a second artboard on top
-    /// of it. Handles and add buttons still take the press first.
+    /// An artboard already has the bounds a click would fit, or the art's visual bounds without its
+    /// brush art and effects (each edge within [`SAME_AS_ARTBOARD_PX`]), as an opened PDF page's art
+    /// does: the press is on that artboard (the topmost such one), which a click selects and a drag
+    /// moves (unless it is locked), instead of a second artboard on top of it. Handles and add
+    /// buttons still take the press first.
     Board(usize, NodeId),
 }
 
@@ -464,17 +470,19 @@ enum ArtPress {
 /// editable-only discovery for fitting or targeting art beneath a locked object.
 fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
     let same = cx.tol(SAME_AS_ARTBOARD_PX);
-    let board_for = |r: Rect| {
-        let matches = |a: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
-        cx.doc.artboards.iter().rposition(|a| matches(a.rect))
+    let matches = |a: Rect, r: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
+    // An artboard the art fills also matches when brush art or an effect reaches past its edges.
+    let board_for = |id: NodeId, r: Rect| {
+        let filled = cx.doc.bounds_of(&[id], true);
+        cx.doc.artboards.iter().rposition(|a| matches(a.rect, r) || filled.is_some_and(|f| matches(a.rect, f)))
     };
     if let Some((id, r)) = object_art(cx, p, true)
-        && let Some(i) = board_for(r)
+        && let Some(i) = board_for(id, r)
     {
         return Some(ArtPress::Board(i, id));
     }
     object_art(cx, p, false).and_then(|(id, r)| {
-        board_for(r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
+        board_for(id, r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
     })
 }
 
@@ -708,7 +716,7 @@ impl Tool for ArtboardTool {
                     match cx.doc.artboard_at(p) {
                         Some(i) => {
                             let start = self.draw.press(cx, p, &[], None);
-                            self.drag = Some(Drag::Create { start, cur: start, toggle: Some((i, p)) });
+                            self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: Some((i, p)) });
                         }
                         None => self.drag = Some(Drag::Marquee { start: p, cur: p }),
                     }
@@ -727,8 +735,8 @@ impl Tool for ArtboardTool {
                     self.drag = Some(Drag::Move { index: i, many, start: p, rect: a.rect, began: false, copy: false });
                 } else {
                     self.others.clear();
-                    let p = self.draw.press(cx, p, &[], None);
-                    self.drag = Some(Drag::Create { start: p, cur: p, toggle: None });
+                    let start = self.draw.press(cx, p, &[], None);
+                    self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: None });
                 }
                 vec![]
             }
@@ -828,7 +836,7 @@ impl Tool for ArtboardTool {
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
                 let cur = self.draw.drag(cx, p, Some(&Leave::diagonal(start, false)));
-                self.drag = Some(Drag::Create { start, cur, toggle });
+                self.drag = Some(Drag::Create { start, cur, raw: p, toggle });
                 vec![]
             }
             (PointerKind::Drag, Some(Drag::Marquee { start, .. })) => {
@@ -983,12 +991,12 @@ impl Tool for ArtboardTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        if let Some(Drag::Create { start, cur, .. }) = self.drag {
+        if let Some(Drag::Create { start, cur, raw, .. }) = self.drag {
             o.extend_from_slice(self.draw.guides());
             let r = Rect::from_points(start, cur);
             o.push(Overlay::Marquee(r));
             if cx.measurement_labels {
-                o.push(Overlay::Measure { p: cur + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(r.width(), r.height()) });
+                o.push(Overlay::Measure { p: past_mark(cx, raw), text: cx.size_label(r.width(), r.height()) });
             }
             return o;
         }
@@ -1018,10 +1026,7 @@ impl Tool for ArtboardTool {
         let at = Point::new(r.x0 - cx.tol(8.0), r.y0 - cx.tol(4.0));
         o.push(Overlay::Label { p: at, text: format!("{:02} - {}", self.active + 1, ab.name), color: BLUE });
         if let (Some(Drag::Resize { began: true, .. }), true) = (self.drag, cx.transform_tools_guides) {
-            o.push(Overlay::Measure {
-                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: cx.size_label(r.width(), r.height()),
-            });
+            o.push(Overlay::Measure { p: past_box(cx, r), text: cx.size_label(r.width(), r.height()) });
         }
         if self.drag.is_some() {
             o.extend(self.guides.iter().cloned());

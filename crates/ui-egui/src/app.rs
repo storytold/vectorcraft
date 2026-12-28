@@ -14,7 +14,7 @@ use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::primitives::DrawingCursorLook;
-use craft::ui::runtime::cursor::ToolCursorSize;
+use craft::ui::runtime::cursor::{BrushTipMarks, ToolCursorSize};
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
@@ -25,7 +25,7 @@ use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
-use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
+use craft::ui::tabs::{DocumentTabHeight, DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
@@ -43,7 +43,7 @@ use super::{
 mod commands;
 mod control;
 mod files;
-mod fonts;
+pub(crate) mod fonts;
 mod frame;
 mod input;
 mod links;
@@ -82,6 +82,7 @@ impl VectorcraftApp {
         session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
+        super::dialogs::install_catalogs();
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
@@ -132,8 +133,9 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
-            canvas: CanvasCache {
+            canvas: Box::new(CanvasCache {
                 contour_fallback: false,
+                contour_reduced: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
@@ -145,6 +147,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 patch_renderer: None,
                 reused: None,
+                no_inks: None,
                 isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,
@@ -158,6 +161,8 @@ impl VectorcraftApp {
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
+                metric_guides: None,
+                guide_errors: Vec::new(),
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
@@ -170,6 +175,7 @@ impl VectorcraftApp {
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
+                selection_angle: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
                 task_bar_anchor: None,
@@ -186,6 +192,7 @@ impl VectorcraftApp {
                 symbol_instances: None,
                 plugin_keys: Default::default(),
                 font_keys: Default::default(),
+                stand_in_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 tool_hover: Default::default(),
@@ -194,7 +201,9 @@ impl VectorcraftApp {
                 hover_outline: Default::default(),
                 grab: None,
                 kept_copy: false,
+                moves_patterns: false,
                 carry_target: None,
+                drag_out: Default::default(),
                 type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
@@ -209,6 +218,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
+                typed_first_text: None,
                 touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
@@ -255,7 +265,8 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
-            },
+                palette_options: None,
+            }),
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),
@@ -301,20 +312,26 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_retry: Default::default(),
             font_preview_owner: None,
             background: Default::default(),
             opening: Default::default(),
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            plate_reads: Default::default(),
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             artcraft_account: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            artcraft_generate: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -326,6 +343,7 @@ impl VectorcraftApp {
             recovery: Default::default(),
             closing: None,
             close_waits: Default::default(),
+            closed_docs: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -382,17 +400,19 @@ impl VectorcraftApp {
             pending_plugin_install: None,
             pending_profile_open: None,
             queued_profile_opens: Default::default(),
+            import_opens: Default::default(),
             pen_end: Default::default(),
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]
             font_folder_warnings_shown: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             now_override: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             clock_origin: craft::ui::runtime::motion::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
+            held_switches: Default::default(),
         }
     }
 
@@ -424,14 +444,23 @@ impl VectorcraftApp {
         self
     }
 
-    /// Has the host's file services check every path against the roots in force ([`file_access`]).
+    /// Has the host's file services check every path against the roots in force ([`file_access`]), and
+    /// `open_reader` the real path of the file it opened too.
     fn check_file_services(&mut self) {
         let s = &mut self.services;
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
         }
         if let Some(open) = s.open_reader.take() {
-            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
+            // A link put in the file's place after its path was checked is checked where it leads.
+            let checked = |file: crate::OpenedFile| file_access::check_read_opened(file.real.as_deref()).map(|()| file);
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p)).and_then(checked)));
+        }
+        if let Some(open) = s.open_source.take() {
+            s.open_source = Some(Box::new(move |p: &str| {
+                file_access::check_read(p).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                open(p)
+            }));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));
@@ -488,7 +517,7 @@ impl VectorcraftApp {
 impl VectorcraftApp {
     /// Seconds on the app's clock: the monotonic clock, or the time a test set in `now_override`.
     pub(crate) fn now(&self) -> f64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return now;
         }
@@ -499,7 +528,7 @@ impl VectorcraftApp {
     /// [`motion::now`](craft::ui::runtime::motion::now), or `now_override` seconds after the app was
     /// made when a test set it.
     pub(crate) fn instant(&self) -> craft::ui::runtime::motion::Instant {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return self.clock_origin + std::time::Duration::from_secs_f64(now.max(0.0));
         }
@@ -523,6 +552,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        crate::panels::separations::reads::poll(self);
         // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
         crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
@@ -639,12 +669,17 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
+            self.canvas.typed_first_text = None;
             menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
@@ -672,11 +707,11 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
-    /// written in the background the window stays, and Quit goes on in a later frame
-    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
-    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
-    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
+    /// being made with ArtCraft. While files are being written in the background the window stays, and
+    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
+    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
+    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -691,6 +726,13 @@ impl VectorcraftApp {
         if self.file_sheet_open() {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let by = crate::closed_docs::By::now(self);
+            if crate::artcraft_generate::asks_to_quit(self, by) {
+                return CloseDecision::Hold;
+            }
         }
         if unsaved::quit_waits(self) {
             return CloseDecision::Hold;
@@ -770,6 +812,7 @@ impl VectorcraftApp {
         if self.font_watch.is_none() {
             self.watch_fonts(ctx);
         }
+        self.retry_font_scan(ctx, now);
         self.follow_fonts();
         #[cfg(not(target_arch = "wasm32"))]
         crate::font_library::poll(self, ctx, now);
@@ -779,6 +822,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -852,6 +896,8 @@ impl VectorcraftApp {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        // The copies written below hold type laid out in the fonts now.
+        self.session.poll_fonts();
         if let Some(wait) = recovery::frame(self, now) {
             // The timer and heartbeat run in an idle window too.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -892,6 +938,8 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
         crate::artcraft_account::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -914,6 +962,7 @@ impl VectorcraftApp {
         if let Some(wait) = crate::panels::actions::tick_playback(self, now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
+        crate::panels::action_studio::advance_playback(self, ctx, now);
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
@@ -1033,6 +1082,7 @@ impl VectorcraftApp {
         // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
         // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
         self.run_key_fired_in_pass(&ctx);
+        dialogs::script_run::ask_print_over_text(self, &ctx);
         self.flush_clipboard_out();
         self.note_presented(&ctx, pass);
         self.note_paste_origin(&ctx);
@@ -1075,18 +1125,20 @@ impl VectorcraftApp {
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
     /// canvas, then the windows, dialogs and messages over them → the pass's start time and whether
-    /// it draws the last step of an action playing at Step by Step, for [`Self::note_presented`].
+    /// an action playing waits for it to show its last step, for [`Self::note_presented`].
     fn ui_frame(&mut self, ui: &mut egui::Ui) -> (f64, bool) {
         let ctx = ui.ctx().clone();
         // A copy made by injected input is not the user's: the clipboard keeps it inside the app.
         self.clipboard.set_synthetic(WindowHost::of(&ctx).injected_pass());
         // A modal window opened between passes (the macOS menu bar, automation) closes the popups before they draw.
         panel_docking::close_overlays_for_modal(self, &ctx);
-        // Whether this pass draws the last step of an action playing at Step by Step.
+        // Whether an action playing waits for this pass to show its last step.
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
+        let status = self.ui.status.clone();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
+        chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
@@ -1142,6 +1194,7 @@ impl VectorcraftApp {
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
@@ -1150,6 +1203,7 @@ impl VectorcraftApp {
         crate::addons::options_focus::drop_unmet(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
+        canvas::marks::end_guide_error(self);
         export_progress::show(self, ui);
         crate::script_palettes::show(self, &ctx);
         // After every window this pass may open, and before the palette's field takes the keyboard.
@@ -1187,6 +1241,7 @@ impl VectorcraftApp {
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
         panels::properties::drop_unshown_tool_draft(self);
+        panels::properties::close_hidden_popovers(self);
         panels::path_length::drop_unshown_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
@@ -1197,19 +1252,25 @@ impl VectorcraftApp {
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
         application_frame::note_layers(self, &ctx);
+        // The status bar draws before the canvas and the windows over it: a message they set or cleared shows in the
+        // next pass, also when no input wakes the window.
+        if self.ui.status != status {
+            ctx.request_repaint();
+        }
         (t0, step_held)
     }
 
     /// After [`Self::ui_frame`] and the commands the pass's keys fired, `pass` being the pass's start time and
-    /// whether it draws the last step of an action playing at Step by Step: a pass egui will discard and rerun is not
+    /// whether an action playing waited for it to show its last step: a pass egui will discard and rerun is not
     /// a presented frame, so it does not become the frame-time sample and does not issue a capture of what it drew.
     fn note_presented(&mut self, ctx: &egui::Context, (t0, step_held): (f64, bool)) {
         if !ctx.will_discard() {
             self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
             self.issue_captures(ctx);
-            // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
-            if step_held && !self.viewport_hidden(ctx) {
-                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr());
+            // A hidden window's pass shows nothing, so a step at Step by Step waits for a pass the user sees.
+            if step_held {
+                let hidden = self.viewport_hidden(ctx);
+                crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr(), hidden);
             }
         }
     }
@@ -1262,7 +1323,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
-    root.sizes = theme::app_sizes();
+    // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
+    root.values.set(BrushTipMarks::WithRing);
+    root.sizes = theme::app_sizes_for(prefs.compact_tabs);
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
@@ -1324,9 +1387,10 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
-    // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
+    // Document tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
+    root.values.set(if prefs.compact_tabs { DocumentTabHeight::Compact } else { DocumentTabHeight::Standard });
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });
     // A document tab's × is a small glyph that brightens under the pointer, with no fill, as production drew it.
     root.values.set(TabCloseLook::Glyph);

@@ -19,6 +19,7 @@ mod links;
 mod liquify;
 mod livepaint;
 mod move_offsets;
+mod olderapp;
 mod pen;
 mod persp;
 mod place;
@@ -749,6 +750,73 @@ fn inspect_document_reports_the_paint_of_type() {
     assert_eq!(r["isError"], false, "{r}");
     let t = node(&mut s, 5);
     assert_eq!((t["fill"].as_str(), t["stroke"].as_str(), t["strokeWidth"].as_f64()), (Some("#0000ff"), Some("#00ff00"), Some(3.0)), "{t}");
+}
+
+/// A paint object that names a `pattern` goes to paint.setFill as it is, and is not read as a color.
+#[test]
+fn set_paint_takes_a_pattern() {
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].clone();
+    let r = call(&mut s, 4, "set_paint", json!({"fill": {"pattern": "Dots"}, "ids": [id]}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 5, "set_paint", json!({"fill": {"pattern": "Missing"}, "ids": [id]}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("no pattern `Missing`"), "{r}");
+}
+
+/// set_paint keeps all of its paints or none: a stroke the engine refuses takes the fill back, on the
+/// object and for new art. The paints it keeps are one undo step.
+#[test]
+fn set_paint_keeps_all_of_its_paints_or_none() {
+    let mut h = Headless::with_document();
+    let run = |h: &mut Headless, tool: &str, args: Value| crate::call_tool(h, tool, &args);
+    let r = run(&mut h, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert!(!r.is_error, "{r:?}");
+    let r = run(&mut h, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "fill": "#00ff00"}));
+    assert!(!r.is_error, "{r:?}");
+    let state = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), h.session.paint.clone(), h.session.fill_active, h.session.recent_colors.clone())
+    };
+    let before = state(&h);
+    for (args, why) in [
+        (json!({"fill": {"pattern": "Dots"}, "stroke": {"pattern": "Missing"}}), "no pattern `Missing`"),
+        (json!({"fill": {"gray": 35, "patternMatrix": [1, 0, 0, 1, 5, 7]}}), "`patternMatrix` goes with a `pattern`"),
+        (json!({"fill": "#ff0000", "stroke": {"swatch": "Missing"}, "strokeWidth": 3}), "Missing"),
+    ] {
+        let r = run(&mut h, "set_paint", args.clone());
+        assert!(r.is_error, "{args}: {r:?}");
+        let text: String = r.content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(text.contains(why) && !text.contains("batch step"), "{args}: {text}");
+        assert!(state(&h) == before, "{args}: no paint is kept");
+    }
+    let r = run(&mut h, "set_paint", json!({"fill": {"pattern": "Dots"}, "stroke": "#0000ff", "strokeWidth": 3}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(state(&h).1, before.1 + 1, "one undo step");
+    let r = run(&mut h, "set_paint", json!({"fill": "#ff0000", "stroke": "#00ffff"}));
+    assert!(!r.is_error, "{r:?}");
+    let recent: Vec<String> = h.session.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!(recent, ["#00ffff", "#ff0000"], "both colors are recent colors, the newest first");
+}
+
+/// add_text takes one color, which is what its schema names: a pattern goes to set_paint.
+#[test]
+fn add_text_names_only_the_colors_it_takes() {
+    let tools = tool_definitions();
+    let color = &tools.iter().find(|t| t["name"] == "add_text").unwrap()["inputSchema"]["properties"]["color"];
+    assert!(!color["description"].as_str().unwrap().contains("\"pattern\""), "{color}");
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    for color in [json!("#ff0000"), json!([1, 0, 0]), json!({"c": 0, "m": 100, "y": 100, "k": 0}), json!({"gray": 50})] {
+        let r = call(&mut s, 3, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": color}));
+        assert_eq!(r["isError"], false, "{color}: {r}");
+    }
+    let r = call(&mut s, 4, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": {"pattern": "Dots"}}));
+    assert_eq!(r["isError"], true, "{r}");
 }
 
 /// set_paint says how many objects it painted, and says so when it only set the paint for new art.
@@ -1731,6 +1799,91 @@ fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     drop(held);
 }
 
+/// The app takes the new connection and answers nothing (it is suspended): a canceled call stops
+/// waiting for the sign-in, and one that isn't canceled stops when its time is up. Its request is
+/// not sent, also when the app answers the sign-in later: the next call goes out on that connection,
+/// or on a new one when the app closes it instead.
+#[test]
+fn a_remote_call_stops_waiting_for_a_sign_in_the_app_does_not_answer() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    for (canceled, app_closes) in [(true, false), (false, false), (true, true)] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut remote, old_connection) = signed_in(&listener);
+        drop(old_connection);
+        wait_until_unusable(&remote);
+        if !canceled {
+            remote.set_sign_in_timeout(std::time::Duration::ZERO);
+        }
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let (returned, call_ended) = std::sync::mpsc::channel::<()>();
+        let app = std::thread::spawn(move || {
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                (BufReader::new(stream.try_clone().unwrap()), stream)
+            };
+            let (mut reader, mut stream) = accept();
+            reader.fill_buf().unwrap();
+            if canceled {
+                raise.cancel();
+            }
+            let ended = call_ended.recv_timeout(WAIT);
+            if app_closes {
+                drop((reader, stream));
+                (reader, stream) = accept();
+            }
+            accept_sign_in(&mut reader, &stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            (ended, request["method"].clone())
+        });
+        let call = json!({"command": "shape.rectangle", "params": {}});
+        let error = cancel::scope(&token, None, || remote.call("engine.execute", call)).unwrap_err();
+        returned.send(()).ok();
+        let why = if canceled { "canceled" } else { "did not answer the sign-in in time" };
+        let case = format!("canceled: {canceled}, the app closes: {app_closes}");
+        assert!(error.contains(why) && error.contains("nothing was sent"), "{case}: {error}");
+        remote.set_sign_in_timeout(WAIT);
+        let next = cancel::scope(&CancelToken::new(), None, || remote.call("document.inspect", json!({})));
+        assert_eq!(next, Ok(json!(7)), "{case}");
+        assert_eq!(app.join().unwrap(), (Ok(()), json!("document.inspect")), "{case}");
+    }
+}
+
+/// A canceled call opens no new connection, except the one that closes an atomic batch's undo group.
+#[test]
+fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
+    drop(old_connection);
+    wait_until_unusable(&remote);
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "shape.rectangle"}))).unwrap_err();
+    assert!(error.contains("canceled") && error.contains("nothing was sent"), "{error}");
+    // Nor in place of an earlier sign-in that failed while the call waited for it.
+    let started = cancel::scope(&token, None, || remote.start_sign_in());
+    assert_eq!(started.err().as_deref(), Some(crate::agents::SIGN_IN_CANCELED));
+
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        accept_sign_in(&mut reader, &stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+    });
+    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    remote.set_sign_in_timeout(std::time::Duration::ZERO);
+    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
+}
+
 #[test]
 fn headless_backend_methods() {
     let mut h = Headless::new();
@@ -2019,6 +2172,43 @@ fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
     assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
 }
 
+#[test]
+fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+
+    for (view, split, shows_preview) in [
+        ("sourceImage", 0.5, true),
+        ("outlinesWithSourceImage", 0.5, true),
+        ("split", 0.5, true),
+        ("split", 0.0, false),
+        ("outlines", 0.5, false),
+        ("tracingResultWithOutlines", 0.5, false),
+        ("tracingResult", 0.5, false),
+    ] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": split})).unwrap();
+        for trace_views in [true, false] {
+            let r = h.call("ui.render", json!({"traceViews": trace_views})).unwrap();
+            let warns = r["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
+            assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {
@@ -2103,6 +2293,40 @@ fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
     for key in ["dx", "dy", "rotate", "scale", "scaleX", "scaleY", "shear", "reflect", "copy", "origin"] {
         assert!(props[key]["anyOf"].as_array().is_some_and(|a| a.contains(&json!({"type": "null"}))), "{key}: {}", props[key]);
     }
+}
+
+/// `transform` names the page's axes and center in the scale and the reflection it sends, so a
+/// connected app whose own default `basis` is another one acts along and about them too.
+#[test]
+fn transform_names_the_page_axes_and_center_for_a_scale_and_a_reflection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Recording(Rc<RefCell<Vec<Value>>>);
+    impl Backend for Recording {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            self.0.borrow_mut().push(params);
+            Ok(Value::Null)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut s = Server::new(Box::new(Recording(seen.clone())));
+    let applied = call(&mut s, 1, "transform", json!({"scaleX": 200, "reflect": "vertical"}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "pivot": "page", "copy": false}}),
+            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "pivot": "page", "copy": false}}),
+        ]
+    );
 }
 
 #[test]
@@ -2516,6 +2740,68 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
         let handled = serde_json::from_str::<Value>(&text_of(&r)).ok().is_some_and(|v| v["handledBy"] == "tool");
         assert_eq!(handled, tool, "{key} {mods}: {r}");
     }
+}
+
+/// Headless `press_key` gives the Paintbrush a plain `]`, which steps the stroke weight, and runs Bring Forward for
+/// Cmd+].
+#[test]
+fn brackets_step_the_paintbrush_weight_and_with_cmd_arrange() {
+    let mut s = server();
+    let square = json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50});
+    let r = call(&mut s, 1, "draw_shape", square);
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let weight = |s: &mut Server, id: u64| {
+        let r = call(s, id, "run_command", json!({"command": "appearance.newArt", "params": {}}));
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        let items = v["appearance"]["items"].as_array().unwrap().clone();
+        items.iter().find(|item| item["kind"] == "stroke").and_then(|item| item["width"].as_f64()).unwrap_or_else(|| panic!("{v}"))
+    };
+    let before = weight(&mut s, 3);
+    let r = call(&mut s, 4, "press_key", json!({"key": "]"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let stepped = weight(&mut s, 5);
+    assert!(stepped > before, "{before} to {stepped}");
+    let r = call(&mut s, 6, "press_key", json!({"key": "]", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.arrange.bringForward", "{r}");
+    // No shortcut is bound to Ctrl+] alone, and the idle tool does not take it either.
+    let r = call(&mut s, 7, "press_key", json!({"key": "]", "mods": {"ctrl": true}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(weight(&mut s, 8), stepped);
+}
+
+/// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
+/// it still runs the command bound to it (Cmd+3 hides the selection).
+#[test]
+fn number_keys_set_a_bristle_brushs_paint_opacity() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "brush.setCurrent", "params": {"name": "Bristle Round"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "0"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 5, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+    let r = call(&mut s, 6, "run_command", json!({"command": "brush.get", "params": {"name": "Bristle Round"}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["opacity"].as_f64(), Some(100.0), "{r}");
+}
+
+/// While the perspective grid shows, 3 picks a plane and Cmd+3 still hides the selection.
+#[test]
+fn modified_plane_keys_keep_their_commands() {
+    let mut s = server();
+    let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "run_command", json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "press_key", json!({"key": "3"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

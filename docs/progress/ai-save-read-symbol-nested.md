@@ -1,0 +1,1 @@
+A saved `.ai` file no longer has a second symbol named `<name> read` when the two draw the same and show the same nested symbols, or when only a graph design or the original of a pattern being edited shows it.

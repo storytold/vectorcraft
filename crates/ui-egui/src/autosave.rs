@@ -145,12 +145,15 @@ fn still_declined(app: &VectorcraftApp, uid: u64, path: &str) -> bool {
 }
 
 /// Whether document `uid`'s automatic save, started while nothing was under way, has been
-/// overtaken since: the preference is off, agents can control the window, another document is in front, or a drag, recording, undo group, plug-in run, script,
-/// dialog, file picker, Close or Quit has begun. The save flow holds such a save ([`io::save`]) and
-/// the next [`frame`] cancels it, so it never resumes on a comparison of the file that has gone stale.
+/// overtaken since: the preference is off, agents can control the window, another document is in
+/// front, the save would wait for fonts or end typing ([`fonts_hold`]), or a drag, recording, undo
+/// group, plug-in run, script, dialog, file picker, Close or Quit has begun. The save flow holds
+/// such a save ([`io::save`]) and the next [`frame`] cancels it, so it never resumes on a comparison
+/// of the file that has gone stale.
 pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
     !app.session.prefs.save_to_file_automatically
         || agents_can_act(app)
+        || fonts_hold(app)
         || app.session.active().map(|d| d.uid) != Some(uid)
         || app.ui.recording.is_some()
         || app.closing.is_some()
@@ -226,14 +229,21 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     Some(interval)
 }
 
+/// Whether a save now would wait for the installed fonts' first scan, or end typing to lay the
+/// document out again in changed fonts ([`vectorcraft_engine::Session::finish_fonts`]).
+fn fonts_hold(app: &VectorcraftApp) -> bool {
+    app.session.awaits_fonts() || (app.session.typing_in_progress() && app.session.type_out_of_date())
+}
+
 /// Whether something under way would be cut into by a save now. Typing (the Type tool's open
-/// interaction) is not: File → Save saves it too.
+/// interaction) is not, unless the save would end it ([`fonts_hold`]): File → Save saves it too.
 fn busy(app: &VectorcraftApp) -> bool {
     agents_can_act(app)
         || app.closing.is_some()
         || app.close_waits.any()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
+        || fonts_hold(app)
         || crate::plugin_runs::any_running(app)
         || app.dialog_has_keys()
         || app.file_dialog_open()

@@ -23,7 +23,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Similar Fonts to Download",
         [],
         None,
-        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits, skipped by the edge limit or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; an error when no closed path, compound path or readable placed image is selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
+        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; the letters in an image's other ink (light text on a dark badge) are compared only where the loaded fonts match enough of them, as type.retype reads them; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits, skipped by the edge limit or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; an error when no closed path, compound path or readable placed image is selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
         super::fonts::has_searchable_text,
         retype_similar
     )]
@@ -75,7 +75,7 @@ pub struct SimilarSearch {
     roots: Vec<NodeId>,
     /// The part of the selection it compares, in document space; all of it when `None`.
     area: Option<Rect>,
-    /// The shapes it compares, by their number among those of the selection; every shape when empty.
+    /// The shapes it compares, by their number among those in `area`; every shape when empty.
     members: BTreeSet<usize>,
 }
 
@@ -86,21 +86,33 @@ impl SimilarSearch {
     }
 
     /// [`Self::prepare`] for part of the selection: the shapes whose middle lies in `area`, as
-    /// `type.retypeScan`'s `area` takes them, or, without one, the `members` of a group that command
-    /// found. All the shapes for `None` and no members.
+    /// `type.retypeScan`'s `area` takes them, and the `members` of a group that command found with the
+    /// same `area`, which numbers the shapes in it. With no members, every shape in `area`, or every one for
+    /// `None`, but those in an image's other ink that [`Self::pieces`] leaves out.
     pub fn prepare_in(s: &Session, area: Option<Rect>, members: &[usize]) -> Result<Self> {
         Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, members: members.iter().copied().collect() })
     }
 
-    /// The shapes compared, and whether shapes past the limits were left out.
-    pub(super) fn pieces(&self) -> Result<(Vec<Piece>, bool)> {
-        let (pieces, truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
-        if self.members.is_empty() {
+    /// The shapes compared, and whether shapes past the limits were left out. Without members, the
+    /// shapes in an image's other ink count where the fonts of `db` show that they are letters, as in
+    /// the scan ([`super::fonts::rank_pieces`]).
+    pub(super) fn pieces(&self, db: &FontDb) -> Result<(Vec<Piece>, bool)> {
+        let (pieces, mut truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
+        let read;
+        let members = if !self.members.is_empty() {
+            &self.members
+        } else if pieces.iter().any(|pc| pc.other.is_some()) {
+            let ranked = super::fonts::rank_pieces(db, &self.content, (pieces.clone(), truncated), None, false, None, self.area)?;
+            truncated = ranked.limited;
+            // A shape centered in the area counts whole when none of the letters it reads as does.
+            read = ranked.from.into_iter().chain(ranked.outside).collect::<BTreeSet<usize>>();
+            &read
+        } else {
             return Ok((pieces, truncated));
-        }
-        // The scan numbers the shapes in this order too.
-        let members = pieces.into_iter().enumerate().filter(|(i, _)| self.members.contains(i)).map(|(_, pc)| pc).collect();
-        Ok((members, truncated))
+        };
+        // The scan numbers the shapes in this order too ([`super::fonts::RankedPieces::from`]).
+        let compared = pieces.into_iter().enumerate().filter(|(i, _)| members.contains(i)).map(|(_, pc)| pc).collect();
+        Ok((compared, truncated))
     }
 
     /// The families like the selection that are not here, the closest first, at most `count`.
@@ -110,7 +122,7 @@ impl SimilarSearch {
 
     /// [`Self::run`] with the fonts of `db` here and the letter shapes of `table`.
     fn run_in(&self, count: usize, db: &FontDb, table: &LetterShapes) -> Result<SimilarResult> {
-        let (pieces, pieces_truncated) = self.pieces()?;
+        let (pieces, pieces_truncated) = self.pieces(db)?;
         let (letters, letters_truncated) = letters(&pieces)?;
         let (found, shapes_truncated) = table.similar(&letters, count, &|face| !db.has_family(&face.family))?;
         let likeness = |distance: f64| (1.0 - distance / MAX_DISTANCE).clamp(0.0, 1.0);
