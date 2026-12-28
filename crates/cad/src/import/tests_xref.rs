@@ -814,6 +814,8 @@ fn canceling_a_reference_lookup_skips_the_next_reference() {
     assert_eq!(asked.into_inner(), ["a.dxf"]);
 }
 
+/// The text of a reference past what one chunk may have needs free memory. Without it the drawing opens, with
+/// that text left out.
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn art_from_a_reference_read_in_batches_needs_free_memory() {
@@ -826,9 +828,14 @@ fn art_from_a_reference_read_in_batches_needs_free_memory() {
     let room = Room { chunk_bytes: 50 << 10, ..super::tests_parts::NO_ROOM };
     let options = ImportOptions::default();
     let import = |free| with_free(Some(free), None, || import_impl(Source::Borrowed(&host), &options, &xrefs, false, room));
-    let full = import(parts::CHUNK_MEMORY + vectorcraft_doc::source::SPARE_MEMORY).unwrap().0;
-    assert!(names(&full.document).contains(&"Plan"));
-    assert_eq!(import(0).err().as_deref(), Some(crate::dwg::NO_MEMORY));
+    let texts = |free| {
+        let read = import(free).unwrap().0;
+        let mut texts = 0;
+        symbol(&read.document, "Plan").walk(&mut |n: &Node| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        (texts, read.warnings.iter().any(|w| w.contains("64 MB of text")))
+    };
+    assert_eq!(texts(parts::CHUNK_MEMORY + vectorcraft_doc::source::SPARE_MEMORY), (2, false));
+    assert_eq!(texts(0), (1, true));
 }
 
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]

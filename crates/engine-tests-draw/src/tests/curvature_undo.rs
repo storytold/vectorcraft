@@ -150,6 +150,71 @@ fn undo_before_the_release_and_clear_history_leave_the_new_path_alone() {
     assert_eq!(subpaths(&s).iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>(), [1, 1]);
 }
 
+/// Clear History after several points were taken back keeps only the steps the document still has, so a new
+/// path with the reused ID is not the one that was being drawn.
+#[test]
+fn clear_history_after_undo_of_several_points_leaves_the_new_path_alone() {
+    let mut s = drawing(&CLICKS[..3]);
+    let original = s.doc().unwrap().selection.objects[0];
+    for _ in 0..3 {
+        run(&mut s, "edit.undo");
+    }
+    let id = s.execute("path.create", &json!({"anchors": [{"x": 300, "y": 300}]})).unwrap()["id"].clone();
+    assert_eq!(id.as_u64(), Some(original.0), "the new path reused the id");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    run(&mut s, "edit.clearHistory");
+    click(&mut s, &[NEXT]);
+    assert_eq!(subpaths(&s).iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>(), [1, 1]);
+}
+
+/// A point removed by a command leaves the others their flags: the corner stays one when the line left has
+/// as many points as the path had before the corner was placed.
+#[test]
+fn a_point_removed_by_a_command_leaves_the_corner_after_it() {
+    let clicks = [CLICKS[0], CLICKS[1], (310.0, 330.0, true)];
+    let mut s = drawing(&clicks);
+    let id = s.doc().unwrap().selection.objects[0];
+    s.execute("path.removeAnchor", &json!({"id": id.0, "subpath": 0, "anchor": 1, "curvature": true})).unwrap();
+    click(&mut s, &[NEXT]);
+    assert_drawn(&s, &[clicks[0], clicks[2], NEXT], false);
+}
+
+/// A point that a command moves and turns into a corner is a corner, and the next click goes on from the path.
+#[test]
+fn a_point_moved_and_converted_by_a_command_is_a_corner() {
+    let mut s = drawing(&CLICKS[..3]);
+    let id = s.doc().unwrap().selection.objects[0];
+    s.execute("path.convertAnchor", &json!({"id": id.0, "anchor": 1, "to": "corner", "at": [230, 190]})).unwrap();
+    click(&mut s, &[NEXT]);
+    assert_drawn(&s, &[CLICKS[0], (230.0, 190.0, true), CLICKS[2], NEXT], false);
+}
+
+/// A path reversed and scaled between two events of the tool keeps its corner and its current point where
+/// they went, with an even scale and with an uneven one.
+#[test]
+fn a_reversed_and_scaled_path_keeps_its_corner_and_current_point() {
+    let clicks = [CLICKS[0], (200.0, 210.0, true), CLICKS[2], (420.0, 240.0, false)];
+    for (sx, sy) in [(50.0, 50.0), (150.0, 50.0)] {
+        let mut s = drawing(&clicks);
+        run(&mut s, "path.reverse");
+        s.execute("object.scale", &json!({"sx": sx, "sy": sy, "origin": [0, 0]})).unwrap();
+        s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+        let left = [clicks[2], clicks[1], clicks[0]].map(|(x, y, corner)| (x * sx / 100.0, y * sy / 100.0, corner));
+        assert_drawn(&s, &left, false);
+    }
+}
+
+/// An uneven scale can bring the sides of a path to the proportions they have from its other end. The current
+/// point stays the last one.
+#[test]
+fn a_scale_that_looks_like_a_reversal_keeps_the_current_point() {
+    let clicks = [(100.0, 100.0, true), (200.0, 100.0, true), (200.0, 300.0, true)];
+    let mut s = drawing(&clicks);
+    s.execute("object.scale", &json!({"sx": 100, "sy": 25, "origin": [0, 0]})).unwrap();
+    s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+    assert_drawn(&s, &[(100.0, 25.0, true), (200.0, 25.0, true)], false);
+}
+
 /// A corner made by a double-click stays one after Undo, a move of the pointer and Redo.
 #[test]
 fn redo_of_a_double_click_brings_back_the_corner() {

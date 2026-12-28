@@ -496,6 +496,29 @@ fn catalog_menu_samples_do_not_load_document_families_while_painting() {
     assert_eq!(fixture.texts().iter().filter(|text| text.text == "Sample").count(), families.len());
 }
 
+/// A sample typed with a combining mark is shown in a family that has the composed letter and its base.
+#[test]
+fn a_sample_with_a_mark_needs_the_composed_letter_or_the_mark() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    for (font, text, covered) in [
+        ("café", "cafe\u{301}", false),
+        ("cafeé", "cafe\u{301}", true),
+        ("cafeé", "e\u{301} e", true),
+        ("cafeé", "cafe\u{302}", false),
+        // U+0341 is U+0301 in another form. With no letter before it, it needs its own glyph.
+        ("e\u{300}\u{301}", "\u{341}\u{300}", false),
+        // Nothing to see: a joiner, a variation selector.
+        ("cafeé", "\u{200D}", false),
+        ("cafeé", " \u{FE0F}", false),
+    ] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(limited_font("Sample Accents Test", "SampleAccentsTest-Regular", font).expect("the test font builds")), 1);
+        let face = db.face("Sample Accents Test", "Regular").expect("the test font is registered");
+        assert_eq!(super::sample_covers(Some(&face), text), covered, "{text:?} in a font with {font:?}");
+    }
+}
+
 /// Preview coverage is decided before painting, with the same supported-text and fallback results.
 #[test]
 fn custom_sample_coverage_is_not_checked_while_painting() {

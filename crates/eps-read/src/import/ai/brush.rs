@@ -1400,13 +1400,12 @@ fn byte_units(bytes: usize) -> usize {
 }
 
 /// What a copy of `n` clones in full, beyond the node itself, in anchors or their like. Counted:
-/// a path's anchors; type's runs, its text in [`BYTES_PER_UNIT`]s, and its area frame's or its
-/// path's anchors; a gradient mesh's points; an envelope's grid points and handles, or its
-/// outline's anchors; a blend's spine anchors, key anchors and starts; object tags (URL, data,
-/// events and classes) in [`BYTES_PER_UNIT`]s; and a graph's cells, series and categories. Not
-/// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
-/// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
-/// numbers, a placed document's link). Children and masks' art are nodes of their own.
+/// a path's anchors; type's runs, text, font names and frame or path anchors; a gradient mesh's
+/// points; an envelope's grid points and handles, or its outline's anchors; a blend's spine
+/// anchors, key anchors and starts; object names, notes and tags; and a graph's cells, series
+/// and categories. Strings count in [`BYTES_PER_UNIT`]s. Copies share an image's pixels and
+/// appearances; bounded symbol names and overrides, swatch names, warp or repeat parameters,
+/// and placed document links do not count. Children and masks' art are nodes of their own.
 pub(super) fn held(n: &Node) -> usize {
     let kind = match &n.kind {
         NodeKind::Path { path, .. } => path.anchor_count(),
@@ -1416,7 +1415,13 @@ pub(super) fn held(n: &Node) -> usize {
                 vectorcraft_doc::TextKind::Area { frame } => frame.anchor_count(),
                 vectorcraft_doc::TextKind::OnPath { path, .. } => path.anchor_count(),
             };
-            let bytes = t.runs.iter().fold(0usize, |b, r| b.saturating_add(r.text.len()));
+            let bytes = t.runs.iter().fold(0usize, |bytes, run| {
+                let style = &run.style;
+                let names = [&style.font_version, &style.font_postscript].into_iter().flatten();
+                names
+                    .chain([&style.font_family, &style.font_style])
+                    .fold(bytes.saturating_add(run.text.len()), |bytes, name| bytes.saturating_add(name.len()))
+            });
             t.runs.len().saturating_add(byte_units(bytes)).saturating_add(shape)
         }
         NodeKind::Mesh(m) => m.points.len(),
@@ -1434,18 +1439,20 @@ pub(super) fn held(n: &Node) -> usize {
     kind.saturating_add(held_extras(n))
 }
 
-/// The part of [`held`] that isn't in `n`'s kind: its object tags and its graph.
+/// The part of [`held`] outside `n`'s kind: its name, note, object tags and graph.
 pub(super) fn held_extras(n: &Node) -> usize {
     let extras = n.extras();
-    let tags = extras.attrs.as_deref().map_or(0, |a| {
+    let name = n.name.as_deref().map_or(0, str::len);
+    let metadata = extras.attrs.as_deref().map_or(name, |a| {
         let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
-        byte_units(a.classes.iter().fold(a.url.len().saturating_add(pairs), |b, c| b.saturating_add(c.len())))
+        let bytes = name.saturating_add(a.note.len()).saturating_add(a.url.len()).saturating_add(pairs);
+        a.classes.iter().fold(bytes, |b, c| b.saturating_add(c.len()))
     });
     let graph = extras
         .graph
         .as_deref()
         .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
-    tags.saturating_add(graph)
+    byte_units(metadata).saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art, before

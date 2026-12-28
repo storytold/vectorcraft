@@ -6,6 +6,7 @@
 
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_as_stored;
 use vectorcraft_doc::{NodeId, Selection};
 
 use crate::direct::Masks;
@@ -61,13 +62,13 @@ fn reach(cx: &ToolContext) -> f64 {
 
 /// The path end the Pen takes at `p`: with nothing drawn from a path yet, the one it continues;
 /// while the subpath `drawn` is drawn on, the one it joins. An end of a path that a blend draws
-/// away from where the path is stored is passed over.
+/// elsewhere or turned is passed over, also where that end is drawn in its place: what is added to
+/// the path would be drawn turned too.
 fn end_near(cx: &ToolContext, p: Point, drawn: Option<(NodeId, usize)>) -> Option<PathEnd> {
-    let (id, subpath, at_first) = pen::open_end_at(cx, p, reach(cx), drawn)?;
-    let shown = pen::end_point(cx, (id, subpath, at_first))?;
+    let (id, subpath, at_first) = pen::open_end_where(cx, p, reach(cx), drawn, &|id| drawn_as_stored(cx.doc, id))?;
     let anchors = &cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?.anchors;
     let at = if at_first { anchors.first() } else { anchors.last() }?.p;
-    (at.distance(shown) < SAME).then_some(PathEnd { id, subpath, at_first, at })
+    Some(PathEnd { id, subpath, at_first, at })
 }
 
 /// Whether `at` is on the line through `from` and `to`: a line that Shift keeps at a step lands on a
@@ -173,27 +174,34 @@ impl JoinEnds {
         self.start = Some(end);
     }
 
-    /// The path end that a drawing ending at `raw`, which the snap puts at `snapped`, takes there.
-    /// `from` is where it starts, when that can be the end it continues. The ends are those of
-    /// the document before the drawing's previews.
-    pub fn landing_at(&self, cx: &ToolContext, from: Option<Point>, raw: Point, snapped: Point) -> Option<Landing> {
+    /// The path end that a drawing ending at `raw`, which the snap puts at `snapped`, takes there: the
+    /// first that the tool `takes`, looked for at `raw` and then at `snapped`. `from` is where the
+    /// drawing starts, when that can be the end it continues. The ends are those of the document
+    /// before the drawing's previews.
+    pub fn landing_at(
+        &self,
+        cx: &ToolContext,
+        from: Option<Point>,
+        (raw, snapped): (Point, Point),
+        takes: impl Fn(&Landing) -> bool,
+    ) -> Option<Landing> {
         if !self.on {
             return None;
         }
         let start = self.start.filter(|s| from.is_some_and(|from| from.distance(s.at) < SAME));
         let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), selection: &self.selection, ..*cx };
         let closing = start.and_then(|s| s.opposite(&before));
-        let at = |p: Point| match closing {
-            Some(other) if other.distance(p) <= reach(cx) => Some(Landing::Closes(other)),
-            _ => end_near(&before, p, start.map(|s| (s.id, s.subpath))).map(Landing::Joins),
+        let at = |p: Point| {
+            let closes = closing.filter(|other| other.distance(p) <= reach(cx)).map(Landing::Closes).filter(&takes);
+            closes.or_else(|| end_near(&before, p, start.map(|s| (s.id, s.subpath))).map(Landing::Joins).filter(&takes))
         };
         [raw, snapped].into_iter().find_map(at)
     }
 
     /// The drawing now ends at `raw`, which the snap puts at `snapped`: the path end it takes there
     /// ([`Self::landing_at`]), kept as the one under the pointer.
-    pub fn land(&mut self, cx: &ToolContext, from: Option<Point>, raw: Point, snapped: Point) -> Option<Landing> {
-        self.landing = self.landing_at(cx, from, raw, snapped);
+    pub fn land(&mut self, cx: &ToolContext, from: Option<Point>, ends: (Point, Point), takes: impl Fn(&Landing) -> bool) -> Option<Landing> {
+        self.landing = self.landing_at(cx, from, ends, takes);
         self.landing
     }
 

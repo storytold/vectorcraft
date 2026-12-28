@@ -4,8 +4,8 @@
 //! ranges: the sections, the start of each object, then the objects to keep. The excerpt is a PDF of
 //! its own with every object the file has in use under its own number. What it leaves out is the data
 //! of the images that no page asked for reaches, and what the file no longer uses, such as the
-//! objects of earlier revisions. The dictionaries of those images stay, because the import looks for
-//! inks and color profiles in all of the file.
+//! objects of earlier revisions and those that a later revision frees. The dictionaries of those
+//! images stay, because the import looks for inks and color profiles in all of the file.
 //!
 //! Only a file that keeps to the rules is read this way. For any other one, the caller reads the whole
 //! file, which the reader can repair.
@@ -257,9 +257,11 @@ fn unescape_key(mut key: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// One cross-reference section: the objects in use it places, and its trailer.
+/// One cross-reference section: the objects in use it places, those it frees, and its trailer.
 struct Section {
     places: Vec<(u32, Place)>,
+    /// The numbers that are free from this section on, whatever the older ones say.
+    free: Vec<u32>,
     trailer: Trailer,
     /// The rows that the older sections may still have.
     rows_left: usize,
@@ -280,11 +282,13 @@ impl Table {
         let mut at = last_section(file)?;
         let (mut places, mut bounds) = (BTreeMap::new(), BTreeSet::from([len]));
         let mut newest = None;
+        // The numbers that a section read so far frees. An older section places them in vain.
+        let mut freed = HashSet::new();
         for _ in 0..MAX_SECTIONS {
             if at >= len || !bounds.insert(at) {
                 return Err(Stop::Whole);
             }
-            let Section { places: own, trailer, rows_left: remaining } = section(file, at, rows_left)?;
+            let Section { places: own, free, trailer, rows_left: remaining } = section(file, at, rows_left)?;
             rows_left = remaining;
             let mut listed = HashSet::new();
             for (row, (number, place)) in own.into_iter().enumerate() {
@@ -293,12 +297,16 @@ impl Table {
                 if !listed.insert(number) {
                     return Err(Stop::Whole);
                 }
+                if freed.contains(&number) {
+                    continue;
+                }
                 let known = *places.entry(number).or_insert(place);
                 // The reader takes two generations of one number for two objects.
                 if generation(known) != generation(place) {
                     return Err(Stop::Whole);
                 }
             }
+            freed.extend(free.into_iter().filter(|number| !places.contains_key(number)));
             let Trailer { root, info, .. } = *newest.get_or_insert(trailer);
             let Some(previous) = trailer.previous else {
                 let offsets = places.values().filter_map(|place| match place {
@@ -374,7 +382,7 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
         (Tok::Word(w), start, end) => Some((u64::try_from(int(w)?).ok()?, start, end - start)),
         _ => None,
     };
-    let mut places = vec![];
+    let (mut places, mut free) = (vec![], vec![]);
     let mut listed_end = 0;
     loop {
         let mut look = lx.clone();
@@ -382,7 +390,7 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
             let dict = look.object(0)?;
             let trailer =
                 dict.get(b"Size").and_then(whole_number).filter(|size| *size > 0 && u64::from(*size) >= listed_end).and_then(|_| Trailer::of(&dict));
-            return Some(trailer.map(|trailer| Section { places, trailer, rows_left }).ok_or(Stop::Whole));
+            return Some(trailer.map(|trailer| Section { places, free, trailer, rows_left }).ok_or(Stop::Whole));
         }
         let (first, count) = (number(&mut lx)?.0, number(&mut lx)?.0);
         let Some(remaining) = usize::try_from(count).ok().and_then(|count| rows_left.checked_sub(count)) else {
@@ -407,7 +415,8 @@ fn table_section(bytes: &[u8], mut rows_left: usize) -> Option<Step<Section>> {
                     let number = u32::try_from(first.checked_add(i)?).ok()?;
                     places.push((number, Place::At { offset, generation: u16::try_from(own).ok()? }));
                 }
-                Tok::Word(b"f") => {}
+                // A number past the largest one is no object's.
+                Tok::Word(b"f") => free.extend(first.checked_add(i).and_then(|number| u32::try_from(number).ok())),
                 _ => return None,
             }
         }
@@ -472,7 +481,7 @@ impl Layout {
     /// The section that `data` holds, decoded.
     fn section(self, mut data: &[u8], rows_left: usize) -> Step<Section> {
         let Self { widths: [kind_width, second_width, third_width], runs, trailer } = self;
-        let mut places = vec![];
+        let (mut places, mut free) = (vec![], vec![]);
         for (first, count) in runs {
             for (row, i) in (0..count).enumerate() {
                 check_row(row)?;
@@ -484,7 +493,7 @@ impl Layout {
                 let [kind, second, third] = [field(kind_width)?, field(second_width)?, field(third_width)?];
                 let number = first.checked_add(i).ok_or(Stop::Whole)?;
                 match if kind_width == 0 { 1 } else { kind } {
-                    0 => {}
+                    0 => free.push(number),
                     1 => places.push((number, Place::At { offset: second.into(), generation: u16::try_from(third).map_err(|_| Stop::Whole)? })),
                     2 => places.push((number, Place::In { stream: second, index: third })),
                     _ => return Err(Stop::Whole),
@@ -494,7 +503,7 @@ impl Layout {
         if !data.is_empty() {
             return Err(Stop::Whole);
         }
-        Ok(Section { places, trailer, rows_left })
+        Ok(Section { places, free, trailer, rows_left })
     }
 }
 

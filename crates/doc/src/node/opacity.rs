@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::kind::NodeKind;
 use super::{Arc, Color, Deserialize, Node, Paint, Serialize, yes};
-use crate::{Appearance, Shared};
+use crate::{Appearance, Effect, Shared};
 
 /// Opacity mask: the luminance of the mask art sets the object's opacity (white = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,11 +68,26 @@ pub struct MaskId {
     invert: bool,
 }
 
-/// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity
-/// mask's, whose luminance over the black outside the art is then the art's alpha.
+/// Every paint, shadow and glow of `n` (and its children) white, opacities kept: an alpha mask's art
+/// as an opacity mask's, whose luminance over the black outside the art is then the art's alpha.
+/// Images, patterns, symbols and SVG filters keep their colors.
 /// A child that shares its parent's appearance (a subpath of a compound path) goes on sharing it.
 pub fn whiten(n: &mut Node) {
     whiten_in(n, None);
+}
+
+/// The shadows and glows of `effects` white, a shadow with Darkness too. They blend normally: some
+/// modes, as Difference, make white over white dark.
+fn whiten_effects(effects: &mut [Effect]) {
+    for e in effects {
+        if matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow") {
+            let mut params = e.params.as_object().cloned().unwrap_or_default();
+            params.insert("color".into(), Color::WHITE.to_hex().into());
+            params.insert("shade".into(), "color".into());
+            params.insert("mode".into(), "normal".into());
+            e.params = params.into();
+        }
+    }
 }
 
 /// [`whiten`] for `n` in a parent whose appearance, before and after, is `parent`.
@@ -91,7 +106,14 @@ fn whiten_in(n: &mut Node, parent: Option<(&Shared<Appearance>, &Shared<Appearan
     let before = n.appearance.clone();
     match parent {
         Some((was, now)) if Shared::ptr_eq(&before, was) => n.appearance = now.clone(),
-        _ => n.appearance.items.iter_mut().for_each(|item| white(item.paint_mut())),
+        _ => {
+            let look = &mut *n.appearance;
+            whiten_effects(&mut look.effects);
+            for item in &mut look.items {
+                white(item.paint_mut());
+                whiten_effects(item.effects_mut());
+            }
+        }
     }
     match &mut n.kind {
         NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.set_paint(&Paint::solid(Color::WHITE))),

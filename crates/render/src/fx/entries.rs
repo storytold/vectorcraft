@@ -127,6 +127,8 @@ pub(crate) struct Kept {
     /// The charge of each of them in this draw, once it is made or a reused raster that holds it
     /// has charged it.
     charges: [std::cell::Cell<Option<ImageCharge>>; 3],
+    /// The frame's counts of made art once each of them was drawn.
+    made: [std::cell::Cell<crate::made_art::MadeArt>; 3],
     /// Whether each of them was drawn from rasters that a drag moved, so what holds it is drawn
     /// again once nothing moves.
     moved: [std::cell::Cell<bool>; 3],
@@ -308,6 +310,7 @@ impl Kept {
             works: Default::default(),
             bands: Default::default(),
             charges: Default::default(),
+            made: Default::default(),
             moved: Default::default(),
             shared,
         }
@@ -331,6 +334,12 @@ impl Kept {
     /// The charge of the image of this mode in this draw.
     pub(super) fn charge(&self, mode: KeptMode) -> &std::cell::Cell<Option<ImageCharge>> {
         &self.charges[mode as usize]
+    }
+
+    /// The frame's counts of made art after the draw of the image of this mode
+    /// ([`Renderer::count_kept_made`]).
+    pub(super) fn made(&self, mode: KeptMode) -> &std::cell::Cell<crate::made_art::MadeArt> {
+        &self.made[mode as usize]
     }
 
     /// Whether the image of this mode was drawn from moved rasters.
@@ -359,6 +368,7 @@ impl Kept {
                 self.work(mode).set(source.work(mode).get());
                 *self.bands(mode).borrow_mut() = source.bands(mode).borrow().clone();
                 self.moved(mode).set(source.moved(mode).get());
+                self.made(mode).set(source.made(mode).get());
             }
             // A reused raster can hold the charge of an image that no placement has drawn.
             if self.charge(mode).get().is_none()
@@ -769,8 +779,8 @@ impl PartialEq for Inputs {
 }
 
 impl Inputs {
-    /// These inputs with `extra`, something the effects read themselves.
-    pub(super) fn with(mut self, extra: impl Hash) -> Self {
+    /// These inputs with `extra`, something else that the pixels or their charge depend on.
+    pub(crate) fn with(mut self, extra: impl Hash) -> Self {
         let mut h = DefaultHasher::new();
         (self.key, extra).hash(&mut h);
         self.key = h.finish();

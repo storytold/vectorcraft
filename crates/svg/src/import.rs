@@ -23,7 +23,7 @@ pub(crate) use depth::xml_too_deep;
 pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
-pub(crate) use fx::BLEND;
+pub(crate) use fx::{BLEND, FEATHER_STEPS, GLOW_GAIN, feather_table};
 pub(crate) use text::FACE;
 
 /// Most objects an imported SVG may expand to: a guard against `<use>` and nested-image
@@ -380,7 +380,7 @@ fn import_after(
         symbol_suffixes: HashMap::new(),
         pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
-        blends: fx::blends(&xml, &scan.markers),
+        filter_metadata: fx::filter_metadata(&xml, &scan.markers),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
         files,
         image_keys: HashMap::new(),
@@ -394,7 +394,8 @@ fn import_after(
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
-        filter_clips: HashSet::new(),
+        filter_wrappers: HashSet::new(),
+        imported_filters: HashSet::new(),
         knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
@@ -455,7 +456,7 @@ fn import_after(
     if let Some((_, guides)) = &settings {
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
         let layers = layer_mode(&im, art);
-        im.discover_filter_clips(art, base, &names, |im, c| layers && is_layer(im, c))?;
+        im.discover_filter_wrappers(art, base, &names, |im, c| layers && is_layer(im, c))?;
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
@@ -637,8 +638,8 @@ struct Importer {
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
-    /// Blend modes of the shadows and glows our export wrote, by filter id ([`fx::blends`]).
-    blends: HashMap<String, String>,
+    /// Blend modes and Inner Glow silhouette gains our export recorded, by filter ID ([`fx::filter_metadata`]).
+    filter_metadata: HashMap<String, fx::FilterMetadata>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
     /// The files `<image>` elements link to.
@@ -669,8 +670,10 @@ struct Importer {
     sublayer_groups: HashSet<NodeId>,
     /// First marked destinations for retained settings guides, even when empty.
     guide_layers: HashSet<String>,
-    /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
-    filter_clips: HashSet<usize>,
+    /// Groups whose imported filter prevents the inner art from becoming a direct child, by address in the usvg tree.
+    filter_wrappers: HashSet<usize>,
+    /// Groups whose filters produced effects during guide discovery, by address in the usvg tree.
+    imported_filters: HashSet<usize>,
     /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
     /// that stands for the mark ([`prepass`]).
     knockouts: HashMap<String, KnockoutMark>,
@@ -699,7 +702,7 @@ struct Importer {
     /// The bytes the images whose pixels were read to check them take as RGBA, all together
     /// ([`Importer::with_pixels_checked`]).
     checked: u64,
-    /// Whether the art is only gone through to find filter clips ([`Importer::discover_filter_clips`]).
+    /// Whether conversion is only finding filter wrappers ([`Importer::discover_filter_wrappers`]).
     discovering: bool,
     /// Whether the art being converted is a mask's.
     in_mask: bool,

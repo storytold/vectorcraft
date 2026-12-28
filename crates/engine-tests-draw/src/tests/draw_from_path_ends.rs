@@ -281,6 +281,26 @@ fn a_line_or_arc_uses_each_path_end_once() {
     }
 }
 
+/// The start and the end of a subpath of one anchor are one end, which cannot be named for both ends of a
+/// line or arc.
+#[test]
+fn the_one_anchor_of_a_path_is_not_two_ends() {
+    for command in ["shape.line", "shape.arc"] {
+        let mut s = session();
+        let id = id_of(&s.execute("path.create", &json!({"anchors": [{"x": 200, "y": 100}]})).unwrap());
+        let (old, undo) = (path(&s, id), undo_len(&s));
+        let mut ends = json!({"x1": 199.99999925, "y1": 100, "x2": 200.00000075, "y2": 100, "join": true});
+        if command == "shape.arc" {
+            ends["slope"] = json!(0);
+        }
+        ends["joinStart"] = json!({"id": id.0, "end": "start"});
+        ends["joinEnd"] = json!({"id": id.0, "end": "end"});
+        let error = s.execute(command, &ends).unwrap_err().to_string();
+        assert!(error.contains("must name different path ends"), "{command}: {error}");
+        assert_eq!((path(&s, id), undo_len(&s)), (old, undo), "{command}");
+    }
+}
+
 /// A join needs two distinct arc ends, and a named path end must match the arc after rotation.
 #[test]
 fn invalid_arc_join_geometry_leaves_the_document_and_history_unchanged() {
