@@ -1409,6 +1409,9 @@ pub struct UiState {
     /// State of the Advanced Find & Replace Art panel. Not saved.
     #[serde(skip)]
     pub find_replace_art_panel: crate::panels::find_replace_art::FindReplaceArtUi,
+    /// The panel color field that takes picked colors. Not saved.
+    #[serde(skip)]
+    pub(crate) color_fields: crate::color_fields::ColorFields,
     /// Last egui pass in which the Parallel Offset panel was rendered (for Live Preview). Not saved.
     #[serde(skip)]
     pub(crate) parallel_offset_shown_pass: Option<u64>,
@@ -2080,6 +2083,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             parametric_shape_resize: None,
             find_replace_art_panel: Default::default(),
+            color_fields: Default::default(),
             parallel_offset_shown_pass: None,
             parallel_offset_preview: None,
             path_length_panel: Default::default(),

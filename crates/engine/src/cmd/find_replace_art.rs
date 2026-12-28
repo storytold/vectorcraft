@@ -12,12 +12,16 @@
 //! - `art.used` (query): returns a document-wide inventory of used colors, fonts, graphic styles,
 //!   symbols, images, and names with their matching object IDs for simultaneous multi-category
 //!   selection.
+//!
+//! A color param takes a color, `"none"` or `{swatch, tint?}`, a color swatch of the document. A
+//! global or spot swatch stands for the art linked to it, and a process swatch for its color.
 
 use std::collections::{BTreeMap, HashSet};
 
 use craft_geom::{Affine, Vec2};
 use craft_pathops as po;
 use serde_json::{Value, json};
+use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, BlendSpacing, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling};
 
@@ -37,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\", strokeColor?: colour|\"none\", anyColor?: colour|\"none\", fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\"|{swatch, tint?: 0..100} (a color swatch by name: a global or spot swatch matches the art linked to it whatever the tolerance, a process swatch its color), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false}",
             has_doc,
             find
         ),
@@ -46,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\", strokeColor?: colour|\"none\", anyColor?: colour|\"none\", fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: colour|\"none\", replaceStrokeColor?: colour|\"none\", replaceColor?: colour|\"none\", colorTarget?: \"both\"|\"fill\"|\"stroke\" (default \"both\"), replaceStrokeWidth?: pt (>= 0), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (> 0), replaceBlendSteps?: n (>= 1), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false, includeTints?: true, tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: colour|\"none\"|{swatch, tint?: 0..100} (a color swatch by name: a global or spot swatch matches the art linked to it whatever the tolerance, a process swatch its color), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string, fontStyle?: string, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: string, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: string, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: colour|\"none\"|{swatch, tint?: 0..100} (an RGB color is stored as CMYK in a CMYK document; a swatch keeps its color and link), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default \"both\"), replaceStrokeWidth?: pt (>= 0), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (> 0), replaceBlendSteps?: n (>= 1), simplifyTolerance?: pt (> 0), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\")}",
             has_doc,
             replace
         ),
@@ -114,6 +118,8 @@ enum RemoveAction {
 enum PaintFilter {
     None,
     Color(Color),
+    /// A solid paint linked to a global or spot swatch, at its tint.
+    Swatch(Paint),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,13 +480,43 @@ fn has_protected_descendant(n: &Node, locks: &LockedArtboards<'_>) -> bool {
         .any(|child| !child.visible || child.locked || child.is_template() || locks.holds_id(child.id) || has_protected_descendant(child, locks))
 }
 
-fn parse_paint_filter(p: &Value, key: &str, cmd: &str) -> Result<Option<PaintFilter>> {
+fn parse_paint_filter(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<PaintFilter>> {
     let Some(v) = super::given(p, key) else { return Ok(None) };
     if v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
         return Ok(Some(PaintFilter::None));
     }
+    if v.get("swatch").is_some() {
+        return parse_swatch_filter(s, v, key, cmd).map(Some);
+    }
     let c = color_value(v).ok_or_else(|| bad(cmd, format!("`{key}`: not a colour: {v}")))?;
     Ok(Some(PaintFilter::Color(c)))
+}
+
+/// The paint of the color swatch that `v`, `{swatch, tint?}`, names, as `paint.setFill` applies it.
+fn parse_swatch_filter(s: &Session, v: &Value, key: &str, cmd: &str) -> Result<PaintFilter> {
+    if let Some(other) = v.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "swatch" | "tint"))) {
+        return Err(bad(cmd, format!("`{key}`: a swatch takes `swatch` and `tint`, not `{other}`")));
+    }
+    let name = v["swatch"].as_str().ok_or_else(|| bad(cmd, format!("`{key}`: `swatch` must be a string")))?;
+    let tint = parse_opt_f64(v, "tint", cmd)?;
+    if tint.is_some_and(|t| !(0.0..=100.0).contains(&t)) {
+        return Err(bad(cmd, format!("`{key}`: `tint` must be from 0 to 100")));
+    }
+    let tint = tint.map(|t| (t / 100.0) as f32);
+    let paint = super::paint::swatch_solid(&s.doc()?.doc, name, tint).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+    Ok(match paint {
+        Paint::Solid { color, swatch: None, .. } => PaintFilter::Color(color),
+        linked => PaintFilter::Swatch(linked),
+    })
+}
+
+/// A paint that `art.replace` writes: a color given in RGB takes the document's color model, as
+/// `paint.setFill` stores it, and a swatch keeps its own.
+fn parse_new_paint(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<PaintFilter>> {
+    Ok(match parse_paint_filter(s, p, key, cmd)? {
+        Some(PaintFilter::Color(c)) if p[key].get("swatch").is_none() => Some(PaintFilter::Color(super::paint::new_color(s, &Value::Null, c))),
+        given => given,
+    })
 }
 
 fn parse_non_empty_text(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
@@ -578,7 +614,7 @@ fn parse_object_type(v: Option<&str>, cmd: &str) -> Result<Option<ObjectTypeFilt
     }
 }
 
-fn parse_query(p: &Value, color_mode: ColorMode, cmd: &str) -> Result<Query> {
+fn parse_query(s: &Session, p: &Value, color_mode: ColorMode, cmd: &str) -> Result<Query> {
     let scope = match str_param(p, "scope").unwrap_or("document") {
         "document" => Scope::Document,
         "selection" => Scope::Selection,
@@ -634,9 +670,9 @@ fn parse_query(p: &Value, color_mode: ColorMode, cmd: &str) -> Result<Query> {
         locked_layers: switch_or(p, "lockedLayers", false, cmd)?,
         include_tints: switch_or(p, "includeTints", true, cmd)?,
         tolerance,
-        fill_color: parse_paint_filter(p, "fillColor", cmd)?,
-        stroke_color: parse_paint_filter(p, "strokeColor", cmd)?,
-        any_color: parse_paint_filter(p, "anyColor", cmd)?,
+        fill_color: parse_paint_filter(s, p, "fillColor", cmd)?,
+        stroke_color: parse_paint_filter(s, p, "strokeColor", cmd)?,
+        any_color: parse_paint_filter(s, p, "anyColor", cmd)?,
         fill_type: parse_paint_kind(str_param(p, "fillType"), "fillType", false, cmd)?,
         stroke_type: parse_paint_kind(str_param(p, "strokeType"), "strokeType", true, cmd)?,
         stroke_min,
@@ -665,7 +701,7 @@ fn parse_query(p: &Value, color_mode: ColorMode, cmd: &str) -> Result<Query> {
     })
 }
 
-fn parse_replace(p: &Value, cmd: &str) -> Result<ReplaceSpec> {
+fn parse_replace(s: &Session, p: &Value, cmd: &str) -> Result<ReplaceSpec> {
     let color_target = match str_param(p, "colorTarget").unwrap_or("both") {
         "both" => ColorTarget::Both,
         "fill" => ColorTarget::Fill,
@@ -716,9 +752,9 @@ fn parse_replace(p: &Value, cmd: &str) -> Result<ReplaceSpec> {
         }
     }
     Ok(ReplaceSpec {
-        fill_color: parse_paint_filter(p, "replaceFillColor", cmd)?,
-        stroke_color: parse_paint_filter(p, "replaceStrokeColor", cmd)?,
-        color: parse_paint_filter(p, "replaceColor", cmd)?,
+        fill_color: parse_new_paint(s, p, "replaceFillColor", cmd)?,
+        stroke_color: parse_new_paint(s, p, "replaceStrokeColor", cmd)?,
+        color: parse_new_paint(s, p, "replaceColor", cmd)?,
         color_target,
         stroke_width,
         stroke_cap: parse_line_cap(str_param(p, "replaceStrokeCap"), "replaceStrokeCap", cmd)?,
@@ -747,28 +783,20 @@ fn paint_matches(actual: &Paint, filter: &PaintFilter, tolerance: f64, include_t
     match filter {
         PaintFilter::None => actual.is_none(),
         PaintFilter::Color(target) => {
-            let target_paint = Paint::solid(*target);
-            if same_paint(actual, &target_paint, !include_tints) {
-                return true;
-            }
-            if let Some(actual_color) = actual.color()
-                && actual_color.to_hex() == target.to_hex()
-            {
-                let tint_ok = include_tints
-                    || match actual {
-                        Paint::Solid { tint, .. } => (*tint - 1.0).abs() < 1e-4,
-                        _ => true,
-                    };
-                if tint_ok {
-                    return true;
-                }
-            }
-            if tolerance > 0.0 {
-                return similar_paint(actual, &target_paint, tolerance, mode);
-            }
-            false
+            let Some(color) = actual.color() else { return false };
+            let tint_ok = include_tints || !matches!(actual, Paint::Solid { tint, .. } if (*tint - 1.0).abs() >= 1e-4);
+            tint_ok && (reads_as(color, *target) || tolerance > 0.0 && similar_paint(actual, &Paint::solid(*target), tolerance, mode))
         }
+        // Only the art linked to the swatch: a tolerance would add unlinked art and other swatches.
+        PaintFilter::Swatch(target) => same_paint(actual, target, !include_tints),
     }
+}
+
+/// Whether `a` and `b` are one color: by their own components when both are in one model other than
+/// RGB, so two inks that look alike on screen stay apart, and else by the `#rrggbb` they show.
+fn reads_as(a: Color, b: Color) -> bool {
+    let own = !matches!(a, Color::Rgb { .. }) && std::mem::discriminant(&a) == std::mem::discriminant(&b);
+    if own { ColorKey::of(&a) == ColorKey::of(&b) } else { a.to_hex() == b.to_hex() }
 }
 
 fn paint_kind_matches(actual: &Paint, kind: PaintKindFilter, dashed: bool) -> bool {
@@ -920,7 +948,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "art.find";
     let st = s.doc()?;
     let color_mode = st.doc.color_mode;
-    let query = parse_query(p, color_mode, C)?;
+    let query = parse_query(s, p, color_mode, C)?;
     let candidates = collect_candidates(&st.doc, st.isolation, &st.selection.objects, &query, C)?;
     let hits: Vec<NodeId> = candidates
         .into_iter()
@@ -961,7 +989,7 @@ fn used(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let hidden_layers = switch_or(p, "hiddenLayers", false, C)?;
     let locked_layers = switch_or(p, "lockedLayers", false, C)?;
-    let query = parse_query(&json!({ "hiddenLayers": hidden_layers, "lockedLayers": locked_layers }), st.doc.color_mode, C)?;
+    let query = parse_query(s, &json!({ "hiddenLayers": hidden_layers, "lockedLayers": locked_layers }), st.doc.color_mode, C)?;
     // Document-wide inventory stays independent of isolation mode.
     let candidates = collect_candidates(&st.doc, None, &[], &query, C)?;
     let mut colors: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -1042,6 +1070,7 @@ fn filter_to_paint(f: &PaintFilter) -> Paint {
     match f {
         PaintFilter::None => Paint::None,
         PaintFilter::Color(c) => Paint::solid(*c),
+        PaintFilter::Swatch(paint) => paint.clone(),
     }
 }
 
@@ -1320,8 +1349,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         (st.doc.color_mode, st.isolation, st.selection.objects.clone())
     };
-    let query = parse_query(p, color_mode, C)?;
-    let spec = parse_replace(p, C)?;
+    let query = parse_query(s, p, color_mode, C)?;
+    let spec = parse_replace(s, p, C)?;
     if !spec.has_any_change() {
         return Err(bad(C, "specify at least one replacement or removal"));
     }
@@ -1478,6 +1507,82 @@ mod tests {
         assert_eq!(by_name["ids"], json!([on_first]));
         let by_note = s.execute("art.find", &json!({"note": "review", "mode": "preview"})).unwrap();
         assert_eq!(by_note["ids"], json!([on_second]));
+    }
+
+    /// A CMYK document with process swatches "Warm" and "Near", global swatch "Brand" of the ink values of "Warm" and
+    /// spot swatch "Ink", and an object filled with each, in that order.
+    fn swatch_art() -> (Session, [u64; 4]) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+        let ids = [
+            ("Warm", json!({"c": 0, "m": 40, "y": 80, "k": 0}), "global"),
+            ("Near", json!({"c": 0, "m": 40.05, "y": 80, "k": 0}), "global"),
+            ("Brand", json!({"c": 0, "m": 40, "y": 80, "k": 0}), "global"),
+            ("Ink", json!({"c": 90, "m": 20, "y": 0, "k": 0}), "spot"),
+        ]
+        .map(|(name, color, kind)| {
+            let on = matches!(name, "Brand" | "Ink");
+            s.execute("swatch.new", &json!({"name": name, "color": color, kind: on})).unwrap();
+            let id = rect(&mut s, 10.0, "#000000", "none", 0.0);
+            s.execute("paint.setFill", &json!({"ids": [id], "swatch": name})).unwrap();
+            id
+        });
+        (s, ids)
+    }
+
+    fn found(s: &mut Session, color: serde_json::Value) -> serde_json::Value {
+        s.execute("art.find", &json!({"fillColor": color})).unwrap()["ids"].clone()
+    }
+
+    /// A process swatch finds the art of its own ink values, and a linked swatch the art linked to it, tints included.
+    #[test]
+    fn a_swatch_finds_its_own_art() {
+        let (mut s, [warm, near, brand, ink]) = swatch_art();
+        assert_eq!(found(&mut s, json!({"swatch": "Warm"})), json!([warm, brand]));
+        assert_eq!(found(&mut s, json!({"swatch": "Near"})), json!([near]));
+        assert_eq!(found(&mut s, json!({"swatch": "Brand"})), json!([brand]));
+        assert_eq!(found(&mut s, json!({"swatch": "Ink"})), json!([ink]));
+        let tolerant = s.execute("art.find", &json!({"fillColor": {"swatch": "Brand"}, "tolerance": 20})).unwrap();
+        assert_eq!(tolerant["ids"], json!([brand]), "a tolerance adds no art of other swatches");
+
+        s.execute("paint.setFill", &json!({"ids": [warm], "swatch": "Ink", "tint": 50})).unwrap();
+        let tints =
+            |s: &mut Session, on: bool, color| s.execute("art.find", &json!({"fillColor": color, "includeTints": on})).unwrap()["ids"].clone();
+        assert_eq!(tints(&mut s, true, json!({"swatch": "Ink"})), json!([warm, ink]));
+        assert_eq!(tints(&mut s, false, json!({"swatch": "Ink"})), json!([ink]));
+        assert_eq!(tints(&mut s, false, json!({"swatch": "Ink", "tint": 50})), json!([warm]));
+
+        let any = json!({"fillColor": {"c": 45, "m": 10, "y": 0, "k": 0}, "tolerance": 100, "includeTints": false});
+        assert_eq!(s.execute("art.find", &any).unwrap()["ids"], json!([near, brand, ink]), "a tolerance adds no tint");
+    }
+
+    /// Art takes a replacement swatch with its link, and an RGB color as CMYK in a CMYK document.
+    #[test]
+    fn a_replacement_keeps_the_swatch_and_the_color_model() {
+        let (mut s, [warm, near, ..]) = swatch_art();
+        let fill = |s: &Session, id: u64| s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint();
+        s.execute("art.replace", &json!({"fillColor": {"swatch": "Near"}, "replaceFillColor": {"swatch": "Ink"}})).unwrap();
+        assert!(matches!(fill(&s, near), super::Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
+
+        s.execute("art.replace", &json!({"fillColor": {"swatch": "Warm"}, "replaceColor": "#336699", "colorTarget": "fill"})).unwrap();
+        assert!(matches!(fill(&s, warm), super::Paint::Solid { color: super::Color::Cmyk { .. }, swatch: None, .. }));
+    }
+
+    #[test]
+    fn a_swatch_param_that_names_no_color_is_an_error() {
+        let (mut s, _) = swatch_art();
+        for (color, says) in [
+            (json!({"swatch": "Missing"}), "no swatch"),
+            (json!({"swatch": 5}), "must be a string"),
+            (json!({"swatch": "Ink", "tint": 101}), "from 0 to 100"),
+            (json!({"swatch": "Warm", "tint": 50}), "process"),
+            (json!({"swatch": "Ink", "shade": 5}), "shade"),
+        ] {
+            for (cmd, key) in [("art.find", "anyColor"), ("art.replace", "replaceColor")] {
+                let error = s.execute(cmd, &json!({key: color})).unwrap_err().to_string();
+                assert!(error.contains(says), "{cmd} {color}: {error}");
+            }
+        }
     }
 
     #[test]

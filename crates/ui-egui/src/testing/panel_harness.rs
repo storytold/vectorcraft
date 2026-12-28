@@ -854,6 +854,14 @@ impl Panel {
         self.look(name).rect
     }
 
+    /// Where each control named `name` is, where several share the name.
+    pub fn rects(&self, name: &str) -> Vec<Rect> {
+        let tree = self.fixture.tree();
+        let found: Vec<Rect> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).filter_map(|key| tree.bounds_of(key)).collect();
+        assert!(!found.is_empty(), "no {name:?} in {:?}", self.names());
+        found
+    }
+
     /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
     /// uploads, whole or in part.
     pub fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {

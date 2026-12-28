@@ -6,9 +6,9 @@
 
 use craft::behavior::{IconId, NavShape};
 use craft::theme::variant::Tone;
-use craft::theme::{ControlSize, Srgba, Variant};
+use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented, Swatch};
+use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
@@ -22,12 +22,15 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::wand::color_tolerance_max;
 
+use crate::VectorcraftApp;
 use crate::canvas::stroke_lengths;
-use crate::{VectorcraftApp, paint_preview};
+use crate::color_fields::ColorPick;
+
+mod colors;
 
 /// The panel's id (`window.panel {panel: "findReplaceArt"}`).
 pub const ID: &str = "findReplaceArt";
@@ -230,6 +233,10 @@ pub struct ConditionRow {
     pub match_strokes: bool,
     pub find_color: String,
     pub replace_color: String,
+    /// The color picked for `find_color`, which counts while the text still shows it.
+    find_pick: Option<ColorPick>,
+    /// The color picked for `replace_color`, as `find_pick`.
+    replace_pick: Option<ColorPick>,
     // Fill / Stroke type
     pub fill_type: &'static str,
     pub stroke_type: &'static str,
@@ -282,6 +289,8 @@ impl ConditionRow {
             match_strokes: true,
             find_color: String::new(),
             replace_color: String::new(),
+            find_pick: None,
+            replace_pick: None,
             fill_type: "any",
             stroke_type: "any",
             stroke_min: None,
@@ -335,17 +344,16 @@ impl ConditionRow {
     fn apply_filter(&self, map: &mut Map<String, Value>) {
         match self.kind {
             ConditionKind::Color => {
-                let color = self.find_color.trim();
-                if !color.is_empty() {
+                if let Some(color) = self.color_param(false) {
                     match (self.match_fills, self.match_strokes) {
                         (true, true) => {
-                            map.insert("anyColor".into(), json!(color));
+                            map.insert("anyColor".into(), color);
                         }
                         (true, false) => {
-                            map.insert("fillColor".into(), json!(color));
+                            map.insert("fillColor".into(), color);
                         }
                         (false, true) => {
-                            map.insert("strokeColor".into(), json!(color));
+                            map.insert("strokeColor".into(), color);
                         }
                         (false, false) => {}
                     }
@@ -430,8 +438,7 @@ impl ConditionRow {
     fn apply_replace(&self, map: &mut Map<String, Value>) {
         match self.kind {
             ConditionKind::Color => {
-                let color = self.replace_color.trim();
-                if !color.is_empty() {
+                if let Some(color) = self.color_param(true) {
                     let target = match (self.match_fills, self.match_strokes) {
                         (true, true) => Some("both"),
                         (true, false) => Some("fill"),
@@ -439,7 +446,7 @@ impl ConditionRow {
                         (false, false) => None,
                     };
                     if let Some(target) = target {
-                        map.insert("replaceColor".into(), json!(color));
+                        map.insert("replaceColor".into(), color);
                         map.insert("colorTarget".into(), json!(target));
                     }
                 }
@@ -677,13 +684,13 @@ fn load_from_selection(app: &mut VectorcraftApp) {
 
     let allowed = ConditionKind::allowed_for(panel.object_type);
     if allowed.contains(&ConditionKind::Color)
-        && let Some((hex, is_fill)) = fill.color().map(|c| (c.to_hex(), true)).or_else(|| stroke.color().map(|c| (c.to_hex(), false)))
+        && let Some((color, is_fill)) = fill.color().map(|c| (c, true)).or_else(|| stroke.color().map(|c| (c, false)))
     {
         panel.push_condition(ConditionKind::Color);
         if let Some(row) = panel.conditions.last_mut() {
             row.match_fills = is_fill;
             row.match_strokes = !is_fill;
-            row.find_color = hex;
+            row.set_pick(false, ColorPick::color(color));
         }
     }
     if allowed.contains(&ConditionKind::StrokeWidth) && !stroke.is_none() {
@@ -707,24 +714,22 @@ fn load_from_selection(app: &mut VectorcraftApp) {
     panel.status = None;
 }
 
-fn swatch_paint_and_srgb(text: &str) -> (Paint, Srgba) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return (Paint::None, Srgba::BLACK);
+/// Shows `pick` in the Find color of the condition `row`, or with `replace` in its Replace color. The panel's notice says
+/// so: the pick can come from another panel, which keeps the focus.
+pub(crate) fn set_color(app: &mut VectorcraftApp, row: u64, replace: bool, pick: ColorPick) {
+    let panel = &mut app.ui.find_replace_art_panel;
+    if let Some(row) = panel.conditions.iter_mut().find(|r| r.id == row) {
+        let text = pick.text();
+        row.set_pick(replace, pick);
+        panel.status = Some((Tone::Neutral, format!("{} {text}", if replace { tl!("Replace:") } else { tl!("Find:") })));
     }
-    if let Some(c) = Color::from_hex(trimmed) {
-        let [r, g, b] = c.to_rgb();
-        return (Paint::solid(c), Srgba::rgb(r, g, b));
-    }
-    (Paint::None, Srgba::BLACK)
 }
 
-fn picker_seed_color(text: &str) -> Color {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Color::BLACK;
+/// Updates picked colors when a swatch is renamed or removed.
+pub(crate) fn follow_swatch_edit(app: &mut VectorcraftApp, uid: u64, edit: &vectorcraft_engine::swatch_state::SwatchEdit) {
+    for row in &mut app.ui.find_replace_art_panel.conditions {
+        row.follow_swatch_edit(uid, edit);
     }
-    Color::from_hex(trimmed).unwrap_or(Color::BLACK)
 }
 
 fn select_entries(empty_label: &str, items: &[String], current: &str) -> Vec<Entry<String>> {
@@ -762,7 +767,8 @@ fn show_condition_row(
     allowed: &[ConditionKind],
     lengths: LengthUnits,
     graphic_styles: &[String],
-    open_picker: &mut Option<(u64, bool, Color)>,
+    live: colors::Live,
+    color_actions: &mut Vec<colors::ColorAction>,
 ) -> bool {
     let mut remove = false;
     let kind_entries: Vec<Entry<ConditionKind>> = allowed.iter().copied().map(|k| Entry::new(k, tl!(k.label()))).collect();
@@ -787,44 +793,7 @@ fn show_condition_row(
                 Checkbox::new(Bind::bound(&mut row.match_fills)).label(tl!("Fills")).id_salt(format!("fra-fills-{}", row.id)).show(ui);
                 Checkbox::new(Bind::bound(&mut row.match_strokes)).label(tl!("Strokes")).id_salt(format!("fra-strokes-{}", row.id)).show(ui);
             });
-            Row::new().wrap(true).show(ui, |ui, _| {
-                Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                    Text::new(tl!("Find:")).role(TypeRole::Caption).show(ui);
-                    let (paint, srgb) = swatch_paint_and_srgb(&row.find_color);
-                    let chip = Swatch::new(tl!("Pick Find Color"), srgb)
-                        .face(paint_preview::rect_face(&paint))
-                        .size(ControlSize::Sm)
-                        .tooltip(tl!("Click to choose a color"))
-                        .id_salt(format!("fra-find-swatch-{}", row.id))
-                        .show(ui);
-                    if chip.clicked {
-                        *open_picker = Some((row.id, false, picker_seed_color(&row.find_color)));
-                    }
-                    TextField::new(tl!("Find:"), Bind::bound(&mut row.find_color))
-                        .role(TypeRole::Caption)
-                        .placeholder("#rrggbb or none")
-                        .id_salt(format!("fra-find-color-{}", row.id))
-                        .show(ui);
-                });
-                Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                    Text::new(tl!("Replace:")).role(TypeRole::Caption).show(ui);
-                    let (paint, srgb) = swatch_paint_and_srgb(&row.replace_color);
-                    let chip = Swatch::new(tl!("Pick Replace Color"), srgb)
-                        .face(paint_preview::rect_face(&paint))
-                        .size(ControlSize::Sm)
-                        .tooltip(tl!("Click to choose a color"))
-                        .id_salt(format!("fra-rep-swatch-{}", row.id))
-                        .show(ui);
-                    if chip.clicked {
-                        *open_picker = Some((row.id, true, picker_seed_color(&row.replace_color)));
-                    }
-                    TextField::new(tl!("Replace:"), Bind::bound(&mut row.replace_color))
-                        .role(TypeRole::Caption)
-                        .placeholder("#rrggbb or none")
-                        .id_salt(format!("fra-rep-color-{}", row.id))
-                        .show(ui);
-                });
-            });
+            colors::show(ui, row, live, color_actions);
         }
         ConditionKind::FillType => {
             let entries: Vec<Entry<&'static str>> = FILL_TYPES.into_iter().map(|(v, l)| Entry::new(v, tl!(l))).collect();
@@ -1092,7 +1061,7 @@ struct BodyClicks {
     clear: bool,
     add_condition: bool,
     remove_id: Option<u64>,
-    open_picker: Option<(u64, bool, Color)>,
+    colors: Vec<colors::ColorAction>,
 }
 
 #[derive(Default)]
@@ -1109,6 +1078,7 @@ fn show_body(
     color_max: f64,
     lengths: LengthUnits,
     graphic_styles: &[String],
+    live: colors::Live,
 ) -> BodyClicks {
     let mut clicks = BodyClicks::default();
     RadioGroup::new(tl!("Scope"), Bind::bound(&mut state.scope)).nav(NavShape::Spatial).show(ui, |ui, _| {
@@ -1172,7 +1142,7 @@ fn show_body(
     let has_text_meta = used_kinds.iter().any(|k| matches!(k, ConditionKind::Name | ConditionKind::Note));
     for row in &mut state.conditions {
         let row_allowed: Vec<ConditionKind> = allowed.iter().copied().filter(|k| *k == row.kind || !used_kinds.contains(k)).collect();
-        if show_condition_row(ui, row, &row_allowed, lengths, graphic_styles, &mut clicks.open_picker) {
+        if show_condition_row(ui, row, &row_allowed, lengths, graphic_styles, live, &mut clicks.colors) {
             clicks.remove_id = Some(row.id);
         }
     }
@@ -1268,6 +1238,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::empty_state(ui, "search", tl!("No document"), tl!("Open a document to search and replace art attributes."));
         return;
     };
+    let live = colors::Live::of(app);
+    let mut conditions = std::mem::take(&mut app.ui.find_replace_art_panel.conditions);
+    conditions.iter_mut().for_each(|row| row.refresh_picks(app));
+    app.ui.find_replace_art_panel.conditions = conditions;
     let active_artboard = app.view().map_or(0, |v| v.artboard);
     let has_selection = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     let color_max = color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default());
@@ -1295,14 +1269,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         })
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Find & Replace Art")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
-                body_clicks = show_body(ui, &mut app.ui.find_replace_art_panel, has_selection, color_max, lengths, &graphic_styles);
+                body_clicks = show_body(ui, &mut app.ui.find_replace_art_panel, has_selection, color_max, lengths, &graphic_styles, live);
             });
         });
 
     let mut query_changed = false;
-    if let Some((row_id, is_replace, color)) = body_clicks.open_picker
-        && let Err(err) = crate::dialogs::color_picker::open_for_find_replace_art(app, row_id, is_replace, color)
-    {
+    if let Err(err) = colors::run(app, ui, body_clicks.colors) {
         app.ui.find_replace_art_panel.status = Some((Tone::Bad, err));
     }
     if let Some(id) = body_clicks.remove_id {
@@ -1319,6 +1291,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if body_clicks.clear {
         app.ui.find_replace_art_panel.clear();
+        // The new first condition has the id of an old one.
+        crate::color_fields::deactivate(app);
         query_changed = true;
     }
 

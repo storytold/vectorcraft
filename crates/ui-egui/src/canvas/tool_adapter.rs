@@ -22,6 +22,7 @@ use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as Eng
 
 use super::{Ui, VectorcraftApp};
 use crate::caches::ToolHover;
+use crate::color_fields;
 use crate::cursors::tool_cursor;
 use crate::dialogs::color_picker;
 
@@ -1178,6 +1179,40 @@ fn sample_for_picker(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, id: cra
     response
 }
 
+/// Runs the eyedropper of the active color field: it samples while the button is held, and turns off at the release or
+/// when the gesture is canceled.
+fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
+    let mut at = None;
+    let (response, canceled) = {
+        let mut dropper = DropperTool::new(|[x, y]| {
+            at = Some(Point::new(x, y));
+            None
+        });
+        let response = host_run(app, ui, pass, &mut dropper);
+        (response, dropper.cancelled())
+    };
+    let released = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    let outside = released.is_some_and(|pos| crate::screen_color::outside_window(ui.ctx(), pos));
+    if let (Some(at), Some(view), false) = (at, pass.space.map(|s| s.view), outside)
+        && let Some(color) = super::raster::sample_color(app, ui, &view, at)
+    {
+        color_fields::sampled_on_canvas(app, at, color);
+    }
+    if canceled {
+        color_fields::stop_sampling(app);
+    } else if at.is_some()
+        && let Some(pos) = released
+    {
+        color_fields::sample_released(app, ui.ctx(), pos);
+    }
+    response
+}
+
 /// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
 fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
     if button_down && plugin_tool(app) {
@@ -1194,6 +1229,10 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         // The 3D dialog's gizmo owns the pointer.
         app.canvas.tool_hover = ToolHover::None;
         return (ToolHostResponse::default(), None);
+    }
+    color_fields::follow_window(app, ui.ctx());
+    if let Some(space) = pass.space.filter(|_| color_fields::sampling(app)) {
+        color_fields::note_area(app, ui, color_fields::AreaOf::Canvas(pass.id), space.view.rect.intersect(ui.clip_rect()));
     }
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
     // the release, and a pointer over another window for the pointer to come in.
@@ -1247,6 +1286,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let mut rehover = None;
     let mut response = if let Some(id) = color_picker::canvas_picker(app, pass.id) {
         sample_for_picker(app, ui, pass, id)
+    } else if color_fields::sampling(app) {
+        sample_for_field(app, ui, pass)
     } else if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool))
         || crate::panels::retype::scan::run_on_canvas(app, |app, tool| picked = host_run(app, ui, pass, tool))
     {
