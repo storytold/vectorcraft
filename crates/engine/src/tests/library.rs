@@ -108,6 +108,36 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     }
 }
 
+/// After a move that failed, one of the two libraries that then have a linked graphic has its file: the
+/// one it was moved to when the other library's file was damaged, else the one it was in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_leaves_a_linked_graphics_file_with_one_library() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let (damaged, refused) = (Some(Left::Damaged), Some(Left::Unchanged));
+    for (writes, owner) in [(vec![None, damaged], "Client"), (vec![None, refused], "Brand"), (vec![None, refused, refused], "Brand")] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-move-fails");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "library.create", json!({"name": "Client"}));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        run(&mut s, "select.set", json!({"ids": [r]}));
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "name": "Logo"}))["id"].clone();
+        run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().extend(&writes));
+        let moved = s.execute("library.moveItems", &json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+        let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        assert!(moved.is_err() && unused.is_empty(), "{writes:?}: {moved:?}, {unused:?}");
+        // The next change of each library writes it.
+        for library in ["Client", "Brand"] {
+            run(&mut s, "library.createGroup", json!({"library": library, "name": "New"}));
+            let text = std::fs::read_to_string(dir.join(format!("{library}.vclibrary"))).unwrap();
+            assert_eq!(text.contains("linkedFiles"), library == owner, "{writes:?}: {library}");
+        }
+    }
+}
+
 /// A move that added nothing to the other library, and whose items can't leave theirs, does not write
 /// the other file a second time.
 #[cfg(not(target_arch = "wasm32"))]

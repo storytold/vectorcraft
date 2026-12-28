@@ -6,6 +6,10 @@
 //! (`library.editGraphic`) writes it again. Deleting the graphic deletes the file, and the links to
 //! it are missing from then on. Graphic ids are used again once they are free, so a link never
 //! relies on one.
+//!
+//! Another window of the app can link, move or delete a graphic too. So the library files say which files
+//! a graphic has: every change of a library first takes them from its file ([`Libraries::refresh_links`]),
+//! and a linked file that any library file names is not deleted.
 
 use std::collections::HashSet;
 
@@ -14,8 +18,8 @@ use vectorcraft_doc::NodeId;
 
 use super::super::{EngineError, Result, Session, bad, fileio, str_param};
 use super::{
-    EditedItem, Imported, ItemKind, ItemRef, Kind, Libraries, Library, LibraryGraphic, Received, file_stem_for, in_one_step, item_param,
-    place_center, remove_file,
+    EditedItem, Imported, ItemKind, ItemRef, Kind, Libraries, Library, LibraryGraphic, Received, end_edits, file_stem_for, in_one_step, item_param,
+    library_paths, place_center, read_library, remove_file, stem_of,
 };
 
 /// The folder of the linked graphics' files, in the library folder.
@@ -76,6 +80,68 @@ impl Libraries {
         }
     }
 
+    /// The linked files that the library files name, in lower case, and whether each library file could be
+    /// read. The file of library `but` is left out.
+    fn files_named(&self, but: Option<&str>) -> (HashSet<String>, bool) {
+        let mut named = HashSet::new();
+        let mut all_read = true;
+        for path in self.dir.as_deref().map(library_paths).unwrap_or_default() {
+            if but.is_some_and(|id| stem_of(&path) == id) {
+                continue;
+            }
+            match read_library(&path) {
+                Some(lib) => named.extend(lib.linked_files(None).iter().map(|file| file.to_lowercase())),
+                None => all_read = false,
+            }
+        }
+        (named, all_read)
+    }
+
+    /// Library `id` as its file has it now; its graphics here get the linked files they have there. A file
+    /// that is new to the library and that another library file names too (one of them is a copy) stays with
+    /// the other one. `None` without a library file to read: when it is gone, the graphics here keep only the
+    /// linked files that no other library file names; when it can't be read, they keep all.
+    pub(super) fn read_again(&mut self, id: &str) -> Option<Library> {
+        let path = self.path(id)?;
+        let had: HashSet<String> = self.get(id)?.linked_files(None).iter().map(|file| file.to_lowercase()).collect();
+        let Some(mut lib) = read_library(&path) else {
+            if !had.is_empty() && matches!(std::path::Path::new(&path).try_exists(), Ok(false)) {
+                let (named, _) = self.files_named(Some(id));
+                for g in self.libs.iter_mut().filter(|(i, _)| i == id).flat_map(|(_, lib)| &mut lib.graphics) {
+                    g.linked_files.retain(|file| !named.contains(&file.to_lowercase()));
+                }
+            }
+            return None;
+        };
+        let is_new = |file: &String| !had.contains(&file.to_lowercase());
+        let elsewhere = if lib.linked_files(None).iter().any(is_new) { self.files_named(Some(id)).0 } else { HashSet::new() };
+        let mut seen = HashSet::new();
+        for g in &mut lib.graphics {
+            g.linked_files.retain(|file| {
+                let key = file.to_lowercase();
+                (had.contains(&key) || !elsewhere.contains(&key)) && seen.insert(key)
+            });
+        }
+        for g in self.libs.iter_mut().filter(|(i, _)| i == id).flat_map(|(_, lib)| &mut lib.graphics) {
+            // With another name and other art it is another graphic: a free id is used again.
+            let there = lib.graphics.iter().find(|x| x.id == g.id && (x.name == g.name || x.data == g.data));
+            g.linked_files = there.map(|x| x.linked_files.clone()).unwrap_or_default();
+        }
+        Some(lib)
+    }
+
+    /// Give the graphics of library `id` the linked files that its file gives them ([`Self::read_again`]).
+    pub(super) fn refresh_links(&mut self, id: &str) {
+        self.read_again(id);
+    }
+
+    /// Take the linked files `files` from the graphics of library `id`, here and not in its file.
+    pub(super) fn forget_files(&mut self, id: &str, files: &[String]) {
+        if let Some((_, lib)) = self.libs.iter_mut().find(|(i, _)| i == id) {
+            lib.give_back_links(files);
+        }
+    }
+
     /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already.
     /// The folder is the app's own: automation roots don't apply, as for the library files.
     pub(super) fn write_linked(&self, file: &str, data: &str) -> Result<()> {
@@ -92,12 +158,20 @@ impl Libraries {
         })
     }
 
-    /// Delete the linked graphics' files `files` that no graphic names any more. The graphics are
-    /// gone by then, so a file that can't be deleted is only logged.
+    /// Delete the linked graphics' files `files` that no library file names any more, or none while a
+    /// library file can't be read. The graphics are gone by then, so a file that can't be deleted is only
+    /// logged.
     pub(super) fn discard_linked(&self, files: Vec<String>) {
-        for file in files {
-            let named = self.libs.iter().flat_map(|(_, lib)| &lib.graphics).any(|g| g.linked_files.contains(&file));
-            if let Some(path) = self.linked_path(&file).filter(|_| !named)
+        if files.is_empty() {
+            return;
+        }
+        let (named, all_read) = self.files_named(None);
+        if !all_read {
+            log::warn!("the files of deleted linked graphics are kept: a library file that may name them can't be read");
+            return;
+        }
+        for file in files.into_iter().filter(|file| !named.contains(&file.to_lowercase())) {
+            if let Some(path) = self.linked_path(&file)
                 && let Err(e) = remove_file(&path)
             {
                 log::warn!("{e}");
@@ -105,38 +179,17 @@ impl Libraries {
         }
     }
 
-    /// Write the files of graphic `at` again after a save of it: all of them when its art `changed`, else those
-    /// that could not be written before.
+    /// Write the linked files of graphic `at` that don't have its art, after a save of it. A save that
+    /// `changed` nothing writes them only while the library's file has the same art as here: another
+    /// window may have saved newer art.
     pub(super) fn write_links_of(&mut self, at: &EditedItem, changed: bool) -> Result<()> {
-        if at.item.kind != ItemKind::Graphic {
+        if at.item.kind != ItemKind::Graphic || (!changed && self.read_again(&at.library).is_none_or(|file| file.stored(&at.item) != self.stored(at)))
+        {
             return Ok(());
         }
         let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item)) else { return Ok(()) };
-        let files = g.linked_files.iter().filter(|file| changed || self.unwritten.contains(*file));
-        let written: Vec<(String, Result<()>)> = files.map(|file| (file.clone(), self.write_linked(file, &g.data))).collect();
-        let mut result = Ok(());
-        for (file, r) in written {
-            if r.is_ok() {
-                self.unwritten.remove(&file);
-            } else {
-                self.unwritten.insert(file);
-                result = r;
-            }
-        }
-        result
-    }
-
-    /// Add the linked files that `file`, the library file as another program left it, gives graphic `at`: a save
-    /// would take them from it.
-    pub(super) fn take_links(&mut self, at: &EditedItem, file: &Library) {
-        let of = |lib: &Library| lib.graphics.iter().position(|g| at.item.kind == ItemKind::Graphic && g.id == at.item.item);
-        let Some(theirs) = of(file).and_then(|i| file.graphics.get(i)) else { return };
-        if let Some((_, lib)) = self.libs.iter_mut().find(|(id, _)| *id == at.library)
-            && let Some(g) = of(lib).and_then(|i| lib.graphics.get_mut(i))
-        {
-            g.linked_files.clone_from(&theirs.linked_files);
-        }
-        self.drop_shared_links();
+        // One that fails does not keep the others from being written.
+        g.linked_files.iter().map(|file| self.write_linked(file, &g.data)).fold(Ok(()), Result::and)
     }
 }
 
@@ -215,11 +268,25 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String)
     let lib = s.libraries.get(&id).ok_or_else(|| bad(cmd, format!("no library `{id}`")))?;
     let g = lib.graphics.iter().find(|g| g.id == item).or_else(|| lib.graphics.iter().find(|g| g.name == item));
     let g = g.ok_or_else(|| bad(cmd, format!("the library has no item `{item}`")))?;
-    let (key, name, data) = (g.id.clone(), g.name.clone(), g.data.clone());
+    let key = g.id.clone();
     if !s.libraries.can_link() {
         let why = "a graphic can be placed linked only where libraries are kept in a folder: the web app and sessions without a window have none";
         return Err(bad(cmd, why));
     }
+    // Another window may have linked the graphic, or saved newer art, since the library was read here.
+    let at = EditedItem { library: id.clone(), item: ItemRef { kind: ItemKind::Graphic, item: key.clone() } };
+    let differ = s.libraries.changed_in_file(&at).map_err(|_| bad(cmd, "the library's file can't be read"))?;
+    if !differ.is_empty() {
+        // As a save does: one from here on would write over the other window's change.
+        for item in &differ {
+            end_edits(s, &item.library, Some(&item.item));
+        }
+        let why = "items open for editing were changed or deleted in the library's file, which was read again: save their documents to files of their own to keep them, and place the graphic again";
+        return Err(bad(cmd, why));
+    }
+    let g = s.libraries.get(&id).and_then(|lib| lib.graphics.iter().find(|g| g.id == key));
+    let g = g.ok_or_else(|| bad(cmd, format!("the library has no item `{item}`")))?;
+    let (name, data) = (g.name.clone(), g.data.clone());
     let (file, new) = match g.linked_files.first() {
         Some(file) => (file.clone(), false),
         None => (new_file_name(&name, &data), true),

@@ -283,8 +283,6 @@ pub struct Libraries {
     saves: u64,
     /// The value of `saves` after the last save of each item.
     saved_at: HashMap<EditedItem, u64>,
-    /// The linked graphics' files that a save of their graphic could not write.
-    unwritten: HashSet<String>,
 }
 
 impl Libraries {
@@ -348,7 +346,7 @@ impl Libraries {
     /// over what another program put in it.
     fn changed_in_file(&mut self, at: &EditedItem) -> Result<Vec<EditedItem>> {
         let Some(path) = self.path(&at.library) else { return Ok(vec![]) };
-        let Some(file) = read_library(&path) else {
+        let Some(file) = self.read_again(&at.library) else {
             return match std::path::Path::new(&path).try_exists() {
                 Ok(false) => Ok(vec![]),
                 _ => Err(EngineError::Other(
@@ -358,7 +356,6 @@ impl Libraries {
             };
         };
         if file.stored(&at.item) == self.stored(at) {
-            self.take_links(at, &file);
             return Ok(vec![]);
         }
         // Another graphic with a new name only keeps its document: read again here, it has that name.
@@ -367,7 +364,6 @@ impl Libraries {
         if let Some((_, lib)) = self.libs.iter_mut().find(|(id, _)| *id == at.library) {
             *lib = file;
         }
-        self.drop_shared_links();
         self.changed();
         Ok(changed)
     }
@@ -517,7 +513,7 @@ impl Libraries {
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
-    /// undone.
+    /// undone. Its graphics first get the linked files that its file gives them ([`Libraries::refresh_links`]).
     fn change<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
         self.change_noting(id, f).map(|(r, _)| r).map_err(|e| e.error)
     }
@@ -526,6 +522,7 @@ impl Libraries {
     /// the file.
     fn change_noting<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> std::result::Result<(T, Unflushed), WriteFailed> {
         let i = self.libs.iter().position(|(i, _)| i == id).ok_or_else(|| EngineError::Other(format!("no library `{id}`")))?;
+        self.refresh_links(id);
         let before = self.libs.get(i).map(|(_, l)| l.clone()).unwrap_or_default();
         let r = match self.libs.get_mut(i) {
             Some((_, lib)) => f(lib),
@@ -546,6 +543,7 @@ impl Libraries {
     /// would bring the library back, or lead nowhere. The links go first: after an error the library is
     /// still there, to be deleted again. The link that a file of another library here has become stays.
     fn delete(&mut self, id: &str) -> Result<()> {
+        self.refresh_links(id);
         if let Some(path) = self.path(id) {
             for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
                 remove_file(&link)?;
@@ -2587,6 +2585,9 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     if wanted.is_empty() {
         return Err(bad(cmd, "missing `items`"));
     }
+    if leave {
+        s.libraries.refresh_links(&from);
+    }
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let mut items = lib.picked(&refs);
@@ -2596,6 +2597,7 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let picked: Vec<ItemRef> = items.items().map(|(kind, key, _)| ItemRef { kind, item: key.to_string() }).collect();
     // The file is written also when `to` has every item already: another program may have changed it.
     let links: Vec<Vec<String>> = items.graphics.iter().map(|g| g.linked_files.clone()).collect();
+    let moved_links = links.concat();
     let ((got, handed), unflushed) = s
         .libraries
         .change_noting(&to, |lib| {
@@ -2617,6 +2619,7 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
         if let Err(WriteFailed { left, error }) = left {
             // The file they were in is damaged: the file of `to` is the one that holds them.
             if left == Left::Damaged {
+                s.libraries.forget_files(&from, &moved_links);
                 return Err(error);
             }
             // They stay where they were: what `to` got goes again. When that fails too, both keep them.
@@ -2629,6 +2632,9 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
                 lib.give_back_links(&handed);
                 Ok(())
             });
+            if taken_back.is_err() {
+                s.libraries.forget_files(&to, &moved_links);
+            }
             return Err(match taken_back {
                 // The second error names the copies of the file of `to`.
                 Err(WriteFailed { left: Left::Damaged, error: damage }) => EngineError::Other(format!("{error}; {damage}")),

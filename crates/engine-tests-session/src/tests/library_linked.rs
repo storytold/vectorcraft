@@ -188,7 +188,84 @@ fn a_linked_file_that_could_not_be_written_is_written_by_the_next_save() {
     assert_eq!(saved["warnings"].as_array().unwrap().len(), 1, "{saved}");
     std::fs::remove_dir(&file).unwrap();
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
-    assert!(file.is_file());
+    let art = std::fs::read(&file).unwrap();
+
+    // Also after a restart, when the file still has the old art.
+    std::fs::write(&file, b"old").unwrap();
+    let mut s = session(&dir);
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+}
+
+/// Two windows that read the library before the graphic was linked place the same file.
+#[test]
+fn two_sessions_place_one_linked_file() {
+    let dir = TempDir::new("library-linked-two");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    let place = json!({"kind": "graphic", "item": g, "place": "linked"});
+    let mut other = session(&dir);
+    run(&mut other, "library.use", place.clone());
+    run(&mut s, "library.use", place.clone());
+    assert_eq!(files(&dir).len(), 1);
+    widen(&mut s, "Brand", &g);
+    for s in [&mut s, &mut other] {
+        assert_eq!(status(s), "modified");
+    }
+
+    // The other window has the old art: it reads the library again before it places the graphic.
+    let art = std::fs::read(&files(&dir)[0]).unwrap();
+    run(&mut other, "library.use", place.clone());
+    assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
+
+    // With the graphic open for editing there, it says that the document has another drawing now.
+    run(&mut other, "library.editGraphic", json!({"item": g}));
+    widen(&mut s, "Brand", &g);
+    let art = std::fs::read(&files(&dir)[0]).unwrap();
+    let e = other.execute("library.use", &place).unwrap_err().to_string();
+    assert!(e.contains("place the graphic again"), "{e}");
+    run(&mut other, "library.use", place);
+    assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
+}
+
+/// A window that read the library before another one linked, edited, moved or deleted a graphic does not undo
+/// that with its own changes.
+#[test]
+fn an_older_copy_of_the_library_leaves_the_links_alone() {
+    let dir = TempDir::new("library-linked-stale");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    add(&mut s, "Other", 30.0);
+    let mut stale = session(&dir);
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    run(&mut stale, "library.renameItem", json!({"library": "Brand", "kind": "graphic", "item": "Other", "name": "Another"}));
+    let mut fresh = session(&dir);
+    widen(&mut fresh, "Brand", &g);
+    assert_eq!(status(&mut s), "modified", "a change of another item keeps the link");
+
+    // A save without changes does not write the art from before.
+    let art = std::fs::read(&files(&dir)[0]).unwrap();
+    run(&mut stale, "library.editGraphic", json!({"library": "Brand", "item": g}));
+    run(&mut stale, "document.save", json!({}));
+    assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
+
+    // The graphic is in Client by now: the file is that one's.
+    for delete in [json!(["library.removeItem", {"library": "Brand", "kind": "graphic", "item": g}]), json!(["library.delete", {"library": "Brand"}])]
+    {
+        let mut stale = session(&dir);
+        if delete[0] == "library.removeItem" {
+            run(&mut fresh, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+        }
+        run(&mut stale, delete[0].as_str().unwrap(), delete[1].clone());
+        assert_eq!(files(&dir).len(), 1, "{delete}");
+    }
+    let mut fresh = session(&dir);
+    widen(&mut fresh, "Client", "Logo");
+    assert_ne!(std::fs::read(&files(&dir)[0]).unwrap(), art);
 }
 
 /// A save keeps the linked file that another window gave the graphic since this one read the library.

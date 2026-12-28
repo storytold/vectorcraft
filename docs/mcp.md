@@ -13593,14 +13593,19 @@ or Edit in its context menu, runs it; dragging the graphic to the canvas or Plac
 document linked to a file instead (→ `{kind, ids, linked: true, warning?}`), one undo step. The file is written to
 `Linked Graphics` in the library folder the first time and is the graphic's from then on: a save of the graphic writes it
 again, and the Links panel shows the link as modified or updates it in its bounds, as Preferences › File Handling › Update Links says.
+When the graphic is saved but the file can't be written, `document.save` replies with a warning and the link keeps the
+art from before; the next save writes the file, also when nothing changed since or after a restart.
 `links.*`, exports and Package treat the link as any other. It follows the graphic when the graphic or its library is
 renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
 is moved to another library, also when that library has the same art already: the graphic there then has both files. A
-copy, an export or an import of the graphic has no linked file. Deleting the graphic or its
-library deletes the file, and the link is then missing. `links.editOriginal` opens the library's graphic, as
-`library.editGraphic` does; a file changed in another way is written from the library again by the next save of the graphic
-or Place Linked. Without a library folder (the web app, sessions without a window), and where the automation roots do
-not let the file be read, it is an error that places nothing.
+copy, an export or an import of the graphic has no linked file. Deleting the graphic or its library deletes the file, and
+the link is then missing; the file stays while another library file in the folder names it or any of them can't be read.
+`links.editOriginal` opens the library's graphic, as `library.editGraphic` does. A linked file changed in another way is
+written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
+When another window of the app saved the graphic since the library was read, its art from there is placed; when that
+window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
+counts as not saved and has no item any more, and the next try places the graphic. Without a library folder (the web
+app, sessions without a window), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
 applying it, so no text needs to be selected: a document style of that name with the same attributes is reused
