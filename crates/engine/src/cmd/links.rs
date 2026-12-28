@@ -3868,7 +3868,7 @@ fn link_mut(n: &mut Node) -> Option<&mut LinkInfo> {
 }
 
 /// The DCS file `bytes` that a placed document links, read for output as an image of its plates.
-pub(super) fn read_placed_plates(bytes: &[u8], link: LinkInfo) -> Result<FileRead> {
+pub(super) fn read_placed_plates(bytes: &Arc<Vec<u8>>, link: LinkInfo) -> Result<FileRead> {
     let img = linked_image(bytes, Some(&link.path), None)?;
     rename_link_image((link, img))
 }
