@@ -572,32 +572,46 @@ fn added_paint(from: &TrapSource, into: &TrapSource, o: &TrapOptions) -> Option<
 }
 
 /// `band`, a trap painted with `paint` that lies on source `into`, without what lies on sources below
-/// `into` that show through it and have more of an ink than the trap.
-fn clear_of_inks_below(mut band: PathData, paint: &Paint, spot: bool, sources: &[TrapSource], into: usize) -> PathData {
-    let Some(over) = sources.get(into).filter(|s| s.overprint) else { return band };
-    let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
-    let keeps = |s: &TrapSource| {
-        let inks = Inks::of(&s.fill, s.spot);
-        matches!(s.fill, Paint::Solid { .. }) && !s.fill.is_registration() // A gradient or pattern can have any ink.
-            // The inks of `into` itself take the place of the same ones below it.
-            && trap.process.iter().zip(inks.process).zip(own.process).all(|((ink, there), own)| *ink <= SAME_INK || own > SAME_INK || there <= ink + SAME_INK)
-            && !trap.spot.is_some_and(|(name, tint)| inks.spot.is_some_and(|(there, amount)| there == name && amount > tint + SAME_INK))
-    };
-    // Where the art below still shows, from the top down.
-    let mut shows = band.clone();
-    let near = |s: &&TrapSource| s.path.bounds().zip(band.bounds()).is_some_and(|(a, b)| a.overlaps(b));
+/// `into` that show through it and have more of an ink than the trap. `None` when the cuts take more steps
+/// than a check of a 3D effect has left.
+fn clear_of_inks_below(mut band: PathData, paint: &Paint, spot: bool, sources: &[TrapSource], into: usize) -> Option<PathData> {
+    let Some(over) = sources.get(into).filter(|s| s.overprint) else { return Some(band) };
+    let bounds = band.bounds();
+    let near = |s: &&TrapSource| s.path.bounds().zip(bounds).is_some_and(|(a, b)| a.overlaps(b));
     let below: Vec<&TrapSource> = sources.iter().take(into).rev().filter(|s| !s.fill.is_none() && finite(&s.path)).filter(near).collect();
-    for below in below {
-        let less = |a: &PathData, b: &PathData, rule| po::boolean(a, FillRule::NonZero, b, rule, po::BoolOp::Difference);
-        if !keeps(below) {
-            let hit = po::boolean(&shows, FillRule::NonZero, &below.path, below.rule, po::BoolOp::Intersect);
-            band = less(&band, &hit, FillRule::NonZero);
+    let cut = |a: &PathData, b: &PathData, rule, op| spend_boolean_work([a, b]).then(|| po::boolean(a, FillRule::NonZero, b, rule, op));
+    let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
+    // How much of an ink another fill has: the process ink `Ok(i)`, or the spot ink of the trap.
+    let amount = |of: &Inks, ink: Result<usize, &str>| match ink {
+        Ok(i) => of.process.get(i).copied().unwrap_or_default(),
+        Err(name) => of.spot.filter(|(there, _)| *there == name).map_or(0.0, |(_, amount)| amount),
+    };
+    for ink in (0..4).map(Ok).chain(trap.spot.map(|(name, _)| Err(name))) {
+        let most = amount(&trap, ink);
+        // An ink of `into` itself takes the place of the same one below it.
+        if most <= SAME_INK || amount(&own, ink) > SAME_INK {
+            continue;
         }
-        if !below.overprint {
-            shows = less(&shows, &below.path, below.rule);
+        // Where the ink of the art below still shows, from the top down.
+        let mut shows = band.clone();
+        for s in &below {
+            if shows.is_empty() || band.is_empty() {
+                break;
+            }
+            // A gradient or pattern can have any amount of it.
+            let known = matches!(s.fill, Paint::Solid { .. }) && !s.fill.is_registration();
+            let there = if known { amount(&Inks::of(&s.fill, s.spot), ink) } else { f32::INFINITY };
+            if there > most + SAME_INK {
+                let hit = cut(&shows, &s.path, s.rule, po::BoolOp::Intersect)?;
+                band = cut(&band, &hit, FillRule::NonZero, po::BoolOp::Difference)?;
+            }
+            // It hides the ink below it when it has some itself, and all of them when it doesn't overprint.
+            if !s.overprint || there > SAME_INK {
+                shows = cut(&shows, &s.path, s.rule, po::BoolOp::Difference)?;
+            }
         }
     }
-    band
+    Some(band)
 }
 
 /// The paint of a trap that spreads the fill `p`, and its opacity.
@@ -844,7 +858,8 @@ fn woven_traps_between(
         }
         let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
         if let Some(paint) = &added {
-            band = clear_of_inks_below(band, paint, sources[from].spot, sources, into);
+            let Some(clear) = clear_of_inks_below(band, paint, sources[from].spot, sources, into) else { return Err(TrapFailure::TooManyPairs) };
+            band = clear;
         }
         if o.remove_redundant {
             band = po::remove_redundant_points(&band, o.precision);
@@ -912,6 +927,17 @@ mod tests {
         // Eight segments of 8 steps, and the corners of each rectangle as pairs of 64.
         assert!(vectorcraft_three_d::geometry_work() - before >= 8 * 8 + 8 * 64);
         assert!(vectorcraft_three_d::within_geometry_work(1, || try_traps(&abutting(), &o)).is_none());
+        // The cuts for what lies below an overprinting object count too.
+        let work = |s: &[TrapSource]| {
+            let before = vectorcraft_three_d::geometry_work();
+            traps(s, &o);
+            vectorcraft_three_d::geometry_work() - before
+        };
+        let mut s = abutting();
+        s.insert(0, src(Rect::new(20.0, 10.0, 80.0, 30.0), Color::cmyk(0.0, 0.0, 1.0, 0.2)));
+        let whole = work(&s);
+        s[2].overprint = true;
+        assert!(work(&s) > whole + 3 * 8 * 8, "the cuts count");
     }
 
     #[test]
@@ -1039,6 +1065,21 @@ mod tests {
         let light = src(Rect::new(0.0, 0.0, 40.0, 40.0), Color::cmyk(0.5, 0.0, 1.0, 0.0));
         let magenta = src(Rect::new(40.0, 0.0, 100.0, 40.0), Color::cmyk(0.1, 1.0, 0.0, 0.0));
         assert_eq!(traps(&[ground, light, TrapSource { overprint: true, ..magenta }], &o).len(), 1);
+        // So does a spot ink, and one that another overprinting object between them has.
+        let red = |r: Rect, tint| TrapSource {
+            fill: Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0).tinted(tint), swatch: Some("Red".into()), tint },
+            spot: true,
+            ..src(r, cyan)
+        };
+        let page = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let right = Rect::new(40.0, 0.0, 100.0, 40.0);
+        let left = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let light = TrapSource { overprint: true, ..red(right, 0.2) };
+        assert_eq!(traps(&[red(page, 1.0), red(left, 1.0), light], &TrapOptions { reverse: true, ..o }).len(), 1);
+        let pale = TrapSource { overprint: true, ..src(right, Color::cmyk(0.0, 0.0, 0.1, 0.0)) };
+        let ground = src(right, yellow());
+        let t = traps(&[ground, pale, src(left, yellow()), over.clone()], &o);
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(2, 3)], "the pale yellow has replaced the full one");
         // The yellow beside it traps, but not where another yellow lies under it.
         let half = src(Rect::new(40.0, 20.0, 100.0, 40.0), yellow());
         let t = traps(&[half, src(Rect::new(0.0, 0.0, 40.0, 40.0), yellow()), over], &o);
