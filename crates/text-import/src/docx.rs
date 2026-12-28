@@ -324,7 +324,6 @@ fn package_error(cmd: &str, e: ReadError) -> EngineError {
         match e {
             ReadError::NotZip => "not a Word document: it isn't a ZIP package".to_string(),
             ReadError::TooManyFiles => "the Word document's package has too many files".to_string(),
-            ReadError::Zip64 => "the Word document's package uses ZIP64 records, which VectorCraft doesn't read".to_string(),
             ReadError::Encrypted(name) => format!("`{name}` in the Word document is encrypted"),
             ReadError::Method(name, m) => format!("`{name}` in the Word document uses compression method {m}, which VectorCraft doesn't read"),
             ReadError::TooLarge(name) => {

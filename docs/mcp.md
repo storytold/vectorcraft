@@ -22040,8 +22040,8 @@ margin.
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/notes.txt","text":{"removeLineReturns":true,"removeParagraphReturns":true}}}}
 ```
 
-A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. A `.docx`
-package that requires ZIP64 records, such as one over 4 GiB, is refused. The limits on text, paragraphs, runs of one
+A text, RTF or Word file, placed or opened with `document.open`, can be as long as the free memory allows. This
+includes a `.docx` package with ZIP64 records, such as one with more than 65,535 files or, in 64-bit builds, one over 4 GiB. The limits on text, paragraphs, runs of one
 formatting, list markers and automatic numbers given below are for each 4 MiB of the file, begun or whole, and so are
 those of a `.doc` file's streams and of the records of all its drawings, while the 256 records that one shape can have
 are the same for a file of any length. For a `.docx` document, the text limits are for each 4 MiB of its XML
@@ -22820,7 +22820,8 @@ Locate… picker is open, and takes the drawing it gave. The dialog reads locate
 opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
 dialog at once. A change to the layout or a located file starts its preview at once; a preview of earlier choices still
-running is canceled, and while one ends, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
+running is canceled, and while two of those end, the new preview waits for one of them. OK waits for the preview when a drawing over
+64 MiB opens from disk at a fixed scale or with a layout that it lacks, so an error keeps the dialog open. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
 the preview reads the references on the UI thread, and Cancel and Escape wait
 for that read.
 

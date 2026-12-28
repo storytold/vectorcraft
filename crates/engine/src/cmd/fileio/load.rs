@@ -2682,6 +2682,7 @@ impl InkFile {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let file = match file {
             FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            _ if !has_room_to_keep(file) => None,
             _ => match file.whole() {
                 Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),
                 Err(SourceError::Memory) => None,
@@ -2690,6 +2691,35 @@ impl InkFile {
         };
         Ok(Some(Self { name: name.to_owned(), file, rest, inks }))
     }
+}
+
+/// Whether all of `file` can be read into memory to be decoded again. One on disk past the limit of one chunk
+/// of a FreeHand drawing, the largest file that is kept, needs free memory for that where it is known.
+fn has_room_to_keep(file: FileSource<'_>) -> bool {
+    let FileSource::File(on_disk) = file else { return true };
+    on_disk.is_held_whole()
+        || file.len() <= vectorcraft_freehand::Limits::default().max_input as u64
+        || vectorcraft_doc::source::free_memory().is_none()
+        || need_memory(file.len()).is_ok()
+}
+
+/// A large file on disk is kept for a second decoding only where there is the memory for all of it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn a_large_file_is_kept_to_decode_again_only_in_free_memory() {
+    use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, with_free};
+
+    let dir = vectorcraft_testkit::TempDir::new("keep-large");
+    let limit = vectorcraft_freehand::Limits::default().max_input as u64;
+    let on_disk = |len: u64| {
+        let path = dir.join(&format!("{len}.fh11"));
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        OpenFile::open(&path).unwrap()
+    };
+    let (small, large) = (on_disk(limit), on_disk(limit + 1));
+    let kept = |file: &OpenFile, free| with_free(Some(free), None, || has_room_to_keep(FileSource::File(file)));
+    let enough = SPARE_MEMORY + limit + 1;
+    assert_eq!([kept(&large, enough - 1), kept(&large, enough), kept(&small, 0)], [false, true, true]);
 }
 
 /// Whether a second read of the file at `document` loses decoded artwork or substitutes a different file for a link
