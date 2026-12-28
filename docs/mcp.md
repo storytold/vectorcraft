@@ -1399,6 +1399,9 @@ the suite) keep the agent to the folders you give it:
   or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
   `file.close` or `file.closeAll` counts as the person's, so what it closes is listed. A document that a person asks to
   close while a request's own close waits for a file is listed too.
+  A document that `library.editGraphic` or `library.editText` opened saves to its library item again. When the item was
+  deleted since the close, or another document has it open for editing or saved to it since, the reopened one no longer
+  does: it counts as one that was never saved, and the status bar and the reply's `warnings` say so.
   When the document's file is open in a tab already, that tab comes to the front and the reply is `document.activate`'s;
   the closed one stays on the list when its contents are still kept and it had unsaved changes or the file has changed.
   While the file is still being opened the reply is `null`. When the file has changed on disk since and the closed version
