@@ -23,6 +23,7 @@ mod delete_keeps_joined;
 mod double_click_adds_anchor;
 mod drag_tool_switch;
 mod draw2;
+mod draw_from_path_ends;
 mod ease_arc_ends;
 mod fill_area;
 mod guide_clipboard;

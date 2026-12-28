@@ -349,7 +349,7 @@ tools opens its dialog too (nothing happens without a selection for the first se
 at their reference point. For `lineSegment`, `arc`, `rectangularGrid`, `polarGrid` and `ellipse` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` with the options changed in the dialog and draws nothing; the next drag with the tool and its click dialog use the values
-(the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
+(the line's `fillLine`, the line's and the arc's `join`, which only the tool's Tool Options have, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
 `reference` is an index from 0 to 8, row by row from the top left). The ellipse's has `anchors` and `live` without the
 click dialog's `width` and `height`; `live` holds the `keepEllipseAnchorsLive` preference and the arc's `easeEnds` the
 `easeArcEnds` preference, and OK runs `prefs.set` for them when they changed. For `typeOnPath` and
@@ -1478,7 +1478,8 @@ keeps: `fidelity` (screen pixels for the Pencil, Paintbrush and Smooth, the same
 Paintbrush, Blob Brush; on by default for the Pencil and Paintbrush and off for the Blob Brush, and while it is off
 the path a stroke draws, continues or merges into is not selected afterwards), `mergeOnlySelection` (Blob Brush;
 off by default, and while it is on a stroke merges only with selected blobs), `closeWithin` and `editWithin`
-(screen pixels, 0 turns it off; Pencil, Paintbrush), `size` (pt; Blob Brush, Eraser), and `angle`
+(screen pixels, 0 turns it off; Pencil, Paintbrush), `join` (Join to Open Path Ends: true or false, off by default;
+Pencil, Paintbrush), `size` (pt; Blob Brush, Eraser), and `angle`
 (°, −180 to 180; 0) and `roundness` (%, 0 to 100 for the Blob Brush, where 0 is drawn as 0.1, and 1 to 100 for
 the Eraser; 100) of the tip (Blob Brush, Eraser); the tip keeps its angle on the page along a stroke, unless `angleMode` varies it. `sizeMode` and
 `sizeVariation` (pt, 0 to 1000), `angleMode` and `angleVariation` (°, 0 to 180), and `roundnessMode` and

@@ -422,7 +422,7 @@ impl BrushPaintTool {
     /// hidden stroke counts: it keeps the brush and the samples for when it is shown.
     fn released_brush(&self, cx: &ToolContext, continued: Option<NodeId>) -> Option<Arc<Brush>> {
         let lookup = BrushLookup::default();
-        let chosen = self.chosen_brush(cx, &lookup);
+        let chosen = if self.inner.keeps_look() { None } else { self.chosen_brush(cx, &lookup) };
         let stroke = if let Some(id) = continued {
             // A compound's brush paints the compound, while the samples go on its member path.
             if cx.doc.parent_of(id).and_then(|p| cx.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
@@ -473,6 +473,10 @@ impl BrushPaintTool {
     }
     fn map(&self, cx: &ToolContext, acts: Vec<Action>) -> Vec<Action> {
         if !acts.iter().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")) {
+            return acts;
+        }
+        // A path that Join to Open Path Ends continues or joins keeps the stroke it has.
+        if self.inner.keeps_look() {
             return acts;
         }
         let Some(b) = self.brush_name(cx) else { return acts };

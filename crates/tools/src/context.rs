@@ -400,6 +400,9 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Ease Arc Ends Toward the Chord, the preference `shape.arc` draws with
+    /// ([`crate::draw2::ease_arc_ends`]).
+    pub ease_arc_ends: bool,
     /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.

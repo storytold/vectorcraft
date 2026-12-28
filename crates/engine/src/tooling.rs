@@ -1116,6 +1116,7 @@ impl Session {
             slices_hidden: self.menu.slices_hidden,
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
+            ease_arc_ends: self.prefs.ease_arc_ends,
             select_new_art: self.prefs.select_newly_drawn_objects,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,

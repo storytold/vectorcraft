@@ -79,6 +79,7 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod join_ends;
 mod kept_patterns;
 mod readout;
 mod swatch_place;
@@ -1147,6 +1148,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            ease_arc_ends: false,
             select_new_art: true,
             select_width_edited_paths: false,
             width_start_arrow: false,

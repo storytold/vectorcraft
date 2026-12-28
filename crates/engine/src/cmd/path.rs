@@ -1962,8 +1962,28 @@ fn join_point_between(anchors: &mut Anchors, ai: usize, prev: Option<usize>, nex
     }
 }
 
+/// How joining paths affects the anchor where they meet.
+#[derive(Clone, Copy)]
+pub(super) enum JoinKind {
+    /// Keeps the anchor kind.
+    Keep,
+    /// Makes the anchor smooth for `true` or a corner for `false` and adjusts its handles.
+    Adjust(bool),
+    /// Sets the anchor kind from its handles without moving them.
+    FromHandles,
+}
+
+impl JoinKind {
+    /// Sets the kind from the merged handles without moving them when requested.
+    fn classify(self, anchor: &mut Anchor) {
+        if matches!(self, Self::FromHandles) {
+            *anchor = Anchor::with_handles(anchor.p, anchor.h_in, anchor.h_out);
+        }
+    }
+}
+
 /// Close subpath `si` of path `id`, merging coincident endpoints if present.
-fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Option<bool>) -> Result<()> {
+fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: JoinKind) -> Result<()> {
     let path = path_mut(d, id)?;
     let sp = path.subpaths.get_mut(si).filter(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?;
     if sp.anchors.len() > 2
@@ -1972,8 +1992,9 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
         && let Some(first) = sp.anchors.first_mut()
     {
         first.h_in = last.h_in;
+        join_kind.classify(first);
         sp.closed = true;
-        if let Some(smooth) = join_kind {
+        if let JoinKind::Adjust(smooth) = join_kind {
             join_point(sp, 0, smooth);
         }
     }
@@ -1983,7 +2004,7 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
 
 /// Close subpath `si` of path `id`, which a join left open, when its two ends lie on one another
 /// with another anchor between them. An open path whose ends are apart stays open.
-fn close_where_ends_meet(d: &mut Document, id: NodeId, si: usize, join_kind: Option<bool>) -> Result<()> {
+fn close_where_ends_meet(d: &mut Document, id: NodeId, si: usize, join_kind: JoinKind) -> Result<()> {
     let meets = d.node(id).and_then(Node::path_data).and_then(|p| p.subpaths.get(si)).is_some_and(|sp| {
         !sp.closed
             && sp.anchors.len() > 2
@@ -1993,7 +2014,7 @@ fn close_where_ends_meet(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
 }
 
 /// Join subpaths `sa` and `sb` in the same path node `id`.
-fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     if sa == sb {
         return close_subpath_in_node(d, id, sa, join_kind);
     }
@@ -2016,10 +2037,11 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
         let first = y.anchors.remove(0);
         if let Some(l) = x.anchors.last_mut() {
             l.h_out = first.h_out;
+            join_kind.classify(l);
         }
     }
     x.anchors.extend(y.anchors);
-    if let Some(smooth) = join_kind {
+    if let JoinKind::Adjust(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
     }
     if sa > sb {
@@ -2040,12 +2062,13 @@ fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize),
 pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.join";
     let drawing = switch_or(p, "drawing", false, C)?;
-    let join_kind = match p.get("to").map(Value::as_str) {
+    let adjust_kind = match p.get("to").map(Value::as_str) {
         None => None,
         Some(Some("smooth")) => Some(true),
         Some(Some("corner")) => Some(false),
         Some(_) => return Err(bad(C, "`to` must be \"corner\" or \"smooth\"")),
     };
+    let join_kind = adjust_kind.map_or(JoinKind::Keep, JoinKind::Adjust);
     let subpaths = match p.get("subpaths") {
         None => None,
         Some(v) => match v.as_array().and_then(|a| {
@@ -2165,7 +2188,7 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
                 .subpaths
                 .iter_mut()
                 .zip(&masks)
-                .map(|(sp, mask)| merge_coincident(sp, |ai| mask.get(ai).copied().unwrap_or(false), join_kind))
+                .map(|(sp, mask)| merge_coincident(sp, |ai| mask.get(ai).copied().unwrap_or(false), adjust_kind))
                 .sum();
             if n > 0 {
                 merged.push((*id, path));
@@ -2314,7 +2337,7 @@ fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, u
 
 /// Join the open subpaths `open_subs` as one undo step: close a single one, join two at the `ends`
 /// asked for (as [`join_two`] takes them), else the nearest ends first until one is left.
-fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: Option<bool>) -> Result<Value> {
+fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
     if open_subs.len() > MAX_JOINED_SUBPATHS {
         return Err(bad("path.join", too_many_to_join()));
     }
@@ -2351,7 +2374,7 @@ fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Op
 /// Join open subpaths, always the two whose ends lie nearest each other, until one is left, and
 /// close that one when its own ends lie on one another. `open_subs` lists `(node, subpath)` pairs.
 /// Returns the node holding the result (or its compound).
-fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind: Option<bool>) -> Result<NodeId> {
+fn join_nearest(d: &mut Document, mut open_subs: Vec<(NodeId, usize)>, join_kind: JoinKind) -> Result<NodeId> {
     let err = || EngineError::Other("join needs open paths".into());
     let ends_of = |d: &Document, (id, si): (NodeId, usize)| {
         let path = d.node(id).and_then(Node::path_data).ok_or(EngineError::NoNode(id))?;
@@ -2492,7 +2515,7 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
 }
 
 /// Join path `b` into path `a` along the specified subpaths and orientations.
-fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
     let pa = path_mut(d, a)?;
     let mut x = pa.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
@@ -2513,10 +2536,11 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
         let first = y.anchors.remove(0);
         if let Some(l) = x.anchors.last_mut() {
             l.h_out = first.h_out;
+            join_kind.classify(l);
         }
     }
     x.anchors.extend(y.anchors);
-    if let Some(smooth) = join_kind {
+    if let JoinKind::Adjust(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
     }
     if let Some(sub) = pa.subpaths.get_mut(sa) {
@@ -2546,7 +2570,7 @@ pub(super) fn join_pair(
     (a, sa): (NodeId, usize),
     (b, sb): (NodeId, usize),
     r: (bool, bool),
-    join_kind: Option<bool>,
+    join_kind: JoinKind,
 ) -> Result<NodeId> {
     if a == b {
         join_subpaths_in_node(d, a, (sa, sb), r, join_kind)?;
@@ -2563,7 +2587,7 @@ fn join_ends(
     (a, sa): (NodeId, usize),
     (b, sb): (NodeId, usize),
     r: (bool, bool),
-    join_kind: Option<bool>,
+    join_kind: JoinKind,
     named: bool,
 ) -> Result<NodeId> {
     let joined = join_pair(d, (a, sa), (b, sb), r, join_kind)?;
@@ -2609,10 +2633,21 @@ pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeI
     found.map(|(end, _)| end)
 }
 
+/// Whether `end`, given as [`open_end_at`] gives one, is an end that it could find at `at`: of an open
+/// subpath of an editable path that is not a guide and, in isolation mode (`scope`), is inside the
+/// isolated node.
+pub(super) fn is_open_end_at(d: &Document, scope: Option<NodeId>, (id, si, at_first): (NodeId, usize, bool), at: Point) -> bool {
+    let Some(NodeKind::Path { path, guide: false, .. }) = d.node(id).map(|n| &n.kind) else { return false };
+    let ends = path.subpaths.get(si).filter(|sp| !sp.closed).and_then(end_points);
+    ends.is_some_and(|(first, last)| if at_first { first } else { last }.distance(at) < 1e-6)
+        && d.is_editable(id)
+        && scope.is_none_or(|s| d.ancestry(id).unwrap_or_default().contains(&s))
+}
+
 /// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
 /// (its first anchor when `arc_at_start`), with `arc` added there: one subpath running the way
 /// `sp` runs. The anchor where they meet is `sp`'s, with its handle on the arc's side taken from
-/// the arc.
+/// the arc; it is smooth when its two handles then lie on one line, and a corner otherwise.
 fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> SubPath {
     let mut arc = arc.clone();
     if arc_at_start == at_first {
@@ -2622,7 +2657,7 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
     if at_first {
         let meet = arc.anchors.pop();
         if let (Some(meet), Some(first)) = (meet, out.anchors.first_mut()) {
-            first.h_in = meet.h_in;
+            *first = Anchor::with_handles(first.p, meet.h_in, first.h_out);
         }
         arc.anchors.extend(out.anchors);
         out.anchors = arc.anchors;
@@ -2630,7 +2665,7 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
         if !arc.anchors.is_empty() {
             let meet = arc.anchors.remove(0);
             if let Some(last) = out.anchors.last_mut() {
-                last.h_out = meet.h_out;
+                *last = Anchor::with_handles(last.p, last.h_in, meet.h_out);
             }
         }
         out.anchors.extend(arc.anchors);
@@ -2638,11 +2673,9 @@ fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> Su
     out
 }
 
-/// The arc `arc` joined to the open path ends `start` (at its first anchor) and `end` (at its
-/// last), as [`open_end_at`] gives them, at least one of them. The arc joins the path at `start`
-/// first, keeping that path's direction and look, and then, when `end` is an end of another open
-/// subpath, that subpath joins it as Join joins two paths; when `end` is the other end of the same
-/// subpath, the subpath closes. Returns what to select: the joined path, or its compound path.
+/// Joins an arc to one or both open path ends. It joins at `start` first when given, keeping that
+/// path's direction and appearance. Joining the other end of the same subpath closes it. Each
+/// merged anchor takes its kind from its handles. Returns the joined path or its compound path.
 pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, usize, bool)>, end: Option<(NodeId, usize, bool)>) -> Result<NodeId> {
     let err = || EngineError::Other("join needs open paths".into());
     let ((id, si, at_first), arc_at_start, rest) = match (start, end) {
@@ -2655,7 +2688,7 @@ pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, u
     *sp = splice(sp, at_first, arc, arc_at_start);
     match rest {
         // The arc's far end is the first anchor of the joined subpath when it was added before it.
-        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), None),
+        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), JoinKind::FromHandles),
         None => Ok(compound_or_self(d, id)),
     }
 }
@@ -2758,7 +2791,7 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
                 anchor.translate(mid - anchor.p);
             }
         }
-        sel.set([join_ends(d, (a.0, a.1), (b.0, b.1), r, Some(smooth), named)?]);
+        sel.set([join_ends(d, (a.0, a.1), (b.0, b.1), r, JoinKind::Adjust(smooth), named)?]);
         Ok(())
     })?;
     ok()
