@@ -61,7 +61,8 @@ fn corners_past_the_vanishing_line_take_no_input() {
             // The photo's lower edge is a quarter as long as its upper one, so it vanishes a third of its height above it.
             let quad = [Point::new(0.0, 0.0), Point::new(400.0, 0.0), Point::new(250.0, 200.0), Point::new(150.0, 200.0)];
             d.node_mut(photo).unwrap().extras_mut().image_quad = Some(Box::new(quad));
-            let spec = d.node_mut(mockup).unwrap().extras_mut().mockup.as_mut().unwrap();
+            let mut extras = d.node_mut(mockup).unwrap().extras_mut();
+            let spec = extras.mockup.as_mut().unwrap();
             spec.corners = [Point::new(0.25, -0.5), Point::new(0.5, -0.5), Point::new(0.5, 0.75), Point::new(0.25, 0.75)];
             (spec.placement.y, spec.placement.height) = (0.9, 0.1);
             Ok(())
