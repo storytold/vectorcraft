@@ -778,7 +778,7 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
     assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
 }
 
-/// A fill with a Multiply shadow and a blur is one image, which holds the frame that the shadow
+/// A fill with a blur and then a Multiply shadow is one image, which holds the frame that the shadow
 /// blends with.
 #[test]
 fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
@@ -796,7 +796,7 @@ fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
         t.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
         t.appearance.set_contents_at(1);
         let params = json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100});
-        t.appearance.fill_mut().unwrap().effects = vec![Effect { params, ..shadow() }, blur()];
+        t.appearance.fill_mut().unwrap().effects = vec![blur(), Effect { params, ..shadow() }];
         add(&mut d, t);
 
         assert_pdf_blends_with_blue_frame(&d, what);

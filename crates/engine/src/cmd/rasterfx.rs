@@ -2536,10 +2536,12 @@ mod tests {
     #[test]
     fn a_multiply_fill_passes_its_blend_to_an_image_when_its_shadow_is_blurred() {
         use craft_geom::{Rect, shapes};
-        use vectorcraft_color::BlendMode;
+        use vectorcraft_color::{BlendMode, Color, Paint};
         use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
 
-        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        // Its one painted row is the fill.
+        let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
         let fill = n.appearance.fill_mut().unwrap();
         fill.blend = BlendMode::Multiply;
         fill.effects = vec![
