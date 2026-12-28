@@ -6847,9 +6847,11 @@ through `$`:
   other member of it throws `PlacedItem.file is required` until then. A `PlacedItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/) has `file`, `relink(file)` (`links.relink`), `embed()`
   (`links.embed`), `matrix` and `boundingBox`. A `RasterItem` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItem/)
-  has `bitsPerChannel`, `channels`, `imageColorSpace` and `transparent`, read from the header of its encoded pixels,
-  and `colorizedGrayscale`, `colorize(color)`, `colorants`, `overprint`, `embedded`, `file`, `status`, `matrix` and
-  `boundingBox`. The enumeration values are
+  reads `bitsPerChannel`, `channels` and `transparent` from the encoded image header. For an image with spot inks,
+  `imageColorSpace` uses the stored plates. It returns
+  `ImageColorSpace.Separation` for a single spot plate and `ImageColorSpace.DeviceN` for multiple ink plates that
+  include a spot. Other images get `imageColorSpace` from the header. A `RasterItem` also has `colorizedGrayscale`,
+  `colorize(color)`, `colorants`, `overprint`, `embedded`, `file`, `status`, `matrix` and `boundingBox`. The enumeration values are
   strings such as `"ImageColorSpace.Grayscale"` and `"RasterLinkState.NODATA"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/). VectorCraft's own rules: `file` is assigned
   once, on a `placedItems.add()` result, and is read-only after (`PlacedItem.file is read-only: use relink`). A file
