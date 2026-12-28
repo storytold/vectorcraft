@@ -405,6 +405,13 @@ fn a_gradient_in_a_cmyk_document_looks_as_on_the_canvas() {
             }
         }
     }
+    // The middle, where a mix of the display colors is farthest off.
+    let d = cmyk_page(GradientKind::Linear, vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, GREEN)], |_| ());
+    let (canvas, written) = (render_artboard(&d), render_artboard(&import(&export(&d, &ExportOptions::default())).unwrap()));
+    for x in 40..80 {
+        let (want, got) = (canvas.pixel(x, 40), written.pixel(x, 40));
+        assert!(channel_diff(want, got) <= 3, "{got:?} at {x}, not {want:?}");
+    }
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
         assert_as_on_canvas(&from_warm_ink(kind, "Plain", ColorMode::Cmyk, 0.5), &format!("an ink to a process color, {kind:?}"));
     }

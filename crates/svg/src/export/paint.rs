@@ -233,6 +233,10 @@ fn drawn_in_inks(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradien
         }
         origins.push((at, own.is_some()));
     }
+    // An offset that isn't a number matches none: then every stop is kept.
+    if passed < g.stops.len() {
+        mixed.fill(true);
+    }
     if !mixed.contains(&true) {
         return None;
     }
@@ -827,9 +831,14 @@ impl Writer<'_> {
     /// Note a gradient that shows otherwise in an opacity mask of a CMYK document
     /// ([`shown_gradient`]): the definition it is in serves only art in a mask or only art outside one.
     fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
-        let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
-            && (mixes_spot_inks(self.doc, g, true) || matches!(shown_gradient(self.doc, g, false), Cow::Owned(_)));
-        self.canvas_space.mask_images += usize::from(differs);
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        self.note_mask_mix_of(g, cmyk && matches!(shown_gradient(self.doc, g, false), Cow::Owned(_)));
+    }
+
+    /// [`Self::note_mask_mix`], given whether `g` gets stops for its inks outside a mask of a CMYK document.
+    fn note_mask_mix_of(&mut self, g: &vectorcraft_color::Gradient, in_inks: bool) {
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        self.canvas_space.mask_images += usize::from(cmyk && (in_inks || mixes_spot_inks(self.doc, g, true)));
     }
 
     /// [`Self::note_mask_mix`] for the gradient of `paint`, if it has one.
@@ -916,8 +925,12 @@ impl Writer<'_> {
         };
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
-        self.note_mask_mix(&g.gradient);
         let shown = shown_with_places(self.doc, &g.gradient, self.canvas_space.in_mask);
+        if self.canvas_space.in_mask {
+            self.note_mask_mix(&g.gradient);
+        } else {
+            self.note_mask_mix_of(&g.gradient, shown.is_some());
+        }
         let mixes = shown.is_some();
         // Smooth curves and ink mixes need more precision for their added stops.
         let mut decimals = match (curve.is_empty(), mixes) {
@@ -2271,7 +2284,7 @@ mod mixed_stops_tests {
         own.midpoints = MidpointCurve::Smooth;
         let shown = shown_gradient(&doc, &own, false);
         let mut stops: Vec<_> = shown.expanded_with_midpoints().collect();
-        mark_midpoints(own_places(&doc, &own, false), &mut stops);
+        mark_midpoints(own_places(&own, &mixed_pairs(&doc, &own, false)), &mut stops);
         let marks: Vec<_> = stops.iter().filter(|s| s.0 == 0.5).map(|s| (s.1, s.3)).collect();
         assert_eq!((marks[0], marks[marks.len() - 1]), ((inks[1].1, None), (Color::BLACK, None)), "{marks:?}");
     }

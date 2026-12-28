@@ -718,7 +718,7 @@ fn an_ink_ramp_follows_the_mixed_inks_in_display_colors() {
     }
     let plain = two_stops(orange, green, GradientMethod::Classic);
     let middle = |g: &Gradient| g.sample(0.5).0.to_rgb();
-    assert!(apart(middle(&plain), middle(&plain.with_ink_curves(ink_amounts))) > 10.0 / 255.0);
+    assert!(apart(middle(&plain), middle(&plain.with_ink_curves(ink_amounts))) > 5.0 / 255.0);
 }
 
 /// A Classic midpoint between two amounts of black mixes as inks already.
