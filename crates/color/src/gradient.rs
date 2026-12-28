@@ -474,7 +474,7 @@ impl GradientStop {
     /// The color at 100% that the tints of the linked spot ink are mixed from, for a stop that has
     /// kept its color and link since it was given one ([`TintSource`]).
     pub fn tint_source(&self) -> Option<Color> {
-        self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color).map(|t| t.ink)
+        self.tints.filter(|t| self.swatch.is_some() && t.shown == self.color && matches!(t.ink, Color::Rgb { .. })).map(|t| t.ink)
     }
     /// Give the stop `color`, linked to `link` (a global swatch and tint) or unlinked, without
     /// process plates or a [`TintSource`].

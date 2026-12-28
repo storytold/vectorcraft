@@ -864,8 +864,11 @@ impl Relink {
         Ok(map_swatch_links(&mut d, &mut relink) > 0 || default_paints(&mut paint).any(|p| p.map_links(&mut relink)))
     }
 
-    fn defaults(&self, s: &mut Session) -> Result<()> {
-        map_default_paints(s, &mut |c, l, t| self.apply(c, l, t))
+    fn defaults(&self, s: &mut Session, clear_sources: bool) -> Result<()> {
+        map_default_paints_by(s, &mut |p| {
+            let cleared = clear_sources && clear_stop_sources(p, &self.from);
+            p.map_links(&mut |c, l, t| self.apply(c, l, t)) | cleared
+        })
     }
 }
 
@@ -1377,6 +1380,8 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let ramp_moved = (!own_kind || to != name) && matches!(sw.paint, Paint::Gradient(_));
     let ramp_link = own_kind.then_some(to.as_str());
     let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let keep_source = spot && same_paint;
+    let clear_sources = sw.spot && !keep_source;
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
         let w = d.swatch_mut(&name).ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
         w.name = to.clone();
@@ -1390,13 +1395,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if !spot || !same_paint {
-            d.tint_sources.remove(&name);
-        } else if to != name
-            && let Some(source) = d.tint_sources.remove(&name)
-        {
-            d.tint_sources.insert(to.clone(), source);
-        }
+        edit_tint_source(d, &name, &to, keep_source, clear_sources);
         let mut relinked = map_swatch_links(d, &mut |c, l, t| relink.apply(c, l, t));
         if ramp_moved {
             relinked += relink_ramps(d, &|n| n == name, ramp_link);
@@ -1426,11 +1425,43 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(relinked)
     })?;
-    relink.defaults(s)?;
+    relink.defaults(s, clear_sources)?;
     if ramp_moved {
         map_default_paints_by(s, &mut |p| relink_ramp(p, &|n| n == name, ramp_link))?;
     }
     Ok(json!({"name": to, "relinked": relinked}))
+}
+
+/// Move a retained tint source with its swatch, or clear it and the linked stops' sources.
+fn edit_tint_source(d: &mut Document, from: &str, to: &str, keep: bool, clear_stops: bool) {
+    if !keep {
+        d.tint_sources.remove(from);
+    } else if from != to
+        && let Some(source) = d.tint_sources.remove(from)
+    {
+        d.tint_sources.insert(to.to_string(), source);
+    }
+    if clear_stops {
+        map_all_paints(d, &mut |p| {
+            let Paint::Gradient(g) = p else { return None };
+            let mut p = g.gradient.stops.iter().any(|stop| has_stop_source(stop, from)).then(|| p.clone())?;
+            clear_stop_sources(&mut p, from);
+            Some(p)
+        });
+    }
+}
+
+fn has_stop_source(stop: &GradientStop, name: &str) -> bool {
+    stop.swatch.as_deref() == Some(name) && stop.tints.is_some()
+}
+
+/// Clear the tint sources of gradient stops linked to `name`.
+fn clear_stop_sources(p: &mut Paint, name: &str) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    g.gradient.stops.iter_mut().fold(false, |changed, stop| {
+        let cleared = has_stop_source(stop, name) && stop.tints.take().is_some();
+        changed | cleared
+    })
 }
 
 pub(super) fn swatch_json(sw: &Swatch, group: Option<&str>) -> Value {
@@ -1575,6 +1606,7 @@ pub(super) fn delete_unused_swatches(d: &mut Document) -> Result<(usize, HashSet
     if !d.swatch_groups.is_empty() {
         d.swatch_groups.iter_mut().for_each(|g| g.swatches.retain(&mut keep));
     }
+    drop_tint_sources(d);
     d.swatches_iter().for_each(|w| {
         global.remove(&w.name);
     });
@@ -2067,6 +2099,7 @@ pub(super) fn rewrite_group(
             // Art linked to a Lab spot shows it as the Spot Colors options say.
             let shown = d.linked_color(c, w.spot);
             if w.global && *first {
+                d.tint_sources.remove(&w.name);
                 relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(shown.into()), keep: true });
             } else if !global.contains(&w.name) && d.swatch(&w.name).is_none() {
                 plain.entry(w.name.clone()).or_insert(shown);

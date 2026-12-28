@@ -925,6 +925,23 @@ fn a_named_spot_operator_keeps_its_tint_beside_a_same_named_process_color() {
     assert_eq!(doc.tint_paint("Ink Red", 0.3).and_then(|p| p.color()), Some(INK_RGB.tinted(0.3)));
 }
 
+/// A stop uses the kind of the first definition that makes its named swatch.
+#[test]
+fn a_stop_follows_the_swatch_when_spot_and_process_names_match() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_1 0 1 6 50 100 Bs\n%_{RGB_INK} 0.5 1 4 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    for (first, second, spot, color) in [("Xx", "Xk", true, INK_RGB.tinted(0.5)), ("Xk", "Xx", false, INK_CMYK.tinted(0.5))] {
+        let body =
+            format!("{RGB_INK} 0 1 {first}\n{square}f\n{RGB_INK} 0 1 {second}\n{square}f\nBb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
+        let doc = read_ok(&format!("{CMYK_MODEL}{gradient}{}", layer(&body))).doc;
+        assert_eq!(doc.swatch("Ink Red").unwrap().spot, spot);
+        let Paint::Gradient(g) = fill(&art(&doc)[2]) else { panic!("the third fill is a gradient") };
+        let stop = &g.gradient.stops[0];
+        assert_eq!((stop.swatch.as_deref(), stop.tint, stop.color), (Some("Ink Red"), 0.5, color));
+    }
+}
+
 /// The CMYK values beside a tint of an ink defined in RGB are the tint's own (#15996). They give
 /// neither the tint's color, which is the RGB one mixed with white, nor the ink's, whichever comes first.
 #[test]

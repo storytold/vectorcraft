@@ -111,18 +111,10 @@ impl Palette {
         self.swatches.is_empty() && self.groups.iter().all(|(_, s)| s.is_empty())
     }
 
-    /// The names and colors of the global colors among the swatches, in order.
-    pub fn colors(&self) -> impl Iterator<Item = (String, Color)> {
+    /// The names, colors and spot flags of the global swatches, in order.
+    pub fn colors(&self) -> impl Iterator<Item = (String, Color, bool)> {
         self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter_map(|e| match &e.cell {
-            Cell::Color { color, global: true, .. } => Some((e.name.clone(), *color)),
-            _ => None,
-        })
-    }
-
-    /// The names of the global process colors among the swatches.
-    pub fn process_names(&self) -> impl Iterator<Item = String> {
-        self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter_map(|e| match &e.cell {
-            Cell::Color { global: true, spot: false, .. } => Some(e.name.clone()),
+            Cell::Color { color, global: true, spot } => Some((e.name.clone(), *color, *spot)),
             _ => None,
         })
     }

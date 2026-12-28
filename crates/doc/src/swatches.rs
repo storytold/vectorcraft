@@ -855,7 +855,9 @@ mod tests {
         assert_eq!(g.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), Some(rgb), None], "a stop in another color");
         assert!(!d.source_stops(&mut g), "nothing more to change");
         d.tint_sources = Default::default();
-        assert!(d.source_stops(&mut g) && g.stops.iter().all(|s| s.tints.is_none()), "the source is gone");
+        assert!(d.source_stops(&mut g));
+        assert_eq!(g.stops.len(), 3);
+        assert!(g.stops.iter().all(|s| s.tints.is_none()), "the source is gone");
     }
 
     /// A name stands for its first swatch, which is an ungrouped one before one in a color group.

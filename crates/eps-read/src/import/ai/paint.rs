@@ -138,7 +138,7 @@ pub(super) fn is_registration(name: &str) -> bool {
 /// document ([`Names::cmyk`]) a color defined in RGB takes its CMYK values when the operands have
 /// them. A spot ink at a tint takes those its name has at 100%, or stays in RGB when the file has
 /// none, and shows the tint of its RGB color ([`Named::rgb`]). A global process color scales its CMYK
-/// values. For a gradient stop, `spot` is absent and the name identifies global process colors.
+/// values. For a gradient stop, `spot` is absent and the swatch kind decides.
 fn named(vals: &[V], rgb: Option<bool>, spot: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
     let at = vals.iter().rposition(|v| matches!(v, V::Str(_) | V::Name(_)))?;
     let name = vals.get(at)?;
@@ -314,8 +314,6 @@ pub(super) struct ColorNames {
     brushes: Vec<super::brush::BrushDraft>,
     /// The colors are collected, not the names.
     collect_inks: bool,
-    /// The names of the global process colors, where the colors are collected.
-    process: HashSet<String>,
     /// The head of a pattern or a symbol comes next.
     pattern_head: bool,
     symbol_head: bool,
@@ -349,15 +347,16 @@ enum InkRank {
     BrushColor,
     ArtStop,
     BrushStop,
+    StyleColor,
 }
 
 /// A named color that the art defines.
 #[derive(Clone, Copy)]
 struct ArtInk {
-    color: Color,
     rank: InkRank,
-    /// The RGB color of a spot ink that has one beside `color` ([`Named::rgb`]).
-    rgb: Option<Color>,
+    spot: bool,
+    /// The first color that gives the full ink, with its RGB tint source if present.
+    full: Option<(InkRank, Color, Option<Color>)>,
 }
 
 /// Each named color, by name.
@@ -369,11 +368,19 @@ struct BrushArtInks {
     page: Inks,
 }
 
-/// Keep `ink` for `name` in `inks` unless it has one of the same rank or an earlier one.
+/// Keep the first kind and full color of `name` in swatch order.
 fn keep_ink(inks: &mut Inks, name: &str, ink: ArtInk) {
     match inks.get_mut(name) {
-        Some(kept) if ink.rank < kept.rank => *kept = ink,
-        Some(_) => {}
+        Some(kept) => {
+            if ink.rank < kept.rank {
+                (kept.rank, kept.spot) = (ink.rank, ink.spot);
+            }
+            if let Some(full) = ink.full
+                && kept.full.is_none_or(|old| full.0 < old.0)
+            {
+                kept.full = Some(full);
+            }
+        }
         None => {
             inks.insert(name.to_string(), ink);
         }
@@ -450,12 +457,22 @@ impl ColorNames {
         }
         let mut names = Names::new(self.decoder.encoding);
         names.cmyk = self.decoder.cmyk;
-        names.process = Arc::new(self.process.into_iter().chain(palette.process_names()).collect());
-        names.add_inks(palette.colors());
-        names.add_inks(self.inks.iter().map(|(name, ink)| (name.clone(), ink.color)));
+        let mut kinds = HashMap::new();
+        for (name, _, spot) in palette.colors() {
+            kinds.entry(name).or_insert(spot);
+        }
+        for (name, ink) in &self.inks {
+            kinds.entry(name.clone()).or_insert(ink.spot);
+        }
+        names.process = Arc::new(kinds.into_iter().filter_map(|(name, spot)| (!spot).then_some(name)).collect());
+        names.add_inks(palette.colors().map(|(name, color, _)| (name, color)));
+        names.add_inks(self.inks.iter().filter_map(|(name, ink)| Some((name.clone(), ink.full?.1))));
         if names.cmyk {
             // The palette's go before the art's, and each only with the CMYK color that the name has.
-            let art = self.inks.into_iter().filter_map(|(name, ink)| Some((name, ink.color, ink.rgb?)));
+            let art = self.inks.into_iter().filter_map(|(name, ink)| {
+                let (_, color, rgb) = ink.full?;
+                Some((name, color, rgb?))
+            });
             names.add_sources(palette.sources.iter().cloned().chain(art));
         }
         names
@@ -494,28 +511,21 @@ impl ColorNames {
         self.take(tok, true);
     }
 
-    /// Keep the color of `n`, a gradient stop's when `stop`, in a CMYK document. Where the file gives
-    /// one name several colors, the first by [`InkRank`] is kept, as its swatch does. The tint of an ink
-    /// defined in RGB ([`Named::rgb`]) doesn't give the ink's CMYK color.
+    /// Keep the kind and full color of `n` in swatch order. An RGB-defined spot's tint
+    /// doesn't give the ink's full CMYK color.
     fn define_ink(&mut self, n: &Named, stop: bool) {
-        if self.collect_inks && !stop && !n.spot {
-            self.process.insert(n.name.clone());
-        }
-        if !self.collect_inks
-            || (n.rgb.is_some() && n.tint < 1.0)
-            || !self.decoder.cmyk
-            || self.place == ColorPlace::Styles
-            || (self.place == ColorPlace::BrushArt && self.brush.is_none())
-        {
+        if !self.collect_inks || (self.place == ColorPlace::BrushArt && self.brush.is_none()) {
             return;
         }
-        let rank = match (self.place == ColorPlace::BrushArt, stop) {
-            (false, false) => InkRank::ArtColor,
-            (true, false) => InkRank::BrushColor,
-            (false, true) => InkRank::ArtStop,
-            (true, true) => InkRank::BrushStop,
+        let rank = match (self.place, stop) {
+            (ColorPlace::Art, false) => InkRank::ArtColor,
+            (ColorPlace::BrushArt, false) => InkRank::BrushColor,
+            (ColorPlace::Art, true) => InkRank::ArtStop,
+            (ColorPlace::BrushArt, true) => InkRank::BrushStop,
+            (ColorPlace::Styles, _) => InkRank::StyleColor,
         };
-        keep_ink(&mut self.inks, &n.name, ArtInk { color: n.color, rank, rgb: n.rgb });
+        let full = (self.decoder.cmyk && self.place != ColorPlace::Styles && !(n.rgb.is_some() && n.tint < 1.0)).then_some((rank, n.color, n.rgb));
+        keep_ink(&mut self.inks, &n.name, ArtInk { rank, spot: n.spot, full });
     }
 
     /// [`Self::token`], with the names in the strings of a version 7 pattern's layer when `outer`.
@@ -600,7 +610,6 @@ impl ColorNames {
                         }
                         self.names.extend(inner.names);
                         self.inks = inner.inks;
-                        self.process.extend(inner.process);
                     }
                 }
             }

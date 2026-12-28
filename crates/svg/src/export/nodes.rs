@@ -5292,7 +5292,7 @@ mod stroke_placement_tests {
     fn a_reversed_ramp_of_two_spot_inks_keeps_their_smooth_midpoints() {
         use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Swatch};
 
-        let inks = [("Orange", Color::rgb(1.0, 0.4, 0.0)), ("Navy", Color::rgb(0.0, 0.1, 0.4))];
+        let inks = [("Flame Ink", Color::rgb(1.0, 0.4, 0.0)), ("Midnight Ink", Color::rgb(0.0, 0.1, 0.4))];
         let mut doc = Document::new(100.0, 100.0);
         for (name, color) in inks {
             doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
@@ -5319,8 +5319,8 @@ mod stroke_placement_tests {
         // Halfway between two stops of the first run and of the 51st.
         for at in [0.5 / 300.0, 150.5 / 300.0] {
             let (got, want) = (reversed.gradient.sample(1.0 - at).0.to_rgb(), canvas.sample(at).0.to_rgb());
-            let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max);
-            assert!(off < 0.02, "at {at}: {got:?} is not {want:?}");
+            assert_eq!(got.len(), want.len());
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02), "at {at}: {got:?} is not {want:?}");
         }
     }
 

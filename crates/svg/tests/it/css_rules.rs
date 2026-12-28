@@ -366,15 +366,29 @@ fn very_close_spot_ink_stops_keep_distinct_css_percentages() {
         d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
         GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
     });
-    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
-        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec()))));
+    for (kind, mirrored) in [(GradientKind::Linear, false), (GradientKind::Radial, false), (GradientKind::Conic, false), (GradientKind::Conic, true)]
+    {
+        let mut stops = stops.to_vec();
+        if mirrored {
+            // Both positions round to the same f32 when subtracted from 1.
+            stops[0].offset = 0.100_000_12;
+            stops[1].offset = 0.100_000_16;
+        }
+        let mut g = GradientPaint::new(Gradient::new(kind, stops));
+        if mirrored {
+            g.geom = Some(GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None });
+        }
+        let paint = Paint::Gradient(Box::new(g));
         let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
         let id = add(&mut d, n);
         let r = one(&d, id, &CssOptions::default());
         let css = prop(&r, "background-image").unwrap();
         let positions: Vec<f64> =
-            css.split('%').take_while(|part| part.contains(' ')).filter_map(|part| part.split_whitespace().last()?.parse().ok()).collect();
+            css.strip_suffix(')').unwrap().split_terminator('%').map(|part| part.split_whitespace().last().unwrap().parse().unwrap()).collect();
         assert!(positions.len() > 2 && positions.windows(2).all(|w| w[0] < w[1]), "{css}");
+        if mirrored {
+            assert!(css.starts_with("conic-gradient(") && positions[0] > 80.0, "{css}");
+        }
     }
 }
 

@@ -45,6 +45,7 @@ impl InkColor {
     }
 }
 
+/// An ink whose tints are mixed from its own color.
 impl From<Color> for InkColor {
     fn from(color: Color) -> Self {
         Self { color, tints: None }

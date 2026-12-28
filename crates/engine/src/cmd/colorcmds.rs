@@ -388,6 +388,8 @@ pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
+    /// Refresh tint sources of gradients changed by a tint adjustment.
+    source_stops: bool,
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
     gray_images: bool,
@@ -423,6 +425,7 @@ impl<'a> Recolor<'a> {
         Self {
             f,
             links: None,
+            source_stops: false,
             scope,
             gray_images: false,
             to_cmyk: None,
@@ -443,7 +446,7 @@ impl<'a> Recolor<'a> {
     /// A pass that maps only solid colours and gradient stops, with their swatch link and tint
     /// (`links`); meshes and images keep their colours.
     pub(crate) fn links(scope: Scope, links: &'a LinkMap<'a>) -> Self {
-        Self { links: Some(links), ..Self::new(Scope { images: false, ..scope }, &same) }
+        Self { links: Some(links), source_stops: true, ..Self::new(Scope { images: false, ..scope }, &same) }
     }
 
     /// A pass that maps solid colours and gradient stops with their swatch link and tint
@@ -456,6 +459,7 @@ impl<'a> Recolor<'a> {
     fn again(&self) -> Self {
         Self {
             links: self.links,
+            source_stops: self.source_stops,
             gray_images: self.gray_images,
             to_cmyk: self.to_cmyk,
             remake: self.remake,
@@ -564,7 +568,16 @@ impl<'a> Recolor<'a> {
         match p {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
-                Some(f) => map_links(p, f),
+                Some(f) => {
+                    let changed = map_links(p, f);
+                    if changed
+                        && self.source_stops
+                        && let Paint::Gradient(g) = p
+                    {
+                        d.source_stops(&mut g.gradient);
+                    }
+                    changed
+                }
                 None => map_paint(p, self.f),
             },
         }

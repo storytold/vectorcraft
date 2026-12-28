@@ -4129,9 +4129,14 @@ impl<'a> Writer<'a> {
     /// color, and for any but a CMYK spot color (`x`) the model (0 CMYK, 1 RGB, 2 Lab) before `Xx`
     /// (spot) or `Xk` (global process). A CMYK spot color with `rgb`, the RGB color its tints are mixed
     /// from ([`ai_ops::rgb_ink`]), has those RGB values beside its CMYK ones, as an RGB spot color does.
+    /// Below 100%, the CMYK values of an RGB-defined spot show its RGB tint.
     fn named(&self, s: &mut String, name: &str, (full, spot): (Color, bool), rgb: Option<Color>, tint: f32, stroke: bool) {
         let full = ai_ops::as_written(full);
-        let cmyk = self.cms.to_cmyk(&self.doc.linked_color(full, spot), self.cms.settings().intent).map(unit);
+        let shown = match rgb.unwrap_or(full) {
+            rgb @ Color::Rgb { .. } if spot && tint < 1.0 => rgb.tinted(tint),
+            _ => self.doc.linked_color(full, spot),
+        };
+        let cmyk = self.cms.to_cmyk(&shown, self.cms.settings().intent).map(unit);
         ps::push_nums(s, &cmyk.map(f64::from));
         let model = match rgb.unwrap_or(full) {
             Color::Rgb { r, g, b } => {
