@@ -153,7 +153,8 @@ fn import(file: Source<'_>, o: &ImportOptions, path: Option<&str>, xrefs: Option
 /// again ([`super::LoadOptions::xrefs`]). A later read draws a reference from here when its file is gone,
 /// can't be read, is too large or isn't a drawing by then. Cycle detection uses the first file identity
 /// when a reference uses kept bytes or the current identity lookup fails. Kept self-references follow
-/// the drawing's current identity. One read finds at most 64 files and 256 MB.
+/// the drawing's current identity. It keeps at most 64 files, and [`vectorcraft_cad::MAX_XREF_BYTES`] of them:
+/// a later read finds the others on disk only.
 #[derive(Clone, Debug, Default)]
 pub struct KeptXrefs(Arc<Mutex<XrefFiles>>);
 
@@ -180,6 +181,12 @@ struct XrefFiles {
 }
 
 impl XrefFiles {
+    /// Whether `more` bytes fit in [`vectorcraft_cad::MAX_XREF_BYTES`] with those kept.
+    fn has_room(&self, more: usize) -> bool {
+        let kept = self.found.values().fold(more, |n, (_, bytes)| n.saturating_add(bytes.len()));
+        kept as u64 <= vectorcraft_cad::MAX_XREF_BYTES
+    }
+
     /// Another import of the drawing looks its files up again.
     fn start_import(&mut self) {
         self.current_identities.clear();
@@ -290,6 +297,7 @@ impl KeptXrefs {
             }
         } else if !files.complete
             && let XrefFile::Read { path, bytes } = &file
+            && files.has_room(bytes.len())
             && let Some(bytes) = super::kept_bytes(bytes)
         {
             files.found.insert(key, (path.clone(), bytes));
@@ -332,15 +340,15 @@ pub const MAX_HELD_BYTES: usize = 512 << 20;
 /// references.
 pub type PreviewDrawing = (vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>, Option<String>);
 
-/// Import a preview, keeping referenced DWG conversions for the dialog's later reads, up to
-/// [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
-pub fn import_drawing_held(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> std::result::Result<PreviewDrawing, String> {
-    import_drawing_held_within(bytes, o, path, MAX_HELD_BYTES)
+/// Import the drawing in `file`, which can be on disk, for a preview, keeping referenced DWG conversions for
+/// the dialog's later reads, up to [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
+pub fn import_drawing_held(file: Source<'_>, o: &ImportOptions, path: Option<&str>) -> std::result::Result<PreviewDrawing, String> {
+    import_drawing_held_within(file, o, path, MAX_HELD_BYTES)
 }
 
 /// [`import_drawing_held`], keeping conversions of at most `budget` bytes of DXF together.
 pub(super) fn import_drawing_held_within(
-    bytes: &[u8],
+    file: Source<'_>,
     o: &ImportOptions,
     path: Option<&str>,
     budget: usize,
@@ -364,7 +372,9 @@ pub(super) fn import_drawing_held_within(
         given: &|path, max| keep(read_given_xref(path, max)),
         identity: &file_identity,
     };
-    let (imported, refused) = vectorcraft_cad::import_or_fitted(bytes, o, &xrefs)?;
+    let read = vectorcraft_cad::import_or_fitted(file, o, &xrefs);
+    file.finish().map_err(|e| e.to_string())?;
+    let (imported, refused) = read?;
     Ok((imported, held.into_inner().kept, refused))
 }
 
@@ -551,4 +561,18 @@ fn dxf_info(_: &mut Session, p: &Value) -> Result<Value> {
         "unit": i.unit.label(),
         "scale": i.scale,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_references_kept_for_a_later_read_stay_within_their_allowance() {
+        let max = vectorcraft_cad::MAX_XREF_BYTES as usize;
+        let mut files = XrefFiles::default();
+        assert_eq!([max, max + 1].map(|n| files.has_room(n)), [true, false]);
+        files.found.insert(XrefKey::Given("plan.dxf".into()), ("plan.dxf".into(), vec![0; 10]));
+        assert_eq!([max - 10, max - 9].map(|n| files.has_room(n)), [true, false]);
+    }
 }

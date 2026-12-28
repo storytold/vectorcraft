@@ -8,6 +8,9 @@
 //! read ([`crate::cancel::progress`], as [`READ_STEP`]). A reader ends with [`Source::finish`], which
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
 //! mix two versions of it.
+//!
+//! Readers can use [`Chunks`] to scale selected limits by chunk count. Format-specific and
+//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -17,8 +20,13 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cancel;
 
+mod chunks;
 mod detached;
 
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use chunks::with_free;
+pub use chunks::{Chunks, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
 pub use detached::DetachedReader;
 
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
@@ -42,6 +50,8 @@ pub enum SourceError {
     Changed,
     /// There is not enough memory for the bytes asked for.
     Memory,
+    /// There is not enough free disk space for what the read keeps in a temporary file.
+    Disk,
     /// The system can't read the file.
     Io(io::Error),
 }
@@ -52,6 +62,7 @@ impl std::fmt::Display for SourceError {
             Self::Cancelled => cancel::Cancelled.fmt(f),
             Self::Changed => f.write_str("the file was changed or removed while it was read: open it again"),
             Self::Memory => f.write_str("there isn't enough memory to read the file"),
+            Self::Disk => f.write_str("there isn't enough free disk space to read the file"),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -133,6 +144,11 @@ impl OpenFile {
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
         Ok(open)
+    }
+
+    /// The open file, for what the system says of it.
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     /// Its size when it was opened.

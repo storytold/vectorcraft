@@ -16,6 +16,7 @@ pub use contour::with_contour_work_limit;
 pub use contour::{contour_fallbacks, contour_reductions};
 mod dither;
 pub mod encode;
+mod free_memory;
 mod freeform;
 mod fx;
 mod group;

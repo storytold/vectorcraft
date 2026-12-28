@@ -1468,7 +1468,7 @@ pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOpti
 
 /// [`load_with`] of a file that is on disk or that the caller shares: read without a copy of the whole
 /// file ([`FileBytes::Shared`]), and one on disk in parts when its format's reader takes them.
-pub(super) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
+pub(crate) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
     load_through(name, file, opts, None)
 }
 
@@ -1726,7 +1726,7 @@ pub(super) fn cdr_past_head(name: &str, file: &reader::OpenFile) -> Result<Optio
     }
     match super::cdr::is_cdr_file(file) {
         Ok(true) => Ok(cdr_format(name).filter(|format| format.reader.takes_parts())),
-        Ok(false) | Err(SourceError::Memory | SourceError::Io(_)) => Ok(None),
+        Ok(false) | Err(SourceError::Memory | SourceError::Disk | SourceError::Io(_)) => Ok(None),
         Err(e @ (SourceError::Cancelled | SourceError::Changed)) => Err(e.into()),
     }
 }

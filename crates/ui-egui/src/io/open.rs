@@ -13,6 +13,7 @@ use vectorcraft_engine::cmd::fileio::{FileBytes, FileInput, OpenFile, ReadFrom};
 
 use super::save::{notes_of, show_with_notes, suggested};
 use super::{Value, VectorcraftApp, dialogs, fileio, json};
+use crate::dialogs::import_opens::Held;
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
 
@@ -1159,7 +1160,8 @@ fn document_in_parts(path: &str, file: &OpenFile, p: &Value) -> Result<bool, Str
 
 /// The file at `path` to open with `document.open`'s params `p`, left on disk when a built-in reader
 /// or an importer plug-in takes it in parts ([`probe`]). If `ask_options` is true, a text file that needs
-/// import options and a DXF or DWG drawing are read whole so the dialog can keep their bytes.
+/// import options and a DXF or DWG drawing up to [`fileio::MAX_HELD_DRAWING`] are read whole so the dialog can
+/// keep their bytes.
 fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool) -> Result<Option<OpenFile>, String> {
     // An importer that was named reads the file whatever else it could open as.
     let named = p.get("importer").is_some_and(|importer| !importer.is_null());
@@ -1169,8 +1171,8 @@ fn open_in_parts(app: &VectorcraftApp, path: &str, p: &Value, ask_options: bool)
             return Ok(false);
         }
         let imports = (named || opens_as_content(path, head).is_none()) && fileio::imports_in_parts(path, head, file.len(), p);
-        let asks = || ask_options && dialogs::dxf_import::is_drawing(path, head);
-        Ok(imports || (!asks() && document_in_parts(path, file, p)?))
+        let held = || ask_options && dialogs::dxf_import::is_drawing(path, head) && !dialogs::dxf_import::stays_on_disk(path, file);
+        Ok(imports || (!held() && document_in_parts(path, file, p)?))
     })
 }
 
@@ -1281,7 +1283,13 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     crate::opening::note_read(app, path);
     if let Some(file) = open_in_parts(app, path, p, true)? {
-        // A PSD file with several layers or with slices asks for its import options first.
+        // A large drawing is read off the UI thread too, before its import options open.
+        if background && p.get("importer").is_none_or(Value::is_null) && dialogs::dxf_import::is_drawing(path, file.head()) {
+            let from = (Some(path.to_string()), Default::default());
+            dialogs::dxf_import::convert_in_background(app, path, &Held::OnDisk(Arc::new(file)), from, None);
+            return Ok(Value::Null);
+        }
+        // A large drawing, and a PSD file with several layers or with slices, ask for their import options first.
         let Some(file) = dialogs::import_opens::offer_on_disk(app, path, file, p) else { return Ok(Value::Null) };
         if background {
             let params = dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
@@ -1300,7 +1308,13 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
     if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
-        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, (Some(path.to_string()), Default::default()), None) {
+        if crate::dialogs::dxf_import::convert_in_background(
+            app,
+            path,
+            &Held::Bytes(Arc::clone(&bytes)),
+            (Some(path.to_string()), Default::default()),
+            None,
+        ) {
             return Ok(Value::Null);
         }
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with

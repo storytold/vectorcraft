@@ -154,7 +154,7 @@ fn fitting_after_a_scale_refusal_reads_the_reference_once() {
     let read = |stored: &str, from: Option<&str>, max: u64| disk.read(stored, from, max);
     let xrefs = Xrefs { path: Some("/x/host.dxf"), read: &read, ..Xrefs::none() };
     let o = ImportOptions { scale: Some(1e-6), ..points() };
-    let (imported, refused) = import_or_fitted(&host("4"), &o, &xrefs).unwrap();
+    let (imported, refused) = import_or_fitted(Source::Borrowed(&host("4")), &o, &xrefs).unwrap();
 
     assert!(refused.is_some());
     assert_eq!(names(&imported.document), ["Plan"]);

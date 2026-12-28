@@ -275,9 +275,9 @@ pub fn import_from(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Resu
     import_impl(source, o, x, false, Room::default()).map(|(imported, _)| imported)
 }
 
-/// Import a drawing, fitting it if the requested scale fails and returning the reason.
-pub fn import_or_fitted(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
-    import_impl(Source::Borrowed(bytes), o, x, true, Room::default())
+/// Import a drawing as [`import_from`] does, fitting it if the requested scale fails and returning the reason.
+pub fn import_or_fitted(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
+    import_impl(source, o, x, true, Room::default())
 }
 
 fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refusal: bool, room: Room) -> Result<(Imported, Option<String>), String> {
@@ -322,7 +322,9 @@ fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refu
         (None, None) => natural,
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
-    let built = build::Build::new(&d, o).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
+    // The drawings it references are read in chunks of their own.
+    let dxf_bytes = files.iter().fold(parts.dxf_bytes(), |n, f| n.saturating_add(f.dxf_bytes));
+    let built = build::Build::new(&d, o).in_chunks(parts.chunks(dxf_bytes)).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
     let build::Built { mut document, mut warnings, refused } = built;
     // A drawing read in one pass has reported that pass only.
     cancel::progress(source.len(), source.len(), READ_STEP);
