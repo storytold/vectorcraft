@@ -307,22 +307,24 @@ impl Exporter<'_> {
     /// can't be a PDF pattern is the art of its tiles or one paint. Below full opacity, the pieces
     /// form a group and a stand-in paint drops its own blend mode.
     fn paint_parts(&self, p: &Paint, opacity: f32, parts: &mut Parts) {
-        parts.several |= opacity >= 1.0
-            && match p {
+        if !parts.several && opacity >= 1.0 {
+            parts.several = match p {
                 Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
-                Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf),
+                Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf, parts),
                 _ => false,
             };
+        }
     }
 
     /// Whether an opaque fill or stroke of pattern `name` at `xf` paints tile instances or uses
     /// the blend mode of its stand-in paint ([`Self::one_paint_pattern`]).
-    fn pattern_has_parts(&self, name: &str, xf: Affine) -> bool {
+    fn pattern_has_parts(&self, name: &str, xf: Affine, parts: &mut Parts) -> bool {
         let Some(def) = self.doc.pattern(name) else { return false };
         if def.nests_too_deep(xf, self.pattern_depth) {
-            return def
-                .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
-                .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
+            return !parts.spend(def.stand_in_work())
+                || def
+                    .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
+                    .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
         }
         !writes_tiling(def, xf)
     }
@@ -424,9 +426,9 @@ pub(super) fn marker_runs(layout: &TextLayout) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Whether a run has characters or decorations that can paint without a list marker.
+/// Whether a run has characters, tabs that can draw leaders, or decorations that can paint without a list marker.
 pub(super) fn run_paints(r: &vectorcraft_doc::TextRun) -> bool {
-    r.inline.is_none() && (!r.text.trim().is_empty() || r.style.underline || r.style.strikethrough)
+    r.inline.is_none() && (!r.text.trim().is_empty() || r.text.contains('\t') || r.style.underline || r.style.strikethrough)
 }
 
 /// Whether the boxes of two pieces that the text of `layout` is written in overlap. The letters of a line
@@ -682,10 +684,14 @@ mod tests {
         let set = crate::PdfSettings::default();
         let mut ex = Exporter::new(&d, &set);
         ex.overprint = true;
-        let mut t = TextObject::point(Point::new(20.0, 40.0), "A", CharStyle::default());
-        t.runs.push(TextRun::new("   ", CharStyle { overprint_fill: true, ..Default::default() }));
-        let n = Node { isolate: true, ..Node::new(NodeId(1), NodeKind::Text(Box::new(t))) };
-        assert_eq!(ex.object_group(&n, false, false), Whole::No);
+        let group = |text: &str| {
+            let mut t = TextObject::point(Point::new(20.0, 40.0), "A", CharStyle::default());
+            t.runs.push(TextRun::new(text, CharStyle { overprint_fill: true, ..Default::default() }));
+            let n = Node { isolate: true, ..Node::new(NodeId(1), NodeKind::Text(Box::new(t))) };
+            ex.object_group(&n, false, false)
+        };
+        assert_eq!(group("   "), Whole::No);
+        assert_eq!(group("\t"), Whole::Isolated);
     }
 
     #[test]
