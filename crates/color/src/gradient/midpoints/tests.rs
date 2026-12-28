@@ -186,9 +186,9 @@ fn midpoint_stops_keep_a_shared_swatch() {
     for (s, tint) in g.stops.iter_mut().zip([1.0, 0.0]) {
         (s.swatch, s.tint) = (Some("Ink".into()), tint);
     }
-    let kept = g.with_midpoint_stops(|_, _| true);
+    let kept = g.with_midpoint_stops(false, |_, _| true);
     assert_eq!(*kept, g);
-    let written = g.with_midpoint_stops(|_, _| false);
+    let written = g.with_midpoint_stops(false, |_, _| false);
     let stops: Vec<_> = written.stops.iter().map(|s| (s.offset, s.midpoint, s.swatch.as_deref(), s.tint)).collect();
     assert_eq!(stops, [(0.0, 0.5, Some("Ink"), 1.0), (0.8, 0.5, Some("Ink"), 0.5), (1.0, 0.5, Some("Ink"), 0.0)]);
 }

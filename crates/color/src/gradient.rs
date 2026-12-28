@@ -1084,12 +1084,14 @@ impl Gradient {
     pub fn span(&self, from: f32, to: f32) -> Gradient {
         self.span_mixed(from, to, &|a, b, v| self.method.mix(a, b, v))
     }
-    /// [`Self::span`] for ink planes: where an end or a midpoint is between two CMYK or gray stops
-    /// of a Classic gradient, its color keeps the amounts of ink the gradient has there.
+    /// [`Self::span`] for ink planes: where an end or a midpoint is between two CMYK or two gray
+    /// stops of a Classic gradient, its color keeps the amounts of ink the gradient has there.
     pub fn span_in_inks(&self, from: f32, to: f32) -> Gradient {
-        self.span_mixed(from, to, &|a, b, v| {
-            let inks = if self.method.is_classic() { a.lerp_inks(b, v) } else { None };
-            inks.unwrap_or_else(|| self.method.mix(a, b, v))
+        self.span_mixed(from, to, &|a, b, v| match (a, b) {
+            (Color::Cmyk { .. }, Color::Cmyk { .. }) | (Color::Gray { .. }, Color::Gray { .. }) if self.method.is_classic() => {
+                a.lerp_keep_model(b, v)
+            }
+            _ => self.method.mix(a, b, v),
         })
     }
     /// [`Self::span`], with `mix` giving the colors at its ends and midpoints that are between two

@@ -625,19 +625,17 @@ fn a_moved_midpoint_between_inks_mixes_as_inks() {
     }
 }
 
-/// The stops that stand for a midpoint, and the ends of a part of a gradient, mix a gray and a CMYK color in inks
-/// too.
+/// A stop that stands for a midpoint between a gray and a CMYK color mixes their inks where the canvas does, in a
+/// CMYK document, and is the display mix in an RGB one.
 #[test]
-fn a_gray_beside_a_cmyk_color_mixes_in_inks_everywhere() {
-    let mut g = two_stops(Color::gray(1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), GradientMethod::Classic);
+fn a_stop_for_a_midpoint_between_a_gray_and_a_cmyk_color_mixes_as_the_canvas() {
+    let (black, cyan) = (Color::gray(1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut g = two_stops(black, cyan, GradientMethod::Classic);
     g.stops[0].midpoint = 0.25;
-    let half = [0.5, 0.0, 0.0, 0.5];
-    let inked = g.with_ink_midpoints().unwrap();
-    let written = g.with_midpoint_stops(|_, _| false);
-    let part = g.span_in_inks(0.25, 1.0);
-    for (what, color) in [("canvas", inked.stops[1].color), ("a stop for the midpoint", written.stops[1].color), ("a part", part.stops[0].color)] {
-        assert!(matches!(color, Color::Cmyk { .. }) && apart(ink_amounts(&color), half) < 1e-5, "{what}: {color:?}");
-    }
+    let middle = |gray_ink| g.with_midpoint_stops(gray_ink, |_, _| false).stops[1].color;
+    assert_eq!(middle(true), g.with_ink_midpoints().unwrap().stops[1].color);
+    assert!(apart(ink_amounts(&middle(true)), [0.5, 0.0, 0.0, 0.5]) < 1e-5, "{:?}", middle(true));
+    assert_eq!(middle(false), Color::lerp(&black, &cyan, 0.5));
 }
 
 /// A Classic midpoint between a CMYK and an RGB color is a display color, which is separated.

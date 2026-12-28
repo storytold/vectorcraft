@@ -22,7 +22,9 @@ pub(crate) fn written_midpoints<'a>(g: &'a Gradient, doc: &Document) -> Cow<'a, 
         return Cow::Borrowed(g);
     }
     let spot = |s: &GradientStop| s.swatch.as_deref().and_then(|n| doc.swatch(n)).is_some_and(|w| w.spot);
-    match g.with_midpoint_stops(|a, b| a.offset >= b.offset || (!a.shares_ink(b) && (spot(a) || spot(b)))) {
+    // The canvas of a CMYK document mixes a gray and a CMYK color in inks.
+    let gray_ink = doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+    match g.with_midpoint_stops(gray_ink, |a, b| a.offset >= b.offset || (!a.shares_ink(b) && (spot(a) || spot(b)))) {
         Cow::Owned(written) if written.stops.len() > MAX_GRADIENT_STOPS => Cow::Borrowed(g),
         written => written,
     }

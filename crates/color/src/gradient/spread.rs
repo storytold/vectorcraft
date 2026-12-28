@@ -296,7 +296,7 @@ impl Gradient {
         if !midpoints.is_straight() && moved_midpoints(&whole).saturating_mul(runs) > MAX_SMOOTH_MIDPOINTS {
             let own = whole.len();
             let run = Gradient { stops: whole, ..self.clone() };
-            let stops = run.midpoint_stops_on(midpoints, keep_model, |a, b| !a.shares_ink(b)).into_owned().stops;
+            let stops = run.midpoint_stops_on(midpoints, (keep_model, false), |a, b| !a.shares_ink(b)).into_owned().stops;
             let thinned = stops.len() > budget.max(2);
             let simplified = stops.len() > own && thinned;
             return Run { stops: fit_run(stops, budget, self.method), midpoints: MidpointCurve::Straight, simplified, thinned };
