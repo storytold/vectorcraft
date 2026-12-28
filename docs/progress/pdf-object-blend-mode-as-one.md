@@ -6,7 +6,7 @@ PDF export draws an object that has a blend mode at 100% opacity and paints more
 - Color bitmap glyphs (emoji) of one type object that overlap take the mode of the type once.
 - A line and an arrowhead that the file holds apart from it take the blend mode of their stroke or object once.
 - It also applies to a fill, a stroke or an object in a symbol with a blend mode of its own, including Darken for simulated overprints. That mode took the place of the object's mode before.
-- An object that paints once and whose paint takes the object's blend mode is written without a group. So is one drawn through an opacity mask, or one whose only paint has an opacity of its own, which is a group already.
+- An object that paints once and whose paint takes the object's blend mode is written without a group. An object drawn through an opacity mask without Isolate Blending is a group already. An object whose only paint has an opacity of its own is also written without a further group.
 - The group does not isolate when something in the object blends with or overprints the art below it, as on the canvas. Isolate Blending on the object keeps that art out.
 - An object that holds more than 65,536 objects, or objects more than 32 deep, is drawn as a group without a look at what it paints.
 - The mode of one fill or stroke still applies to each piece of its brush art, its gradient slices or its tiles.

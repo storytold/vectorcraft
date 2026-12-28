@@ -17,7 +17,7 @@ use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 use super::exporter::address;
 use super::nodes::character_overprints;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
-use super::parts::marker_runs;
+use super::parts::{marker_runs, run_paints};
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
@@ -645,17 +645,17 @@ impl<'s, 'a> Search<'s, 'a> {
         ex.overprint && !row.paint().is_none() && !self.discards_white(row.paint())
     }
 
-    /// Whether the characters or a list marker of `t` overprint. The paints of an inline graphic's run
-    /// draw only the marker of a paragraph that starts with the graphic.
+    /// Whether the characters, decorations or a list marker of `t` overprint. A run that paints no
+    /// characters or decorations can overprint through its paragraph's list marker.
     fn type_overprints(&mut self, t: &TextObject) -> bool {
-        let mut graphics = false;
+        let mut may_overprint_marker = false;
         for r in t.runs.iter().filter(|r| self.style_overprints(&r.style)) {
-            if r.inline.is_none() {
+            if run_paints(r) {
                 return true;
             }
-            graphics = true;
+            may_overprint_marker = true;
         }
-        if !graphics || std::iter::once(&t.para).chain(&t.paras).all(|p| p.list.is_none()) {
+        if !may_overprint_marker || std::iter::once(&t.para).chain(&t.paras).all(|p| p.list.is_none()) {
             return false;
         }
         let (text, layout) = super::text_layout(self.ex.doc, t);

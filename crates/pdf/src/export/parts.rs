@@ -152,6 +152,9 @@ impl Exporter<'_> {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for c in children {
                     self.member_parts(c, parts);
+                    if parts.several {
+                        break;
+                    }
                 }
             }
             NodeKind::PlacedDocument(p) => self.placed_parts(p, parts),
@@ -178,7 +181,9 @@ impl Exporter<'_> {
         let sliced = opens_symbol && self.doc.symbol_slice_map(name, xf).is_some();
         let painted_before = sliced && std::mem::take(&mut parts.paints);
         // An instance can take paints and blend modes away and add them.
-        let changes = |n: &&Node| !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
+        let changes = |n: &&Node| {
+            !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::stain(n).is_some()
+        };
         match instance.filter(changes) {
             Some(n) => {
                 if parts.spend(symbol.art.count()) {
@@ -229,9 +234,15 @@ impl Exporter<'_> {
         let paint = clip.clip_paint();
         for part in [paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Box::new) {
             self.held_parts(&part, parts);
+            if parts.several {
+                return;
+            }
         }
         for c in rest {
             self.member_parts(c, parts);
+            if parts.several {
+                break;
+            }
         }
     }
 
@@ -293,16 +304,27 @@ impl Exporter<'_> {
 
     /// Adds the pieces that an area of paint `p` at `opacity` is painted in to `parts`: a diamond gradient
     /// is four linear ones ([`Self::diamond`]; one with translucent stops is an image), and a pattern that
-    /// can't be a PDF pattern is the art of its tiles. An opacity makes a group of them.
+    /// can't be a PDF pattern is the art of its tiles or one paint. Below full opacity, the pieces
+    /// form a group and a stand-in paint drops its own blend mode.
     fn paint_parts(&self, p: &Paint, opacity: f32, parts: &mut Parts) {
         parts.several |= opacity >= 1.0
             && match p {
                 Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
-                Paint::Pattern { pattern, xf } => {
-                    self.doc.pattern(pattern).is_some_and(|def| !writes_tiling(def, *xf) && !def.nests_too_deep(*xf, self.pattern_depth))
-                }
+                Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf),
                 _ => false,
             };
+    }
+
+    /// Whether an opaque fill or stroke of pattern `name` at `xf` paints tile instances or uses
+    /// the blend mode of its stand-in paint ([`Self::one_paint_pattern`]).
+    fn pattern_has_parts(&self, name: &str, xf: Affine) -> bool {
+        let Some(def) = self.doc.pattern(name) else { return false };
+        if def.nests_too_deep(xf, self.pattern_depth) {
+            return def
+                .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
+                .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
+        }
+        !writes_tiling(def, xf)
     }
 
     /// Adds what type object `n` (`t`) paints to `parts`: the type path, the fills and strokes of the
@@ -403,7 +425,7 @@ pub(super) fn marker_runs(layout: &TextLayout) -> impl Iterator<Item = usize> {
 }
 
 /// Whether a run has characters or decorations that can paint without a list marker.
-fn run_paints(r: &vectorcraft_doc::TextRun) -> bool {
+pub(super) fn run_paints(r: &vectorcraft_doc::TextRun) -> bool {
     r.inline.is_none() && (!r.text.trim().is_empty() || r.style.underline || r.style.strikethrough)
 }
 
@@ -513,6 +535,24 @@ mod tests {
         }
     }
 
+    /// A stain can make white type keep its overprint, which blends inside the instance.
+    #[test]
+    fn a_symbol_stain_can_keep_a_character_overprint() {
+        let mut d = Document::new(100.0, 100.0);
+        d.setup.discard_white_overprint = true;
+        let style = CharStyle { fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() };
+        let t = TextObject::point(Point::new(20.0, 40.0), "A", style);
+        let art = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        ex.darken_overprints = true;
+        let mut n = Node { blend: BlendMode::Multiply, ..instance("Art") };
+        assert_eq!(ex.object_group(&n, false, false), Whole::No);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        assert_eq!(ex.object_group(&n, false, false), Whole::Open);
+    }
+
     #[test]
     fn a_distorted_image_with_a_pixel_mask_still_paints_in_pieces() {
         let mut d = Document::new(100.0, 100.0);
@@ -574,6 +614,26 @@ mod tests {
         assert_eq!(ex.object_group(&n, false, false), Whole::No);
     }
 
+    /// The stand-in for a pattern nested too deep can keep the blend mode of its tile art.
+    #[test]
+    fn a_nested_pattern_stand_in_keeps_its_own_blend() {
+        let mut d = Document::new(100.0, 100.0);
+        for (name, blend) in [("Screen", BlendMode::Screen), ("Normal", BlendMode::Normal)] {
+            let mut art = square();
+            art.appearance.fill_mut().unwrap().blend = blend;
+            d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]));
+        }
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        ex.pattern_depth = vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+        let group = |name: &str| {
+            let mut n = Node { blend: BlendMode::Multiply, ..square() };
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            ex.object_group(&n, false, false)
+        };
+        assert_eq!(["Screen", "Normal"].map(group), [Whole::Open, Whole::No]);
+    }
+
     #[test]
     fn a_marker_counts_the_paints_of_a_run_of_spaces() {
         let d = Document::new(100.0, 100.0);
@@ -613,6 +673,19 @@ mod tests {
             ex.object_group(&Node { isolate: true, ..n }, false, false)
         });
         assert_eq!(groups, [Whole::No, Whole::Isolated]);
+    }
+
+    /// A run of spaces without decorations or a list marker has no paint to overprint.
+    #[test]
+    fn overprinting_spaces_without_a_marker_need_no_group() {
+        let d = Document::new(100.0, 100.0);
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        ex.overprint = true;
+        let mut t = TextObject::point(Point::new(20.0, 40.0), "A", CharStyle::default());
+        t.runs.push(TextRun::new("   ", CharStyle { overprint_fill: true, ..Default::default() }));
+        let n = Node { isolate: true, ..Node::new(NodeId(1), NodeKind::Text(Box::new(t))) };
+        assert_eq!(ex.object_group(&n, false, false), Whole::No);
     }
 
     #[test]
