@@ -1469,16 +1469,21 @@ fn a_cmyk_documents_rgb_spot_color_opens_again_in_its_cmyk_values() {
         }
         found
     };
+    let sources = crate::ai_alone(text.as_bytes()).unwrap().0.tint_sources;
+    assert_eq!(sources.get("Sky").map(|source| source.ink), Some(SKY));
     for (data, ink) in [(text.clone(), sky), (text.replace("%AI9_ColorModel: 2\n", ""), SKY)] {
         let back = crate::ai_alone(data.as_bytes()).unwrap().0;
         assert_eq!(back.swatch("Sky").and_then(|s| s.paint.color()), Some(ink));
         let art = linked_to_sky(&back);
         assert_eq!(art.iter().map(|(_, tint)| *tint).collect::<Vec<_>>(), linked_to_sky(&doc).iter().map(|(_, tint)| *tint).collect::<Vec<_>>());
         assert!(!art.is_empty() && art.iter().all(|(color, tint)| *color == if *tint < 1.0 { SKY.tinted(*tint) } else { ink }), "{art:?}");
-        // Saved from there, it opens with the same colors again.
+        // Most of its colors are CMYK, so it is a CMYK document without the color model too. Saved from
+        // there, the data has the model: the full ink opens in its CMYK values, its tints as before.
+        assert_eq!(back.color_mode, vectorcraft_doc::ColorMode::Cmyk);
         let again = read_back(&back);
-        assert_eq!(again.swatch("Sky").and_then(|s| s.paint.color()), Some(ink));
-        assert_eq!((linked_to_sky(&again), &again.tint_sources), (art, &back.tint_sources));
+        assert_eq!(again.swatch("Sky").and_then(|s| s.paint.color()), Some(sky));
+        let want: Vec<_> = art.iter().map(|(color, tint)| (if *tint < 1.0 { *color } else { sky }, *tint)).collect();
+        assert_eq!((linked_to_sky(&again), &again.tint_sources), (want, &sources));
     }
 }
 
@@ -1557,6 +1562,29 @@ fn a_graphic_style_keeps_the_full_cmyk_ink_when_its_tint_is_rgb() {
     let back = read_back(&doc);
     let style = back.graphic_style("Full Harbor").expect("the graphic style");
     assert_eq!(style.appearance.fill_paint(), full);
+}
+
+/// A path with a fill in a full CMYK spot ink under one in a tint of it mixed in RGB stays one path
+/// with both fills, not its drawn look.
+#[test]
+fn a_path_keeps_its_fills_in_a_full_ink_and_in_its_rgb_tint() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", Color::rgb(0.0, 0.25, 0.75));
+    let mut over = FillLayer::new(doc.tint_paint("Harbor", 0.5).unwrap());
+    over.opacity = 0.5;
+    let items = vec![AppearanceItem::Fill(FillLayer::new(linked("Harbor", ink, 1.0))), AppearanceItem::Fill(over)];
+    let look = Appearance { items, ..Appearance::default() };
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), look.clone());
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, art).unwrap();
+
+    let back = read_back(&doc);
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers[0]) };
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{:?}", n.kind);
+    assert!(writer::same_appearance(&n.appearance, &look), "{:?}", n.appearance);
 }
 
 #[test]
@@ -45448,6 +45476,23 @@ fn a_cmyk_documents_mesh_on_an_rgb_swatch_is_linked_to_its_cmyk_equivalent() {
     // Saved from there, it is still a mesh in those colors.
     let again = read_back(&back);
     assert_mesh_links(mesh_of(&meshes_in(&again)[0]), &want, "saved again");
+}
+
+/// Points in the CMYK tints of a spot ink are written linked to it only while the reader shows them so:
+/// with an RGB color for the ink's tints, the mesh is written as its drawn look, with a warning.
+#[test]
+fn a_mesh_in_the_cmyk_tints_of_an_ink_with_rgb_tints_is_written_as_drawn() {
+    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
+    let mut doc = mesh_with_swatches(&painted_patch([1.0, 0.5, 0.25, 0.75].map(|t| linked("Harbor", ink, t))), &[("Harbor", ink, true)]);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for rgb_tints in [false, true] {
+        if rgb_tints {
+            assert!(doc.set_tint_source("Harbor", Color::rgb(0.0, 0.25, 0.75)));
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MESHES), rgb_tints, "{:?}", out.warnings);
+        assert_eq!(holds_a_mesh(&read_back(&doc)), !rgb_tints);
+    }
 }
 
 /// Export to CMYK preserves the mesh's flat color when it keeps the mesh and reports when it leaves the mesh out.

@@ -2419,10 +2419,11 @@ impl<'a> Reader<'a> {
             .iter()
             .any(|name| !renamed.contains_key(name))
             .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        // Before the links of placed inks join `renamed`: they aren't names of the file.
+        self.source_tints(doc, &renamed);
         place_inks(doc, placed, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
         // A process color like the ink can't be told from it.
         process.retain(|name, color| inks_apart.get(name) != Some(color));
-        self.source_tints(doc, &renamed);
         (NewNames { renamed, process }, warning)
     }
 
