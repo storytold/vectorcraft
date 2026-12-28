@@ -8,19 +8,20 @@ use serde_json::json;
 use super::{PLACEHOLDER, named, plugin_revision, shown_document};
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
-use crate::panels::action_studio::{NOTHING_RECORDED, PLAY_ENTRY, TOGGLE_RECORDING, shown_rows, still_playing};
+use crate::panels::action_studio::{NOTHING_RECORDED, PLAY_ENTRY, TOGGLE_RECORDING, amounts_key, shown_rows, still_playing};
 
 /// What precedes the name of an entry in a group.
 const INDENT: &str = "    ";
 
 /// What the rows are made from: the list's version, `None` with no document open; whether an entry can play; the
-/// interface language; and the plug-ins, whose effects name entries.
-pub(super) type Key = (Option<u64>, bool, &'static str, u64);
+/// interface language; the plug-ins, whose effects name entries; and what the distances and angles after the names are
+/// written with ([`amounts_key`]).
+pub(super) type Key = (Option<u64>, bool, &'static str, u64, u64);
 
 /// The [`Key`] of the rows `app` lists now.
 pub(super) fn key(app: &VectorcraftApp) -> Key {
     let list = app.session.active().map(|st| st.action_studio.revision());
-    (list, can_play(app), crate::i18n::current().code(), plugin_revision())
+    (list, can_play(app), crate::i18n::current().code(), plugin_revision(), amounts_key(app))
 }
 
 /// Whether the entries can play: the document is shown, and no playback still runs.
@@ -293,6 +294,25 @@ mod tests {
         }
     }
 
+    /// A move has its distance after its name, in the submenu and in Edit › Replay. Both follow the document's unit and
+    /// the arrow keys' step without a change of the list.
+    #[test]
+    fn a_move_shows_its_distance_in_the_documents_unit() {
+        let (app, ctx) = recording_app();
+        let mut app = crate::testing::windowed_in(app, &ctx);
+        rectangle(&mut app, 10);
+        run(&mut app, "object.move", json!({ "dx": 72, "dy": 0 }));
+        run(&mut app, "object.nudge", json!({ "dx": 0, "dy": -1 }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +72 pt", "Nudge Y -1 pt"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge Y -1 pt");
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": true }));
+        app.session.prefs.keyboard_increment = 36.0;
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +72 pt", "Nudge Y -36 pt"]);
+        run(&mut app, "document.setUnits", json!({ "units": "in" }));
+        assert_eq!(listed(&mut app, &ctx), ["Rectangle", "Move X +1 in", "Nudge Y -0.5 in"]);
+        assert_eq!(replay_row(&mut app, &ctx).0, "Replay Nudge Y -0.5 in");
+    }
+
     /// A fill or stroke of none says which of the two it is, in the submenu and in Edit › Replay.
     #[test]
     fn a_paint_of_none_names_its_command() {
@@ -341,7 +361,7 @@ mod tests {
         menu.frame();
         let before = undo_steps(&menu.app());
         open(&mut menu);
-        menu.click_menu_item("Rotate…");
+        menu.click_menu_item("Rotate 30°");
         assert!(!menu.app().any_dialog_open(), "the row opens no dialog");
         assert_eq!(undo_steps(&menu.app()), before + 1);
     }

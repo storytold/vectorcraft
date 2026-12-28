@@ -1323,27 +1323,33 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 
 pub(crate) use vectorcraft_tools::nudge_step;
 
+/// How far `object.nudge` with the params `p` moves art and anchors, and how far it moves ruler guides, on the page
+/// with y down, under the keyboard increment and the constrain angle of `prefs`; or the error for a `gridDelta` that
+/// is not two finite numbers.
+pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> std::result::Result<(Vec2, Vec2), String> {
+    // The canvas records its resolved grid displacement so actions replay the move independently
+    // of the current snapping preference and Transform panel reference point. It is an offset on the
+    // page, which guides and art both move by.
+    if crate::cmd::given(p, "gridDelta").is_some() {
+        let delta = point_param(p, "gridDelta")
+            .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
+            .ok_or("gridDelta must be [dx, dy] with finite numbers")?;
+        return Ok((delta.to_vec2(), delta.to_vec2()));
+    }
+    let k = nudge_step(prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
+    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
+    // Guides keep to the page's axes; art and anchors move along the constrain angle's.
+    let (ax, ay) = along_constrain_angle(dx, dy, prefs.constrain_angle);
+    Ok((Vec2::new(ax, ay), Vec2::new(dx, dy)))
+}
+
 /// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
-/// guides selected with either), else the selected ruler guides move by [`nudge_step`] in the arrow's
-/// direction, in one undo step.
+/// guides selected with either), else the selected ruler guides move by [`nudge_distance`], in one undo step.
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
     check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
-    let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
-    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
-    // The canvas records its resolved grid displacement so actions replay the move independently
-    // of the current snapping preference and Transform panel reference point. It is an offset on the
-    // page, which guides and art both move by.
-    let ((dx, dy), (gx, gy)) = if crate::cmd::given(p, "gridDelta").is_some() {
-        let delta = point_param(p, "gridDelta")
-            .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
-            .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
-        ((delta.x, delta.y), (delta.x, delta.y))
-    } else {
-        // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-        (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
-    };
+    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p).map_err(|e| bad("object.nudge", e))?;
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null());
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();

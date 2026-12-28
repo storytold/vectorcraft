@@ -951,6 +951,8 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+/// How far `object.nudge` moves with its params.
+pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
