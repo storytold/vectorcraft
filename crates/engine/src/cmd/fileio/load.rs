@@ -29,6 +29,7 @@ use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_pa
 use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
+use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
 use super::{Format, ImagePolicies, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
 use crate::cmd::links::Resolved;
@@ -272,7 +273,16 @@ fn restore_or_import(
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
 /// The caller must assemble any external resources and bind file fonts before layout.
 pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
-    let mut f = vectorcraft_format::load_file(bytes).map_err(err)?;
+    decode_native(FileSource::Borrowed(bytes))
+}
+
+/// [`decode_native_file`] of `file`, in memory or on disk.
+pub(super) fn decode_native(file: FileSource<'_>) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
+    // This also checks that the file did not change, before its profiles are installed.
+    let mut f = vectorcraft_format::load_file_from(file).map_err(|e| match e {
+        vectorcraft_format::FormatError::Source(e) => e.into(),
+        e => err(e),
+    })?;
     let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
     Ok((f.doc, f.info, warnings))
@@ -1351,12 +1361,12 @@ pub(crate) fn page_or_editing_data(
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
-            let l = load_through(name, file, &whole, None)?;
+            let l = load_source_with(name, file.into(), &whole)?;
             // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
             let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
             Ok((doc, notes, true))
         }
-        Err(e) if page_index == 0 => match load_through(name, file, &LoadOptions { pages: None, ..opts.clone() }, None) {
+        Err(e) if page_index == 0 => match load_source_with(name, file.into(), &LoadOptions { pages: None, ..opts.clone() }) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
@@ -1421,18 +1431,24 @@ fn importing_drawing<R>(
 
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, FileBytes::Borrowed(bytes), opts, None)
+    load_source_with(name, FileSource::Borrowed(bytes), opts)
 }
 
 /// [`load_with`] of a file the caller shares, read without a copy of the whole file
 /// ([`FileBytes::Shared`]).
 pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, FileBytes::Shared(bytes), opts, None)
+    load_source_with(name, FileSource::Shared(bytes), opts)
+}
+
+/// [`load_with`] of a file that is on disk or that the caller shares: read without a copy of the whole
+/// file ([`FileBytes::Shared`]), and one on disk in parts when its format's reader takes them.
+pub(super) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
+    load_through(name, file, opts, None)
 }
 
 /// [`load_with`] for a file that opens as a document of its own: the inks it can't keep go through the
 /// working color settings, whatever profiles the document in front is assigned.
-fn load_to_open(name: &str, file: FileBytes<'_>, opts: &LoadOptions) -> Result<Loaded> {
+fn load_to_open(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
     load_through(name, file, opts, Some(&vectorcraft_color::cms::working()))
 }
 
@@ -1454,6 +1470,15 @@ pub fn share_file(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
         bytes.shrink_to_fit();
     }
     Arc::new(bytes)
+}
+
+/// Gives back excess spare room in `bytes` by shrinking the buffer when held exclusively or
+/// copying the bytes when shared. Either can move the whole file, so the UI does this on a job.
+pub fn trimmed(bytes: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+    match Arc::try_unwrap(bytes) {
+        Ok(bytes) => share_file(bytes),
+        Err(shared) => FileBytes::Shared(&shared).to_shared(),
+    }
 }
 
 /// The bytes of a file being read. A PDF's reader, an image that keeps its file's bytes and a read
@@ -1490,7 +1515,37 @@ impl<'a> From<&'a Arc<Vec<u8>>> for FileBytes<'a> {
     }
 }
 
+impl<'a> From<FileBytes<'a>> for FileSource<'a> {
+    fn from(file: FileBytes<'a>) -> Self {
+        match file {
+            FileBytes::Borrowed(bytes) => Self::Borrowed(bytes),
+            FileBytes::Shared(bytes) => Self::Shared(bytes),
+        }
+    }
+}
+
+/// `file` to read as [`FileBytes::compacted`] gives it. A file on disk stays there.
+fn compacted_source<'a: 'b, 'b>(name: &str, file: FileSource<'a>, compact: &'b mut Option<Arc<Vec<u8>>>) -> Result<FileSource<'b>> {
+    match file {
+        FileSource::File(_) => Ok(file),
+        _ => Ok(FileBytes::at_hand(file).compacted(name, compact)?.into()),
+    }
+}
+
 impl<'a> FileBytes<'a> {
+    /// All of `file`, read now when it is on disk.
+    fn whole(file: FileSource<'a>) -> Result<Self> {
+        Ok(Self::at_hand(file.whole()?))
+    }
+
+    /// `file` when it is in memory, else its first bytes, which tell its format.
+    fn at_hand(file: FileSource<'a>) -> Self {
+        match file {
+            FileSource::Shared(bytes) => Self::Shared(bytes),
+            FileSource::Borrowed(_) | FileSource::File(_) => Self::Borrowed(file.head()),
+        }
+    }
+
     /// The file's bytes.
     pub fn bytes(self) -> &'a [u8] {
         match self {
@@ -1552,32 +1607,87 @@ impl<'a> FileBytes<'a> {
     }
 }
 
+/// The FreeHand drawing `bytes`, or the PICT picture that they are, with its format.
+///
+/// Only decoding can settle a collision with a plausible but unreadable FreeHand stream. The error is
+/// that of the drawing when neither reader succeeds.
+fn freehand_or_picture(
+    bytes: &[u8],
+    inks: &mut Option<InkSource>,
+    through: Option<&std::sync::Arc<Cms>>,
+) -> Result<(Option<&'static Format>, Document, Vec<String>)> {
+    let error = match importing_drawing(inks, through, || super::freehand::import(bytes)) {
+        Ok((doc, warnings)) => return Ok((None, doc, warnings)),
+        Err(error) => error,
+    };
+    if bytes.len() <= super::freehand_input_limit()
+        && vectorcraft_metafile::is_pict(bytes)
+        && let Some(pict) = super::format("pict")
+        && let Ok((doc, warnings)) = FontWait::current().waiting().run(|| super::metafile::import_pict(bytes))
+    {
+        // Any settings noted were for the drawing that couldn't be read.
+        *inks = None;
+        return Ok((Some(pict), doc, warnings));
+    }
+    Err(error)
+}
+
+/// The format of the file `name` that [`load_through`] reads with `opts`, and the file as [`recognized`]
+/// gives it. An error for a file VectorCraft doesn't read, one only a plug-in reads, and a layer comp
+/// asked of a file that opens without its layers.
+fn readable<'a>(name: &str, file: FileSource<'a>, opts: &LoadOptions) -> Result<(&'static Format, FileSource<'a>)> {
+    let (format, file) = recognized(name, file)?;
+    let format = format.filter(|f| !matches!(f.reader, Reader::Plugin | Reader::ExportOnly));
+    let format = format.ok_or_else(|| match super::unsupported(&super::extension(name)) {
+        Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
+        None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
+    })?;
+    if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
+        return Err(bad("document.open", LAYER_COMP_ONLY));
+    }
+    Ok((format, file))
+}
+
+/// The format of the file `name`, and the file as that format's reader takes it: in memory, unless the
+/// reader takes the parts it needs of one on disk. `None` for a file VectorCraft doesn't read.
+fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static Format>, FileSource<'a>)> {
+    if matches!(file, FileSource::File(_))
+        && let Some(format) = read_in_parts(name, file.head())
+    {
+        return Ok((Some(format), file));
+    }
+    let file = file.whole()?;
+    Ok((detect(name, file.head()), file))
+}
+
+/// The format of the file `name`, which starts with `head`, when its reader takes parts of the file and
+/// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
+pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
+    detect("", head).filter(|format| format.reader.takes_parts())?;
+    detect(name, head).filter(|format| format.reader.takes_parts())
+}
+
 /// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
 /// color settings `through` where they can't be kept. Without them, a raster image file's go through
 /// the working settings and a drawing's through the active ones.
 fn load_through(
     name: &str,
-    file: FileBytes<'_>,
+    source: FileSource<'_>,
     opts: &LoadOptions,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
 ) -> Result<Loaded> {
+    let (mut format, source) = readable(name, source, opts)?;
+    let file = FileBytes::at_hand(source);
     let bytes = file.bytes();
     let raster_inks = through.map_or_else(vectorcraft_color::cms::working, std::sync::Arc::clone);
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
     let fonts_generation = crate::cmd::fonts::generation();
     let _fonts = own_fonts_only();
-    let mut format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
-        Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
-        None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
-    })?;
     // What the other readers make of a file's type depends on the installed fonts (names, spacing,
     // notes), so their lookups wait for the first scan. A file without type makes none.
     let _wait = (!matches!(format.id, "vectorcraft" | "template" | "freehand")).then(|| FontWait::current().waiting().enter());
     let title = file_name(name);
-    if opts.layer_comp.is_some() && !(matches!(format.id, "psd" | "psb") && opts.layers) {
-        return Err(bad("document.open", LAYER_COMP_ONLY));
-    }
     // The File Info a PDF, `.ai` or `.ait` gives.
     let mut file_info = None;
     let mut converted = false;
@@ -1595,6 +1705,16 @@ fn load_through(
     let mut inks = None;
     let mut layers_unread = false;
     let (mut doc, mut warnings, restored) = match format.id {
+        // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
+        _ if let Reader::Source(read) = format.reader => {
+            let result = read(source, &Reading { name, options: opts });
+            source.finish()?;
+            let reader::Read { doc, warnings, native } = result?;
+            if let Some(native) = native {
+                (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
+            }
+            (doc, warnings, false)
+        }
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
             // A DCS file's plates print from its file: it is only placed linked.
@@ -1610,15 +1730,6 @@ fn load_through(
                 eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
-        }
-        "vectorcraft" | "template" => {
-            let (mut d, info, mut warnings) = decode_native_file(bytes)?;
-            wait_for_native_type_fonts(&d);
-            warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d));
-            native_pdf_compatible = Some(info.pdf_compatible);
-            native_has_preview = info.has_preview;
-            converted = info.is_old() || super::extension(name) == vectorcraft_format::LEGACY_EXTENSION;
-            (d, warnings, false)
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
@@ -1949,25 +2060,8 @@ fn load_through(
             (image_doc(&title, img)?, note.into_iter().collect(), false)
         }
         "freehand" => {
-            // Only decoding can settle a collision with a plausible but unreadable
-            // FreeHand stream. Keep the original error if neither reader succeeds.
-            let (doc, warnings) = match importing_drawing(&mut inks, through, || super::freehand::import(bytes)) {
-                Ok(drawing) => drawing,
-                Err(error) => {
-                    if bytes.len() <= super::freehand_input_limit()
-                        && vectorcraft_metafile::is_pict(bytes)
-                        && let Some(pict) = super::format("pict")
-                        && let Ok(picture) = FontWait::current().waiting().run(|| super::metafile::import_pict(bytes))
-                    {
-                        format = pict;
-                        // Any settings noted were for the drawing that couldn't be read.
-                        inks = None;
-                        picture
-                    } else {
-                        return Err(error);
-                    }
-                }
-            };
+            let (picture, doc, warnings) = freehand_or_picture(bytes, &mut inks, through)?;
+            format = picture.unwrap_or(format);
             (doc, warnings, false)
         }
         _ if format.raster => {
@@ -2122,16 +2216,16 @@ pub fn open_bytes(s: &mut Session, name: &str, bytes: &[u8], path: Option<String
 
 /// [`open_bytes`] with the `document.open` options in `p` ([`LoadOptions::from_params`]).
 pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value> {
-    let file = read_with_prefs(s, name, FileBytes::Borrowed(bytes), ReadFrom::now(path), p)?;
+    let file = read_with_prefs(s, name, FileSource::Borrowed(bytes), ReadFrom::now(path), p)?;
     open_read(s, file)
 }
 
-/// The first half of [`open_bytes_with`], and of `document.open` with a shared file: `input` read as
-/// [`read_for_open`] reads it, with the preferences of `s`.
-fn read_with_prefs(s: &Session, name: &str, input: FileBytes<'_>, from: ReadFrom, p: &Value) -> Result<ReadFile> {
+/// The first half of [`open_bytes_with`], and of `document.open` with a file it read or left on disk:
+/// `input` read as [`read_for_open`] reads it, with the preferences of `s`.
+fn read_with_prefs(s: &Session, name: &str, input: FileSource<'_>, from: ReadFrom, p: &Value) -> Result<ReadFile> {
     let update_links = s.prefs.update_links == "automatically";
     let p = s.prefs.with_open_import_choices(p);
-    read_stamped_for_open(name, input, from, &p, update_links, s.prefs.low_res_proxy_eps, false)
+    read_source_for_open(name, input, from, &p, update_links, s.prefs.low_res_proxy_eps, false)
 }
 
 /// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
@@ -2335,9 +2429,9 @@ struct InkFile {
 
 impl InkFile {
     /// The file `name` (`file`) that `loaded` was decoded from. `None` when no inks became RGB.
-    fn of(name: &str, file: FileBytes<'_>, loaded: &Loaded, rest: Rest) -> Option<Self> {
-        let inks = loaded.inks.clone()?;
-        Some(Self { name: name.to_owned(), bytes: file.kept(), rest, inks })
+    fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
+        let Some(inks) = loaded.inks.clone() else { return Ok(None) };
+        Ok(Some(Self { name: name.to_owned(), bytes: FileBytes::whole(file)?.kept(), rest, inks }))
     }
 }
 
@@ -2684,16 +2778,31 @@ pub fn read_shared_for_open(
     read_file_for_open(name, FileBytes::Shared(bytes), path, p, update_links, low_res_proxy_eps, ask)
 }
 
+/// [`read_stamped_for_open`] of a file that its caller read or left on disk ([`reader::opens_in_parts`]).
+pub fn read_input_for_open(
+    name: &str,
+    input: FileInput,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    input.read(|input| read_source_for_open(name, input, from, p, update_links, low_res_proxy_eps, ask))
+}
+
 /// A text, RTF or Word file as a new document of its text, decoded with the `text` options of
 /// `document.open`'s params `p` ([`crate::cmd::place::text_document`]); any other file as
 /// [`load_through`] reads it with `opts`. The inks of a Word file's pictures go through the color
 /// settings `through` where they can't be kept, as those of other files do.
-fn text_or_load(name: &str, file: FileBytes<'_>, p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
+fn text_or_load(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions, through: &std::sync::Arc<Cms>) -> Result<Loaded> {
     use crate::cmd::place::{opens_as_text, text_document};
-    let bytes = file.bytes();
     let mut inks = None;
-    let read = || FontWait::current().waiting().run(|| text_document(name, bytes, p));
-    let text = if opens_as_text(name, bytes) { noting_inks(&mut inks, through, read)? } else { None };
+    let read = || {
+        let bytes = FileBytes::whole(file)?.bytes();
+        FontWait::current().waiting().run(|| text_document(name, bytes, p))
+    };
+    let text = if opens_as_text(name, file.head()) { noting_inks(&mut inks, through, read)? } else { None };
     let Some((doc, format, warnings)) = text else { return load_through(name, file, opts, Some(through)) };
     Ok(Loaded {
         visual_mismatch: false,
@@ -2791,16 +2900,30 @@ pub fn read_stamped_for_open(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
+    read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
+}
+
+/// [`read_stamped_for_open`] of a file in memory or on disk.
+fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
     let ReadFrom { path, stamp } = from;
-    let bytes = input.bytes();
+    // All of a file in memory, and enough of one on disk to tell what reads it.
+    let head = input.head();
     let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
     // Looked at before the file is decoded, which takes a while. A file of another size than what was
     // read has other contents by now, so the document doesn't stand for it.
     let now = path.as_deref().and_then(source_stamp);
-    let replaced = now.is_some_and(|now| now.size != bytes.len() as u64);
+    let replaced = now.is_some_and(|now| now.size != input.len());
     // Linked pages, an importer plug-in and a text file don't read a PSD file's layers.
-    let psd = || detect(name, bytes).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, bytes);
+    let psd = || detect(name, head).is_some_and(|f| matches!(f.id, "psd" | "psb")) && !crate::cmd::place::opens_as_text(name, head);
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
     }
@@ -2813,17 +2936,21 @@ pub fn read_stamped_for_open(
     let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
-        let mut loaded = waiting().run(|| linked_pages(name, input, path.as_deref(), &opts))?;
+        let file = FileBytes::whole(input)?;
+        let mut loaded = waiting().run(|| linked_pages(name, file, path.as_deref(), &opts))?;
         // Before the linked files are looked for, which reports or updates a changed one.
         crate::cmd::links::keep_page_times_read(&mut loaded.doc, stamp);
         loaded
     } else {
-        match super::importer::pick(name, bytes, p)? {
+        match super::importer::pick(name, head, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?,
+            Some(plugin) => {
+                let bytes = FileBytes::whole(input)?.bytes();
+                waiting().run(|| super::importer::load(name, bytes, path.as_deref(), &plugin, p))?
+            }
             None => {
                 let kept = LoadOptions { color_mode: None, ..opts.clone() };
-                input = input.compacted(name, &mut compact)?;
+                input = compacted_source(name, input, &mut compact)?;
                 text_or_load(name, input, p, &kept, &vectorcraft_color::cms::working())?
             }
         }
@@ -2833,12 +2960,12 @@ pub fn read_stamped_for_open(
         && loaded.visual_mismatch
         && p.get("editingData").is_none_or(Value::is_null)
     {
-        input.kept().map(|bytes| EditingSnapshot { name: name.to_owned(), bytes })
+        FileBytes::whole(input)?.kept().map(|bytes| EditingSnapshot { name: name.to_owned(), bytes })
     } else {
         None
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
-    let source = InkFile::of(name, input, &loaded, rest);
+    let source = InkFile::of(name, input, &loaded, rest)?;
     let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
         path,
         format: loaded.format.id.to_owned(),
@@ -2906,22 +3033,28 @@ impl TemplatePrefs {
 /// read its linked files, load the fonts next to it and lay out its type, as `prefs` say → what
 /// [`open_read`] opens as a new untitled document.
 pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
-    read_file_for_template(name, FileBytes::Borrowed(bytes), path, prefs)
+    read_file_for_template(name, FileSource::Borrowed(bytes), path, prefs)
 }
 
 /// [`read_for_template`] of a file the caller shares, read without a copy of the whole file as
 /// [`read_shared_for_open`] reads it.
 pub fn read_shared_for_template(name: &str, bytes: &Arc<Vec<u8>>, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
-    read_file_for_template(name, FileBytes::Shared(bytes), path, prefs)
+    read_file_for_template(name, FileSource::Shared(bytes), path, prefs)
+}
+
+/// [`read_for_template`] of a file that its caller read or left on disk, as [`read_input_for_open`]
+/// takes it.
+pub fn read_input_for_template(name: &str, input: FileInput, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
+    input.read(|input| read_file_for_template(name, input, path, prefs))
 }
 
 /// [`read_for_template`] of `input`.
-fn read_file_for_template(name: &str, input: FileBytes<'_>, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
+fn read_file_for_template(name: &str, input: FileSource<'_>, path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
     let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
     let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
     let opts = LoadOptions { svg_sizing, load_document_fonts, path: path.map(str::to_string), ..Default::default() };
     let mut compact = None;
-    let input = input.compacted(name, &mut compact)?;
+    let input = compacted_source(name, input, &mut compact)?;
     let loaded = load_to_open(name, input, &opts)?;
     if loaded.preview_only {
         return Err(err(
@@ -2929,7 +3062,7 @@ fn read_file_for_template(name: &str, input: FileBytes<'_>, path: Option<&str>, 
         ));
     }
     let rest = Rest { update_links, low_res_proxy_eps, color_mode: None };
-    let source = InkFile::of(name, input, &loaded, rest);
+    let source = InkFile::of(name, input, &loaded, rest)?;
     let mut file = ReadFile {
         loaded,
         as_template: true,
@@ -2978,7 +3111,7 @@ impl ReadFile {
             && editable
         {
             let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
-            let alternative = load_shared_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            let alternative = load_source_with(&snapshot.name, FileSource::Shared(&snapshot.bytes), &opts)?;
             if !alternative.editing_data {
                 return Err(err("couldn't open the file from its editable layers"));
             }
@@ -3148,7 +3281,7 @@ impl ReadFile {
         let bytes = source.bytes.as_ref().filter(|_| assigned);
         // A template is never read as text, and the `text` options are for plain text, which has no inks.
         let decode = |bytes: &Arc<Vec<u8>>| {
-            let file = FileBytes::Shared(bytes);
+            let file = FileSource::Shared(bytes);
             if self.as_template {
                 load_through(&source.name, file, &opts, Some(&through))
             } else {
@@ -3851,13 +3984,15 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 }
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
-    let stamp = str_param(p, "path").and_then(source_stamp);
+    let given_path = str_param(p, "path");
+    let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
-    let src = match str_param(p, "path") {
-        Some(path) => Source { name: path, bytes: super::importer::read_path(path, p)?, path: Some(path) },
+    let (name, input) = match given_path {
+        Some(path) => (path, reader::input(path, p, || super::importer::read_path(path, p))?),
         None => {
             super::importer::check_data(p)?;
-            source(p, "document.open")?
+            let src = source(p, "document.open")?;
+            (src.name, src.bytes.into())
         }
     };
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
@@ -3867,9 +4002,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         // PDF and CAD open options are for the built-in readers. `linkPages` uses the
         // built-in reader before any importer.
         let link_pages = p.get("linkPages").and_then(Value::as_bool) == Some(true);
-        let built_in = link_pages || super::importer::pick(src.name, &src.bytes, p)?.is_none();
-        let format = detect(src.name, &src.bytes).map(|f| f.id);
-        let pdf = built_in && (!options || (matches!(format, Some("pdf" | "ai" | "ait")) && !vectorcraft_pdf::is_postscript(&src.bytes)));
+        let head = input.head();
+        let built_in = link_pages || super::importer::pick(name, head, p)?.is_none();
+        let format = detect(name, head).map(|f| f.id);
+        let pdf = built_in && (!options || (matches!(format, Some("pdf" | "ai" | "ait")) && !vectorcraft_pdf::is_postscript(head)));
         if (options || aliases) && !pdf {
             return Err(bad("document.open", "PDF open options require a PDF file"));
         }
@@ -3879,28 +4015,27 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
-    let path = src.path.map(super::absolute_path);
-    let bytes = share_file(src.bytes);
+    let path = given_path.map(super::absolute_path);
     let from = ReadFrom { path: path.clone(), stamp };
-    let file = read_with_prefs(s, path.as_deref().unwrap_or(src.name), FileBytes::Shared(&bytes), from, p)?;
-    drop(bytes);
+    let file = input.read(|input| read_with_prefs(s, path.as_deref().unwrap_or(name), input, from, p))?;
     open_read(s, file)
 }
 
 pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
-    let src = match str_param(p, "path") {
-        Some(path) => Source { name: path, bytes: super::read_document_file(path)?, path: Some(path) },
+    let given_path = str_param(p, "path");
+    let (name, input) = match given_path {
+        // A template opens without options, whatever `p` holds.
+        Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
                 super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
             }
-            source(p, "file.newFromTemplate")?
+            let src = source(p, "file.newFromTemplate")?;
+            (src.name, src.bytes.into())
         }
     };
-    let path = src.path.map(super::absolute_path);
-    let bytes = share_file(src.bytes);
-    let file = read_shared_for_template(path.as_deref().unwrap_or(src.name), &bytes, path.as_deref(), &TemplatePrefs::of(&s.prefs))?;
-    drop(bytes);
+    let path = given_path.map(super::absolute_path);
+    let file = read_input_for_template(path.as_deref().unwrap_or(name), input, path.as_deref(), &TemplatePrefs::of(&s.prefs))?;
     open_read(s, file)
 }
 
@@ -4382,7 +4517,7 @@ mod document_font_tests {
         let mut doc = (*s.doc().unwrap().doc).clone();
         doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
         let saved = Arc::new(vectorcraft_format::save(&doc, false));
-        let mut loaded = load_to_open("dimension.vectorcraft", FileBytes::Shared(&saved), &LoadOptions::default()).unwrap();
+        let mut loaded = load_to_open("dimension.vectorcraft", FileSource::Shared(&saved), &LoadOptions::default()).unwrap();
 
         let inks = |cms: &Cms| cms.convert(&vectorcraft_color::Color::rgb8(255, 0, 0), cms::Model::Cmyk, cms.settings().intent);
         let noted = std::sync::Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());

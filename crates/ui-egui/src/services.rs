@@ -1,5 +1,6 @@
 use craft::platform::clipboard::ClipboardBackend;
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_doc::source::{OpenFile, SourceError};
 
 use super::{Arc, Mutex, background, place, print};
 
@@ -27,6 +28,9 @@ impl OpenedFile {
         Self { reader: Box::new(file), real }
     }
 }
+
+/// Open a regular file for a reader that takes parts of it.
+pub type OpenSourceFn = Box<dyn Fn(&str) -> Result<OpenFile, SourceError>>;
 
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.
@@ -102,6 +106,9 @@ pub struct Services {
     pub pen_use: Option<Box<dyn FnMut(crate::stylus::PenUse)>>,
     pub read: Option<ReadFn>,
     pub open_reader: Option<OpenReaderFn>,
+    /// Open a document whose reader takes parts of the file (desktop). Without it, or for any other
+    /// document, the file is read whole with `open_reader`, `read_head` or `read`.
+    pub open_source: Option<OpenSourceFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
     /// byte past the limit, so a larger file is refused without reading all of it. Without it, the
     /// whole file is read with `read`.

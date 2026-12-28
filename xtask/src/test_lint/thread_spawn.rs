@@ -215,7 +215,7 @@ fn around(m: &[u8], at: usize) -> Option<usize> {
     enclosing_block(m, at).map(|(open, _)| open)
 }
 
-fn ends_with_word(code: &[u8], word: &str) -> bool {
+pub(super) fn ends_with_word(code: &[u8], word: &str) -> bool {
     code.strip_suffix(word.as_bytes()).is_some_and(|before| !before.last().copied().is_some_and(is_ident))
 }
 
