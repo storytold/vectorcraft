@@ -353,6 +353,28 @@ fn redefine_uses_the_first_selected_object_instead_of_paint_order() {
     assert_eq!(style(&s, "Back"), back_style);
 }
 
+/// An object linked to a style whose gradient names no swatch follows the style when its own gradient
+/// names one, as type opened from an `.ai` file can.
+#[test]
+fn redefine_updates_an_object_whose_gradient_names_a_swatch() {
+    // GUARDS: redefining the style unlinked the object and left its look.
+    let mut s = session();
+    let (a, b, _) = linked_three(&mut s);
+    let gradient = |swatch: Option<&str>| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.swatch = swatch.map(Into::into);
+        Paint::Gradient(Box::new(g))
+    };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let i = d.graphic_styles.iter().position(|g| g.name == "S").unwrap();
+    d.graphic_styles[i].appearance.fill_mut().unwrap().paint = gradient(None);
+    d.node_mut(b).unwrap().appearance.fill_mut().unwrap().paint = gradient(Some("Sky"));
+    set_fill(&mut s, a, "#0000ff");
+    run(&mut s, "graphicStyle.redefine", json!({"name": "S", "id": a.0}));
+    assert_eq!(fill(&s, b), Paint::solid(Color::from_hex("#0000ff").unwrap()));
+    assert_eq!(linked(&mut s, "S"), vec![a.0, b.0]);
+}
+
 #[test]
 fn redefine_leaves_unlinked_and_edited_objects_alone() {
     let mut s = session();

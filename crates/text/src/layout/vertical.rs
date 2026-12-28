@@ -2,16 +2,27 @@ use super::flow::flow;
 use super::region::Region;
 use super::{Affine, Ctx, Mojikumi, Punct, Range, Rect, SGlyph, Tcy, TextLayout, TextObject, VerticalAlign, continues_cluster, is_cjk, punct};
 
+/// `v` as the nearest multiple of `unit`, the point that whole-point advances are counted in. With a
+/// unit other than 1 pt both numbers hold the noise of a scale, so a half is told to a billionth.
+pub(super) fn in_whole(v: f64, unit: f64) -> f64 {
+    if unit == 1.0 {
+        return v.round();
+    }
+    let count = ((v / unit * 1e9).round() / 1e9).round() * unit;
+    if count.is_finite() { count } else { v }
+}
+
 /// System Layout on or Fractional Widths off: each character that takes space advances by a whole
 /// number of points, at least one, so small type does not collapse onto itself. A zero advance (a
 /// tate-chu-yoko continuation, a zero-width mark) stays zero. Right to left, a cluster with manual
 /// kerning moves by the difference the kerning makes to its rounded advance, so the rounding
 /// changes the space before the next character in reading order and not the space after the one
 /// before it. Each side of the Insert Aki is rounded to whole points on its own and added to the
-/// rounded advance, so justification keeps it at that width.
-pub(super) fn whole_character_widths(glyphs: &mut [SGlyph]) {
-    let whole = |adv: f64| if adv.is_finite() && adv > 0.0 { adv.round().max(1.0) } else { adv };
-    let points = |aki: f64| if aki.is_finite() { aki.round() } else { 0.0 };
+/// rounded advance, so justification keeps it at that width. The points are `unit` long in text
+/// space ([`TextObject::whole_widths`]).
+pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
+    let whole = |adv: f64| if adv.is_finite() && adv > 0.0 { in_whole(adv, unit).max(unit) } else { adv };
+    let points = |aki: f64| if aki.is_finite() { in_whole(aki, unit) } else { 0.0 };
     for cluster in glyphs.chunk_by_mut(|a, b| continues_cluster(Some(a), Some(b))) {
         // The cluster's last glyph carries the manual kerning and the Insert Aki in its advance.
         let (adv, shift) = cluster.last().map_or((0.0, 0.0), |g| (g.adv - g.aki, g.kern_shift - g.aki_shift));
@@ -41,7 +52,7 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph]) {
 ///
 /// With `whole` (System Layout on or Fractional Widths off), each side of a block's Insert Aki is
 /// set in whole points ([`whole_character_widths`]).
-pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: bool, style: impl Fn(&SGlyph) -> TcyStyle) {
+pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: Option<f64>, style: impl Fn(&SGlyph) -> TcyStyle) {
     let manual: Vec<bool> = g.iter().map(|gl| gl.ch != '\u{2028}' && style(gl).marked).collect();
     // Digits marked Warichu are stacked with their block, not set across the column.
     let digits: Vec<bool> = g.iter().map(|gl| gl.inline.is_none() && gl.ch.is_ascii_digit() && !style(gl).warichu).collect();
@@ -89,18 +100,14 @@ pub(super) struct TcyStyle {
 /// below the block, and the Insert Aki of its other characters is left out: the block is set
 /// down the column that much further, and its last glyph carries the space in its advance. With
 /// `whole`, the space above and the space below are each rounded to whole points.
-fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: bool) {
+fn place_tcy_block(g: &mut [SGlyph], em: f64, (up, right): (f64, f64), whole: Option<f64>) {
     let Some(first) = g.first() else { return };
     let (byte, before) = (first.byte, first.aki_shift);
     let aki: f64 = g.iter().filter(|gl| gl.byte == byte).map(|gl| gl.aki).sum();
-    let points = |v: f64| {
-        if !whole {
-            v
-        } else if v.is_finite() {
-            v.round()
-        } else {
-            0.0
-        }
+    let points = |v: f64| match whole {
+        None => v,
+        Some(unit) if v.is_finite() => in_whole(v, unit),
+        Some(_) => 0.0,
     };
     let (before, aki) = (points(before), points(before) + points(aki - before));
     let width: f64 = g.iter().map(|gl| gl.adv - gl.aki).sum();

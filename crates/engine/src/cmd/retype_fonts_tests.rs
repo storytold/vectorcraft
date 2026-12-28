@@ -5,11 +5,7 @@ use vectorcraft_text::FontDb;
 
 use crate::Session;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    s
-}
+include!("../tests/support/cmd/retype/fonts/tests.rs");
 
 /// The bundled fonts alone: other tests add copies of them to the global database, and a copy
 /// ties with its original, so the ranking is read against a database of its own.
@@ -21,13 +17,6 @@ fn bundled() -> &'static FontDb {
 /// `type.retypeFonts` with `params`, comparing the fonts of `db`.
 fn query(s: &mut Session, params: Value, db: &FontDb) -> Value {
     super::retype_fonts_in(s, &params, db).unwrap()
-}
-
-/// Point text, outlined: the id of the outlines' group.
-fn outlined(s: &mut Session, p: Value) -> u64 {
-    let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap()
 }
 
 fn names(r: &Value) -> Vec<(String, String, u64)> {
@@ -108,17 +97,6 @@ fn count_lists_the_first_fonts_and_more_says_others_match() {
 }
 
 #[test]
-fn a_count_that_is_not_a_whole_number_from_1_to_96_is_an_error() {
-    let mut s = session();
-    let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "A", "size": 30}));
-    s.execute("select.set", &json!({"ids": [a]})).unwrap();
-    for bad in [json!(0), json!(97), json!(-1), json!(2.5), json!("10"), json!(true)] {
-        let e = s.execute("type.retypeFonts", &json!({"count": bad})).unwrap_err().to_string();
-        assert!(e.contains("`count` must be a whole number from 1 to 96"), "{bad}: {e}");
-    }
-}
-
-#[test]
 fn a_script_limits_the_fonts_and_the_characters_compared() {
     use vectorcraft_text::test_fonts::{IDEOGRAPH_OPTICAL_FAMILY, TWO_SCRIPT_FAMILY, ideograph_optical_font, two_script_font};
     let db = FontDb::with_font_dirs(vec![]);
@@ -182,21 +160,6 @@ fn faces_of_another_script_do_not_take_the_places_of_a_script_s() {
 }
 
 #[test]
-fn a_script_that_is_not_all_roman_or_japanese_is_an_error() {
-    let mut s = session();
-    let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "A", "size": 30}));
-    s.execute("select.set", &json!({"ids": [a]})).unwrap();
-    for bad in [json!("latin"), json!("Roman"), json!(""), json!(1), json!(true), json!(["roman"])] {
-        let params = json!({"script": bad});
-        let e = s.execute("type.retypeFonts", &params).unwrap_err().to_string();
-        assert!(e.contains("`script` must be all, roman or japanese"), "{bad}: {e}");
-        // The search the panel runs away from the command refuses it before it starts.
-        let e = crate::cmd::RetypeRun::prepare(&s, "type.retypeFonts", &params).err().expect("refused").to_string();
-        assert!(e.contains("`script` must be all, roman or japanese"), "{bad}: {e}");
-    }
-}
-
-#[test]
 fn shapes_that_are_no_glyph_list_no_font() {
     let mut s = session();
     let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
@@ -207,23 +170,6 @@ fn shapes_that_are_no_glyph_list_no_font() {
     let t = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "live"})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
     assert!(s.execute("type.retypeFonts", &json!({})).is_err());
-}
-
-#[test]
-fn matching_enablement_requires_a_closed_outline_in_the_selection() {
-    let mut s = session();
-    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
-    let open = s.execute("path.create", &json!({"d": "M10 10 L50 10 L50 60"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [open]})).unwrap();
-    assert!(enabled(&s).is_err(), "open-only paths are not searchable");
-
-    let closed = s.execute("path.create", &json!({"d": "M10 100 L50 100 L50 140 Z"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [closed]})).unwrap();
-    assert!(enabled(&s).is_ok(), "a closed path is searchable");
-    s.execute("select.set", &json!({"ids": [open, closed]})).unwrap();
-    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [group]})).unwrap();
-    assert!(enabled(&s).is_ok(), "a group with a closed path is searchable");
 }
 
 #[test]

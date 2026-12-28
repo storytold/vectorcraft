@@ -2,9 +2,12 @@ use serde_json::json;
 
 use super::*;
 use craft_geom::Point;
+pub(crate) use vectorcraft_engine_test_support::in_own_process;
 use vectorcraft_engine_test_support::{
-    history, in_own_process, links, not_a_number, not_a_switch, not_refused, persp_select, rect, select_with_a_step_to_redo, selected_guides,
-    session, symbol_nine_slice, unapply_typing,
+    history, links, not_a_number, not_a_switch, not_refused, persp_select, rect, select_with_a_step_to_redo, selected_guides, session,
+    symbol_nine_slice,
+    tagged_ink::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display},
+    unapply_typing,
 };
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
@@ -44,6 +47,7 @@ mod prefs_file;
 mod prefs_roots;
 mod script_actions;
 mod script_console;
+mod script_dates;
 mod script_dialogs;
 mod script_dollar;
 mod script_dom;
@@ -72,7 +76,9 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_layout;
 mod script_text_lists;
+mod script_text_path;
 mod script_text_selection;
 mod script_threads;
 mod script_user_text;
@@ -90,8 +96,6 @@ mod undo_during_drag;
 mod units;
 mod unused_items;
 mod variables;
-
-include!("../../engine/src/tests/support/tests.rs");
 
 #[test]
 fn create_and_undo_redo() {
@@ -1202,7 +1206,7 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the scale frame, the rotation pivot and the guide box and guide line defaults for
+        // The journal adds the scale frame, the scale and rotation pivots and the guide box and guide line defaults for
         // every transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
         if !matches!(id, "object.move" | "object.nudge") {
@@ -1210,7 +1214,8 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
             recorded["guideLines"] = json!(true);
         }
         if id == "object.scale" {
-            recorded["basis"] = json!("box");
+            recorded["basis"] = json!("page");
+            recorded["pivot"] = json!("page");
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");

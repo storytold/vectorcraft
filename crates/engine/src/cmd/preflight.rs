@@ -257,7 +257,8 @@ fn cmyk_document_warning(st: &crate::DocState, artboards: &[usize], statuses: &L
     #[cfg(test)]
     CMYK_EXPORTS.with(|n| n.set(n.get() + 1));
     let p = json!({ "preserveEditing": false, "artboards": artboards });
-    match super::fileio::pdf::encode("document.exportPdf", &st.doc.without_edit_modes(), &p) {
+    let base = super::links::LinkBase::of(st);
+    match super::fileio::pdf::encode_with_base("document.exportPdf", &st.doc.without_edit_modes(), &p, base) {
         Ok((_, notes)) => {
             let warning = notes.into_iter().map(|n| n.text).find(|t| t.starts_with(vectorcraft_pdf::CMYK_DOCUMENT));
             if let Some(key) = key {

@@ -182,6 +182,9 @@ pub enum CmsError {
     UnknownProfile(String),
     #[error("invalid ICC profile: {0}")]
     BadProfile(String),
+    /// A sound profile whose lookup tables hold more values than a transform is built from.
+    #[error("invalid ICC profile: its lookup tables are too large")]
+    LargeTables,
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cannot read profile: {0}")]
@@ -1052,6 +1055,20 @@ impl Cms {
         self.tagged_to_rgb(builtin_rgb_cache(SRGB)?.as_ref(), &srgb)
     }
 
+    /// RGB pixels `v` (0..1, three values each) in the profile `source`, or in sRGB without one,
+    /// converted to this context's RGB space in `dst`, with the relative colorimetric intent images
+    /// are shown with and not through sRGB. `None` when `source` isn't RGB, `v` doesn't hold whole
+    /// pixels, `dst` is of another length or no transform can be built.
+    pub fn rgb_pixels_to_rgb(&self, source: Option<&IccProfile>, v: &[f32], dst: &mut [f32]) -> Option<()> {
+        let srgb = builtin_rgb_cache(SRGB)?;
+        let source = source.unwrap_or(&srgb);
+        let dest = match &self.rgb {
+            RgbSpace::Srgb => &srgb,
+            RgbSpace::Icc(profile) => profile,
+        };
+        (source.kind == ProfileKind::Rgb).then(|| source.to_rgb_pixels_of(dest, v, dst, Intent::RelativeColorimetric, false))?
+    }
+
     /// Pin a named proof device once for a table or render operation, including a failed
     /// resolution. Source and working spaces keep this context's snapshot semantics.
     pub fn resolved_proof(&self, proof: &ProofSetup) -> Self {
@@ -1350,6 +1367,23 @@ impl Cms {
                 (Color::Cmyk { c, m, y, k }, false)
             }
             Color::Gray { .. } | Color::Lab { .. } => (*c, false),
+        }
+    }
+
+    /// Whether the context's CMYK space has these ICC profile bytes.
+    pub fn has_cmyk_icc(&self, bytes: &[u8]) -> bool {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.has_bytes(bytes),
+            _ => icc_bytes(&self.settings.cmyk).is_ok_and(|own| &*own == bytes),
+        }
+    }
+
+    /// Express a colour from this context in another CMYK space.
+    pub fn inks_in(&self, dest: &Cms, color: &Color, intent: Intent) -> [f32; 4] {
+        match color {
+            Color::Cmyk { .. } => dest.to_cmyk(&self.convert_into(dest, color, intent), intent),
+            Color::Rgb { .. } => dest.srgb_to_cmyk(self.display_rgb(color), intent),
+            _ => dest.to_cmyk(color, intent),
         }
     }
 
@@ -1792,6 +1826,10 @@ pub struct ProofSetup {
     /// spot swatch names). `None` = normal composite proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separations: Option<Vec<String>>,
+    /// Separations Preview shows every plate of the document drawn, whatever names `separations`
+    /// lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_plate: bool,
 }
 
 /// Process plate names in order.
@@ -1940,6 +1978,12 @@ pub fn active() -> Arc<Cms> {
     }
     installed::refresh_document_if_due();
     installed()
+}
+
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
 }
 
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them

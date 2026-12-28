@@ -234,6 +234,135 @@ fn tight_hit_arc() -> BezPath {
     path
 }
 
+/// A line that starts in a removed lobe of an inside stroke leaves the fill at (16, -14), where the line
+/// that closes the arc's fill crosses it. Far away it runs just below a square, along the square's edge.
+/// The stroke paints beside that edge, so the untrimmed tester decides. Below a square 1 pt higher the line
+/// is outside the fill, and only the lobe is on the stroke's side.
+#[test]
+fn a_long_probe_from_a_lobe_finds_the_stroke_beside_a_far_edge() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let probe = Line::new((14.0, -14.0), (3000.0, -14.0));
+    with_trim_inner_lobes(true, || {
+        for (gap, expected) in [(0.5 * PROBE_TOL, None), (1.0, Some(false))] {
+            let mut path = tight_hit_arc();
+            let bottom = -14.0 - gap;
+            path.extend(Rect::new(500.0, bottom - 400.0, 900.0, bottom).to_path(0.1));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "{gap} pt below the square");
+        }
+    });
+}
+
+/// A perpendicular probe from the removed lobe counts only within endpoint tolerance of the far edge.
+#[test]
+fn a_probe_from_a_lobe_that_ends_on_a_far_edge_touches_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.extend(Rect::new(200.0, -214.0, 600.0, 186.0).to_path(0.1));
+    with_trim_inner_lobes(true, || {
+        for (end, expected) in [(200.0 - 0.5 * PROBE_TOL, None), (199.0, Some(false))] {
+            let probe = Line::new((14.0, -14.0), (end, -14.0));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "to x = {end}");
+        }
+    });
+}
+
+/// A probe inside the removed lobe misses the stroke however short it is, even shorter than the distance within
+/// which places along a probe count as one.
+#[test]
+fn a_very_short_probe_in_a_lobe_misses_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+    with_trim_inner_lobes(true, || {
+        for length in [1.0, 1e-8, 1e-10] {
+            let probe = Line::new((14.0, -14.0), (14.0 + length, -14.0));
+            assert_eq!(probe_on_side(probe, &path, FillRule::NonZero, true), (vec![probe], vec![]), "{length} pt long");
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false), "{length} pt long");
+        }
+    });
+}
+
+/// A probe can touch the stroke at a single point between its ends.
+#[test]
+fn a_probe_from_a_lobe_touches_a_far_corner_between_its_ends() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let probe = Line::new((14.0, -14.0), (3000.0, -14.0));
+    with_trim_inner_lobes(true, || {
+        for (shift, expected) in [(0.0, None), (-1.0, Some(false))] {
+            let mut path = tight_hit_arc();
+            path.move_to((500.0, -14.0 + shift));
+            path.line_to((700.0, -214.0 + shift));
+            path.line_to((500.0, -414.0 + shift));
+            path.line_to((300.0, -214.0 + shift));
+            path.close_path();
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "diamond y offset {shift}");
+        }
+    });
+}
+
+/// An open line's two fill edges enclose nothing.
+#[test]
+fn a_probe_from_a_lobe_that_ends_near_an_open_line_misses_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.move_to((200.0, -214.0));
+    path.line_to((200.0, 186.0));
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+    let probe = Line::new((14.0, -14.0), (200.0 - 0.5 * PROBE_TOL, -14.0));
+    with_trim_inner_lobes(true, || {
+        assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false));
+    });
+}
+
+/// A separate open stroke paints where the probe ends on an implicit fill edge.
+#[test]
+fn a_probe_endpoint_on_an_implicit_fill_edge_touches_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.move_to((500.0, -214.0));
+    path.line_to((900.0, -214.0));
+    path.line_to((900.0, 186.0));
+    path.line_to((500.0, 186.0));
+    path.move_to((510.0, -114.0));
+    path.line_to((510.0, 86.0));
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+
+    with_trim_inner_lobes(true, || {
+        for (end, expected) in [(500.0, None), (499.0, Some(false))] {
+            let probe = Line::new((14.0, -14.0), (end, -14.0));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "to x = {end}");
+        }
+    });
+}
+
+/// An implicit fill edge splits the part of a profiled miter that an outside stroke paints.
+#[test]
+fn an_implicit_fill_edge_splits_a_profiled_corner_probe() {
+    let st = stroke(10.0, |st| {
+        st.align = crate::StrokeAlign::Outside;
+        st.join = LineJoin::Miter;
+        st.miter_limit = 4.0;
+        st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    });
+    let mut path = BezPath::new();
+    path.move_to((-3.0, -20.0));
+    path.line_to((20.0, -20.0));
+    path.line_to((20.0, 20.0));
+    path.line_to((-3.0, 20.0));
+    path.extend(square(100.0));
+
+    let corner = Corner::Joint {
+        segs: [PathSeg::Line(Line::new((0.0, 100.0), (0.0, 0.0))), PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)))],
+        at: [(1.0, 400.0); 2],
+        closed: true,
+    };
+    let probe = Line::new((-4.0, -5.0), (-1.0, -5.0));
+    let side = Some((&path, FillRule::NonZero, false));
+    with_trim_inner_lobes(true, || {
+        assert!(corner_outline_hit_segment(&st, &corner, probe, side, |_| true));
+    });
+}
+
 /// A width profile needs a lobe outline only where the stroke turns tightly enough.
 #[test]
 fn profiled_probes_only_need_a_lobe_outline_on_the_tight_arc() {

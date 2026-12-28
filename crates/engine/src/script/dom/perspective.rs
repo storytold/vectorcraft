@@ -215,7 +215,7 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
             if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
                 super::command(h, "object.move", &json!({"ids": ids, "dx": dx, "dy": dy}))?;
             }
-            super::command(h, "perspective.attach", &json!({"ids": ids, "plane": plane.id()}))?;
+            super::command(h, "perspective.attach", &json!({"ids": ids, "plane": plane.id(), "onLockedArtboard": true}))?;
         }
         // Align to Pixel Grid snaps each axis by up to half a point after every edit, so a slide
         // brings an object that has it no closer than that.
@@ -229,7 +229,11 @@ fn bring_in_perspective(h: &Host, a: &[Data]) -> Answer {
             if from.distance(to) <= near {
                 break;
             }
-            super::command(h, "perspective.move", &json!({"ids": ids, "from": [from.x, from.y], "to": [to.x, to.y], "snap": false}))?;
+            super::command(
+                h,
+                "perspective.move",
+                &json!({"ids": ids, "from": [from.x, from.y], "to": [to.x, to.y], "snap": false, "onLockedArtboard": true}),
+            )?;
         }
         Ok(())
     })?;

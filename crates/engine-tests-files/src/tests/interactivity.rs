@@ -386,6 +386,9 @@ fn confined_native_output_refuses_a_linked_javascript_file_outside_the_read_root
         refused(&mut s, "document.export", json!({"format": format, "selectedOnly": true}));
         refused(&mut s, "document.exportSelection", json!({"format": format}));
     }
+    for format in ["vectorcraft", "template", "eps"] {
+        refused(&mut s, "document.exportSelection", json!({"format": format, "useArtboards": false}));
+    }
     // Every artboard picked, and Preserve Editing asked for.
     refused(&mut s, "document.serialize", json!({"format": "pdf", "range": "1", "preserveEditing": true}));
     refused(&mut s, "document.serialize", json!({"format": "ai", "artboards": [0], "pdfCompatible": false}));
@@ -445,6 +448,14 @@ fn confined_output_without_the_document_or_with_scripts_the_caller_may_read_is_w
         json!({"format": "png"}),
     ] {
         written(&mut s, "document.serialize", p);
+    }
+    for format in ["pdf", "ai"] {
+        run(&mut s, "select.all", json!({}));
+        written(&mut s, "document.exportSelection", json!({"format": format, "useArtboards": false}));
+        // A selection has its own artboard, so picking one of the document's leaves nothing out.
+        let p = json!({"format": format, "range": "2"});
+        let e = crate::file_access::confine(Some(&roots), || s.execute("document.exportSelection", &p)).expect_err("refused").to_string();
+        assert!(e.contains("a linked JavaScript file is outside the read roots"), "{p}: {e}");
     }
     written(&mut s, "document.exportPdf", json!({"preserveEditing": false}));
     written(&mut s, "document.exportForScreens", json!({"zip": true, "formats": [{"format": "pdf"}]}));

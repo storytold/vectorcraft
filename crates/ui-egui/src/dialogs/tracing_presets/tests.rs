@@ -9,23 +9,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
-/// An app with a window, and the context of it.
-fn windowed(services: crate::Services) -> (VectorcraftApp, egui::Context) {
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    let ctx = crate::testing::ui_context();
-    app.adopt_context(&ctx);
-    (app, ctx)
-}
-
-/// A frame of the dialogs and their pump; a second one shows what the first opened.
-fn pass(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let dialogs = app.dialogs().expect("a window");
-    for _ in 0..2 {
-        ctx.run_ui(egui::RawInput::default(), |ui| dialogs.with(|host| host.run(ui))).textures_delta.clear();
-        // The dialog layer's pump: the module's, then the held OKs it answers.
-        crate::dialogs::host::pump(app, ctx);
-    }
-}
+include!("../../tests/support/dialogs/tracing_presets/tests.rs");
 
 /// Press a manager button, as its click files it.
 fn press(app: &mut VectorcraftApp, ctx: &egui::Context, act: Action) {
@@ -70,34 +54,10 @@ fn frame_texts(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
     frame_runs(app, ctx).into_iter().map(|(text, _, _)| text).collect()
 }
 
-/// The texts the dialogs paint with where each is drawn and its font, once they have faded in.
-fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>)> {
-    let dialogs = app.dialogs().expect("a window");
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0));
-    let mut texts = vec![];
-    for k in 0..4 {
-        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
-        let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
-        out.textures_delta.clear();
-        texts = crate::tests_labels::text_shapes(&out)
-            .into_iter()
-            .map(|(t, transform)| {
-                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
-                (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), font)
-            })
-            .collect();
-    }
-    texts
-}
-
 /// The tracing settings of the preset `name` as `imageTrace.presets` lists them.
 fn listed(app: &mut VectorcraftApp, name: &str) -> Value {
     let all = app.session.execute("imageTrace.presets", &json!({})).unwrap();
     all["presets"].as_array().unwrap().iter().find(|p| p["name"] == name).map(|p| p["params"].clone()).unwrap_or_default()
-}
-
-fn saved_names(app: &VectorcraftApp) -> Vec<&str> {
-    app.session.prefs.trace_presets.iter().map(|p| p.name.as_str()).collect()
 }
 
 #[test]
@@ -147,22 +107,6 @@ fn new_and_edit_save_through_the_editor_and_cancel_saves_nothing() {
     // New… from a saved preset starts from its settings.
     press(&mut app, &ctx, Action::New);
     assert_eq!((field(&app, "name"), field(&app, "params")), (json!("Tracing Preset 1"), edited));
-}
-
-#[test]
-fn the_selected_preset_shows_beside_the_list_under_a_strong_name() {
-    let (mut app, ctx) = windowed(Default::default());
-    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
-    pass(&mut app, &ctx);
-    let runs = frame_runs(&app, &ctx);
-    let rect = |names: &[&str]| runs.iter().find(|r| names.contains(&r.0.as_str())).map(|r| r.1);
-    let (Some(export), Some(mode)) = (rect(&["Export…"]), rect(&["Mode", "Mode:"])) else { panic!("Export… and Mode: {runs:?}") };
-    // The settings column starts right of the list's buttons and level with the list, not under it.
-    assert!(mode.left() >= export.right() && mode.top() < export.top(), "Mode {mode:?}, Export… {export:?}");
-    // The selected preset's name over its settings is set apart from its row in the list.
-    let names: Vec<_> = runs.iter().filter(|r| r.0 == "[Default]").collect();
-    assert_eq!(names.len(), 2, "{runs:?}");
-    assert_ne!(names[0].2, names[1].2, "the list row and the name: {names:?}");
 }
 
 #[test]
@@ -396,33 +340,5 @@ fn a_file_with_a_fault_changes_nothing() {
     let e = open_path(&mut app, &big_file.to_string_lossy()).unwrap_err();
     assert!(e.contains("tracing presets file is larger than 4 MiB"), "{e}");
     assert!(app.session.prefs.trace_presets.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// File › Open reads a tracing presets file no further than one byte past the size limit, and
-/// refuses a larger one, without the whole-file reader.
-#[test]
-fn an_opened_file_is_read_no_further_than_the_limit() {
-    let dir = std::env::temp_dir().join(format!("vc-tracing-presets-open-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let fine = dir.join("fine.vctracepresets");
-    std::fs::write(&fine, r#"{"format": "vctracepresets", "version": 1, "presets": [{"name": "Fine", "params": {}}]}"#).unwrap();
-    let big = dir.join("big.vctracepresets");
-    std::fs::write(&big, vec![b' '; TRACE_PRESET_MAX_BYTES + 1]).unwrap();
-    let read_head = |p: &str, max: usize| {
-        use std::io::Read as _;
-        assert_eq!(max, TRACE_PRESET_MAX_BYTES + 1);
-        let mut bytes = vec![];
-        std::fs::File::open(p).and_then(|f| f.take(max as u64).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
-        Ok(bytes)
-    };
-    let read = |p: &str| -> Result<Vec<u8>, String> { Err(format!("`{p}` was read in full")) };
-    let services = crate::Services { read_head: Some(Box::new(read_head)), read: Some(Box::new(read)), ..Default::default() };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    crate::io::open_path(&mut app, &fine.to_string_lossy()).unwrap();
-    assert_eq!(saved_names(&app), ["Fine"]);
-    let e = crate::io::open_path(&mut app, &big.to_string_lossy()).unwrap_err();
-    assert!(e.contains("tracing presets file is larger than 4 MiB"), "{e}");
-    assert_eq!(saved_names(&app), ["Fine"]);
     let _ = std::fs::remove_dir_all(dir);
 }

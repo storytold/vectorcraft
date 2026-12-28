@@ -1,5 +1,5 @@
 use super::align::choice;
-use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
 
 pub(super) enum Arrange {
     Front,
@@ -88,8 +88,9 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     if st.doc.children(Some(layer)).is_some_and(|c| c.iter().rev().filter(art).map(|n| n.id).take(ids.len()).eq(ids.iter().rev().copied())) {
         return ok();
     }
-    let placed: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|i| (*i, st.doc.parent_of(*i))).collect();
+    let placed = crate::cmd::intertwine::Placed::leaving(&st.doc, &ids, Some(layer));
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
+    let before = (!left.is_empty()).then(|| st.doc.clone());
     s.edit("Send to Current Layer", |d, sel| {
         d.keep_template_sources(&ids, |d| -> Result<()> {
             let moved = d.remove_many(&ids)?;
@@ -97,7 +98,7 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
             let at = Node::guide_run_start(ch);
             ch.splice(at..at, moved);
             // Members sent out of an Intertwine group leave it as ordinary art.
-            crate::cmd::intertwine::settle_members(d, &placed, &left)
+            crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
         })?;
         sel.prune(d);
         Ok(())
@@ -159,7 +160,7 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let gid = d.alloc_id();
-    Ok(d.wrap(ids, |children| Node::group(gid, children))?)
+    Ok(crate::cmd::textwrap::wrap_objects(d, ids, |children| Node::group(gid, children))?)
 }
 
 /// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
@@ -223,7 +224,7 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return ok();
     }
-    s.edit("Ungroup", |d, sel| {
+    s.edit_keeping_template_sources("Ungroup", &ids, |d, sel| {
         let mut new_sel = vec![];
         let mut ungrouped = vec![];
         for id in &ids {
@@ -237,8 +238,8 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let mut out = Vec::with_capacity(children.len());
-            for c in children {
-                let mut c = (**c).clone();
+            for c in n.members_with_text_wrap() {
+                let mut c = Arc::unwrap_or_clone(c);
                 // The clipping path keeps its paint (none, unless painted after Make) and loses the
                 // mark only a clip holds.
                 if *clip {

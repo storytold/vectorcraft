@@ -10,7 +10,8 @@
 //! - Save / Export trigger a browser download, or go to the page hosting the app (`host`);
 //! - plug-ins are checked when installed, and filters run, in Web Workers of their own
 //!   (`plugin_workers`, the `vectorcraft-plugin-worker` build), so a plug-in never runs on the page;
-//! - dropped files are read asynchronously by `web::WebShell` and delivered through the inbox; a
+//! - dropped files are read asynchronously by `web::WebShell` and delivered through the inboxes, the
+//!   files to place and the files to open each in the order they were dropped (`drop_order`); a
 //!   dropped or pasted file is read only when its size fits under the bytes `read_budget` allows;
 //! - pen and finger input is read from Pointer Events by `pencil` (Apple Pencil pressure and
 //!   hover, palm rejection, fingers navigate once a pen has been seen, the pen's eraser end
@@ -25,6 +26,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod api;
+#[cfg(any(target_arch = "wasm32", test))]
+mod drop_order;
 #[cfg(any(target_arch = "wasm32", test))]
 mod file_drops;
 #[cfg(any(target_arch = "wasm32", test))]

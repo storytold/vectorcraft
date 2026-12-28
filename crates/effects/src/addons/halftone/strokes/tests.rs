@@ -31,7 +31,15 @@ fn group(id: u64, children: Vec<Node>) -> Node {
     Node::group(NodeId(id), children.into_iter().map(Arc::new).collect())
 }
 
-const RULES: Rules = Rules { below: true, fills_clips: false, dot_reach: 0.0, shadows: false, whole: &|_| true, brush_reach: &|_| 0.0 };
+const RULES: Rules = Rules {
+    below: true,
+    fills_clips: false,
+    dot_reach: 0.0,
+    shadows: false,
+    whole: &|_| true,
+    brush_reach: &|_, _| 0.0,
+    symbol_brush_reach: |_, _, _, _, _| 0.0,
+};
 
 fn apart(nodes: Vec<Node>) -> Unstroked {
     without_white_strokes(&Document::new(100.0, 100.0), nodes, &RULES)
@@ -399,7 +407,7 @@ fn live_halftone_covers_strokes_through_gaps_and_past_its_path() {
 #[test]
 fn outward_contour_paint_reaches_a_white_stroke_past_the_path() {
     let gradient = GradientPaint {
-        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, BLACK), GradientStop::new(1.0, WHITE)]))
     };
     let paint = Paint::Gradient(Box::new(gradient));
@@ -761,6 +769,18 @@ fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     assert_eq!(kept(vec![blend]), (0, 0));
 }
 
+/// Copies that the search for white strokes has no room for do not count as an effect that could not
+/// be applied. Separation returns the original object with its effect.
+#[test]
+fn copies_past_the_search_budget_are_no_incomplete_effect() {
+    let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"copies": 3, "moveH": 30})).unwrap());
+    let doc = Document::new(200.0, 100.0);
+    let out = crate::try_whole_effects(|| without_white_strokes_bounded(&doc, vec![n.clone()], &RULES, 1)).unwrap();
+    assert!(out.uncut);
+    assert_eq!(out.art, std::slice::from_ref(&n));
+}
+
 #[test]
 fn a_geometry_effect_moves_the_kept_stroke() {
     let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
@@ -776,7 +796,7 @@ fn a_brushed_stroke_can_cover_a_white_stroke_past_its_nominal_line() {
     brush.brush = Some("Wide".into());
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     let over = leaf(6, 29.0, vec![AppearanceItem::Stroke(brush)]);
-    let rules = Rules { brush_reach: &|_| 12.0, ..RULES };
+    let rules = Rules { brush_reach: &|_, _| 12.0, ..RULES };
     let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
     assert_eq!((out.below.len(), out.above.len()), (1, 1));
     assert_samples_through(&out);
@@ -790,7 +810,7 @@ fn a_kept_brushed_stroke_is_cut_past_its_nominal_line() {
     brush.brush = Some("Wide".into());
     let under = leaf(5, 0.0, vec![fill(BLACK), AppearanceItem::Stroke(brush)]);
     let over = leaf(6, 50.0, vec![fill(BLACK)]);
-    let rules = Rules { brush_reach: &|_| 40.0, ..RULES };
+    let rules = Rules { brush_reach: &|_, _| 40.0, ..RULES };
     let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
     assert_eq!((out.below.len(), out.above.len()), (0, 1));
     assert!(shows(&out.above[0], (48.0, 10.0)) && !shows(&out.above[0], (51.0, 10.0)));

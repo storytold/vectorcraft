@@ -17,6 +17,7 @@ doctest = false
 # tests. Each test crate turns them on in its dev-dependencies.
 [dependencies]
 vectorcraft-engine = { workspace = true }
+vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-render = { workspace = true }

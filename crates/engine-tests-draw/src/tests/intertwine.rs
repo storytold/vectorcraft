@@ -78,6 +78,21 @@ fn make_puts_the_objects_in_an_intertwine_group_drawn_as_before() {
     assert!(blue(&r, 50, 30) && blue(&r, 50, 70), "B is in front at both crossings until an area is arranged");
 }
 
+/// Members named by `ids` keep their stacking order, each once, whatever order the list has.
+#[test]
+fn make_with_ids_keeps_the_stacking_order() {
+    for picked in [&[0, 1][..], &[1, 0], &[1, 0, 1]] {
+        let mut s = session();
+        let (a, b) = rings(&mut s);
+        let ids: Vec<u64> = picked.iter().map(|&i: &usize| [a, b][i].0).collect();
+        let g = id_of(&s.execute("object.intertwine.make", &json!({"ids": ids})).unwrap());
+        let members: Vec<NodeId> = s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(members, [a, b], "ids {ids:?}");
+        let r = render(&s);
+        assert!(blue(&r, 50, 30) && blue(&r, 50, 70), "ids {ids:?}: B stays in front at both crossings");
+    }
+}
+
 #[test]
 fn clicking_an_overlap_brings_the_object_below_to_the_front_there_only() {
     let mut s = session();
@@ -388,6 +403,31 @@ fn expand_turns_the_group_into_plain_art_that_ungroups() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(matches!(s.doc().unwrap().doc.node(g).unwrap().kind, NodeKind::Intertwine { .. }));
+}
+
+/// The objects of an Intertwine group never knock each other out, so translucent rings show through
+/// each other after Object › Expand too, with Knockout Group On or neutral in a knockout group.
+#[test]
+fn expand_keeps_translucent_objects_showing_through_each_other() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        s.execute("transparency.set", &json!({"ids": [a.0, b.0], "opacity": 50})).unwrap();
+        select(&mut s, &[g]);
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+        select(&mut s, &[g]);
+        let before = render(&s);
+        assert!(before.pixel(50, 30)[3] > before.pixel(35, 26)[3] + 30, "grouped {grouped}: the crossing shows both rings");
+        s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+        let group = s.doc().unwrap().doc.node(g).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "grouped {grouped}");
+        assert_eq!(group.knockout, vectorcraft_doc::Knockout::Off, "grouped {grouped}");
+        let off = before.pixels.iter().zip(&render(&s).pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off <= 2, "grouped {grouped}: the drawing changes by {off}");
+    }
 }
 
 /// Expand reaches an Intertwine group inside a selected group, and with every option on also
@@ -1319,6 +1359,34 @@ fn art_brought_out_of_a_member_is_refused_when_it_cannot_be_intertwined() {
     assert_eq!(kids(&s, g)[..3], [a, b, masked]);
 }
 
+/// Delete Symbol is refused when an Intertwine group in another symbol's art can't hold the art of
+/// the instance there.
+#[test]
+fn deleting_a_symbol_is_refused_when_its_art_cannot_be_intertwined_in_another_symbol() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 20.0);
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Tiles"})).unwrap());
+    let (g, ..) = intertwined(&mut s);
+    s.execute("node.move", &json!({"id": instance.0, "parent": g.0})).unwrap();
+    s.execute("symbol.new", &json!({"ids": [g.0], "name": "Woven"})).unwrap();
+    refused(&mut s, "symbol.delete", json!({"name": "Tiles"}), "a Repeat");
+    s.execute("symbol.delete", &json!({"name": "Tiles", "expandInstances": false})).unwrap();
+}
+
+/// The same when only the art of a brush holds the Intertwine group.
+#[test]
+fn deleting_a_symbol_is_refused_when_its_art_cannot_be_intertwined_in_a_brush() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 20.0);
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Tiles"})).unwrap());
+    let (g, ..) = intertwined(&mut s);
+    s.execute("node.move", &json!({"id": instance.0, "parent": g.0})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Woven", "ids": [g.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [g.0]})).unwrap();
+    refused(&mut s, "symbol.delete", json!({"name": "Tiles"}), "a Repeat");
+    s.execute("symbol.delete", &json!({"name": "Tiles", "expandInstances": false})).unwrap();
+}
+
 /// A placed document in an Intertwine group becomes its art only when the group can hold the art:
 /// where it is a member, and in the art of a symbol made from the group.
 #[test]
@@ -1418,6 +1486,25 @@ fn collecting_a_member_in_a_new_layer_settles_the_intertwine_it_leaves() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(kids(&s, g), [a, b]);
+    assert!(has_areas(&s, a));
+}
+
+/// Merge Selected takes a member out of its Intertwine group as a row drag does: the member drops its
+/// areas, and the group left with one member is replaced by it.
+#[test]
+fn merging_a_member_into_a_layer_settles_the_intertwine_it_leaves() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    assert!(has_areas(&s, a));
+    let layer = parent(&s, g).unwrap();
+    let undo = undo_len(&s);
+    s.execute("layer.merge", &json!({"ids": [a.0, layer.0]})).unwrap();
+    assert_eq!(kids(&s, layer), [b, a]);
+    assert!(!has_areas(&s, a), "ordinary art again");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((kids(&s, layer), kids(&s, g)), (vec![g], vec![a, b]));
     assert!(has_areas(&s, a));
 }
 

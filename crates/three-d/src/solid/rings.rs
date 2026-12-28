@@ -1,4 +1,5 @@
 use super::{FillRule, MAX_SOLID_FACES, ParamCurve, PathData, Point, Rect};
+use crate::work::{POINT, charge, charge_union, spend_geometry_work};
 
 /// Outline points Extrude & Bevel and Inflate sample at most, and contours they take at most.
 pub(super) const MAX_SOLID_POINTS: usize = 65536;
@@ -69,6 +70,7 @@ pub(super) fn curve_pieces(path: &PathData, size: f64, per_edge: usize, fixed: u
         if sp.anchors.len() < 2 {
             continue;
         }
+        charge(sp.anchors.len().saturating_mul(POINT))?;
         if sp.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|q| !q.x.is_finite() || !q.y.is_finite())) {
             return Err("The shape contains invalid coordinates".into());
         }
@@ -198,7 +200,9 @@ const MAX_EDGE_PAIRS: usize = 1 << 22;
 /// Do any two edges of `rings` meet, within `touch` (at that distance or closer): a contour crossing, touching or running
 /// along another, or itself? Neighbouring edges of a ring share a corner and meet only where one
 /// folds back along the other. Edges are swept in order of their left ends, so only pairs whose
-/// bounds overlap across x are compared.
+/// bounds overlap across x are compared. Each edge's pairs are counted before they are compared
+/// ([`crate::geometry_work`]); when they are more than may be counted the answer is yes, and the
+/// boolean, counted too, is refused.
 pub(super) fn edges_meet(rings: &[Vec<Point>], touch: f64) -> bool {
     struct Edge {
         ring: usize,
@@ -226,6 +230,10 @@ pub(super) fn edges_meet(rings: &[Vec<Point>], touch: f64) -> bool {
     let len = |ring: usize| rings.get(ring).map_or(0, Vec::len);
     let mut pairs = 0usize;
     for (i, e) in edges.iter().enumerate() {
+        let near = edges.partition_point(|f| f.x0 <= e.x1 + touch).saturating_sub(i + 1);
+        if !spend_geometry_work(near.min(MAX_EDGE_PAIRS)) {
+            return true;
+        }
         for f in edges.iter().skip(i + 1) {
             if f.x0 > e.x1 + touch {
                 break;
@@ -323,6 +331,7 @@ pub(super) fn solid_rings_traced(path: &PathData, rule: FillRule, size: f64, lim
     if !meets(&points, &closed) {
         return orient(sampled, rule);
     }
+    charge_union(&closed)?;
     match craft_pathops::try_unite_all_with(&[(&closed, rule)], DEBRIS) {
         Ok(merged) => sample_traced(&merged, size, limit, most).map(wound),
         Err(_) => orient(sampled, rule),
@@ -371,6 +380,7 @@ fn sample_traced(path: &PathData, size: f64, limit: usize, most: u32) -> Result<
             if count > limit {
                 return Err(TOO_COMPLEX_SHAPE.into());
             }
+            charge((samples as usize).saturating_mul(POINT))?;
             for k in 1..=samples {
                 let (t0, t1) = (f64::from(k - 1) / f64::from(samples), f64::from(k) / f64::from(samples));
                 ring.push((curve.eval(t1), (!line).then_some(Span { curve, t0, t1 })));
@@ -413,6 +423,7 @@ fn orient<R: Turnable>(mut out: Vec<R>, rule: FillRule) -> Result<Vec<R>, String
     let mut within = |out: &[R], bounds: &[Rect], i: usize| -> Result<Vec<usize>, String> {
         let p = out.get(i).and_then(|r| r.points().first()).copied().unwrap_or_default();
         let mut held_by = vec![];
+        charge(out.len())?;
         for (j, (o, b)) in out.iter().zip(bounds).enumerate() {
             work = work.saturating_add(1);
             if j == i || !(b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1) {
@@ -425,6 +436,7 @@ fn orient<R: Turnable>(mut out: Vec<R>, rule: FillRule) -> Result<Vec<R>, String
             if work > MAX_CONTAINMENT_EDGES {
                 return Err(too_complex());
             }
+            charge(o.points().len())?;
             if contains(o.points(), p) {
                 held_by.push(j);
             }

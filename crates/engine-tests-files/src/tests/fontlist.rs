@@ -76,17 +76,15 @@ fn similar_fonts_lists_every_family_by_likeness() {
 
 #[test]
 fn refreshing_the_font_list_redraws_type_without_editing_the_document() {
+    if !super::in_own_process("tests::fontlist::refreshing_the_font_list_redraws_type_without_editing_the_document") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font"})).unwrap();
     s.doc_mut().unwrap().mark_saved();
     let revision = s.doc().unwrap().revision;
-    // Fonts that tests running alongside add wait until this test ends, so the count is of the
-    // fonts the rescan left.
-    let _steady = steady_fonts(FontDb::global());
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
-    // The document has no composite fonts; the database can hold those of other tests.
-    let _fonts = FontDb::global().lend_document_composite_fonts(&[]);
     assert_eq!(r["families"], json!(FontDb::global().menu_family_list().len()));
     assert!(r["faces"].is_u64());
     let d = s.doc().unwrap();
@@ -134,6 +132,10 @@ fn glyph_categories_list_the_glyphs_of_each_kind_of_feature() {
 #[test]
 fn refreshing_the_font_list_during_a_save_leaves_the_document_saved() {
     use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    if !super::in_own_process("tests::fontlist::refreshing_the_font_list_during_a_save_leaves_the_document_saved") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font"})).unwrap();
@@ -154,6 +156,10 @@ fn refreshing_the_font_list_during_a_save_leaves_the_document_saved() {
 fn a_save_taken_before_the_fonts_changed_stays_saved_after_undo_and_redo() {
     use crate::cmd::fileio::{SaveMode, save_job, save_plan};
     const FAMILY: &str = "Relayout Saved Sans";
+
+    if !super::in_own_process("tests::fontlist::a_save_taken_before_the_fonts_changed_stays_saved_after_undo_and_redo") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let id = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": FAMILY})).unwrap()["id"].as_u64().unwrap();

@@ -299,7 +299,7 @@ fn constrain_angle_steps_the_line_segment_tool() {
 fn selection_rotation(s: &Session) -> f64 {
     // What `document.inspect` reports as `selectionRotation`.
     let st = s.doc().unwrap();
-    st.doc.bbox_angle(&st.selection.objects)
+    st.selection.box_angle(&st.doc)
 }
 
 fn bbox_angle(s: &Session, id: NodeId) -> f64 {
