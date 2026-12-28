@@ -101,6 +101,20 @@ fn each_layer_may_take_the_bytes_of_one_read() {
     assert!(refused.as_ref().is_err_and(|e| e.contains("limit exceeded")), "{refused:?}");
 }
 
+/// Without the memory for the canvas that the layers are combined on, the preview is read.
+#[test]
+fn a_canvas_without_the_memory_for_it_leaves_the_preview() {
+    use super::pcraftread::{image_within, limits};
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let read = |room| {
+        let img = vectorcraft_doc::cmyk::with_image_room(room, || image_within(&file, &limits(), u64::MAX)).unwrap();
+        (img.width, img.note.is_some_and(|note| note.contains("isn't enough free memory to combine its layers")))
+    };
+    // Four 32-bit samples for each pixel of the 300 × 200 canvas.
+    let canvas = 300 * 200 * 16;
+    assert_eq!((read(canvas), read(canvas - 1)), ((300, false), (30, true)));
+}
+
 /// Opening the file again for a layer counts toward the file's allowance: past it the preview is
 /// read.
 #[test]

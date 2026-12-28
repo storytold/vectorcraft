@@ -5,11 +5,14 @@
 //! sizes an image by it (72 ppi when the file has none); images converted to PNG on import keep it
 //! as a `pHYs` chunk. The formats the image decoder reads are read by [`vectorcraft_doc::ppi`].
 
-use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 
-use vectorcraft_doc::ppi::{in_range, tiff};
+use vectorcraft_doc::ppi::{in_range, tiff, tiff_at};
 pub use vectorcraft_doc::ppi::{png_chunks, with_png_resolution};
 use vectorcraft_doc::source::{Source, SourceError};
+
+use super::window::Window;
 
 /// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
 pub fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
@@ -97,15 +100,32 @@ pub(super) fn jxl(source: Source<'_>) -> Result<Option<(f64, f64)>, SourceError>
         exif.is_none() && !cut_short
     })?;
     let Some(exif) = exif else { return Ok(None) };
-    let known = usize::try_from(exif.data).ok().zip(usize::try_from(exif.end).ok()).and_then(|(at, end)| source.head().get(at..end));
-    let payload = match known {
-        Some(payload) => Cow::Borrowed(payload),
-        None => Cow::Owned(source.read_at(exif.data, exif.end - exif.data)?.unwrap_or_default()),
-    };
-    // The offset of the TIFF structure comes first.
-    let block = || {
-        let (offset, rest) = payload.split_first_chunk::<4>()?;
-        tiff(rest.get(usize::try_from(u32::from_be_bytes(*offset)).ok()?..)?)
-    };
-    Ok(block().filter(in_range))
+    exif_resolution(source, exif.data..exif.end)
+}
+
+/// The resolution tags of the EXIF block at `block` of `source`, behind the offset of the TIFF
+/// structure in it. Only the structure's header, its first directory and the values are read,
+/// whatever the block holds besides.
+fn exif_resolution(source: Source<'_>, block: Range<u64>) -> Result<Option<(f64, f64)>, SourceError> {
+    let mut window = Window::new(source);
+    let whole_offset = block.end.saturating_sub(block.start) >= 4;
+    let Some(offset) = window.array::<4>(block.start)?.filter(|_| whole_offset) else { return Ok(None) };
+    let start = block.start + 4 + u64::from(u32::from_be_bytes(offset));
+    let (window, fault) = (RefCell::new(window), Cell::new(None));
+    let found = tiff_at(&|at, out| {
+        let within = |at: &u64| at.checked_add(out.len() as u64).is_some_and(|end| end <= block.end);
+        let Some(at) = start.checked_add(at as u64).filter(within) else { return false };
+        match window.borrow_mut().get(at, out.len()) {
+            Ok(Some(bytes)) => {
+                out.copy_from_slice(bytes);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                fault.set(Some(e));
+                false
+            }
+        }
+    });
+    fault.into_inner().map_or(Ok(found.filter(in_range)), Err)
 }

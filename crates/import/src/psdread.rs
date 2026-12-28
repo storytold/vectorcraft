@@ -205,13 +205,20 @@ pub(super) fn header<'a>(head: &[u8], file: &Part<'a>) -> Result<Header<'a>, Str
 const PALETTE: u64 = 768;
 
 /// The ids of the image resources that are read, besides the paths (2000 to 2999).
-const READ_RESOURCES: [u16; 10] = [1005, 1006, 1007, 1039, 1045, 1050, CHANNEL_IDS, 1065, ALTERNATE_SPOT_COLORS, 1077];
+const READ_RESOURCES: [u16; 10] = [1005, 1006, 1007, PROFILE, 1045, 1050, CHANNEL_IDS, 1065, ALTERNATE_SPOT_COLORS, 1077];
+
+/// The id of the image resource that holds the ICC profile.
+const PROFILE: u16 = 1039;
+
+/// The bytes held of a longer profile: enough to tell that it is past [`MAX_ICC`] and not used.
+const UNUSABLE_PROFILE: u32 = MAX_ICC as u32 + 2;
 
 /// The most bytes of a block that are held whether it is read or not.
 const HELD_BLOCK: u64 = 64 << 10;
 
 /// The image resources `all`. Of more than 1 MiB on disk, the blocks of over [`HELD_BLOCK`] that are
-/// never read, such as metadata, stay there: they are held as blocks without data.
+/// never read, such as metadata, stay there: they are held as blocks without data. A profile too large
+/// to use is held as its first [`UNUSABLE_PROFILE`] bytes.
 fn held_resources<'a>(all: &Part<'a>) -> Result<Cow<'a, [u8]>, String> {
     if !all.is_on_disk() || all.len() <= 1 << 20 {
         return all.bytes();
@@ -225,11 +232,18 @@ fn held_resources<'a>(all: &Part<'a>) -> Result<Cow<'a, [u8]>, String> {
             from.sub(0, from.len().min(HELD_BLOCK))?.append_to(&mut held)?;
             break;
         };
-        if data > HELD_BLOCK && !READ_RESOURCES.contains(&id) && !(2000..=2999).contains(&id) {
+        // The bytes of the data that are held, when not all are: an even number, so none follows them.
+        let shortened = match id {
+            PROFILE if data > u64::from(UNUSABLE_PROFILE) => Some(UNUSABLE_PROFILE),
+            _ if data > HELD_BLOCK && !READ_RESOURCES.contains(&id) && !(2000..=2999).contains(&id) => Some(0),
+            _ => None,
+        };
+        if let Some(len) = shortened {
             // The head ends with the length of the data.
             from.sub(0, head - 4)?.append_to(&mut held)?;
             held.try_reserve(4).map_err(|_| TooLarge::MESSAGE)?;
-            held.extend_from_slice(&[0; 4]);
+            held.extend_from_slice(&len.to_be_bytes());
+            from.sub(head, len.into())?.append_to(&mut held)?;
         } else {
             from.sub(0, from.len() - r.rest().len())?.append_to(&mut held)?;
         }

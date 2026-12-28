@@ -1978,11 +1978,12 @@ while a long call runs (#2165, #2171, #2172):
   document. If a checkpoint observes cancellation, the document stays closed. Cancellation
   after the document opens can suppress a pending reply while leaving the document open.
   `document.open` of a PNG, JPEG, GIF or WebP file by its path checks while it reads the file, when the
-  file has its format's extension and the call gives no import options such as `colorMode` or
-  `profileChoice`.
+  file has its format's extension and the call neither names an `importer` nor sets `linkPages: true`.
+  Other import options, such as `colorMode` or `profileChoice`, change nothing about that.
   With `--connect`, the server stops waiting and drops the connection if it observes cancellation
   while waiting for the app's reply. The command can continue in the app.
-  With import options, `document.open` reads the whole TIFF first. Without them, it checks for
+  With an `importer` or `linkPages: true`, `document.open` reads the whole TIFF first. Otherwise, whatever
+  other import options the call gives, it checks for
   cancellation and file changes when it reads a TIFF by path. It reads a CMYK TIFF or one with
   damaged or unusual directories whole. Otherwise it skips runs of pixels of one image when the run
   is at least 64 KiB and the image isn't shown, such as another page or a reduced copy.
@@ -3562,9 +3563,11 @@ Native files: `run_command document.save {compress: true}` writes a gzip-compres
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
 their content). A compressed file may unpack to 1 GB of document, 1 GB an image and 4 GB of images for each 16 MB of
 it, and its document may hold 4,194,304 objects and 33,554,432 anchors for each 64 MB of its JSON. What a file holds past
-the first of each is read while the free memory has room for it, and the error says when it hasn't. The web app reads 256
-MB of document, 1 GB of images, 524,288 objects and 4,194,304 anchors from a file of any size. A placed native file, PDF, EPS or `.ai`
-file larger than 256 MB needs free memory of its size, and is refused in the web app. `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
+the first of each is read while the free memory has room for it, and the error says when it hasn't. The web app unpacks 256
+MB of document and 1 GB of images from a compressed file of any size. An uncompressed file is in its memory already, so
+those two limits don't apply to it. It reads 524,288 objects and 4,194,304 anchors from either. A placed native file, PDF, EPS or `.ai`
+file larger than 256 MB needs free memory of its size, and is refused in the web app. An editable page (`link: false`) of a PDF
+or a PDF-based `.ai` file on disk needs less where VectorCraft can read the page's parts of the file by themselves. `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
 compressed). Native files and templates embed a PNG of the first artboard, at most 1024 px on its longer side, for
 file browsers and thumbnails; `preview: false` leaves it out and gives a smaller file. That picture shows the art that
 live objects (such as blends) and effects make up to 16,777,216 path elements (a move, line, curve or close), each
@@ -25001,10 +25004,9 @@ the file has no layers, or its layers can't be read. `document.psdInfo` and PSD 
 A file that changes while it is read in parts opens nothing. If it changes before its inks are read again for
 new color settings, it keeps the colors from the first read and adds a note. `file.place` and the import options of
 File › Place hold a file of up to 64 MB in memory and read a larger one from disk in parts. `document.open` reads the
-whole file first when given `pages`, `page`, `cropTo`, `crop`, `password`, `textAs`, `editingData`,
-`legacyNameEncoding`, `linkPages`, `colorMode`, `profileChoice`, `dxf`, `text`, `importer`, or `params`.
-`null` and empty objects count as omitted. `layers`, `hiddenLayers`, `layerComp`, and `importSlices` allow reads in parts.
-This only decides how the file is read. The values are still checked, so `layers: {}` is an error.
+whole PSD or PSB file first only when it is given an `importer` or `linkPages: true`. `importer: null` counts as omitted.
+All other parameters, such as `layers`, `layerComp`, `colorMode` and `profileChoice`, allow reads in parts.
+This only decides how the file is read. The values are still checked, so `layers: {}` and `importer: {}` are errors.
 
 `importSlices` brings a PSD or PSB file's slices in as user slices (Object › Slice), which Save for Web exports.
 The [PSD import options](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-from-other-apps/photoshop-import-options.html)

@@ -466,7 +466,8 @@ impl Builder {
         let frame = gif_first_frame(file).map_or(0, |(w, h)| rgba(w, h));
         let header = header_layout(file);
         let known = header.map(|(_, w, h, _)| rgba(w, h).max(frame));
-        let declared = known.or_else(|| psdread::size(file).or_else(|| tgaread::size(file)).map(|(w, h)| rgba(w, h)));
+        let own_size = || psdread::size(file).or_else(|| tgaread::size(file)).or_else(|| pxrread::size(file));
+        let declared = known.or_else(|| own_size().map(|(w, h)| rgba(w, h)));
         if left == 0 || declared.is_some_and(|bytes| bytes > left) {
             return Err(PAST_LIMIT);
         }
@@ -1405,6 +1406,27 @@ mod tests {
             assert_eq!(Arc::ptr_eq(&blob.bytes, read), shared, "{name}");
             assert_eq!(blob.mime, "image/png", "{name}");
         }
+    }
+
+    /// A Pixar picture is charged by the size its header gives before it is decoded.
+    #[test]
+    fn a_pixar_picture_needs_the_memory_for_its_pixels() {
+        // One tile of 64 × 32 RGB pixels, which the file leaves out: they are black.
+        let mut file = vec![0x80, 0xe8, 0, 0];
+        file.resize(416, 0);
+        file.extend([32u16, 64, 32, 64, 14, 0, 0, 1].map(u16::to_le_bytes).concat());
+        file.resize(512 + 8, 0);
+        assert_eq!(pxrread::size(&file), Some((64, 32)));
+        assert_eq!((pxrread::size(&file[..419]), pxrread::size(b"8BPS")), (None, None));
+        let pixels = 64 * 32 * 4;
+        let read = |unasked| {
+            let limits = fh::Limits { unasked, more_memory: |_| false, ..fh::Limits::default() };
+            let mut builder = Builder { room: fh::Room::new(&limits), ..Builder::new(Document::new(100.0, 80.0)) };
+            let placed = builder.image(&placed(&file)).is_some();
+            (placed, builder.room.check().is_err_and(|e| e.is_memory()))
+        };
+        // The stored PNG of one color needs far less than its pixels do.
+        assert_eq!((read(2 * pixels), read(pixels - 1)), ((true, false), (false, true)));
     }
 
     #[test]
