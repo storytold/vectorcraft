@@ -304,10 +304,8 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         // left edge, not by looking at every open slice for every span.
         let mut next = Vec::with_capacity(free.len());
         let mut continued = vec![false; open.len()];
+        let mut count = done.len() + open.len();
         for (a, b) in free {
-            if done.len() + open.len() + next.len() >= MAX_AUTO_SLICES {
-                break;
-            }
             let from = open.partition_point(|r: &Rect| r.x0 < a - EPS);
             let found = (from..open.len())
                 .take_while(|&i| open[i].x0 <= a + EPS)
@@ -319,13 +317,17 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
                     r.y1 = y1;
                     next.push(r);
                 }
-                None => next.push(Rect::new(a, y0, b, y1)),
+                None if count < MAX_AUTO_SLICES => {
+                    next.push(Rect::new(a, y0, b, y1));
+                    count += 1;
+                }
+                None => continue,
             }
         }
         done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
-        if done.len() + open.len() >= MAX_AUTO_SLICES {
+        if done.len() >= MAX_AUTO_SLICES {
             break;
         }
     }

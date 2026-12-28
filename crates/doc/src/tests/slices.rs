@@ -139,3 +139,15 @@ fn auto_slices_match_many_continuing_spans() {
     let covered: f64 = autos.iter().map(area).sum::<f64>() + cut.iter().map(area).sum::<f64>();
     assert!((covered - area(&region)).abs() < 1e-3, "{covered} of {}", area(&region));
 }
+
+#[test]
+fn continued_spans_only_count_once_against_the_slice_limit() {
+    // 999 columns in ten rows. A cut inside an existing strip divides the last
+    // row into two bands with the same spans, all of which must continue.
+    let mut cuts: Vec<_> = (1..999).map(|i| Rect::new(2.0 * i as f64 - 1.0, 0.0, 2.0 * i as f64, 20.0)).collect();
+    cuts.extend((1..10).map(|i| Rect::new(0.0, 2.0 * i as f64 - 1.0, 1997.0, 2.0 * i as f64)));
+    cuts.push(Rect::new(1.0, 19.0, 2.0, 20.0));
+    let slices = auto_slices(Rect::new(0.0, 0.0, 1997.0, 20.0), &cuts);
+    assert_eq!(slices.len(), 9990);
+    assert_eq!(slices.iter().filter(|r| r.y1 == 20.0).count(), 999);
+}
