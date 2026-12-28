@@ -731,6 +731,25 @@ fn a_one_drag_reflect_axis_outlines_the_art_as_it_was() {
     assert_eq!(drag(&mut s), vec![Rect::new(200.0, 100.0, 240.0, 140.0)]);
 }
 
+/// A one-drag Reflect with an object selected in a symbol instance's art moves nothing, so it outlines nothing.
+#[test]
+fn a_one_drag_reflect_axis_outlines_no_art_it_leaves_in_place() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let mut s = session();
+    let ids = [100.0, 160.0].map(|x| rect(&mut s, x, 100.0, 40.0, 40.0).0);
+    let instance = s.execute("symbol.new", &json!({"name": "Pair", "ids": ids, "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": [1]})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+        s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+    }
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag is under way");
+    assert!(*s.doc().unwrap().doc == *before, "the instance stays where it is");
+    assert_eq!(original_boxes(&mut s, v), vec![]);
+}
+
 /// The outlines of the art as it was are the same set in every step of a Reflect drag, and a new set
 /// once a command run during the drag has moved the art.
 #[test]

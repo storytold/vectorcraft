@@ -888,7 +888,7 @@ impl Brush {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
         });
         if keyless {
-            // Read the art without colorization. Count any losses on the final read.
+            // Read the art with the colorization field left out. The read below counts what the art loses.
             let mut plain = v.clone();
             if let Some(o) = plain.as_object_mut() {
                 o.remove("colorization");

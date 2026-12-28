@@ -47,11 +47,12 @@ mod blend_spec;
 mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
+pub use copies::copy_room_limited;
+pub(crate) use copies::take_copy;
 pub use copies::{
     CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
     path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
 };
-pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
 mod mesh;
 mod outline;
@@ -76,11 +77,11 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
     counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
     expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
-    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, forget_generation_refusals, generation_left,
-    generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live, undoing_failed_work,
-    warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work, without_second_charge,
-    work_left,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, fits_copied_path, forget_generation_refusals,
+    generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live,
+    undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work,
+    with_placement_work_limiting_copies, without_second_charge, work_left,
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{

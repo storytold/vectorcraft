@@ -379,10 +379,27 @@ fn ended<R: BufRead>(mut data: craft_eps::ascii85::Decoder<DataLines<R>>) -> io:
     Ok(lines.ended)
 }
 
+/// How many bytes of `name`, which has no blanks, were read after `text` when `seen` of them were
+/// before it. Blanks can be on both sides of the name. `None` when the text is not that name.
+fn name_seen(name: &[u8], seen: usize, text: &[u8]) -> Option<usize> {
+    text.iter().try_fold(seen, |seen, b| match name.get(seen) {
+        Some(next) if next == b => Some(seen + 1),
+        _ => (b.is_ascii_whitespace() && (seen == 0 || seen == name.len())).then_some(seen),
+    })
+}
+
+/// The most bytes of a data section's line held at a time. A longer line is read in pieces.
+const LINE_PIECE: usize = 64 << 10;
+
 /// The ASCII85 text of a data section, without the `%` that starts each of its lines.
 struct DataLines<R> {
     text: R,
+    /// The piece of a line read last, at most [`LINE_PIECE`] bytes.
     line: Vec<u8>,
+    /// Whether `line` starts a line of the text, and does not go on with one.
+    starts: bool,
+    /// Whether the line that `line` is a piece of goes on after it.
+    goes_on: bool,
     /// The part of `line` still to read.
     left: Range<usize>,
     /// The line that ends the section was read.
@@ -392,22 +409,33 @@ struct DataLines<R> {
 impl<R: BufRead> DataLines<R> {
     /// The lines after the first line of `text` that starts the data section `name`.
     fn find(text: R, name: &str) -> io::Result<Option<Self>> {
-        let mut lines = Self { text, line: Vec::new(), left: 0..0, ended: false };
-        while lines.next_line()? {
-            if lines.line.strip_prefix(BEGIN_DATA.as_bytes()).is_some_and(|n| n.trim_ascii() == name.as_bytes()) {
+        let mut lines = Self { text, line: Vec::new(), starts: false, goes_on: false, left: 0..0, ended: false };
+        // How much of the name the line has so far. `None` in any other line.
+        let mut named = None;
+        while lines.next_piece()? {
+            named = if lines.starts {
+                lines.line.strip_prefix(BEGIN_DATA.as_bytes()).and_then(|rest| name_seen(name.as_bytes(), 0, rest))
+            } else {
+                named.and_then(|seen| name_seen(name.as_bytes(), seen, &lines.line))
+            };
+            if !lines.goes_on && named == Some(name.len()) {
                 return Ok(Some(lines));
             }
         }
         Ok(None)
     }
 
-    /// Reads the next line without its ending. `false` at the end of the text.
-    fn next_line(&mut self) -> io::Result<bool> {
+    /// Reads the next line without its ending, or the next piece of a long one. `false` at the end of
+    /// the text.
+    fn next_piece(&mut self) -> io::Result<bool> {
         self.line.clear();
-        if self.text.read_until(b'\n', &mut self.line)? == 0 {
+        self.starts = !self.goes_on;
+        if self.text.by_ref().take(LINE_PIECE as u64).read_until(b'\n', &mut self.line)? == 0 {
             return Ok(false);
         }
-        if let Some(len) = line_end(&self.line).map(<[u8]>::len) {
+        let len = line_end(&self.line).map(<[u8]>::len);
+        self.goes_on = len.is_none();
+        if let Some(len) = len {
             self.line.truncate(len);
         }
         Ok(true)
@@ -416,9 +444,9 @@ impl<R: BufRead> DataLines<R> {
 
 impl<R: BufRead> BufRead for DataLines<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        while self.left.is_empty() && !self.ended && self.next_line()? {
-            self.ended = self.line.starts_with(END_DATA.as_bytes());
-            let from = usize::from(self.line.starts_with(b"%"));
+        while self.left.is_empty() && !self.ended && self.next_piece()? {
+            self.ended = self.starts && self.line.starts_with(END_DATA.as_bytes());
+            let from = usize::from(self.starts && self.line.starts_with(b"%"));
             self.left = if self.ended { 0..0 } else { from..self.line.len() };
         }
         Ok(self.line.get(self.left.clone()).unwrap_or_default())

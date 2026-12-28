@@ -180,6 +180,31 @@ fn a_distant_single_anchor_does_not_change_the_area_of_a_thin_strip() {
     assert!((got.area - 0.1).abs() < 1e-9, "{got:?}");
 }
 
+/// An anchor far away, whose own coordinates round more than a thin strip is high, does not hide that the
+/// strip got higher, in place or with a move of the whole path.
+#[test]
+fn a_distant_anchor_does_not_hide_an_edit_of_a_thin_strip() {
+    use craft_geom::{Point, SubPath, Vec2};
+
+    for by in [Vec2::ZERO, Vec2::new(8.0, 0.0)] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 1.0);
+        let mut areas = vec![];
+        for (height, by) in [(0.001, Vec2::ZERO), (0.001001, by)] {
+            let st = s.doc_mut().unwrap();
+            let doc = Arc::make_mut(&mut st.doc);
+            let NodeKind::Path { path, live, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+            let corners = [(0.0, 0.0), (1e5, 0.0), (1e5, height), (0.0, height)].map(|(x, y)| Point::new(x, y) + by);
+            path.subpaths = vec![SubPath::polyline(&[Point::new(0.0, -9e8) + by], true), SubPath::polyline(&corners, true)];
+            *live = None;
+            st.revision += 1;
+            areas.push(s.selection_path_metrics().unwrap().area);
+        }
+        let [low, high] = areas[..] else { panic!("two areas: {areas:?}") };
+        assert!((low - 100.0).abs() < 1e-6 && (high - 100.1).abs() < 1e-6, "moved by {by:?}: {areas:?}");
+    }
+}
+
 /// Putting the shown picks back takes one selection change and the same walks over the selected objects for 2 paths and
 /// for 40, each with all its points and segments picked. A selection change for each path's segments needs more for 40.
 #[test]

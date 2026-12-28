@@ -1054,6 +1054,15 @@ fn negative_picas_and_points_sign_applies_to_whole_value() {
 }
 
 #[test]
+fn positive_picas_and_points_accept_leading_sign() {
+    for unit in [Unit::Points, Unit::Picas, Unit::Millimeters] {
+        for (input, expected) in [("+2p6", 30.0), ("+0p6", 6.0), (" +2p6 ", 30.0), ("+.5p6", 12.0), ("+2.5p.5", 30.5), ("+2p6+1pt", 31.0)] {
+            assert_eq!(unit.parse(input), Some(expected), "{input}");
+        }
+    }
+}
+
+#[test]
 fn pica_form_rejects_exponent_notation() {
     for s in ["1e5p", "infp", "nanp", "infp3", "1p1e2"] {
         assert_eq!(Unit::Points.parse(s), None, "{s}");

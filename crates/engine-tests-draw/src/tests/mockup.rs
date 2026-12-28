@@ -800,6 +800,26 @@ fn artwork_replaced_and_put_back_keeps_its_size() {
     }
 }
 
+/// Artwork taken out of an envelope that type wraps around still has type wrap around it in the Mockup:
+/// the options go to the envelope around it there, and the envelope it leaves keeps its own.
+#[test]
+fn replacement_artwork_takes_the_text_wrap_of_the_envelope_it_leaves() {
+    let (mut s, .., id) = mockup();
+    let (new, stays) = (rect(&mut s, 500.0, 300.0, 40.0, 20.0), rect(&mut s, 560.0, 300.0, 40.0, 20.0));
+    select(&mut s, &[new, stays]);
+    let left = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [left.0], "offset": 11})).unwrap();
+    let wrap_of = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().wrap;
+    let wrap = wrap_of(&s, left);
+    assert_eq!(wrap.map(|w| w.offset), Some(11.0));
+    let around = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    assert_eq!([wrap_of(&s, new), wrap_of(&s, around)], [None, None]);
+
+    s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [new.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(around));
+    assert_eq!([around, new, left, stays].map(|id| wrap_of(&s, id)), [wrap, None, wrap, None]);
+}
+
 /// The new artwork is not stretched with a photo that was stretched before it came.
 #[test]
 fn replaced_artwork_keeps_its_own_proportions_on_a_stretched_photo() {

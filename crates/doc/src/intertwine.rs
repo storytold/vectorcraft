@@ -380,7 +380,7 @@ impl Comparison<'_> {
     /// Could each subpath of `a` be the one of `b` moved and turned, but for rounding? Its anchors are then as
     /// far from the first one as those of `b` are, and in the same directions from the farthest one as seen
     /// from there. A mirrored subpath has only the distances. Both ends of a distance can be off by as much
-    /// as [`Self::near`] takes.
+    /// as [`Self::near`] takes, also where all the anchors lie on one another.
     fn same_elsewhere(&self, a: &PathData, b: &PathData) -> bool {
         const OFF: f64 = 3e-6;
         let arm = |of: &craft_geom::SubPath, i: usize| of.anchors[i].p - of.anchors[0].p;
@@ -398,7 +398,7 @@ impl Comparison<'_> {
                 let (x, y) = (arm(a, far), arm(b, far));
                 (0..count).all(|i| {
                     let (p, q) = (arm(a, i), arm(b, i));
-                    let off = OFF * (x.hypot() + p.hypot());
+                    let off = OFF * (x.hypot() + p.hypot() + OFF);
                     self.takes(1) && (x.dot(p) - y.dot(q)).abs() <= off && (x.cross(p) - y.cross(q)).abs() <= off
                 })
             })
@@ -758,6 +758,18 @@ mod tests {
 
     fn square(id: u64, x: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), crate::Appearance::default()))
+    }
+
+    /// Two anchors on one another, or apart by less than a turn rounds them, are the same subpath elsewhere:
+    /// so short an arm has no direction to compare. A subpath of another length is not.
+    #[test]
+    fn a_subpath_of_no_length_is_the_same_elsewhere() {
+        let line = |x: f64| PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(x, 0.0)], false));
+        let steps = Cell::new(0);
+        let comparison = Comparison::new(&steps);
+        for (a, b, same) in [(0.0, 1e-9, true), (1e-9, 0.0, true), (0.0, 0.0, true), (0.0, 1.0, false)] {
+            assert_eq!(comparison.same_elsewhere(&line(a), &line(b)), same, "{a} and {b}");
+        }
     }
 
     /// A marked copy that is the clipping path stays also where it is not the first member, and the

@@ -13,8 +13,9 @@ use std::ops::Range;
 
 use vectorcraft_doc::source::{Source, SourceError};
 
-/// The limit on boxes, items, extents, references and properties before reading the file whole.
-const MAX_ENTRIES: usize = 1 << 16;
+/// The limit on boxes, items, extents, references and properties before reading the file whole. Also the
+/// most boxes without image data that are passed in a JPEG XL container ([`super::jxlread::PixelParts`]).
+pub(super) const MAX_ENTRIES: usize = 1 << 16;
 
 /// A box, as its header places it in the file.
 #[derive(Clone, Copy, Debug)]
@@ -33,25 +34,42 @@ pub(super) struct BoxAt {
 
 impl BoxAt {
     /// The box at `at`. `None` when no whole header is there, or the box is smaller than its header.
-    fn read(source: Source<'_>, at: u64) -> Result<Option<Self>, SourceError> {
+    pub(super) fn read(source: Source<'_>, at: u64) -> Result<Option<Self>, SourceError> {
         let left = source.len().saturating_sub(at);
         let mut header = [0; 16];
-        let wide = left >= 16;
-        let Some(out) = header.get_mut(..if wide { 16 } else { 8 }).filter(|_| left >= 8) else { return Ok(None) };
+        let Some(out) = header.get_mut(..Self::header_len(left)).filter(|out| !out.is_empty()) else { return Ok(None) };
         match usize::try_from(at).ok().and_then(|at| source.head().get(at..at.checked_add(out.len())?)) {
             Some(known) => out.copy_from_slice(known),
             None => source.reader(at).read_exact(out)?,
         }
-        let [s0, s1, s2, s3, k0, k1, k2, k3, large @ ..] = header;
-        let (size, head) = match u32::from_be_bytes([s0, s1, s2, s3]) {
+        Ok(Self::parse(at, left, out))
+    }
+
+    /// The number of bytes to read for a header, or zero when fewer than eight remain.
+    pub(super) fn header_len(left: u64) -> usize {
+        match left {
+            0..8 => 0,
+            8..16 => 8,
+            _ => 16,
+        }
+    }
+
+    /// Parses the header at `at`, with `left` bytes remaining in the file.
+    pub(super) fn parse(at: u64, left: u64, header: &[u8]) -> Option<Self> {
+        let &[s0, s1, s2, s3, k0, k1, k2, k3] = header.first_chunk()?;
+        let short = u32::from_be_bytes([s0, s1, s2, s3]);
+        let (size, head) = match short {
             0 => (left, 8),
-            1 if wide => (u64::from_be_bytes(large), 16),
-            1 => return Ok(None),
+            1 => (u64::from_be_bytes(*header.get(8..)?.first_chunk()?), 16),
             size => (u64::from(size), 8),
         };
-        let found =
-            Self { kind: [k0, k1, k2, k3], start: at, data: at.saturating_add(head), end: at.saturating_add(size), open: [s0, s1, s2, s3] == [0; 4] };
-        Ok((size >= head).then_some(found))
+        (size >= head).then_some(Self {
+            kind: [k0, k1, k2, k3],
+            start: at,
+            data: at.saturating_add(head),
+            end: at.saturating_add(size),
+            open: short == 0,
+        })
     }
 }
 

@@ -49,6 +49,16 @@ impl Lost {
     }
 }
 
+/// What two reads of one file lost together.
+impl std::ops::Add for Lost {
+    type Output = Lost;
+
+    fn add(self, other: Lost) -> Lost {
+        let Self { mockups, distortions, blends } = other;
+        Lost { mockups: self.mockups + mockups, distortions: self.distortions + distortions, blends: self.blends + blends }
+    }
+}
+
 /// Whether `note` is one of [`Lost::notes`].
 pub fn is_note(note: &str) -> bool {
     let kinds = [
@@ -84,6 +94,12 @@ pub(crate) fn count(add: impl FnOnce(&mut Lost)) {
 #[cfg(test)]
 mod tests {
     use super::{Lost, count, counting, is_note};
+
+    #[test]
+    fn the_losses_of_two_reads_add_up_by_kind() {
+        let sum = Lost { mockups: 1, distortions: 2, blends: 3 } + Lost { mockups: 10, distortions: 20, blends: 30 };
+        assert_eq!(sum, Lost { mockups: 11, distortions: 22, blends: 33 });
+    }
 
     #[test]
     fn each_kind_of_setting_lost_has_one_note() {
