@@ -927,7 +927,13 @@ fn one_object_made_of_the_clipping_path_alone_clips_in_its_place() {
     ] {
         let mut s = session();
         let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
-        let circle = ellipse(&mut s, 30.0, 40.0);
+        let mut circle = ellipse(&mut s, 30.0, 40.0);
+        if cmd == "object.expandBrush" {
+            // Brushes go on a compound path that clips, not on a plain clipping path.
+            let hole = ellipse(&mut s, 45.0, 10.0);
+            select(&mut s, &[circle, hole]);
+            circle = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        }
         select(&mut s, &[art, circle]);
         let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
         select(&mut s, &[circle]);

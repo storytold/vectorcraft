@@ -65,6 +65,13 @@ impl Document {
         }
     }
 
+    /// Forget the clipping paths replaced and copied so far ([`Self::clipping_replacements`],
+    /// [`Self::clipping_copies`]): an edit starts and ends with none.
+    pub fn clear_clipping_records(&mut self) {
+        self.clipping_replacements.clear();
+        self.clipping_copies.clear();
+    }
+
     /// Put the clipping path of every clip group and clipping layer in the stored art at `at`: in
     /// the layers with the opacity-mask art of their objects, and in the art of symbols, graph
     /// designs and pattern swatches (the original of a pattern being edited too) and
@@ -623,6 +630,26 @@ mod tests {
         assert_eq!(beside(swapped, true), [], "both are still there");
     }
 
+    /// An unchanged copy of a clipping path is recorded as one, and a changed one is not: it can be
+    /// what a conversion made of the path.
+    #[test]
+    fn unchanged_copies_of_a_clipping_path_are_recorded() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(100), NodeKind::Group { children: vec![rect(101), marked(102)], clip: true })).unwrap();
+        let path = marked(102);
+        let copy = d.reid(&path).id;
+        assert_eq!(d.clipping_copies, [copy]);
+        d.reid(&rect(101));
+        let mut changed = (*path).clone();
+        changed.name = Some("Outline".into());
+        d.reid(&changed);
+        assert_eq!(d.clipping_copies, [copy], "neither art nor a changed clipping path");
+        d.clipping_replacements.push((path.id, copy));
+        d.clear_clipping_records();
+        assert_eq!((d.clipping_copies, d.clipping_replacements), (vec![], vec![]));
+    }
+
     /// A path through a clip and a clip inside it goes to file order and back, and a path to an
     /// object of another symbol stays.
     #[test]
@@ -795,6 +822,18 @@ mod tests {
                 assert_eq!(serde_json::to_value(actual.at(0.5)).unwrap(), serde_json::to_value(expected.at(0.5)).unwrap());
             }
         }
+    }
+
+    /// A clip group clips by its marked member, or by its first when none is marked, and by no other.
+    #[test]
+    fn a_clip_group_clips_by_one_member() {
+        let clips_by = |children: Vec<Arc<Node>>, clip: bool| -> Vec<bool> {
+            let n = Node::new(NodeId(1), NodeKind::Group { children: children.clone(), clip });
+            children.iter().map(|c| n.clips_by(c)).collect()
+        };
+        assert_eq!(clips_by(vec![rect(2), marked(3), marked(4)], true), [false, true, false]);
+        assert_eq!(clips_by(vec![rect(2), rect(3)], true), [true, false]);
+        assert_eq!(clips_by(vec![rect(2), marked(3)], false), [false, false], "a plain group");
     }
 
     /// A clip group's first member, unmarked, goes on top marked, and back first; a layer's

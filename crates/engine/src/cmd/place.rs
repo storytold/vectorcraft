@@ -1341,16 +1341,16 @@ fn needs_guides(n: &Node) -> bool {
 fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     let keep_guides = keep_guides || needs_guides(n);
     let mut kept: Option<Vec<Arc<Node>>> = None;
-    let (children, clip) = match &n.kind {
-        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => (&children[..], *clip),
-        NodeKind::Intertwine { children } => (&children[..], false),
-        _ => (&[][..], false),
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => &children[..],
+        _ => &[][..],
     };
-    let stays = usize::from(clip || n.extras().shaper.is_some());
-    for (index, child) in children.iter().enumerate().skip(stays) {
-        if (child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child)) {
+    let stays = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
+    for (index, child) in children.iter().enumerate() {
+        let looked_at = Some(index) != stays;
+        if looked_at && ((child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child))) {
             kept.get_or_insert_with(|| children[..index].to_vec());
-        } else if let Some(new) = without_left_out(child, keep_guides) {
+        } else if let Some(new) = looked_at.then(|| without_left_out(child, keep_guides)).flatten() {
             kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
         } else if let Some(kept) = &mut kept {
             kept.push(child.clone());

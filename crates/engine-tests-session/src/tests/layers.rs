@@ -771,7 +771,7 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
 }
 
 #[test]
-fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() {
+fn clearing_a_layers_clipping_path_releases_its_mask_with_or_without_art_in_sublayers() {
     for with_art in [false, true] {
         let mut s = session();
         let layer = s.doc().unwrap().doc.layers[0].id;
@@ -789,7 +789,7 @@ fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() 
         assert_eq!(children(&s, layer), vec![sub]);
         assert_eq!(children(&s, sub), vec![nested]);
         assert!(children(&s, nested).iter().any(|&id| node(&s, id).is_ruler_guide()));
-        assert_eq!(node(&s, layer).clips(), with_art);
+        assert!(!node(&s, layer).clips(), "with art {with_art}: the sublayer does not clip in its place");
     }
 }
 
@@ -1204,7 +1204,7 @@ fn collect_in_new_layer_inside_a_hidden_or_locked_layer_deselects_the_art_it_mov
 
 /// Collect in New Layer refuses the clipping path of a clipping layer or a clip group, alone or with
 /// the art it clips, and an opacity mask's art while the mask is edited. The document and its history
-/// stay as they are, and the Layers panel does not offer it. The clipped art is collected above the
+/// stay as they are, and the Layers panel does not offer it. The clipped art is collected below the
 /// clipping path.
 #[test]
 fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
@@ -1219,7 +1219,7 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     let layer = s.doc().unwrap().doc.layers[0].id;
     let (a, b, clip) = (rect(&mut s, 0.0), rect(&mut s, 100.0), rect(&mut s, 200.0));
     run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
-    assert_eq!(children(&s, layer), vec![clip, a, b]);
+    assert_eq!(children(&s, layer), vec![a, b, clip]);
     refused(&mut s, &[clip]);
     refused(&mut s, &[clip, a, b]);
     for (picked, want) in [(vec![clip.0, a.0], false), (vec![a.0, b.0], true)] {
@@ -1229,7 +1229,7 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     }
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[a, b]));
     let col = id(&run(&mut s, "layer.collectInNew", json!({"ids": [a.0, b.0]})));
-    assert_eq!((children(&s, layer), children(&s, col)), (vec![clip, col], vec![a, b]));
+    assert_eq!((children(&s, layer), children(&s, col)), (vec![col, clip], vec![a, b]));
 
     let mut s = session();
     let (a, clip) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
@@ -1314,13 +1314,26 @@ fn release_to_layers_sequence_and_build() {
     assert!(s.execute("layer.releaseToLayers", &json!({"id": c.0})).is_err());
 }
 
-/// Put `ids` in a group, a clip group with `clip`, whose first member then clips.
+/// Put `ids` in a group, a clip group with `clip`, whose clipping path is then the first of `ids`.
 fn grouped(s: &mut Session, ids: &[NodeId], clip: bool) -> NodeId {
     s.edit("t", |d, _| {
         let id = d.alloc_id();
+        if clip {
+            d.node_mut(ids[0]).unwrap().set_clipping_path(true);
+        }
         Ok(d.wrap(ids, |children| Node::new(id, NodeKind::Group { children, clip }))?)
     })
     .unwrap()
+}
+
+/// Make layer `layer` clip by its object `mask`, wherever that lies.
+fn clip_layer(s: &mut Session, layer: NodeId, mask: NodeId) {
+    s.edit("t", |d, _| {
+        d.node_mut(layer).unwrap().set_clips(true);
+        d.node_mut(mask).unwrap().set_clipping_path(true);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// Release to Layers refuses a group that is a clipping path, or is inside one, with no undo step:
@@ -1375,7 +1388,7 @@ fn releasing_a_clip_group_to_layers_leaves_no_clipping_path() {
     }
 }
 
-/// A clipping layer keeps its bottom child as the clipping path when its other objects become sublayers.
+/// A clipping layer keeps a clipping path at its bottom when its other objects become sublayers.
 #[test]
 fn releasing_a_clipping_layer_keeps_its_clipping_mask() {
     for (build, sublayer) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1506,11 +1519,7 @@ fn merge_and_collect_keep_the_members_of_a_group_that_clips() {
         let (a, b, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 10.0));
         let mask = grouped(&mut s, &[a, b], false);
         if in_layer {
-            s.edit("t", |d, _| {
-                d.node_mut(layer).unwrap().set_clips(true);
-                Ok(())
-            })
-            .unwrap();
+            clip_layer(&mut s, layer, mask);
         } else {
             grouped(&mut s, &[mask, art], true);
         }
@@ -1551,11 +1560,7 @@ fn merge_and_collect_keep_the_art_of_clipping_paths_in_them() {
     let art = rect(&mut s, 10.0);
     let top = id(&run(&mut s, "layer.new", json!({"top": true})));
     let x = rect(&mut s, 200.0);
-    s.edit("t", |doc, _| {
-        doc.node_mut(layer).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, layer, sub);
     assert_eq!((children(&s, layer), children(&s, sub), children(&s, inner)), (vec![sub, art], vec![a, clip, inner], vec![b]));
     let shape = node(&s, sub).clip_shapes(None);
     assert_eq!((node(&s, sub).is_clipping_path(), shape.len()), (true, 3), "a, c and b");
@@ -1674,11 +1679,7 @@ fn plain_groups_in_a_clipping_sublayer_can_give_up_their_objects() {
     run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
     let art = rect(&mut s, 10.0);
     let top = id(&run(&mut s, "layer.new", json!({"top": true})));
-    s.edit("t", |doc, _| {
-        doc.node_mut(layer).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, layer, sub);
     assert_eq!((children(&s, layer), children(&s, sub), children(&s, g)), (vec![sub, art], vec![c, inner, g], vec![a, b]));
     let shape = node(&s, sub).clip_shapes(None);
     assert_eq!((node(&s, sub).is_clipping_path(), shape.len()), (true, 4), "c, e, a and b");
@@ -1733,11 +1734,7 @@ fn merge_and_flatten_release_the_clipping_mask_of_the_layer_that_gets_art() {
     let bottom_art = rect(&mut s, 0.0);
     let into = id(&run(&mut s, "layer.new", json!({})));
     let (mask, art) = (rect(&mut s, 10.0), rect(&mut s, 20.0));
-    s.edit("t", |d, _| {
-        d.node_mut(into).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, into, mask);
 
     let layers = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
     for (command, params) in [
@@ -1768,11 +1765,7 @@ fn merging_within_a_clipping_layer_keeps_its_clipping_mask() {
     let (mask, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0));
     let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
     let inner = rect(&mut s, 100.0);
-    s.edit("t", |d, _| {
-        d.node_mut(layer).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, layer, mask);
     let empty = id(&run(&mut s, "layer.new", json!({"top": true})));
     run(&mut s, "layer.merge", json!({"ids": [sub.0, layer.0]}));
     assert_eq!(children(&s, layer), [mask, art, inner]);
@@ -1792,6 +1785,7 @@ fn merging_a_clipping_layer_away_releases_its_clipping_mask() {
     s.edit("t", |d, _| {
         d.move_node(mask, Some(layer), 0)?;
         d.node_mut(layer).unwrap().set_clips(true);
+        d.node_mut(mask).unwrap().set_clipping_path(true);
         d.node_mut(mask).unwrap().extras_mut().clip_intersect = true;
         Ok(())
     })
@@ -1804,7 +1798,7 @@ fn merging_a_clipping_layer_away_releases_its_clipping_mask() {
     assert_eq!((node(&s, mask).is_clipping_path(), node(&s, mask).extras().clip_intersect), (false, false));
 }
 
-/// Reverse Order leaves the clipping path of a clip group or clipping layer at the bottom and reverses
+/// Reverse Order leaves the clipping path of a clip group or clipping layer where it is and reverses
 /// the other rows. With one other row it is refused, with no undo step.
 #[test]
 fn reverse_order_keeps_a_clipping_path_in_its_place() {
@@ -1813,11 +1807,7 @@ fn reverse_order_keeps_a_clipping_path_in_its_place() {
         let layer = s.doc().unwrap().doc.layers[0].id;
         let (mask, a, b) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 100.0));
         let holder = if in_layer {
-            s.edit("t", |d, _| {
-                d.node_mut(layer).unwrap().set_clips(true);
-                Ok(())
-            })
-            .unwrap();
+            clip_layer(&mut s, layer, mask);
             layer
         } else {
             grouped(&mut s, &[mask, a, b], true)

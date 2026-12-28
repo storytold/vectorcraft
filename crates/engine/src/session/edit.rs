@@ -974,7 +974,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let doc = Arc::make_mut(&mut st.doc);
         doc.clear_checked_templates();
-        doc.clipping_replacements.clear();
+        doc.clear_clipping_records();
         let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let edit = Edit {
             before: &before,
@@ -1017,8 +1017,8 @@ impl Session {
             }
             Ok(v) => {
                 // The clips are settled: the next edit starts from none.
-                if !st.doc.clipping_replacements.is_empty() {
-                    Arc::make_mut(&mut st.doc).clipping_replacements.clear();
+                if !st.doc.clipping_replacements.is_empty() || !st.doc.clipping_copies.is_empty() {
+                    Arc::make_mut(&mut st.doc).clear_clipping_records();
                 }
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,

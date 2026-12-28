@@ -893,7 +893,7 @@ impl StandInSearch<'_> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
             NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                let (path, clipped) = children.split_first()?;
+                let (path, mut clipped) = crate::split_clipping_path(children)?;
                 let paint = path.clip_paint_on(self.plate);
                 if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
                     return Some(found);
@@ -911,7 +911,7 @@ impl StandInSearch<'_> {
                     (b, c) => b.or(c),
                 };
                 if area.is_none_or(|a| !a.is_zero_area())
-                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.iter().find_map(|c| self.object(c, area)))
+                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.find_map(|c| self.object(c, area)))
                 {
                     return Some(found);
                 }
@@ -7900,6 +7900,26 @@ mod tests {
             shape.appearance = look(own).into();
             let found = PatternDef::new("p", vec![Arc::new(shape.clone())]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!(&found.paint, want);
+        }
+    }
+
+    /// A clip group is searched inside its clipping path wherever that lies: art outside the clipping
+    /// path gives no color, and the clipping path is not taken for art.
+    #[test]
+    fn the_stand_in_paint_of_a_clip_group_is_inside_its_clipping_path_wherever_it_lies() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let filled = |id: u64, at: f64, fill: &Paint| {
+            let r = Rect::new(at, at, at + 10.0, at + 10.0);
+            Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let (outside, inside) = (filled(1, 50.0, &red), filled(2, 0.0, &blue));
+        let mut mask = filled(3, 0.0, &Paint::None);
+        mask.set_clipping_path(true);
+        for order in [[&mask, &outside, &inside], [&outside, &mask, &inside], [&outside, &inside, &mask]] {
+            let children = order.map(|n| Arc::new(n.clone())).to_vec();
+            let group = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(found.paint, blue, "{:?}", order.map(|n| n.id));
         }
     }
 

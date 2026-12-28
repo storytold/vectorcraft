@@ -1290,10 +1290,18 @@ fn placement_options_clip_an_image_that_is_a_clipping_path_in_its_place() {
         let art = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
         let id = place(&mut s, &photo);
         s.execute("links.placementOptions", &json!({"ids": [id.0], "preserve": "fill", "clip": true})).unwrap();
-        let g = s.execute("object.clippingMask.make", &json!({"ids": [art.0, id.0]})).unwrap()["id"].as_u64().unwrap();
-        clips.push((NodeId(g), art));
+        // Make Clipping Mask takes no image, so the image gets the role directly, as a file can give it.
+        let clip = s
+            .edit("Clip by the image", |d, _| {
+                d.node_mut(id).unwrap().set_clipping_path(true);
+                let group = d.alloc_id();
+                Ok(d.wrap(&[art, id], |children| vectorcraft_doc::Node::new(group, NodeKind::Group { children, clip: true }))?)
+            })
+            .unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(clip).unwrap().clipping_path().map(|c| c.id), Some(id));
+        clips.push(clip);
     }
-    s.execute("symbol.new", &json!({"name": "Mark", "ids": [clips[1].0.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [clips[1].0]})).unwrap();
     write(&photo, &png(60, 20, BLUE));
     s.execute("links.update", &json!({})).unwrap();
     // The clip still clips by its last member, now a clip group of the image and its new clipping path.
@@ -1306,7 +1314,7 @@ fn placement_options_clip_an_image_that_is_a_clipping_path_in_its_place() {
         assert_eq!(mask.clipping_path().map(|c| c.id), Some(path.id));
     };
     let d = &s.doc().unwrap().doc;
-    clips_by_image_group(d.node(clips[0].0).unwrap());
+    clips_by_image_group(d.node(clips[0]).unwrap());
     let art = &d.symbols[0].art;
     let clip = if art.clips() { art } else { &art.children().unwrap()[0] };
     clips_by_image_group(clip);

@@ -3,6 +3,7 @@
 //! counterparts, Locate Object. Rows default to the highlighted ones, else the current layer (see
 //! [`super::layer`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -292,10 +293,12 @@ fn release_keeps_clipping_paths(d: &Document, id: NodeId) -> bool {
     ClippingPathsAround::of(d, d.layer_containing(id)).keep_shape(&ClippingPathsAround::of(d, Some(id)))
 }
 
-/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its first child.
+/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its
+/// clipping path.
 fn releasable_objects(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    let first_object = usize::from(n.is_layer() && n.clips());
-    n.children().into_iter().flatten().skip(first_object).filter(|c| !c.is_layer() && !c.is_ruler_guide())
+    let clip = n.clipping_path_index().filter(|_| n.is_layer());
+    let objects = n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != clip).map(|(_, c)| c);
+    objects.filter(|c| !c.is_layer() && !c.is_ruler_guide())
 }
 
 /// Whether `id` is a layer or group with objects to release. A group whose release could change the
@@ -496,15 +499,19 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap
 /// options ([`Node::members_with_text_wrap`]): its own, or those it takes along from a live object it is
-/// in ([`super::textwrap::wrap_to_take_along`]).
+/// in ([`super::textwrap::wrap_to_take_along`]). The clipping path of a clip group comes first, for the
+/// lowest layer: above the type it clipped, that type would wrap around it.
 fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
     let along = d.parent_of(n.id).and_then(|from| super::textwrap::wrap_to_take_along(d, n.id, from, d.layer_containing(n.id)));
-    if along.is_none() {
-        return (n.members_with_text_wrap(), n.text_wrap_for_members().is_some());
+    let mut n = Cow::Borrowed(n);
+    if along.is_some() {
+        n.to_mut().extras_mut().wrap = along;
     }
-    let mut n = n.clone();
-    n.extras_mut().wrap = along;
-    (n.members_with_text_wrap(), n.text_wrap_for_members().is_some())
+    let mut members = n.members_with_text_wrap();
+    if let Some(clip) = n.clipping_path_index() {
+        members[..=clip].rotate_right(1);
+    }
+    (members, n.text_wrap_for_members().is_some())
 }
 
 /// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer

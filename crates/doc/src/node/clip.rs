@@ -219,14 +219,13 @@ impl Node {
             self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
             return placed.then(|| expanded_with_placed_frames(self, text, region_only));
         }
-        let clips = self.clips();
-        let members = if clips { 1 } else { usize::MAX };
+        let clip = self.clipping_path_index();
         let source = self.extras().shaper.is_some();
-        // A clip group clips by its first child, shown or hidden.
-        let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
+        // A clip group clips by its clipping path, shown or hidden.
+        let shapes = |i: usize, c: &Node| clip.is_some() || (c.visible && !(source && i == 0));
         let _marks = crate::intertwine::takes_shapes(self).then(crate::intertwine::MarkRaised::enter);
         let mut out: Option<Node> = None;
-        for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
+        for (i, c) in self.children().into_iter().flatten().enumerate().filter(|(i, _)| clip.is_none_or(|clip| clip == *i)) {
             if region_only && !shapes(i, c) {
                 continue;
             }

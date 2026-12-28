@@ -1834,6 +1834,29 @@ fn a_locked_clip_with_its_clipping_path_under_the_art_unlocks() {
     assert_eq!(clipping_path(&s, group), Some(mask));
 }
 
+/// An `order` entry that moves the clipping path of a locked clip among its members is refused, and
+/// one that lists them as they are is not. With `editLocked` it moves.
+#[test]
+fn an_order_does_not_move_the_clipping_path_of_a_locked_clip() {
+    let (mut s, _, [group, _, mask]) = clipped_by("compound path");
+    s.execute("object.setProps", &json!({"ids": [group], "locked": true})).unwrap();
+    let members =
+        |s: &Session| -> Vec<u64> { s.active().unwrap().doc.node(NodeId(group)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect() };
+    let before = members(&s);
+    assert_eq!(before.last(), Some(&mask), "on top");
+    let mut moved = before.clone();
+    moved.rotate_right(1);
+    let order = |children: &[u64]| json!([{"parent": group, "children": children}]);
+    let error = patch(&mut s, &json!({"order": order(&moved)})).unwrap_err().to_string();
+    assert!(error.contains("is locked"), "{error}");
+    assert_eq!(members(&s), before);
+    patch(&mut s, &json!({"order": order(&before)})).unwrap();
+    assert_eq!(members(&s), before);
+    patch(&mut s, &json!({"order": order(&moved), "editLocked": true})).unwrap();
+    assert_eq!(members(&s), moved);
+    assert_eq!(clipping_path(&s, group), Some(mask));
+}
+
 /// Symbol art sent back as it was read moves its clipping path on top. The overrides of a locked
 /// instance follow, which is no change to the locked instance; another change to it is refused.
 #[test]

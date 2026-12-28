@@ -85,7 +85,8 @@ struct Changes {
 ///   clipping path's parts (a compound path released), the explicitly recorded bottom one is. When it
 ///   explicitly wrapped the clipping path in a new member (Group, Make Compound Path), that member is,
 ///   and the clip clips by its shape as before; the path inside it loses the mark. Without a
-///   record, a marked member the edit made is the clipping path.
+///   record, a marked member the edit made is the clipping path, unless it is an unchanged copy of a
+///   clipping path ([`Document::clipping_copies`]).
 /// - A layer or group that starts clipping in the edit (Make Clipping Mask) keeps the clipping path
 ///   it was made with, and its other members lose the mark.
 /// - In a layer or group that doesn't clip, an object the edit put there loses the mark: a copy of
@@ -220,8 +221,10 @@ fn outcome(was: Option<&Node>, now: &Node, (old, doc): (&Document, &Document), r
         return Some(Outcome::Keep(i));
     }
     // A conversion that marks the art it makes of the clipping path says as much without a record. A
-    // mark on an object from before the edit doesn't: it is an old one, or came from another clip.
-    if let Some(i) = children.iter().position(|c| c.is_clipping_path() && c.id.0 >= old.peek_next_id()) {
+    // mark on an object from before the edit doesn't: it is an old one, or came from another clip. Nor
+    // does the mark that an unchanged copy of a clipping path has from its source.
+    let marked = |c: &Arc<Node>| c.is_clipping_path() && c.id.0 >= old.peek_next_id() && !doc.clipping_copies.contains(&c.id);
+    if let Some(i) = children.iter().position(marked) {
         return Some(Outcome::Keep(i));
     }
     if doc.node(path).is_some() {

@@ -2227,7 +2227,7 @@ fn outlining_clipping_type_keeps_the_strokes_that_outline_stroke_takes() {
     let inner = first_clip(&node(&s, g)).unwrap();
     inner.walk(&mut |part| assert!(!matches!(part.kind, NodeKind::Text(_))));
     assert_same_region("the region", region(&inner), want);
-    let (fill, _) = vectorcraft_render::effects::clip_outline(&inner.children().unwrap()[1]).unwrap();
+    let (fill, _) = vectorcraft_render::effects::clip_outline(&inner.children().unwrap()[0]).unwrap();
     assert_same_region("the fill", (fill.bounding_box(), fill.area().abs()), want);
 }
 

@@ -696,13 +696,13 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
         return std::borrow::Cow::Borrowed(n);
     }
     let mut drawn = n.clone();
-    let (clips, source) = (n.clips(), usize::from(n.extras().shaper.is_some()));
+    let (clip, source) = (n.clipping_path_index(), usize::from(n.extras().shaper.is_some()));
     if source > 0 {
         drawn.extras_mut().shaper = None;
     }
     if let Some(children) = drawn.children_mut() {
-        let members = std::mem::take(children).into_iter().skip(source).enumerate();
-        *children = members.filter(|(i, c)| c.visible || clips && *i == 0).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
+        let members = std::mem::take(children).into_iter().enumerate().skip(source);
+        *children = members.filter(|(i, c)| c.visible || clip == Some(*i)).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
     }
     std::borrow::Cow::Owned(drawn)
 }

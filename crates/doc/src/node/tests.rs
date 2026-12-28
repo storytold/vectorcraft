@@ -2153,9 +2153,12 @@ fn a_marked_clipping_path_takes_the_text_wrap() {
         *clip = true;
     }
     assert_eq!(group.found_text_wrap(), Some(own));
+    let order = |group: &Node| group.members_with_text_wrap().iter().map(|n| n.id.0).collect::<Vec<_>>();
+    assert_eq!(order(&group), [10, 11], "the stacking order, without options to give");
     group.extras_mut().wrap = Some(wrap);
     let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
     assert_eq!(found, [(11, wrap)]);
+    assert_eq!(order(&group), [10, 11], "the stacking order");
 }
 
 /// A clipping path that clips to where its members overlap has the text wrap options of the clip group

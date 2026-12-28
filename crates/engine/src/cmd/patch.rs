@@ -73,7 +73,8 @@ impl Ops {
                 let mut old = if *keep { without_children(old) } else { old.clone() };
                 doc.overrides_to_file_order(&mut old);
                 old.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
-                old == node
+                // Nor does it have the layout that type keeps between edits.
+                without_layout(&old) == without_layout(&node)
             })
         };
         let is_in_order = |(parent, slots): &(Parent, Vec<Slot>)| {
@@ -415,7 +416,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         return Err(bad(CMD, "a document keeps at least one layer"));
     }
     if let Some(locked) = locked {
-        locked.check(doc)?;
+        locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
 }
@@ -468,8 +469,23 @@ impl Locked {
     /// Refuses a patch that changed locked art, moved it out of its layer or group, removed it, put
     /// anything in it or changed a thread that runs through it. Where it stacks among the objects
     /// around it is theirs too: moving an unlocked object over it is an edit of that object.
-    fn check(&self, doc: &Document) -> Result<()> {
-        // A clip sent back has its clipping path on top, wherever it was.
+    /// `ordered`: the objects whose children the patch lists in `order`.
+    fn check(&self, doc: &Document, ordered: impl Iterator<Item = NodeId>) -> Result<()> {
+        // A clip sent back has its clipping path on top, wherever it was. An order that moves it is a
+        // change, which the comparison below does not see.
+        let ordered: HashSet<NodeId> = ordered.filter(|id| self.ids.contains(id)).collect();
+        let order_of = |n: &Node| n.children().map(|c| c.iter().map(|c| c.id).collect::<Vec<_>>());
+        let mut reordered = None;
+        for (_, root) in self.roots.iter().filter(|_| !ordered.is_empty()) {
+            root.walk(&mut |was| {
+                if ordered.contains(&was.id) && doc.node(was.id).and_then(order_of) != order_of(was) {
+                    reordered = Some(was.id);
+                }
+            });
+        }
+        if let Some(id) = reordered {
+            return Err(bad(CMD, format!("order: object {} is locked", id.0)));
+        }
         let placed = |node: &Node| {
             let mut node = unflagged(node);
             node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
@@ -514,6 +530,24 @@ fn unflagged(node: &Node) -> Node {
     let mut node = Node { locked: false, visible: true, ..node.clone() };
     for child in node.children_mut().into_iter().flatten() {
         *child = Arc::new(unflagged(child));
+    }
+    node
+}
+
+/// `node` without the cached layout of the type in it, its opacity-mask art included.
+fn without_layout(node: &Node) -> Node {
+    let mut node = node.clone();
+    if let NodeKind::Text(text) = &mut node.kind {
+        text.cached_bounds = None;
+        text.cached_baselines.clear();
+        text.cached_ink = None;
+        text.cached_fit = None;
+    }
+    if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        mask.art = Arc::new(without_layout(&mask.art));
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        *child = Arc::new(without_layout(child));
     }
     node
 }
@@ -564,7 +598,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let mut base = it.doc.clone();
     Arc::make_mut(&mut base).clear_checked_templates();
     Arc::make_mut(&mut base).reserve_ids(next);
-    Arc::make_mut(&mut base).clipping_replacements.clear();
+    Arc::make_mut(&mut base).clear_clipping_records();
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
@@ -583,7 +617,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
         inline = settled.inline;
         wrap_warning = wrap_warning.or(settled.wrap_warning);
-        Arc::make_mut(doc).clipping_replacements.clear();
+        Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
     let base_selection = settle(&mut base, &it.doc, &it.selection)?;

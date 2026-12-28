@@ -891,6 +891,9 @@ impl Document {
     pub fn reid(&mut self, node: &Node) -> Node {
         let mut n = node.clone();
         self.set_fresh_id(&mut n);
+        if node.is_clipping_path() && self.node(node.id) == Some(node) {
+            self.clipping_copies.push(n.id);
+        }
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
         // is this document's node with that id; a node from another document may share the id of an
         // unrelated set here.

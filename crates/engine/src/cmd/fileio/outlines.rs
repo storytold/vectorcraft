@@ -669,7 +669,7 @@ impl Wraps {
     fn shape(&mut self, n: &Node, first: usize) {
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
-            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|c| self.shape(c, first)),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().into_iter().for_each(|c| self.shape(c, first)),
             _ => {
                 let below = first..self.flows.len();
                 n.walk(&mut |c| {

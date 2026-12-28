@@ -1265,8 +1265,7 @@ impl Document {
         if nodes.iter().rev().skip(1).any(|n| joins_members(n)) {
             return false;
         }
-        let first = |n: &Node| n.children().and_then(|ch| ch.first()).map(|c| c.id);
-        let clips = nodes.windows(2).any(|w| matches!(w, [n, c] if n.clips() && first(n) == Some(c.id)));
+        let clips = nodes.windows(2).any(|w| matches!(w, [n, c] if n.clips_by(c)));
         !clips || nodes.iter().find(|n| is_leaf(n)).is_none_or(|leaf| count_parts(leaf).1 == 0)
     }
 

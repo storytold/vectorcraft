@@ -2689,17 +2689,16 @@ impl Writer<'_> {
                 NodeKind::Group { children, clip } => {
                     let mask = if include_masks { w.mask_room(n) } else { ImageRoom::default() };
                     let group = ImageRoom { objects: 1, bytes: 0 }.plus(mask);
-                    let (group, members) = if *clip {
-                        let Some((first, rest)) = children.split_first() else { return group };
-                        let Some((path, _)) = super::clip_path(first) else { return group };
-                        let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-                        let objects = super::clip_object_count(&subpaths, None, None);
-                        let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
-                        (group.plus(ImageRoom { objects, bytes: 0 }).plus(mask), rest)
-                    } else {
-                        (group, children.as_slice())
-                    };
-                    return members.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
+                    if !clip {
+                        return children.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
+                    }
+                    let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return group };
+                    let Some((path, _)) = super::clip_path(first) else { return group };
+                    let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                    let objects = super::clip_object_count(&subpaths, None, None);
+                    let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
+                    let clipping = group.plus(ImageRoom { objects, bytes: 0 }).plus(mask);
+                    return rest.fold(clipping, |total, c| total.plus(room(w, c, include_masks)));
                 }
                 NodeKind::Path { path, guide: true, .. } => with_points(path),
                 NodeKind::Path { path, .. } => super::object_count(with_points(path)),

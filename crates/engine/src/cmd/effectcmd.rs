@@ -3627,12 +3627,9 @@ fn clip_region_holds_plugin_effect(
     let blended = matches!(clip.kind, NodeKind::Blend { .. });
     let hidden = takes_hidden_source(clip, false);
     let enveloped = matches!(clip.kind, NodeKind::Envelope { .. });
-    let baked = |i: usize, c: &Node| {
-        (hidden || adds_to_region(clip, i, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped)
-    };
+    let baked = |c: &Node| (hidden || adds_to_region(clip, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped);
     region_takes_plugin_effect(clip, items, false)
-        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
-            && clip.children().into_iter().flatten().enumerate().skip(shaper).any(|(i, c)| baked(i, c)))
+        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip))) && clip.children().into_iter().flatten().skip(shaper).any(|c| baked(c)))
         || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
@@ -3650,15 +3647,15 @@ fn takes_hidden_source(n: &Node, grouped: bool) -> bool {
     }
 }
 
-/// Does `c`, member `i` of `n`, add to the region that `n` adds to: a visible member, or a hidden one
+/// Does `c`, a member of `n`, add to the region that `n` adds to: a visible member, or a hidden one
 /// that still shapes it, which is a path of a compound path, the clipping path of a clip group or the
 /// boundary of a Repeater? A Pathfinder operation leaves out the first two when it takes `c` as an
 /// `operand`.
-fn adds_to_region(n: &Node, i: usize, c: &Node, operand: bool) -> bool {
+fn adds_to_region(n: &Node, c: &Node, operand: bool) -> bool {
     c.visible
         || match &n.kind {
             NodeKind::Compound { .. } => !operand,
-            NodeKind::Group { clip: true, .. } => i == 0 && !operand,
+            NodeKind::Group { clip: true, .. } => !operand && n.clipping_path().is_some_and(|clip| std::ptr::eq(&**clip, c)),
             NodeKind::Repeat(r) => r.boundary().is_some_and(|b| std::ptr::eq(&**b, c)),
             _ => false,
         }
@@ -3712,14 +3709,14 @@ fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: b
     let originals = originals || operand || (reshapes && !n.appearance.items.is_empty());
     let takes_all = operand || effects::cuts_members(n);
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: true, .. } if !takes_all => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } if !originals => n.editing_children(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
     let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
     region_takes_plugin_effect(n, items, operand)
-        || members.iter().enumerate().any(|(i, c)| {
-            (hidden || adds_to_region(n, i, c, takes_all))
+        || members.iter().any(|c| {
+            (hidden || adds_to_region(n, c, takes_all))
                 && baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended, originals, enveloped)
         })
 }

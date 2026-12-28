@@ -871,9 +871,14 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
 /// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
-/// so its solids draw as the blend's do ([`builds_solid`]).
+/// so its solids draw as the blend's do ([`builds_solid`]). The steps are new objects, so each clip in them
+/// has its clipping path on top; the keys keep theirs where it is.
 fn blend_group(d: &Document, n: &Node) -> Node {
-    let children = vectorcraft_render::expand_live(n).into_iter().map(Arc::new).collect();
+    let mut art = vectorcraft_render::expand_live(n);
+    for step in art.iter_mut().filter(|object| object.id == NodeId(0)) {
+        step.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    }
+    let children = art.into_iter().map(Arc::new).collect();
     let mut g = n.clone();
     drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
