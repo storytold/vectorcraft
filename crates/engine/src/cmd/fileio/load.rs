@@ -2678,7 +2678,8 @@ struct InkFile {
 impl InkFile {
     /// The file `name` (`file`) that `loaded` was decoded from. A file that was read in parts is left on
     /// disk when it is a raster image file or has more than [`super::MAX_HELD_DRAWING`] bytes, and any
-    /// other file is kept in memory. `None` when no inks became RGB.
+    /// other file is kept in memory. One left on disk is known to have changed by its length, its times
+    /// and which file it is, not by its contents. `None` when no inks became RGB.
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let stays_on_disk = loaded.format.raster || file.len() > super::MAX_HELD_DRAWING;

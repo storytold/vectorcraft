@@ -86,6 +86,7 @@ impl From<io::Error> for SourceError {
 
 /// What tells one version of a file from another. The time its metadata changed is left out: a file
 /// manager writes to that of a file it opens (its tags, when it was last used) and leaves the contents.
+/// So an edit in place that keeps the length and puts the modification time back is not noticed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Version {
     len: u64,

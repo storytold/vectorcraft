@@ -4970,7 +4970,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
   converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
   was read from disk in parts is not kept in memory for that. If it was changed or removed by then, it keeps the
-  colors it was last read with, with the same warning. The linked files of a document are read again
+  colors it was last read with, with the same warning. A change shows in the file's length, its times or, on macOS and
+  Linux, which file is at its path. An edit in place that keeps the length and puts the modification time back is not
+  noticed, and the edited file is then decoded without a warning. The linked files of a document are read again
   when the settings their inks went through changed. When one of them is gone by then, the document keeps the image
   or placed document it first read, with the same warning. Another file of the same name beside the document does
   not replace a file that is gone. A copy with the same bytes can be read from its new location. A linked file that
@@ -28417,7 +28419,9 @@ once the person has turned font downloads on, when automation runs `retype.downl
 downloading, downloadProgress, error}`. `searching` stays true until the search finishes and its results have been
 looked up in the font list. The panel announces the search and how many fonts it found, and reports when shapes went
 uncompared (`similar.truncated`). `state` is `offered`, `installed` or `failed`, and `error` in a row is why its last
-download failed. `downloadAccess` is `on`, `notChosen` or `off` after a search in which no font here matched every
+download failed. When the font list offers another file for a font, its row is `offered` again, and a failed download of
+the earlier file doesn't change that. When the font list can't be read, the rows stay as they are until it is read again,
+which `retype.downloadFont` tries. `downloadAccess` is `on`, `notChosen` or `off` after a search in which no font here matched every
 shape. It is empty before the first search, after a reset, when a font here matches every shape, and where fonts can't
 be downloaded, so an empty value alone doesn't mean that downloads are unavailable. In the last two cases no search for
 similar fonts runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search
@@ -33548,7 +33552,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit` and `recordingPaused`. An entry's optional `ranOnStroke` is the id of the preceding hand-drawn stroke entry that the command ran on.
 - `actionStudio.rename {id, name}` → `{id, name}`: rename an entry or group (trimmed, non-empty).
 - `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`, or `{items: [entry or group id…], lock}` → `{items, lock}` for several at once (at least one, without `id`; an unknown id is an error and changes nothing): `history` protects from automatic history-limit eviction; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item.
-- `actionStudio.setPauseType {id, paused?}` → `{id, paused}`: pause or resume recording commands of an entry's command type. If multiple entries of the same command type are paused, every pause flag for that type must be cleared (or run `actionStudio.clearPauseTypes`) before recording resumes for that type. The history limit does not remove a paused entry. Unticking applies the history limit, which can remove the entry. Deleting the last paused entry of a type also resumes recording for that type.
+- `actionStudio.setPauseType {id, paused?, sameType?}` → `{id, paused}`: pause or resume recording commands of an entry's command type. If multiple entries of the same command type are paused, every pause flag for that type must be cleared before recording resumes for that type: `paused: false` with `sameType: true` clears them all at once, and `actionStudio.clearPauseTypes` clears those of every type. `sameType: true` while `paused` is true is an error. The history limit does not remove a paused entry. Unticking applies the history limit once, which can remove the entries that were unticked. Deleting the last paused entry of a type also resumes recording for that type.
 - `actionStudio.clearPauseTypes {}` → `{cleared: true}`: untick every entry's pause-recording field, so no command type is paused. Unticking applies the history limit, which can remove those entries.
 - `actionStudio.delete {id}` → `{deleted}`: delete an entry or group (refuses items protected by `full` lock).
 - `actionStudio.clear {}` → `{cleared: true}`: clear the list, keeping items protected by `full` lock.
