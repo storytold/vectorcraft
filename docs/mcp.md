@@ -24812,9 +24812,10 @@ sizes and why the layers were not combined. A full-size composite or preview the
 can't be decoded is an error. The limits on combining layers and on the file's list of layers (256 MB and 1,048,576
 values) hold for each 64 MB of the file. The work limit equals the pixel work of 64 plain layers at the largest
 canvas size that can be combined. Reading the file's lists and processing each enabled layer mask also count toward
-the limit. The list can't exceed 2 GB or 4,194,304 values. A list of more
-than 256 MB that needs more memory than is free is refused with an error. In the web app the limits hold for the
-whole file. The limits on the canvas and on one image are the same for a file of any size.
+the limit. The list can't exceed 2 GB or 4,194,304 values. A list of more than 256 MB needs free memory of four
+times its size plus 512 MB. The import refuses it with an error if there is less free memory or if free memory
+can't be read. In the web app the limits hold for the whole file. The limits on the canvas and on one image are
+the same for a file of any size.
 `file.place {path}` links the file like any image, and `links.update` and `links.relink` read it again the same way.
 Their `warnings`, and those of `links.replaceEmbedded`, say when only the preview was read. VectorCraft doesn't write
 `.pcraft` files.
@@ -24826,8 +24827,9 @@ The importer keeps 512 MB free before counting how many parts fit at 3 GB each. 
 one part. When the document is then refused for its size, the reason given with its embedded preview or in the error
 names the free memory. A document that opens without some of its art has a warning. A file that opens only as its
 embedded preview can't be placed. An import that runs out of memory fails with an error. Where free memory can't be
-read, and in the web app, the limits hold for the whole file. A file of any size has at most 500,000 layers,
-16,777,216 characters of text, 262,144 table cells and 16,777,216 decoded values.
+read, and in the web app, the limits hold for the whole file. The whole file can contain at most 500,000 layers,
+16,777,216 characters of text and 262,144 table cells. Each document stream has a limit of 16,777,216 decoded values.
+An embedded document has its own stream and decoded-value limit.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/poster.psd","options":{"ppi":300,"maxEditability":true}}}

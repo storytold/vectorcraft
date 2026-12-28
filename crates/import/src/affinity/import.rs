@@ -62,17 +62,18 @@ fn import_in_chunks(
 
 /// The embedded preview, for files whose native document can't be read for the reason `native`.
 fn preview(name: &str, file: &Ranges<'_>, native: &str) -> Result<(Document, String)> {
+    let unreadable = |e: &dyn std::fmt::Display| err(format!("{native}; its embedded preview can't be read either ({e})"));
     let read = vectorcraft_affinity::preview_from(file);
     file.check()?;
-    let p = read.map_err(|e| err(format!("{native}; its embedded preview can't be read either ({e})")))?;
+    let p = read.map_err(|e| unreadable(&e))?;
     // `raster_doc` normally probes PNG dimensions and keeps its encoded bytes. Verify this
     // untrusted preview's complete pixels first, so corrupt data cannot create a blank image.
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_width = 4096;
     opts.limits.max_height = 4096;
     opts.limits.max_alloc = 128 << 20;
-    let _pixels = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &p.png, &opts).map_err(err)?;
-    let d = raster_doc(name, &p.png)?;
+    let _pixels = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &p.png, &opts).map_err(|e| unreadable(&e))?;
+    let d = raster_doc(name, &p.png).map_err(|e| unreadable(&e))?;
     Ok((
         d,
         format!(
@@ -98,6 +99,24 @@ mod tests {
         assert!(matches!(document, Err(EngineError::Cancelled)), "{document:?}");
         let shown = scope(&token, None, || preview("art.af", &Ranges::new(Source::Borrowed(&file)), "no document").map(|(_, w)| w));
         assert!(matches!(shown, Err(EngineError::Cancelled)), "{shown:?}");
+    }
+
+    #[test]
+    fn undecodable_preview_pixels_keep_the_native_reason() {
+        // Valid chunk checksums let the thumbnail reader through to the invalid compressed pixels.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let header = b"IHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        for chunk in [&header[..], b"IDAT\0\0", b"IEND"] {
+            png.extend_from_slice(&((chunk.len() - 4) as u32).to_be_bytes());
+            png.extend_from_slice(chunk);
+            png.extend_from_slice(&crc32fast::hash(chunk).to_be_bytes());
+        }
+        let file = vectorcraft_affinity::synth::container(&[], Some(&png));
+        let ranges = Ranges::new(Source::Borrowed(&file));
+        assert!(vectorcraft_affinity::preview_from(&ranges).is_ok());
+        let reason = "native document exceeded its limit";
+        let error = preview("art.af", &ranges, reason).err().unwrap().to_string();
+        assert!(error.starts_with(&format!("{reason}; its embedded preview can't be read either")), "{error}");
     }
 
     #[test]

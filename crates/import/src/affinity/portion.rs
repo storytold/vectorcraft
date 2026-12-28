@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vectorcraft_affinity::Limits;
+use vectorcraft_doc::raster_allowance;
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, need_memory};
 
 use super::master_copies::{copy_cost, own_cost};
@@ -162,8 +163,15 @@ impl Builder {
         let bytes = match &img.pixels {
             af::Pixels::Encoded(file) if crate::load::keeps_without_pixels(file) => (file.len() as u64).saturating_mul(2),
             af::Pixels::Encoded(file) => {
-                let (w, h) = vectorcraft_doc::header_size(file).unwrap_or((img.width, img.height));
-                pixels(w, h).saturating_add(file.len() as u64)
+                let decoded = if let Some((_, w, h, per_pixel)) = crate::load::header_layout(file) {
+                    let needed = (u64::from(w) * u64::from(h)).saturating_mul(per_pixel.max(4));
+                    // The raster reader refuses an image past its allowance before decoding.
+                    if needed > raster_allowance(file) { 0 } else { pixels(w, h) }
+                } else {
+                    let (w, h) = vectorcraft_doc::header_size(file).unwrap_or((img.width, img.height));
+                    pixels(w, h)
+                };
+                decoded.saturating_add(file.len() as u64)
             }
             _ => pixels(img.width, img.height),
         };
@@ -324,6 +332,29 @@ mod tests {
             let fits = with_free(Some(SPARE_MEMORY + copies), None, || b.has_memory_for(&img));
             assert_eq!(fits, !turned && format != Bmp, "{format:?}, turned: {turned}");
         }
+
+        let side = 30_000u32;
+        let mut file = vec![0; 54];
+        file[..2].copy_from_slice(b"BM");
+        file[2..6].copy_from_slice(&54u32.to_le_bytes());
+        file[10..14].copy_from_slice(&54u32.to_le_bytes());
+        file[14..18].copy_from_slice(&40u32.to_le_bytes());
+        file[18..22].copy_from_slice(&side.to_le_bytes());
+        file[22..26].copy_from_slice(&side.to_le_bytes());
+        file[26..28].copy_from_slice(&1u16.to_le_bytes());
+        file[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let room = SPARE_MEMORY + file.len() as u64;
+        let img = af::Image { width: side, height: side, pixels: af::Pixels::Encoded(file), transform: af::Affine::IDENTITY };
+        let mut b = Builder::in_portion(1.0, two_chunks());
+        b.memory = Some(MemoryCheck::due());
+        vectorcraft_doc::with_max_raster_alloc(4 << 30, || {
+            with_free(Some(room), None, || {
+                assert!(b.has_memory_for(&img), "the header fits without the pixels");
+                assert!(b.image(&img, super::super::Affine::IDENTITY).is_none());
+            });
+        });
+        assert!(b.warnings.iter().any(|w| w.contains("an embedded image that could not be decoded was left out")));
+        assert!(b.finish().is_ok());
     }
 
     #[test]
@@ -349,6 +380,30 @@ mod tests {
         b.memory = Some(MemoryCheck::due());
         let n = node(Kind::Group, vec![], vec![]);
         with_free(Some(SPARE_MEMORY), None, || assert!(!b.goes_on_to(&n)));
+    }
+
+    #[test]
+    fn out_of_range_shapes_and_masks_do_not_charge_memory() {
+        use super::super::Affine;
+
+        let path =
+            af::Path { subpaths: vec![af::SubPath { start: af::Point { x: crate::MAX_COORD + 1.0, y: 0.0 }, segments: vec![], closed: false }] };
+        let shape = Kind::Shape { path: path.clone(), fills: vec![], strokes: vec![], even_odd: false };
+        let group = node(Kind::Group, vec![], vec![]);
+        let mut masked = group.clone();
+        masked.mask = Some(path);
+        for n in [node(shape, vec![], vec![]), masked] {
+            let mut b = Builder::in_portion(1.0, two_chunks());
+            b.memory = Some(MemoryCheck::due());
+            with_free(Some(SPARE_MEMORY), None, || {
+                assert!(b.node(&n, Affine::IDENTITY, &mut Vec::new(), false, 0).is_none());
+            });
+            assert!(b.warnings.iter().any(|w| w.contains("objects beyond the document range VectorCraft supports")));
+            assert!(b.finish().is_ok());
+            with_free(Some(SPARE_MEMORY + MIB), None, || {
+                assert!(b.node(&group, Affine::IDENTITY, &mut Vec::new(), false, 0).is_some());
+            });
+        }
     }
 
     #[test]

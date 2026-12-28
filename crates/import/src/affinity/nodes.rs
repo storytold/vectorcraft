@@ -106,11 +106,11 @@ impl Builder {
         layer_level: bool,
         depth: usize,
     ) -> Option<Arc<Node>> {
-        if depth > MAX_DEPTH {
-            self.warn("objects nested too deeply (left out)");
+        if self.stopped() {
             return None;
         }
-        if !self.goes_on_to(n) {
+        if depth > MAX_DEPTH {
+            self.warn("objects nested too deeply (left out)");
             return None;
         }
         // VectorCraft documents stay within `MAX_COORD` of the origin (renderers and exports rely
@@ -126,6 +126,9 @@ impl Builder {
         // the finite ones a bounding box takes.
         if n.mask.as_ref().is_some_and(|m| !path_in_range(m, to_doc)) {
             self.warn("objects beyond the document range VectorCraft supports (left out)");
+            return None;
+        }
+        if !self.goes_on_to(n) {
             return None;
         }
         let n = &*self.overlaid(n);
