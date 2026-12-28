@@ -1657,7 +1657,7 @@ impl Files {
             self.count_text(self.text_with(text, most));
             return leave_out(&self.too_much_svg_read, true);
         };
-        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
+        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml), filters: Arc::new(super::fx::filter_metadata(&xml, text)) };
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
@@ -1793,13 +1793,16 @@ impl Files {
     }
 }
 
-/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)).
+/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)), and what
+/// its filters record.
 #[derive(Clone, Default)]
 pub(in crate::import) struct Groups {
     /// The ids of the clip paths of those export marked as not isolated.
     pub(in crate::import) mixing: HashSet<String>,
     /// The ids of its own clip paths.
     pub(in crate::import) clip_paths: HashSet<String>,
+    /// What export recorded on its filters.
+    pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
 }
 
 /// Where the children of the root of `tree` are.

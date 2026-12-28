@@ -3530,8 +3530,9 @@ SVG import keeps what the canvas edits live. `<pattern>` becomes a pattern swatc
 symbol (named after its `data-name`, else its id) with an instance per `<use>`; a `<use>` that shows it differently
 (paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
-colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; other
-filters are listed in `warnings`. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
+colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
+filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
+`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
 whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
 warning says so. `<image>` files (relative links are
