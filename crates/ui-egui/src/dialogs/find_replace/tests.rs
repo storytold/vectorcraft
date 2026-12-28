@@ -1,5 +1,4 @@
 use craft::text::ui::find::FindReplaceDialog;
-use craft::ui::dialog::DialogHost;
 use craft::ui::dialog::StackDialog;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
@@ -7,23 +6,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
-/// An app on a document holding point type `texts`, bottom first, with nothing selected → the
-/// app and the type objects' ids.
-fn app_with(texts: &[&str]) -> (VectorcraftApp, Vec<u64>) {
-    let mut s = vectorcraft_engine::Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let ids = texts.iter().map(|t| s.execute("text.create", &json!({"x": 50, "y": 50, "text": t})).unwrap()["id"].as_u64().unwrap()).collect();
-    s.execute("select.none", &json!({})).unwrap();
-    (VectorcraftApp::new(s, crate::Services::default()), ids)
-}
-
-/// One frame of the window's dialogs and of their pump, as the shell runs them.
-fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    if let Some(dialogs) = app.dialogs() {
-        dialogs.with(|host| host.run(ui));
-    }
-    crate::dialogs::host::pump(app, ui.ctx());
-}
+include!("../../tests/support/dialogs/find_replace/tests.rs");
 
 /// Choose the menu item of `command`, as a click on it does.
 fn choose_command(p: &Panel, command: &str) {
@@ -365,31 +348,6 @@ fn a_cached_match_cannot_replace_text_restored_by_revert() {
     assert_eq!(plain(&p, id), "Changed Needle");
 }
 
-/// The Edit menu's rows for Find and Replace, Check Spelling (in its Spelling submenu) and Edit Custom Dictionary
-/// are enabled, and invoking each puts that dialog on the host.
-#[test]
-fn the_edit_menu_rows_open_their_dialogs() {
-    type Shown = fn(&DialogHost) -> bool;
-    let rows: [(&str, &[&str], &str, Shown); 3] = [
-        ("Find and Replace…", &["Edit"], super::COMMAND, |h| h.get::<FindReplaceDialog>().is_some()),
-        ("Check Spelling…", &["Edit", "Spelling"], crate::dialogs::check_spelling::COMMAND, |h| !h.open_dialogs().is_empty()),
-        ("Edit Custom Dictionary…", &["Edit"], crate::dialogs::custom_dictionary::COMMAND, |h| {
-            h.get::<craft::ui::patterns::form_dialogs::HostedListManager>().is_some()
-        }),
-    ];
-    for (label, path, command, shown) in rows {
-        let (app, _) = app_with(&["Hello zqvmisspelt world"]);
-        let p = Panel::new(app, draw);
-        let e = crate::menus::menu_entries(&p.app()).into_iter().find(|e| e.label == label).unwrap_or_else(|| panic!("{label} is in the Edit menu"));
-        let shown_path: Vec<&str> = e.path.iter().map(String::as_str).collect();
-        assert_eq!((shown_path.as_slice(), e.command.as_deref(), e.enabled), (path, Some(command), true), "{label}");
-        // A click on the row: Check Spelling and Edit Custom Dictionary carry no params.
-        let (id, params) = crate::menus::click_target(&e.label, command, &e.params);
-        crate::menus::invoke(&mut p.app(), &id, params);
-        assert!(p.app().dialogs().expect("a window").with(|host| shown(host)), "{label} opens its dialog");
-    }
-}
-
 /// Find with other Find text starts again at the first match, the matches in the type object the
 /// last Find selected included.
 #[test]
@@ -670,28 +628,6 @@ fn edit_find_next_starts_at_the_first_restored_match_with_that_frame_selected() 
     assert_eq!(undo_steps(&p), before);
 }
 
-/// `ui.findAndReplace` and `ui.paramDialog` with edit.findReplace open the dialog that `ui.inspect` lists with key null
-/// and the fields the params text names, as both params texts say.
-#[test]
-fn params_texts_match_what_ui_inspect_lists() {
-    let expected = ["find", "replace", "matchCase", "wholeWord", "backwards", "hiddenLayers", "lockedLayers", "action"];
-    let doc = |command: &str| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
-    for (command, params) in [("ui.findAndReplace", json!({})), ("ui.paramDialog", json!({"command": super::COMMAND, "params": {}}))] {
-        let mut app = crate::testing::windowed(app_with(&["alpha"]).0);
-        app.run(command, params).unwrap();
-        let ctx = app.ui_ctx.clone().unwrap();
-        let ui = crate::control::inspect(&app, &ctx);
-        let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
-        assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
-        assert!(doc(command).contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
-        let missing: Vec<&str> = expected.iter().copied().filter(|f| entry["fields"].get(*f).is_none()).collect();
-        assert!(missing.is_empty(), "{command}: ui.inspect does not list {missing:?}");
-    }
-    let named = doc("ui.paramDialog");
-    let unnamed: Vec<&str> = expected.iter().copied().filter(|f| !named.contains(*f)).collect();
-    assert!(unnamed.is_empty(), "the params text of ui.paramDialog does not name {unnamed:?}");
-}
-
 /// While a dialog over Find and Replace closes with the app's accepted answer at the next pass, a confirm, a cancel and
 /// a set with an `action` answer are refused: the dialog over it keeps that answer, and Find and Replace stays open
 /// with its `action` as it was. A set without an `action` still sets the field. None of them runs a search. Each
@@ -717,7 +653,7 @@ fn an_accepted_dialog_over_it_holds_back_its_answers() {
         let parent = with_dialog(&p, |d| d.id());
         let over = HostedParamDialog::new(p.ctx(), "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
         let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
-        let over = crate::dialogs::host::open_held_with(&mut p.app(), over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        let over = crate::dialogs::host::open_held_with(&mut *p.app(), over, |_, _| Ok(()), options).expect("the dialog over it opens");
         let dialogs = p.app().dialogs().expect("a window");
         assert!(!dialogs.with(|h| h.confirm_by_id(p.ctx(), over)), "OK waits for the app's answer");
         for _ in 0..2 {

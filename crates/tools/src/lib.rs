@@ -25,8 +25,10 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
@@ -50,6 +52,7 @@ pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -77,16 +80,18 @@ mod cursor;
 mod input;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
-    nudge_step, ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +167,8 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
+    /// uses.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
@@ -204,6 +210,10 @@ pub trait Tool: Send {
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
     }
+    /// Does the tool draw the measured page bounds during a deferred transform?
+    fn draws_deferred_square_box(&self) -> bool {
+        false
+    }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
@@ -227,10 +237,26 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
+    /// Whether the text being edited is point type the tool made, which is discarded when it is
+    /// empty at the end of the edit.
+    fn edits_new_type(&self) -> bool {
+        false
+    }
+    /// Take the point type being edited as type the tool made ([`Self::edits_new_type`]), or as type
+    /// that stays when it is empty.
+    fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
@@ -302,12 +328,18 @@ pub trait Tool: Send {
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
         None
     }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }
@@ -315,6 +347,11 @@ pub trait Tool: Send {
     /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
+    }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
     }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
@@ -376,7 +413,7 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
     /// acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
@@ -408,17 +445,50 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
+    }
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
+    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
@@ -495,6 +565,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
+        shared::ID => Box::new(direct::DirectSelectionTool::shared_points()),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),
@@ -505,6 +576,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))
@@ -639,6 +712,23 @@ pub(crate) mod testutil {
         }
         d.insert(Some(l), usize::MAX, n).unwrap();
         id
+    }
+
+    /// What `t` draws in the color of the Smart Guides, in order.
+    pub fn drawn_smart_guides(t: &dyn Tool, cx: &ToolContext) -> Vec<Overlay> {
+        let guide = |o: &Overlay| match o {
+            Overlay::Path { color, .. }
+            | Overlay::SharedPath { color, .. }
+            | Overlay::Line { color, .. }
+            | Overlay::Anchor { color, .. }
+            | Overlay::CurvePoint { color, .. }
+            | Overlay::Handle { color, .. }
+            | Overlay::Label { color, .. }
+            | Overlay::Distance { color, .. }
+            | Overlay::GridSnapGuide { color, .. } => *color == cx.smart_guide_color,
+            _ => false,
+        };
+        t.overlays(cx).into_iter().filter(guide).collect()
     }
 
     /// `c` with the guides hidden (View → Hide Guides).
@@ -954,6 +1044,41 @@ pub(crate) mod testutil {
         Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0), bars: (0.0, 0.0) })
     }
 
+    /// Where the measurement label `t` shows is.
+    fn measure_label(t: &dyn Tool, c: &ToolContext) -> Option<Point> {
+        t.overlays(c).iter().find_map(|o| if let Overlay::Measure { p, .. } = o { Some(*p) } else { None })
+    }
+
+    /// `drive` uses a tool in the view it is given and returns it with the point its measurement label
+    /// belongs to: the label shows right of and below that point on screen, by the same amount in views
+    /// turned 90° and 180° as in one that is not turned.
+    pub fn check_label_beside_point(what: &str, c: &ToolContext, drive: impl Fn(&ToolContext) -> (Box<dyn Tool>, Point)) {
+        let offset = |deg: f64| {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let (t, at) = drive(&c);
+            crate::select::screen_offset(&c, measure_label(&*t, &c).unwrap_or_else(|| panic!("{what} at {deg}: no label")) - at)
+        };
+        let straight = offset(0.0);
+        assert!(straight.0 > 0.0 && straight.1 > 0.0, "{what}: {straight:?}");
+        for deg in [90.0, 180.0] {
+            let turned = offset(deg);
+            assert!((turned.0 - straight.0).abs() < 0.01 && (turned.1 - straight.1).abs() < 0.01, "{what} at {deg}: {turned:?}, not {straight:?}");
+        }
+    }
+
+    /// `drive` uses a tool in the view it is given; the measurement label it shows for `r` is right of
+    /// and below every corner of `r` on screen, in views turned 90° and 180° too.
+    pub fn check_label_beside_box(what: &str, c: &ToolContext, r: Rect, drive: impl Fn(&ToolContext) -> Box<dyn Tool>) {
+        for deg in [0.0, 90.0, 180.0] {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let label = measure_label(&*drive(&c), &c).unwrap_or_else(|| panic!("{what} at {deg}: no label"));
+            for corner in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+                let (x, y) = crate::select::screen_offset(&c, label - corner);
+                assert!(x > 0.0 && y > 0.0, "{what} at {deg}: {label:?} is ({x}, {y}) from {corner:?}");
+            }
+        }
+    }
+
     pub fn cx<'a>(d: &'a Document, s: &'a Selection, p: &'a PaintDefaults) -> ToolContext<'a> {
         ToolContext {
             doc: d,
@@ -962,6 +1087,7 @@ pub(crate) mod testutil {
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
             new_art_basic: true,
@@ -1003,6 +1129,8 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
+            deferred_box: None,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,
@@ -1111,6 +1239,9 @@ pub(crate) mod testutil {
 }
 
 #[cfg(test)]
+mod label_place_tests;
+
+#[cfg(test)]
 mod widget_order_tests;
 
 #[cfg(test)]
@@ -1162,6 +1293,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

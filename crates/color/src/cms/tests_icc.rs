@@ -5,6 +5,23 @@ fn parse(bytes: &[u8]) -> craft_cms::Profile {
 }
 
 #[test]
+fn embedded_cmyk_proof_uses_its_own_cached_transform() {
+    let parent = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap();
+    let press = icc_bytes(GENERIC_CMYK).unwrap();
+    let local = parent.with_cmyk_icc(&press).unwrap();
+    assert!(local.has_cmyk_icc(&press));
+    assert!(!local.has_cmyk_icc(&icc_bytes(DEVICE_CMYK).unwrap()));
+    let proof = ProofSetup { target: ProofTarget::Cmyk(DEVICE_CMYK.into()), preserve_numbers: true, ..Default::default() };
+    let rgb = [0.25, 0.5, 0.75];
+    let expected = local.proof_srgb(rgb, &proof);
+    assert!(delta_e2000(lab::srgb_to_lab(expected), lab::srgb_to_lab(parent.proof_srgb(rgb, &proof))) > 2.0);
+    let parent_sample = parent.proof_lut(&proof).apply(rgb);
+    let got = local.proof_lut(&proof).apply(rgb);
+    assert_ne!(parent_sample, got);
+    assert!(delta_e2000(lab::srgb_to_lab(got), lab::srgb_to_lab(expected)) < 0.1, "{got:?} vs {expected:?}");
+}
+
+#[test]
 fn builtin_rgb_spaces_encode_under_their_names() {
     for name in BUILTIN_RGB {
         let p = IccProfile::from_bytes(None, &icc_bytes(name).unwrap()).unwrap();
@@ -1123,6 +1140,21 @@ fn a_header_the_engine_cannot_convert_with_is_refused() {
     }
 }
 
+/// A profile file longer than its header says is cut to that size, and one shorter gets its own size
+/// in the header. A padded file is the profile it pads, with its bytes kept.
+#[test]
+fn a_profile_is_read_at_the_size_its_header_gives() {
+    let icc = icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let padded = [&icc[..], &[0; 3]].concat();
+    let with_size = |size: usize| [&u32::try_from(size).unwrap().to_be_bytes()[..], &icc[4..]].concat();
+    for (what, file) in [("right", icc.clone()), ("padded", padded.clone()), ("larger", with_size(icc.len() + 3)), ("too small", with_size(0))] {
+        assert!(icc::sized(&file)[..] == icc, "{what}");
+    }
+    let [read, whole] = [&padded, &icc].map(|file| IccProfile::from_bytes(None, file).unwrap());
+    assert_eq!(read.identity(), whole.identity());
+    assert!(read.bytes().unwrap() == padded);
+}
+
 /// Neither a large file nor a small one whose tags share a large table may take much memory.
 #[test]
 fn oversized_profiles_are_refused() {
@@ -1195,6 +1227,35 @@ fn an_rgb_destination_without_a_table_for_the_intent_has_no_transform() {
     let through = srgb.to_rgb_of(&dest, &color, Intent::RelativeColorimetric, true).unwrap();
     let table = <[f32; 3]>::try_from(dest.from_srgb(color, Intent::RelativeColorimetric).unwrap()).unwrap();
     assert_eq!([0, 1, 2].map(|i| (through[i] - table[i]).abs() < 1e-3), [true; 3], "{through:?} {table:?}");
+}
+
+/// Many pixels convert to another RGB space as each one does alone, sRGB pixels without a profile
+/// included. A color outside sRGB keeps its place in a space that holds it.
+#[test]
+fn many_pixels_convert_to_an_rgb_space_as_each_one_does() {
+    let wide = IccProfile::from_bytes(None, &icc_bytes(PROPHOTO_RGB).unwrap()).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let dest = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let p3 = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    let px = [[0.4f32, 0.7, 0.3], [0.2, 0.6, 0.9], [0.5, 0.5, 0.5], [f32::NAN, 1.5, -1.0]];
+    for (given, source) in [(Some(&wide), &wide), (None, &srgb)] {
+        let mut dst = [0.0; 12];
+        p3.rgb_pixels_to_rgb(given, px.as_flattened(), &mut dst).unwrap();
+        for (got, v) in dst.as_chunks::<3>().0.iter().zip(px) {
+            let one = source.to_rgb_of(&dest, &v, Intent::RelativeColorimetric, false).unwrap();
+            assert_eq!([0, 1, 2].map(|i| (got[i] - one[i]).abs() < 1e-3), [true; 3], "{} {v:?}: {got:?}, {one:?}", source.name);
+        }
+    }
+    // Display P3's own green, which sRGB can't hold.
+    let green = dest.to_rgb_of(&wide, &[0.0, 1.0, 0.0], Intent::RelativeColorimetric, false).unwrap();
+    let mut back = [0.0; 3];
+    p3.rgb_pixels_to_rgb(Some(&wide), &green, &mut back).unwrap();
+    assert_eq!([0, 1, 2].map(|i| (back[i] - [0.0, 1.0, 0.0][i]).abs() < 0.03), [true; 3], "{back:?}");
+    // Lengths that aren't whole pixels, a destination of another size and a gray profile are refused.
+    assert!(p3.rgb_pixels_to_rgb(None, &[0.5; 4], &mut [0.0; 3]).is_none());
+    assert!(p3.rgb_pixels_to_rgb(None, &[0.5; 3], &mut [0.0; 6]).is_none());
+    let gray = IccProfile::from_bytes(None, &icc_bytes(GRAY).unwrap()).unwrap();
+    assert!(p3.rgb_pixels_to_rgb(Some(&gray), &[0.5; 3], &mut [0.0; 9]).is_none());
 }
 
 /// Values outside 0..1 convert as the nearest within, and one that is not a number as 0, whatever
@@ -1422,6 +1483,53 @@ fn a_tone_curve_without_a_positive_gamma_is_refused() {
             assert!(error.to_string().contains(&format!("curve with gamma {gamma}")), "{error}");
         }
     }
+}
+
+/// The copy keeps the primaries, chromatic adaptation, and media white. A different white or
+/// different primaries require a copy. Ink profiles and profiles with noninvertible colorants have no copy.
+#[test]
+fn a_profile_with_srgbs_curve_keeps_its_primaries() {
+    let srgb = parse(&icc_bytes(SRGB).unwrap());
+    let copy = |p: &craft_cms::Profile| IccProfile::from_profile(None, p.clone().with_encoded_bytes()).unwrap().with_srgb_curve().map(|b| parse(&b));
+    for (name, adapted) in [(DISPLAY_P3, true), (PROPHOTO_RGB, false)] {
+        let source = parse(&icc_bytes(name).unwrap());
+        let made = copy(&source).unwrap();
+        assert_eq!((made.matrix, made.chad), (source.matrix, source.chad), "{name}");
+        assert_eq!((made.trc, made.chad.is_some()), (srgb.trc.clone(), adapted), "{name}");
+    }
+    assert!(copy(&srgb).is_none());
+    let assert_white = |made: &craft_cms::Profile, source: &craft_cms::Profile| {
+        for (i, (actual, expected)) in made.white_point.into_iter().zip(source.white_point).enumerate() {
+            assert!((actual - expected).abs() < 1e-4, "media white component {i}: expected {expected}, got {actual}");
+        }
+    };
+    let mut input = srgb.clone();
+    input.class = craft_cms::ProfileClass::Input;
+    input.white_point = [0.9505, 1.0, 1.0891];
+    let made = copy(&input).unwrap();
+    assert_eq!(made.class, input.class);
+    assert_white(&made, &input);
+    let mut output = input.clone();
+    output.class = craft_cms::ProfileClass::Output;
+    output.pcs = craft_cms::Pcs::Lab;
+    let made = copy(&output).unwrap();
+    assert_eq!(made.class, craft_cms::ProfileClass::Input);
+    assert_eq!(made.pcs, craft_cms::Pcs::Xyz);
+    assert_white(&made, &output);
+    let mut near = srgb.clone();
+    let mut matrix = near.matrix.unwrap();
+    for row in &mut matrix {
+        row[0] += 0.0025 * row[1];
+    }
+    near.matrix = Some(matrix);
+    assert!(copy(&near).is_some());
+    let mut singular = srgb.clone();
+    singular.matrix = Some([[0.0; 3]; 3]);
+    assert!(copy(&singular).is_none());
+    singular.matrix = Some(srgb.matrix.unwrap().map(|[r, _, b]| [r, r, b]));
+    assert!(copy(&singular).is_none());
+    let press = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    assert!(press.with_srgb_curve().is_none());
 }
 
 /// A tone curve whose inverse is infinite at black measures no black, though it is straight over the

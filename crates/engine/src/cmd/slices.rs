@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clip to Artboard",
             ["Object", "Slice"],
             None,
-            "{on?: bool} toggle (or set) Clip to Artboard: on, slices are clipped to the artboards and auto slices fill them; off, auto slices cover the art and the slices → {on}",
+            "{on?: bool} toggle (or set) Clip to Artboard: on, slices are clipped to the artboards and auto slices fill them; off, auto slices cover the slices and what the art draws, brush art and effects included (template layers do not count) → {on}",
             has_doc,
             clip_to_artboard
         ),
@@ -718,7 +718,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &st.doc;
     // What the Object → Slice commands act on: the selected objects that are object slices too.
     let selected = selected_slices(d, &st.selection);
-    let slices: Vec<Value> = vectorcraft_render::encode::slice_layout(d)
+    let slices: Vec<Value> = vectorcraft_render::encode::output_slice_layout(d)
         .iter()
         .map(|a| {
             let o = a.id.and_then(|id| d.slice_options(id)).cloned().unwrap_or_default();

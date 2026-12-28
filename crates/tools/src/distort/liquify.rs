@@ -20,8 +20,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
-use super::ellipse_path;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquifyKind {
@@ -338,6 +337,7 @@ impl Dabber {
             return;
         }
         let mut s = self.spacing - self.carry;
+        #[allow(clippy::while_float, reason = "each pass adds a dab, up to `MAX_DABS` of them")]
         while s <= len {
             if self.dabs.len() >= MAX_DABS {
                 return;
@@ -865,6 +865,13 @@ impl LiquifyTool {
         }
     }
 
+    /// The outline of the brush: its width and height, turned by its angle.
+    fn ring(&self) -> TipRing {
+        let (rx, ry) = (self.params.width.max(0.02) / 2.0, self.params.height.max(0.02) / 2.0);
+        let radius = rx.max(ry);
+        TipRing { radius, map: Affine::rotate(self.params.angle.to_radians()) * Affine::scale_non_uniform(rx / radius, ry / radius) }
+    }
+
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
     /// Pen is on). Only the selected objects inside the isolated object are named; with none of
     /// them, the command takes its own targets.
@@ -974,14 +981,13 @@ impl Tool for LiquifyTool {
             _ => vec![],
         }
     }
+    /// The brush while Alt sizes it: its center stays where the button went down.
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
-        let Some(c) = self.hover.filter(|_| self.show_brush || self.sizing.is_some()) else { return vec![] };
-        vec![Overlay::Path {
-            path: ellipse_path(c, self.params.width / 2.0, self.params.height / 2.0, self.params.angle),
-            color: [0x80, 0x80, 0x80],
-            width: 1.0,
-            dashed: false,
-        }]
+        self.sizing.map_or_else(Vec::new, |s| self.ring().overlays(s.start))
+    }
+    /// Show Brush Size: the brush round the pointer.
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        (self.show_brush && self.hover.is_some() && self.sizing.is_none()).then(|| self.ring())
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
         Cursor::Crosshair
@@ -1303,6 +1309,40 @@ mod tests {
         assert!(!t.reads_pen());
         t.set_option("usePressure", &json!(true));
         assert!(t.reads_pen());
+    }
+
+    /// Show Brush Size gives the pointer the brush at its size and angle, and the canvas draws none beside it. While Alt
+    /// sizes the brush its center stays at the press, so the canvas draws it there and the pointer has none.
+    #[test]
+    fn the_pointer_has_the_liquify_brush_except_while_alt_sizes_it() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        use craft_geom::Shape;
+        let (d, _) = doc_with_rect();
+        let s = vectorcraft_doc::Selection::default();
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let ev = |kind, x, y| PointerEvent::new(kind, x, y);
+        let alt = Mods { alt: true, ..Default::default() };
+        let mut t = LiquifyTool::new("warp");
+        for (k, v) in [("width", 80.0), ("height", 20.0), ("angle", 90.0)] {
+            t.set_option(k, &json!(v));
+        }
+        assert_eq!(t.pointer_ring(&c), None, "nothing before the pointer comes");
+        t.pointer(&c, &ev(PointerKind::Move, 100.0, 50.0));
+        let ring = t.pointer_ring(&c).expect("the brush is at the pointer");
+        let b = ring.path(Point::ORIGIN).bounding_box();
+        assert!((b.width() - 20.0).abs() < 0.1 && (b.height() - 80.0).abs() < 0.1, "turned upright: {b:?}");
+        assert_eq!(t.overlays(&c), vec![]);
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 50.0).with_mods(alt));
+        t.pointer(&c, &ev(PointerKind::Drag, 110.0, 50.0).with_mods(alt));
+        assert_eq!(t.pointer_ring(&c), None, "Alt sizes the brush");
+        let o = t.overlays(&c);
+        let Some(Overlay::Path { path, .. }) = o.last() else { panic!("{o:?}") };
+        assert!(path.bounding_box().center().distance(Point::new(100.0, 50.0)) < 1e-6, "at the press: {o:?}");
+        t.pointer(&c, &ev(PointerKind::Up, 110.0, 50.0).with_mods(alt));
+        assert!(t.pointer_ring(&c).is_some() && t.overlays(&c).is_empty(), "back at the pointer");
+        t.set_option("showBrush", &json!(false));
+        assert_eq!(t.pointer_ring(&c), None, "Show Brush Size off");
     }
 
     #[test]

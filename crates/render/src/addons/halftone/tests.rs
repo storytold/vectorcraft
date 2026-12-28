@@ -13,7 +13,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_effects::{
     addons::halftone::{HALFTONE, Halftone},
-    try_live_outlines,
+    try_live_outlines, try_whole_effects,
 };
 
 use super::{KEPT, SAMPLED, art, drafted_art};
@@ -139,12 +139,37 @@ fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
     vectorcraft_brush::store(&mut d, &lib);
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
-    // (Clip to Art would clip the dots to the line's own outline, which has no area.)
-    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": false}), visible: true });
     let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
-    let n = Node::path(d.alloc_id(), line, look);
-    let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
-    assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke: {dots:?}");
+    for clip in [false, true] {
+        let mut look = look.clone();
+        look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": clip}), visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
+        assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke, clip {clip}: {dots:?}");
+    }
+}
+
+/// A straight line encloses no area, so Clip to Art clips its dots to what its stroke covers. The
+/// dots of a black stroke fill it, with and without a fill on the line, and inverted dots stay in it.
+#[test]
+fn the_dots_of_a_stroked_line_are_clipped_to_its_stroke() {
+    let mut d = Document::new(200.0, 200.0);
+    let stroked = Rect::new(40.0, 90.0, 160.0, 110.0);
+    let line = shapes::line(craft_geom::Point::new(40.0, 100.0), craft_geom::Point::new(160.0, 100.0));
+    let mut dots = |paint: Color, filled: bool, params: Value| {
+        let fill = if filled { Paint::solid(Color::WHITE) } else { Paint::None };
+        let mut look = Appearance::basic(fill, Paint::solid(paint), 20.0);
+        look.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        art(&d, &n).unwrap().geometric_bounds()
+    };
+    for filled in [false, true] {
+        let b = dots(Color::BLACK, filled, json!({"frequency": 18})).expect("the line keeps its dots");
+        let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+        assert!(near(b.x0, stroked.x0) && near(b.y0, stroked.y0) && near(b.x1, stroked.x1) && near(b.y1, stroked.y1), "filled {filled}: {b:?}");
+    }
+    let b = dots(Color::rgb(0.5, 0.5, 0.5), false, json!({"frequency": 18, "invert": true})).expect("the line keeps its inverted dots");
+    assert!(b.width() > 100.0 && stroked.inflate(0.5, 0.5).union(b) == stroked.inflate(0.5, 0.5), "{b:?}");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
@@ -209,6 +234,39 @@ fn a_failed_strict_outline_neither_reads_nor_replaces_cached_pattern_tiles() {
     assert!(pixels() == normal, "the ordinary pattern tile survives strict rendering");
 }
 
+/// Kept halftone art and pattern tiles do not hide a geometry effect that was left out of them from
+/// a render that requires whole effects.
+#[test]
+fn kept_art_with_an_incomplete_effect_still_fails_a_render_that_requires_whole_effects() {
+    let (mut d, mut n) = doc(75.0, 20.0, json!({"frequency": 14, "clip": false}));
+    let halftone = std::mem::take(&mut n.appearance.effects);
+    let mut cut = n.clone();
+    cut.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+    let mut whole = Node::group(d.alloc_id(), vec![Arc::new(n.clone())]);
+    whole.appearance.effects = halftone;
+    let mut group = whole.clone();
+    group.children_mut().unwrap().push(Arc::new(cut.clone()));
+    assert!(art(&d, &group).is_some(), "drawn without the effect, and kept");
+    assert!(try_whole_effects(|| art(&d, &group)).is_err(), "the kept dots");
+    assert!(try_whole_effects(|| art(&d, &whole)).is_ok(), "dots of art in full");
+
+    let mut fill = |name: &str, tile: Node| {
+        let mut pattern = PatternDef::new(name, vec![Arc::new(tile)]);
+        pattern.tile = Rect::new(70.0, 0.0, 110.0, 40.0);
+        d.patterns.push(pattern);
+        let mut d = d.clone();
+        d.node_mut(n.id).unwrap().appearance =
+            Appearance::basic(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        d
+    };
+    let (plain, incomplete) = (fill("Whole", n.clone()), fill("Incomplete", cut));
+    for _ in 0..2 {
+        square_pixels(&incomplete, 75.0, 20.0);
+        assert!(try_whole_effects(|| square_pixels(&incomplete, 75.0, 20.0)).is_err(), "the kept tile");
+        assert!(try_whole_effects(|| square_pixels(&plain, 75.0, 20.0)).is_ok(), "a tile drawn in full");
+    }
+}
+
 #[test]
 fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
@@ -269,6 +327,23 @@ fn a_draft_samples_the_3d_effect_at_low_quality() {
     assert_eq!(sampled(), start + 2, "the effect's own quality is sampled apart from the draft");
     assert_eq!(drafted_art(&high_doc, &high, true), draft);
     assert_eq!(sampled(), start + 2, "the draft art is kept");
+}
+
+/// Inside a limit on 3D geometry the dots are made whole and counted, since they are kept for later
+/// drawing, and once the limit is passed no more are made.
+#[test]
+fn dots_made_inside_a_geometry_limit_are_whole_and_counted() {
+    use vectorcraft_effects::addons::halftone::{halftone_art, set_art};
+    use vectorcraft_effects::{geometry_work, within_geometry_work};
+    set_art(art);
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6}));
+    let before = geometry_work();
+    let (first, second) = within_geometry_work(1, || (halftone_art(&d, &n), halftone_art(&d, &n)));
+    // The square is five cells wide and high, of 256 steps each.
+    assert!(geometry_work() - before >= 25 * 256);
+    assert!(first.is_some() && second.is_none());
+    let (d, n) = doc(33.0, 60.0, json!({"frequency": 6, "angle": 45}));
+    assert_eq!(art(&d, &n), first, "the same dots as without a limit");
 }
 
 #[test]
@@ -451,6 +526,26 @@ fn inverted_dots_in_the_empty_part_of_a_clip_group_do_not_hide_a_white_stroke() 
     }
 }
 
+/// Inverted dots fill the stroke of an unfilled line, so a white stroke that only meets that stroke,
+/// and not the path of the line, is drawn above them.
+#[test]
+fn inverted_dots_in_the_stroke_of_a_line_do_not_hide_a_white_stroke() {
+    let mut wide = white_stroke();
+    if let AppearanceItem::Stroke(s) = &mut wide {
+        (s.paint, s.width) = (Paint::solid(Color::BLACK), 40.0);
+    }
+    let node = |id: u64, path, item| Node::path(NodeId(id), path, Appearance { items: vec![item], ..Default::default() });
+    let line = node(1, shapes::line(craft_geom::Point::new(0.0, 100.0), craft_geom::Point::new(100.0, 100.0)), wide);
+    let white = node(2, shapes::rectangle(Rect::new(10.0, 70.0, 30.0, 90.0)), white_stroke());
+    let d = Document::new(200.0, 200.0);
+    for (invert, below, above) in [(true, 0, 1), (false, 1, 0)] {
+        let ht = Halftone::from_params(&json!({"clip": true, "invert": invert}));
+        let (region, scale) = ht.plan(Rect::new(0.0, 60.0, 100.0, 120.0)).unwrap();
+        let read = super::read(&d, vec![white.clone(), line.clone()], &ht, region, scale, false).unwrap();
+        assert_eq!((read.below.len(), read.above.len()), (below, above), "invert {invert}");
+    }
+}
+
 #[test]
 fn art_that_is_only_a_white_stroke_draws_that_stroke() {
     let d = Document::new(200.0, 200.0);
@@ -606,6 +701,32 @@ fn thin_scattered_art_can_be_sampled_within_render_limits() {
             assert!((f64::from(w) - region.width() * scale).abs() <= 1.0);
             assert!((f64::from(h) - region.height() * scale).abs() <= 1.0);
             assert!(region.x0 < bounds.x0 && region.y0 < bounds.y0 && region.x1 > bounds.x1 && region.y1 > bounds.y1);
+        }
+    }
+}
+
+#[test]
+fn sampling_charges_the_display_and_ink_passes() {
+    use vectorcraft_doc::ColorMode;
+    use vectorcraft_effects::render_allowance::{Allowance, with_allowance};
+
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for mono in [false, true] {
+            for clip in [false, true] {
+                let (mut d, mut n) = doc(10.0, 10.0, json!({}));
+                d.color_mode = mode;
+                n.appearance.effects.clear();
+                let mut ht = Halftone::from_params(&json!({}));
+                ht.mono = mono;
+                ht.clip = clip;
+                let display = if mode == ColorMode::Cmyk { 2 } else { 1 };
+                let passes = if mono { display } else { 2 } + if clip { display } else { 0 };
+                let allowance = Allowance { images: 1, pixels: 10 * 10 * passes, refused: false };
+                let (read, left) = with_allowance(allowance, || super::read(&d, vec![n], &ht, Rect::new(10.0, 10.0, 20.0, 20.0), 1.0, false));
+                assert!(read.is_some());
+                assert!(!left.refused);
+                assert_eq!(left.pixels, 0, "{mode:?}, mono {mono}, clip {clip}");
+            }
         }
     }
 }

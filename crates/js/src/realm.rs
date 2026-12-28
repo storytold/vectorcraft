@@ -816,8 +816,8 @@ impl Realm {
     }
 
     /// Adds the global `ExternalObject`. `new ExternalObject("lib:AdobeXMPScript")` defines the
-    /// globals `XMPMeta`, `XMPFile`, `XMPDateTime` and `XMPConst`; any other library name throws.
-    /// `XMPDateTime` takes local time from [`Realm::set_time_zone`]. `XMPFile` reads and writes files
+    /// globals `XMPMeta`, `XMPFile`, `XMPUtils`, `XMPDateTime` and `XMPConst`; any other library name
+    /// throws. `XMPDateTime` takes local time from [`Realm::set_time_zone`]. `XMPFile` reads and writes files
     /// through the host functions `xmpOpen` and `xmpWrite` of [`Realm::define_file_classes`], which the
     /// host adds first; without `File` and `Folder`, `XMPFile` throws. An `XMPFile` is open
     /// only in the run that opened it: each [`Realm::reset_folder_current`] begins a new run for it,
@@ -931,10 +931,12 @@ impl Realm {
 
     /// Sets the time zone `Date` uses for local time: `offset` gives local time's offset from UTC
     /// in milliseconds at a time value (milliseconds since 1970-01-01 UTC), so it can follow
-    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. By
-    /// default local time is UTC.
+    /// daylight saving time. An offset that is not finite or is a day or more counts as 0. Each
+    /// call of `offset` takes 128 units of [`Limits::fuel`]. By default local time is UTC.
+    /// A local time that a change repeats or skips is read with the offset before the change when
+    /// the offset changes at most once within two days, as in the zones of the IANA database.
     pub fn set_time_zone(&mut self, offset: impl Fn(f64) -> f64 + 'static) {
-        self.interp.date_host.offset = std::rc::Rc::new(offset);
+        self.interp.date_host.offset = Some(std::rc::Rc::new(offset));
     }
 
     /// Calls `observe` with the text of each source the realm's scripts evaluate at run time, before

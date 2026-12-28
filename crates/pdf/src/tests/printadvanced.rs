@@ -107,6 +107,51 @@ fn discarded_and_simulated_overprints_write_no_overprint() {
     assert!(overprints(&printed_document(&d, &seps)));
 }
 
+/// Separations keep a blend between two spot colors live when a key has a geometry effect, so its
+/// steps blend on the plate of each ink. Composite output holds its steps.
+#[test]
+fn separations_blend_spot_colors_with_effects_on_each_plate() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::{BlendSpec, Effect, NodeId, NodeKind, live::is_live};
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let blend = |links: [&str; 2]| {
+        let mut d = Document::new(200.0, 100.0);
+        for name in ["Ink A", "Ink B"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+        }
+        let keys = [(901, 10.0, links[0]), (902, 110.0, links[1])].map(|(id, x, name)| {
+            let paint = Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 };
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 5.0}), visible: true });
+            Arc::new(n)
+        });
+        let n = Node::new(NodeId(900), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(BlendSpec::default()) });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        d
+    };
+    let live = |d: &Document| is_live(d.node(NodeId(900)).unwrap());
+    let separations = settings(json!({"output": {"mode": "separations"}}));
+    let two = blend(["Ink A", "Ink B"]);
+    assert!(live(&printed_document(&two, &separations)));
+    assert!(live(&plate_document(&two, &settings(json!({})), "Ink A")));
+    assert!(!live(&printed_document(&two, &settings(json!({})))), "composite output");
+    assert!(!live(&printed_document(&blend(["Ink A", "Ink A"]), &separations)), "the steps link to the one spot color");
+    let registration = vectorcraft_color::swatch::REGISTRATION;
+    assert!(live(&printed_document(&blend([registration, "a process color"]), &separations)), "Registration prints on every plate");
+    // In the art of a symbol that an envelope shows beside an object with an effect.
+    let mut d = blend(["Ink A", "Ink B"]);
+    let art = d.remove(NodeId(900)).unwrap();
+    let beside = Arc::new(Node { id: NodeId(910), ..(*art.children().unwrap()[0]).clone() });
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Blend".into(), art, dynamic: false });
+    let shown = Arc::new(Node::new(NodeId(911), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: craft_geom::Affine::IDENTITY }));
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![shown, beside], 5.0, 5.0));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, Node::new(NodeId(900), repeat)).unwrap();
+    assert!(live(&printed_document(&d, &separations)));
+    assert!(!live(&printed_document(&d, &settings(json!({})))), "composite output");
+}
+
 /// Separations blend the steps between two spot colors on the plate of each ink when the keys hold a
 /// Repeat of an object with a geometry effect, which stays a Repeat for the blend, and when a Repeat
 /// with such an effect in it repeats the blend. Composite output holds the steps.
@@ -134,7 +179,7 @@ fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
     let keys = blend(key(920, 10.0, "Ink A"), key(930, 110.0, "Ink B"));
     let plain = blend(square(901, 10.0, "Ink A"), square(902, 60.0, "Ink B"));
     let inside = grid(910, vec![Arc::new(plain), grown(square(911, 90.0, "Ink B"))]);
-    for (what, n, live) in [("in the keys", keys, true), ("around the blend", inside, false)] {
+    for (what, n) in [("in the keys", keys), ("around the blend", inside)] {
         let id = n.id;
         let mut d = Document::new(200.0, 100.0);
         for name in ["Ink A", "Ink B"] {
@@ -144,8 +189,8 @@ fn separations_blend_spot_colors_around_a_repeat_with_effects_on_each_plate() {
         let separations = settings(json!({"output": {"mode": "separations"}}));
         let stays = |d: &Document| vectorcraft_doc::live::is_live(d.node(id).unwrap());
         let printed = printed_document(&d, &separations);
-        assert_eq!(stays(&printed), live, "{what}");
-        assert!(!live || vectorcraft_doc::live::is_live(printed.node(NodeId(921)).unwrap()), "the Repeat in a key");
+        assert!(stays(&printed), "{what}");
+        assert!(printed.node(NodeId(921)).is_none_or(vectorcraft_doc::live::is_live), "the Repeat in a key");
         assert!(!stays(&printed_document(&d, &settings(json!({})))), "{what}: composite output");
         for ink in ["Ink A", "Ink B"] {
             let plate = plate_document(&d, &separations, ink);

@@ -282,6 +282,71 @@ fn embedded_fonts_hold_only_the_glyphs_used() {
     assert!(!export_full(&d, &ExportOptions { embed_fonts: true, outline_text: true, ..Default::default() }, None).svg.contains("@font-face"));
 }
 
+/// Type in a font whose only character table is a Mac Roman one is written in that font, and the
+/// copy the file carries has a Unicode table, which browsers need, also when it is a whole one.
+#[test]
+fn a_mac_roman_font_embedded_whole_has_a_unicode_table() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_text::test_fonts::{MacTables, mac_family, mac_font, with_fs_type};
+    let family = mac_family(MacTables::RomanFormat6);
+    let db = vectorcraft_text::FontDb::global();
+    // It may be embedded, and not as a subset.
+    assert_eq!(db.add_font(with_fs_type(mac_font(MacTables::RomanFormat6).unwrap(), 0x0100).unwrap()), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("HORSE é", style(family, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("\"{family}\"")], "{:?}", o.warnings);
+    let charmap = skrifa::FontRef::new(&fonts[0].2).unwrap().charmap();
+    let face = db.face(family, "Regular").unwrap();
+    for c in ['H', 'O', 'R', 'S', 'E', ' ', 'é', 'z'] {
+        assert_eq!(charmap.map(c).map(|g| g.to_u32()), Some(face.glyph_for(c)), "{c:?}");
+    }
+}
+
+/// Embedded fonts keep the parts of decomposed letters and each letter formed during composition.
+#[test]
+fn an_embedded_font_has_the_composed_letters_it_draws() {
+    use skrifa::MetadataProvider;
+    const FAMILY: &str = "Composed Embedding Test";
+    const DECOMPOSED_FAMILY: &str = "Decomposed Embedding Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedEmbeddingTest-Regular", "eéêẹệx").unwrap();
+    let decomposed = vectorcraft_text::test_fonts::limited_font(DECOMPOSED_FAMILY, "DecomposedEmbeddingTest-Regular", "eéêẹệ\u{301}\u{302}").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(decomposed), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("xe\u{301}e\u{302}\u{323}", style(FAMILY, "Regular"))]));
+    add(&mut d, text(Point::new(20.0, 90.0), &[("ê\u{323}e\u{301}", style(DECOMPOSED_FAMILY, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(
+        fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(),
+        [format!("\"{FAMILY}\""), format!("\"{DECOMPOSED_FAMILY}\"")],
+        "{:?}",
+        o.warnings
+    );
+    let charmap = skrifa::FontRef::new(&fonts[0].2).unwrap().charmap();
+    let mapped: String = "eéêẹệx".chars().filter(|c| charmap.map(*c).is_some()).collect();
+    assert_eq!(mapped, "eéẹệx", "the characters used, the composed letters and ẹ, which ệ is composed from");
+    let charmap = skrifa::FontRef::new(&fonts[1].2).unwrap().charmap();
+    let mapped: String = "eéêẹệ\u{301}\u{302}\u{323}".chars().filter(|c| charmap.map(*c).is_some()).collect();
+    assert_eq!(mapped, "eéêẹệ\u{301}\u{302}", "the typed characters, their parts, and the composed letters");
+}
+
+/// The fallback face for e with two accents composes é on the way. Its rule leaves é to the face that
+/// the typed é is written in.
+#[test]
+fn a_composed_letter_does_not_take_a_character_from_another_face() {
+    const FAMILY: &str = "Composed Range Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedRangeTest-Regular", "é").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let mut d = Document::new(300.0, 200.0);
+    add(&mut d, text(Point::new(20.0, 60.0), &[("ée\u{301}\u{304}", style(FAMILY, "Regular"))]));
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let ranges: Vec<&str> = o.svg.split("unicode-range:").skip(1).filter_map(|rule| rule.split('}').next()).collect();
+    assert_eq!(ranges, ["U+E9", "U+65,U+301,U+304"], "{:?}", o.warnings);
+}
+
 /// A named instance of a variable font embeds as a static font of that instance: the variable
 /// file would show its default instance in browsers (#296).
 #[test]
@@ -413,6 +478,37 @@ fn an_own_fill_stays_on_outlines_without_its_font() {
     }
 }
 
+/// The own fill of unpainted All Caps type stays on the glyph outlines when another font, embedded
+/// whole, draws a character of it with capital forms that the run's own font lacks: the file asks for
+/// the own font's features only.
+#[test]
+fn an_own_fill_stays_on_outlines_with_another_fonts_capital_forms() {
+    use vectorcraft_text::test_fonts::{PRIVATE_USE_CHAR, limited_font, private_use_font};
+    let db = vectorcraft_text::FontDb::global();
+    let mut whole = private_use_font().unwrap();
+    let f = skrifa::FontRef::new(&whole).unwrap();
+    let os2 = f.table_directory.table_records().iter().find(|r| r.tag().to_be_bytes() == *b"OS/2").unwrap().offset() as usize;
+    // It may be embedded, and not as a subset.
+    whole[os2 + 8..os2 + 10].copy_from_slice(&0x0100_u16.to_be_bytes());
+    db.add_font(whole);
+    db.add_font(limited_font("Casehaving Sans", "CasehavingSans-Regular", "H").unwrap());
+    let mut without = limited_font("Caselacking Sans", "CaselackingSans-Regular", "H").unwrap();
+    while let Some(at) = without.windows(4).position(|w| w == b"case") {
+        without[at..at + 4].copy_from_slice(b"zzzz");
+    }
+    db.add_font(without);
+    for (family, all_caps, live) in [("Caselacking Sans", true, false), ("Caselacking Sans", false, true), ("Casehaving Sans", true, true)] {
+        let st = CharStyle { fill: Paint::None, all_caps, ..style(family, "Regular") };
+        let mut n = text(Point::new(20.0, 60.0), &[(&format!("H{PRIVATE_USE_CHAR}"), st)]);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {all_caps}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{family}, {all_caps}: {:?}", o.warnings);
+    }
+}
+
 /// The family of the fonts only a document carries: no machine has it.
 const CARRIED: &str = "Zyxwvu Carried Blocks";
 
@@ -508,6 +604,26 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
         let warnings = carried_warnings(&o);
         assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
     }
+}
+
+/// Two fonts of one family and style that a document carries for different type are each embedded
+/// under a family name of their own.
+#[test]
+fn two_carried_fonts_of_one_name_are_told_apart() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    let mut d = carried_doc(carried_blocks(None), &[("abab", style(CARRIED, "Regular"))], |_| {});
+    // Its embedding permissions make it another font: the same bytes are one font.
+    d.images.insert("second".into(), ImageBlob::new(FILE_FONT_MIME, carried_blocks(Some(0x0100))));
+    let mut n = text(Point::new(20.0, 120.0), &[("baba", style(CARRIED, "Regular"))]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let fonts = vec![FileFont { family: CARRIED.into(), style: "Regular".into(), key: "second".into() }];
+    t.file_fonts = Some(Box::new(FileFonts::new(fonts, "baba")));
+    add(&mut d, n);
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let mut families: Vec<String> = embedded(&o.svg).into_iter().map(|f| f.0).collect();
+    families.sort();
+    assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
 }
 
 /// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried

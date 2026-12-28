@@ -749,6 +749,7 @@ impl Interp {
             let Some(job) = self.promises.queue.pop_front() else { break };
             self.start_job(job)?;
         }
+        self.pay_owed_fuel()?;
         Ok(self.promises.completion.take().unwrap_or(Value::Undefined))
     }
 
@@ -762,6 +763,7 @@ impl Interp {
                     self.promises.draining = false;
                     // A pause asked for in the run's last step ends with the run.
                     self.pause.set(false);
+                    self.pay_owed_fuel()?;
                     return Ok(Some(self.promises.completion.take().unwrap_or(Value::Undefined)));
                 };
                 self.start_job(job)?;
@@ -776,6 +778,7 @@ impl Interp {
                     // The script's own code ended.
                     if self.promises.queue.is_empty() {
                         self.pause.set(false);
+                        self.pay_owed_fuel()?;
                         return Ok(Some(v));
                     }
                     self.promises.completion = Some(v);

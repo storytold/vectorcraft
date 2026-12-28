@@ -55,6 +55,7 @@ fn fills(report: &ImportReport) -> Vec<bool> {
 
 fn assert_incomplete(bytes: &[u8]) {
     let error = import_with_report(bytes, &ImportOptions::default()).expect_err("known incomplete content must fail");
+    assert!(error.to_string().contains("PDF content is incomplete"), "{error}");
     assert!(error.to_string().contains("no document was imported"), "{error}");
 }
 
@@ -117,7 +118,69 @@ fn incomplete_instruction_window_limit_is_an_error() {
     // The override belongs to this thread; the public entry point uses a dedicated stack.
     let result = crate::import::read(&bytes, &ImportOptions::default());
     crate::import_scan::TEST_MAX_WINDOW.set(old);
-    assert!(result.unwrap_err().to_string().contains("no document was imported"));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("one instruction or comment of a page takes 1024 bytes or more"), "{error}");
+    assert!(error.contains("no document was imported"), "{error}");
+}
+
+/// The bytes stored for a page's content raise its operator limit: those of all its streams, one
+/// listed again counted once, and neither what they decompress to nor the rest of the file.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn only_the_stored_content_of_a_page_raises_its_operator_limit() {
+    let read = |bytes: &[u8]| {
+        let old = crate::import_scan::TEST_MAX_OPS.replace(60);
+        let result = crate::import::read(bytes, &ImportOptions::default());
+        crate::import_scan::TEST_MAX_OPS.set(old);
+        result.map(|report| fills(&report)).map_err(|error| error.to_string())
+    };
+    // 402 operators in about 800 bytes.
+    let content = format!("{}10 10 20 20 re f", "q Q ".repeat(200)).into_bytes();
+    let part = stream("", &content);
+    let parts = pdf(&[part.clone(), part.clone(), part], "", "", &[]);
+    assert_eq!(read(&parts), Ok(vec![false; 3]));
+
+    let listed = b"[4 0 R 5 0 R 6 0 R]";
+    let at = parts.windows(listed.len()).position(|w| w == listed).unwrap();
+    let mut again = parts;
+    again[at..at + listed.len()].copy_from_slice(b"[4 0 R 4 0 R 4 0 R]");
+    let error = read(&again).unwrap_err();
+    assert!(error.contains(&format!("more than {} operators", content.len())), "{error}");
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&content).unwrap();
+    let packed = encoder.finish().unwrap();
+    assert!(packed.len() < 402, "{} bytes", packed.len());
+    let error = read(&pdf(&[stream("/Filter /FlateDecode", &packed)], "", "", &[stream("", &[b' '; 4096])])).unwrap_err();
+    assert!(error.contains(&format!("more than {} operators", packed.len().max(60))), "{error}");
+}
+
+/// The content of an encrypted page counts too.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_content_of_an_encrypted_page_raises_its_operator_limit() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let content = format!("{}10 10 20 20 re f", "q Q ".repeat(200));
+    let bytes = pdf(&[PdfPage::new(100.0, 100.0, &content)], Some("pw"));
+    let options = ImportOptions { password: Some("pw".into()), ..Default::default() };
+    let old = crate::import_scan::TEST_MAX_OPS.replace(60);
+    let result = crate::import::read(&bytes, &options);
+    crate::import_scan::TEST_MAX_OPS.set(old);
+    assert_eq!(fills(&result.unwrap()), [false]);
+}
+
+/// The limit reached is named, not what is left unread after it.
+#[test]
+fn a_form_that_draws_itself_is_refused_for_its_depth() {
+    let bytes = pdf(
+        &[stream("", b"/Fm Do")],
+        "/XObject << /Fm 5 0 R >>",
+        "",
+        &[stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"10 10 20 20 re f /Fm Do 40 40 20 20 re f")],
+    );
+    let error = import_with_report(&bytes, &ImportOptions::default()).unwrap_err().to_string();
+    assert!(error.contains("draws forms more than 50 levels deep"), "{error}");
 }
 
 #[test]
@@ -158,10 +221,11 @@ fn lower_document_decode_limit_rejects_run_length_prefixes() {
             pdf(&[stream("/Filter /RunLengthDecode", &encoded)], "", "", &[])
         };
         assert_eq!(fills(&open(&bytes)), [false, false]);
-        let mut options = crate::pages::open_options();
+        let mut options = crate::pages::open_options(bytes.len());
         options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
         let error = crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options).unwrap_err();
         assert!(error.to_string().contains("no document was imported"), "is_form={is_form}: {error}");
+        assert_eq!(error.to_string().contains("a form of a page decodes to 16 bytes or more"), is_form, "{error}");
     }
 }
 #[test]
@@ -171,7 +235,7 @@ fn lowered_materialization_limit_rejects_incomplete_nested_content() {
     encoder.write_all(content.as_bytes()).unwrap();
     let bytes = pdf(&[stream("/Filter /FlateDecode", &encoder.finish().unwrap())], "", "", &[]);
     let error = vectorcraft_testkit::with_stack(1 << 20, || {
-        let mut options = crate::pages::open_options();
+        let mut options = crate::pages::open_options(bytes.len());
         options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
         crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
             .expect_err("bounded operand parsing must reject incomplete streamed content")

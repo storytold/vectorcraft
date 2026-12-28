@@ -3125,3 +3125,204 @@ fn a_black_and_white_plate_in_a_stack_with_a_grey_one_is_smoothed() {
     let alone = doc(ImageBlob::new("image/tiff", bilevel_tiff()), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
     assert_eq!(blended(&Renderer::new().render(&alone, 40, 20, Affine::IDENTITY, &RenderOptions::default())), 0);
 }
+
+/// A `w` × `h` gray wave of crests about 60 px apart, black and white with `bilevel`.
+fn wave(w: u32, h: u32, bilevel: bool) -> Vec<u8> {
+    let at = |x: u32, y: u32| 127.5 + 127.5 * (f64::from(x) / 9.0).sin() * (f64::from(y) / 11.0).cos();
+    let shade = |v: f64| if bilevel { if v < 127.5 { 0 } else { 255 } } else { v as u8 };
+    (0..w * h).map(|i| shade(at(i % w, i / w))).collect()
+}
+
+/// How a test bends an image: 8 × 8 cells through `map`, as masked and as pixelated pieces when asked.
+#[derive(Clone, Copy)]
+struct Bend {
+    map: fn(craft_geom::Point) -> craft_geom::Point,
+    masked: bool,
+    pixelated: bool,
+}
+
+/// `pic` (`w` × `h` pixels, a quarter of a point each, from (-150, -120)) bent by `bend` on a
+/// page of 300 × 300 pt, colorized with black when `colorize` says so: `Some(true)` makes it opaque.
+fn bent(pic: image::DynamicImage, bend: Bend, colorize: Option<bool>) -> Document {
+    let (width, height) = (pic.width(), pic.height());
+    let mut png = Vec::new();
+    pic.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new(300.0, 300.0);
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let xf = Affine::translate((-150.0, -120.0)) * Affine::scale(0.25);
+    let im = ImageObject { key: "pic".into(), width, height, xf, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    if let Some(opaque) = colorize {
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::BLACK)));
+        n.extras_mut().colorize_opaque = opaque;
+    }
+    let pieces = vectorcraft_doc::live::mesh_warp_image(&n, &im, &bend.map, 8, bend.pixelated, bend.masked);
+    d.insert(Some(d.layers[0].id), 0, pieces).unwrap();
+    d
+}
+
+/// How many pixels of `a` are more than 4 off `b`'s in some channel.
+fn unlike(a: &Rendered, b: impl Fn(u32, u32) -> [u8; 4]) -> usize {
+    let near = |x, y| near(a.pixel(x, y), b(x, y), 4);
+    (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y))).filter(|&(x, y)| !near(x, y)).count()
+}
+
+/// The most pixels of a page that may be [`unlike`]: a sample on the edge of a 1-bit pixel can fall
+/// to either side. A seam or a shifted piece is many more.
+const ON_EDGES: usize = 20;
+
+/// A colorized image an envelope bends, partly off the page, holds no more pixels for all its
+/// pieces than a few times the image's own, and looks as the same image saved in its colors does.
+#[test]
+fn the_pieces_of_a_bent_colorized_image_hold_only_their_own_pixels() {
+    // GUARDS: each piece of a bent image held a copy of all the image's pixels in view until the
+    // frame was painted, gigabytes for a large texture.
+    use crate::images::WINDOW_PIXELS;
+    use craft_geom::Point;
+    let (w, h) = (2500, 2100);
+    let arc: fn(Point) -> Point = |p| Point::new(p.x, p.y + (p.x - 150.0).powi(2) / 2000.0);
+    let turned: fn(Point) -> Point = |p| Affine::rotate_about(0.6, (150.0, 150.0)) * Point::new(300.0 - p.x, p.y + p.x * p.x / 3000.0);
+    let edges: fn(Point) -> Point = |p| Point::new(p.x + 200.0, p.y + 150.0 + p.x * p.x / 3000.0);
+    let zoomed = Affine::translate((-700.3, -420.7)) * Affine::scale(9.0);
+    let cases = [
+        // (what, bend, masked, black and white, opaque, view, mips, supersampled)
+        ("export", arc, false, false, false, Affine::IDENTITY, false, false),
+        ("edges on the page", edges, false, false, false, Affine::IDENTITY, false, false),
+        ("masked pieces", arc, true, false, false, Affine::IDENTITY, false, false),
+        ("turned and mirrored", turned, false, false, false, Affine::IDENTITY, false, false),
+        ("supersampled", arc, false, false, false, Affine::IDENTITY, false, true),
+        ("opaque", turned, false, false, true, Affine::IDENTITY, false, false),
+        ("canvas, shrunk", arc, false, false, false, Affine::scale(1.9), true, false),
+        ("canvas, shrunk and opaque", arc, false, false, true, Affine::scale(1.9), true, false),
+        ("canvas, zoomed in on 1-bit pixels", turned, false, true, false, zoomed, true, false),
+    ];
+    for (what, map, masked, bilevel, opaque, view, image_mips, supersample) in cases {
+        let gray = wave(w, h, bilevel);
+        // Black where the image is dark, clear or white where it is light.
+        let shown = gray.iter().flat_map(|&g| if opaque { [g, g, g, 255] } else { [0, 0, 0, 255 - g] }).collect();
+        let (gray, shown) = (image::GrayImage::from_raw(w, h, gray).unwrap(), image::RgbaImage::from_raw(w, h, shown).unwrap());
+        let bend = Bend { map, masked, pixelated: false };
+        let d = bent(gray.into(), bend, Some(opaque));
+        // 1-bit pixels drawn larger keep hard edges, as an image without smoothing does.
+        let reference = bent(shown.into(), Bend { pixelated: bilevel, ..bend }, None);
+        let opts = RenderOptions { image_mips, supersample, hard_image_masks: true, ..Default::default() };
+        WINDOW_PIXELS.with(|n| n.set(0));
+        let r = Renderer::new().render(&d, 300, 300, view, &opts);
+        let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+        assert!(held > 0, "{what}: drawn from tiles");
+        assert!(held < 3 * (w * h) as usize, "{what}: {held} pixels");
+        let want = Renderer::new().render(&reference, 300, 300, view, &opts);
+        let off = unlike(&r, |x, y| want.pixel(x, y));
+        assert!(off < ON_EDGES, "{what}: {off} pixels differ");
+    }
+}
+
+/// The inks of a bent image in a CMYK document are made only under its pieces too: what shows
+/// looks as it does with all of the image in view.
+#[test]
+fn the_pieces_of_a_bent_image_on_ink_planes_hold_only_their_own_pixels() {
+    // GUARDS: an image separated into inks took the same copy of the view for each piece.
+    use crate::images::WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let pixels = wave(w, h, false).iter().flat_map(|&g| [g, 255 - g, 90]).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x, p.y + p.x / 9.0), masked: false, pixelated: false };
+    let mut d = bent(image::RgbImage::from_raw(w, h, pixels).unwrap().into(), bend, None);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let opts = separations(&["Cyan", "Magenta"]);
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &opts);
+    let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > 0, "drawn from tiles");
+    assert!(held < 3 * (w * h) as usize, "{held} pixels");
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let all = Renderer::new().render(&d, 640, 640, Affine::translate((160.0, 150.0)), &opts);
+    assert_eq!(WINDOW_PIXELS.with(std::cell::Cell::get), 0, "all in view: drawn whole");
+    let off = unlike(&r, |x, y| all.pixel(x + 160, y + 150));
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}
+
+/// Pieces flattened or shrunk to a few pixels across share the whole image, since a pixel of the page
+/// reaches over many of them.
+#[test]
+fn tiny_pieces_of_a_bent_image_share_its_pixels() {
+    // GUARDS: each tiny piece held a copy of the image's pixels in view.
+    use crate::images::WINDOW_PIXELS;
+    use craft_geom::Point;
+    let (w, h) = (2500, 2100);
+    let flat: fn(Point) -> Point = |p| Point::new(p.x, 150.3 + p.y * 0.005);
+    let tiny: fn(Point) -> Point = |p| Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0);
+    for (what, map) in [("flat", flat), ("tiny", tiny)] {
+        let gray = wave(w, h, false);
+        let shown = gray.iter().flat_map(|&g| [0, 0, 0, 255 - g]).collect();
+        let bend = Bend { map, masked: false, pixelated: false };
+        let d = bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false));
+        let reference = bent(image::RgbaImage::from_raw(w, h, shown).unwrap().into(), bend, None);
+        WINDOW_PIXELS.with(|n| n.set(0));
+        let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(WINDOW_PIXELS.with(std::cell::Cell::get), 0, "{what}");
+        let want = Renderer::new().render(&reference, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+        let off = unlike(&r, |x, y| want.pixel(x, y));
+        assert!(off < ON_EDGES, "{what}: {off} pixels differ");
+        let page = r.pixel(299, 0);
+        assert!(unlike(&r, |_, _| page) > ON_EDGES, "{what}: the image shows");
+    }
+}
+
+/// A bent image of 2500 × 2100 pixels that its 8 × 8 cells draw a few pixels across, from (-10.5,
+/// 146.4) to (8.25, 162.15). `shade` makes its pixels its own, so that no other test keeps them.
+fn tiny_bent(shade: fn(u8) -> u8) -> Document {
+    let (w, h) = (2500, 2100);
+    let gray = wave(w, h, false).into_iter().map(shade).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0), masked: false, pixelated: false };
+    bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false))
+}
+
+/// Zoomed far out from a view that made only the tiles in it, a frame of kept images draws the pieces
+/// over those tiles from one picture of them, whatever other tiles are missing.
+#[test]
+fn tiny_pieces_of_a_bent_image_draw_from_its_kept_tiles() {
+    // GUARDS: the canvas showed a gray box for a tiny piece until its image was made whole.
+    use crate::images::WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let d = tiny_bent(|g| 255 - g);
+    // Neither the first column of tiles nor the last row: the image ends at 162 pt, this view at 156.
+    let zoomed = Affine::scale(40.0) * Affine::translate((0.0, -146.0));
+    WINDOW_PIXELS.with(|n| n.set(0));
+    Renderer::new().render(&d, 640, 400, zoomed, &RenderOptions::default());
+    assert!(WINDOW_PIXELS.with(std::cell::Cell::get) > 0, "only tiles are made");
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let kept = RenderOptions { kept_images_only: true, image_mips: true, ..Default::default() };
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &kept);
+    let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > 0, "drawn from tiles");
+    assert!(held <= (w * h) as usize, "{held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The pieces below reach the last row of tiles.
+    let off = unlike(&r, |x, y| if y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}
+
+/// Pieces that find their kept tiles at different levels share one picture for each level, however
+/// often the drawing switches between them.
+#[test]
+fn tiny_pieces_of_a_bent_image_share_the_kept_tiles_of_each_level() {
+    // GUARDS: each switch of level put the tiles together again, and the frame held every copy.
+    use crate::images::KEPT_WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let d = tiny_bent(|g| 255 - g / 2);
+    // Full size tiles, then half size ones only under the last column of cells. Each row of cells is
+    // drawn from left to right.
+    let zoomed = |scale: f64, x: f64| Affine::scale(scale) * Affine::translate((-x, -146.0));
+    Renderer::new().render(&d, 640, 400, zoomed(40.0, 0.0), &RenderOptions::default());
+    let mips = RenderOptions { image_mips: true, ..Default::default() };
+    Renderer::new().render(&d, 200, 740, zoomed(53.0, 5.0), &mips);
+    KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..mips });
+    let held = KEPT_WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > (w - 1024) * h, "both levels are drawn: {held} pixels");
+    assert!(held <= w * h, "each level once: {held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The cells drawn from the full size tiles, above the last row.
+    let off = unlike(&r, |x, y| if x < 5 && y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}

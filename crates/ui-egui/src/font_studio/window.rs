@@ -1,10 +1,11 @@
 //! What the Create Font window shows: the preview and its sample, the settings on tabs, and the check and export row.
 
 use craft::behavior::IconId;
+use craft::theme::TypeRole;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
 use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
-use craft::ui::display::Text;
+use craft::ui::display::Shade;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -54,18 +55,9 @@ const SAMPLE_LINES: usize = 3;
 pub(crate) struct View {
     /// The tab shown.
     pub(crate) tab: Tab,
-    /// Whether the last frame showed a choice for a font being imported.
-    choosing: bool,
-}
-
-impl View {
-    /// Shows the tab with the import choices when one starts to wait for an answer.
-    pub(super) fn follow_import(&mut self, choosing: bool) {
-        if choosing && !std::mem::replace(&mut self.choosing, choosing) {
-            self.tab = Tab::Glyphs;
-        }
-        self.choosing = choosing;
-    }
+    /// The drawings the Auto Space and Kern command was chosen for. A request waits until the window shows its drawing,
+    /// and is dropped when the window or the drawing is closed.
+    pub(super) auto_kern: std::collections::BTreeSet<u64>,
 }
 
 /// The heights of the parts of the window in its last frame; zero before the first one.
@@ -108,16 +100,16 @@ pub(super) struct Asked {
     pub(super) preview: bool,
     /// The font action to run.
     pub(super) action: Option<&'static str>,
-    /// Whether to accept the collection choice.
-    pub(super) collection: Option<bool>,
-    /// Whether to accept the character choice.
-    pub(super) coverage: Option<bool>,
+    /// Whether to import the chosen glyphs, or to close Import Fonts.
+    pub(super) import: Option<import_fonts::Asked>,
     /// The index of an artboard to go to.
     pub(super) jump: Option<usize>,
     /// A character to add an artboard for.
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// Whether to make characters of the selected art.
+    pub(super) add_art: bool,
     /// What to do with the installed font, and who asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
@@ -139,6 +131,8 @@ pub(super) struct Contents<'a> {
     pub(super) lang: crate::i18n::Lang,
     /// Whether preview jobs run inline.
     pub(super) manual_preview: bool,
+    /// Whether a folder dialog can open.
+    pub(super) picks_folders: bool,
     /// What the controls of the installed font show; `None` hides them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<install::Shown>,
@@ -148,8 +142,38 @@ pub(super) struct Contents<'a> {
     pub(super) asked: Asked,
 }
 
+/// Shows `add` in `scroll`, a view as wide as `ui`, with the scroll bar in the dialog's padding beside it. The bar covers
+/// neither the last letters of the grid nor a button, and the settings keep their width whether or not it shows.
+/// `fill` keeps the view as high as it may be where the settings are shorter.
+pub(super) fn scroll_beside_bar(ui: &mut egui::Ui, scroll: egui::ScrollArea, fill: bool, add: impl FnOnce(&mut egui::Ui)) -> Scrolled {
+    let bar = ui.spacing().scroll;
+    let room = bar.bar_inner_margin + bar.bar_width + bar.bar_outer_margin;
+    let (body, clip) = (ui.available_rect_before_wrap(), ui.clip_rect());
+    let mut view = body;
+    if ui.style().right_to_left {
+        view.min.x -= room;
+    } else {
+        view.max.x += room;
+    }
+    // The view takes in the bar, so that the wheel scrolls over it too. The dialog clips its body at the settings' edges.
+    let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(view));
+    beside.set_clip_rect(clip.expand2(egui::vec2(room, 0.)));
+    let shown = scroll.auto_shrink([false, !fill]).show(&mut beside, |ui| {
+        let place = egui::Rect::from_x_y_ranges(body.x_range(), ui.max_rect().y_range());
+        let settings = ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+            add(ui);
+        });
+        settings.response.rect.width()
+    });
+    let content = egui::vec2(shown.inner, shown.content_size.y);
+    // Beside the settings, the bar takes no room from the dialog.
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(body.min, egui::vec2(content.x, shown.inner_rect.height())));
+    Scrolled { content, inner: shown.inner_rect }
+}
+
 /// Whether this pass draws, and does not only measure.
-fn painted(ui: &egui::Ui) -> bool {
+pub(super) fn painted(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -170,7 +194,8 @@ fn text_row(ui: &mut egui::Ui, label: &'static str, value: &mut String) -> bool 
 
 impl Contents<'_> {
     /// Lays the window out: the header and the footer stay in place while the settings scroll between them, or
-    /// everything scrolls together where the window is too short for that ([`Parts::scroll_together`]).
+    /// everything scrolls together where the window is too short for that ([`Parts::scroll_together`]). Import Fonts takes
+    /// the place of all of them while it is open.
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Scrolled {
         // The view ends where the dialog shows its body, so a control scrolled into the view is in sight.
         let bottom = ui.clip_rect().bottom();
@@ -179,13 +204,16 @@ impl Contents<'_> {
         let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         let mut parts = Parts::default();
         let scroll = egui::ScrollArea::vertical();
-        let scrolled = if self.st.is_none() {
+        let scrolled = if self.state.font_import.is_some() {
+            // The settings keep their measured parts for when they show again.
+            parts = self.s.parts;
+            self.import_fonts(ui, bottom)
+        } else if self.st.is_none() {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 self.region(ui, "import", Self::no_drawing);
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else if !painted || self.s.parts.scroll_together(room, gap) {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
             if painted && self.s.parts.grew {
@@ -193,32 +221,31 @@ impl Contents<'_> {
                 // control in use.
                 self.s.reveal = ui.memory(|memory| memory.focused()).map(|id| super::FocusReveal { id, last_attempt: None });
             }
-            let shown = scroll.show(ui, |ui| {
+            scroll_beside_bar(ui, scroll, false, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
                 parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, true));
                 reveal_focused(ui, &mut self.s.reveal);
-            });
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            })
         } else {
             parts.pinned = true;
             parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, false));
             let room = (bottom - ui.cursor().top() - self.s.parts.footer - gap).max(0.);
             // The view keeps its height where the settings are shorter, so the footer stays at the window's bottom.
-            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).auto_shrink([true, false]);
-            let shown = scroll.max_height(room).min_scrolled_height(room.min(64.)).show(ui, |ui| {
+            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).max_height(room).min_scrolled_height(room.min(64.));
+            let scrolled = scroll_beside_bar(ui, scroll, true, |ui| {
                 parts.content = self.tab(ui);
                 reveal_focused(ui, &mut self.s.reveal);
             });
             parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, false));
             let last = self.s.parts;
             parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
-            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+            scrolled
         };
         if painted && parts != self.s.parts {
             self.s.parts = parts;
             ui.ctx().request_repaint();
-        } else if parts.pinned {
+        } else if parts.pinned && self.state.font_import.is_none() {
             // The header and the footer kept their places with a new message in them, so it needs no scroll.
             self.state.scroll_to_font_import_error = false;
             self.s.show_message = None;
@@ -228,7 +255,7 @@ impl Contents<'_> {
 
     /// Shows `add` with ids that depend only on the drawing and `name`, so a control keeps its state and the focus
     /// when its part of the window moves in or out of the scrolling view. → its height.
-    fn region(&mut self, ui: &mut egui::Ui, name: &'static str, add: impl FnOnce(&mut Self, &mut egui::Ui)) -> f32 {
+    pub(super) fn region(&mut self, ui: &mut egui::Ui, name: &'static str, add: impl FnOnce(&mut Self, &mut egui::Ui)) -> f32 {
         let id = egui::Id::unique(("create-font", self.st.map(|st| st.uid), name));
         ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| add(self, ui)).response.rect.height()
     }
@@ -243,10 +270,9 @@ impl Contents<'_> {
         TABS.iter().find(|(tab, _)| *tab == self.state.font_studio_view.tab).map_or("", |(_, name)| *name)
     }
 
-    /// Create Font without a drawing: how to start, and the import of a font's outlines.
+    /// Create Font without a drawing: how to start.
     fn no_drawing(&mut self, ui: &mut egui::Ui) {
-        Text::new(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font.")).show(ui);
-        self.import(ui);
+        self.first_letter(ui);
         self.panel_error(ui, true);
         self.messages(ui, true);
     }
@@ -269,13 +295,13 @@ impl Contents<'_> {
         if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
             self.asked.preview = true;
         }
-        self.preview_error(ui);
+        self.preview_note(ui);
         self.tabs(ui);
     }
 
     /// The error of a font's import, or of an export that could not be saved. A new one scrolls into view where it
     /// `scrolls`, also when the focused control was still scrolling into view.
-    fn panel_error(&mut self, ui: &mut egui::Ui, scrolls: bool) {
+    pub(super) fn panel_error(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         let scroll_to_error = painted && scrolls && std::mem::take(&mut self.state.scroll_to_font_import_error);
         let Some(error) = &self.state.font_import_error else { return };
@@ -299,12 +325,15 @@ impl Contents<'_> {
     }
 
     /// Shows why the settings could not be drawn; the last picture stays in the well. Where the preview waits for its
-    /// button, an error shows only for the settings it was drawn with.
-    fn preview_error(&self, ui: &mut egui::Ui) {
+    /// button, an error shows only for the settings it was drawn with. Without an error, says which letters of the picture
+    /// are not drawn yet.
+    fn preview_note(&self, ui: &mut egui::Ui) {
         let live = &self.s.live;
         if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
             let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
             notice.announce(Politeness::Polite).show(ui);
+        } else if let Some(undrawn) = live.shown.as_ref().and_then(|picture| picture.undrawn.as_ref()) {
+            Text::new(undrawn.text(self.lang)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
     }
 
@@ -344,18 +373,25 @@ impl Contents<'_> {
         })
     }
 
-    /// The Glyphs tab: the family, and the characters its artboards draw. → whether a setting changed.
+    /// The Glyphs tab: the letters of the font, its family, and the characters its artboards draw. → whether a setting
+    /// changed.
     fn glyphs(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
-        Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
+        self.letters(ui, st);
         let mut changed = false;
         let s = &mut *self.s;
-        FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
-            changed |= text_row(ui, tr("Family"), &mut s.family);
-            changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+        // A font needs a name, so the section with the field is open until it has one.
+        let unnamed = s.family.trim().is_empty();
+        section_from(ui, tr("Family and characters"), unnamed, |ui| {
+            Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
+            Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
+            FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
+                changed |= text_row(ui, tr("Family"), &mut s.family);
+                changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+            });
         });
+        self.asked.add_art |= add_art::button(ui, !st.selection.objects.is_empty());
         self.assign_artboards(ui, st);
         if changed {
             self.s.settings_changed();
@@ -363,13 +399,12 @@ impl Contents<'_> {
         let (jump, add) = coverage_ui(ui, self.s, &st.doc, &FrameGlyphMapping::new(), lang);
         self.asked.jump = self.asked.jump.or(jump);
         self.asked.add = self.asked.add.or(add);
-        self.import(ui);
         let mut changed = false;
         section(ui, tr("Glyph components and anchors"), |ui| {
             for (caption, value) in [
-                ("Components (Á=A+´@300:720)", &mut self.s.features.components),
-                ("Base anchors (A=top:300:700)", &mut self.s.features.base_anchors),
-                ("Mark anchors (choose top or bottom)", &mut self.s.features.mark_anchors),
+                (tl_later!("Components (Á=A+´@300:720)"), &mut self.s.features.components),
+                (tl_later!("Base anchors (A=top:300:700)"), &mut self.s.features.base_anchors),
+                (tl_later!("Mark anchors (choose top or bottom)"), &mut self.s.features.mark_anchors),
             ] {
                 let label = tr(caption);
                 Text::new(label).show(ui);
@@ -378,33 +413,13 @@ impl Contents<'_> {
                 changed |= *value != before;
             }
             Text::new(tr("Use @anchor to align a mark to the first component's matching base anchor.")).show(ui);
+            Text::new(tr(
+                "To stack marks, give the lower combining mark a matching base anchor as well as its mark anchor. @anchor then uses that mark.",
+            ))
+            .show(ui);
             Text::new(tr("Composed glyphs use the first component's advance and metrics.")).show(ui);
         });
         changed
-    }
-
-    /// The import of a font's outlines, with the face or character choice a picked font waits for.
-    fn import(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang;
-        let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        section_from(ui, tr("Import font outlines"), self.st.is_none(), |ui| {
-            let label = tr("Characters to import");
-            Text::new(label).show(ui);
-            let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
-            TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
-            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
-                self.asked.action = Some("import");
-            }
-            if Button::new(tr("Browse font characters")).enabled(!choosing).show(ui).clicked() {
-                self.asked.action = Some("browse");
-            }
-        });
-        if let Some(pending) = self.state.font_import_collection.as_mut() {
-            self.asked.collection = choose_collection_face(ui, pending, lang);
-        }
-        if let Some(pending) = self.state.font_import_coverage.as_mut() {
-            self.asked.coverage = choose_font_characters(ui, pending, lang);
-        }
     }
 
     /// Shows the controls for assigning glyph artboards.
@@ -490,13 +505,14 @@ impl Contents<'_> {
             Text::new(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins.")).show(ui);
         }
         section(ui, tr("Font metrics"), |ui| {
+            Checkbox::new(Bind::bound(&mut self.state.view.font_metric_guides)).label(tr("Show Font Metric Guides")).show(ui);
             let baseline = s.baseline.unwrap_or(800) as i16;
             let metrics = &mut s.features.font_metrics;
             for (caption, field, initial, range) in [
-                ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
-                ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
-                ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
-                ("X-height", &mut metrics.x_height, 500, 1..=16000),
+                (tl_later!("Ascender"), &mut metrics.ascent, baseline, 0..=16000),
+                (tl_later!("Descender"), &mut metrics.descent, baseline - 1000, -16000..=0),
+                (tl_later!("Cap height"), &mut metrics.cap_height, 700, 1..=16000),
+                (tl_later!("X-height"), &mut metrics.x_height, 500, 1..=16000),
             ] {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = field.is_some();
@@ -556,16 +572,17 @@ impl Contents<'_> {
                 changed = true;
             }
         });
-        changed | linked_metrics_ui(ui, s, &mut self.asked.action, lang)
+        changed |= linked_metrics_ui(ui, s, &mut self.asked.action, lang);
+        changed | vertical_writing::show(ui, s, &st.doc, lang)
     }
 
-    /// The Kerning tab: the list of pairs, suggestions for it, and its editors. → whether a setting changed.
+    /// The Kerning tab: Auto Space and Kern, the list of pairs, suggestions for it, and its editors. → whether a setting changed.
     fn kerning(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let s = &mut *self.s;
         let action = &mut self.asked.action;
-        let mut changed = false;
+        let mut changed = auto_kern::show(ui, s, action, lang);
         FieldGroup::new(tr("Kerning")).show(ui, |ui, _| {
             changed |= text_row(ui, tr("Kerning (AV -60, To -30)"), &mut s.pairs);
         });
@@ -583,6 +600,7 @@ impl Contents<'_> {
                 *action = Some("kern-group");
             }
         });
+        changed |= kerning_classes::show(ui, s, &st.doc, lang);
         changed
     }
 
@@ -680,9 +698,12 @@ impl Contents<'_> {
             Text::new(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2.")).show(ui);
             changed |= captioned_slider(ui, &mut f.preview_weight, 400..=900, tr("Preview weight"));
         }
+        changed |= optical_masters::show(ui, s, lang);
+        let f = &mut s.features;
         changed |= captioned_text(ui, &layers, &mut f.layers);
         changed |= edit_palettes(ui, s, &st.doc, lang);
-        if !s.features.weight_masters.trim().is_empty() || !s.features.intermediate_masters.is_empty() {
+        let f = &s.features;
+        if !f.weight_masters.trim().is_empty() || !f.intermediate_masters.is_empty() || !f.location_masters.is_empty() {
             let (inspect, jump) = s.master_view.show(ui, lang);
             if inspect {
                 self.asked.action = Some("master-view");
@@ -712,9 +733,9 @@ impl Contents<'_> {
             });
             let f = &mut s.features;
             for (title, field) in [
-                ("Ligatures (fi=ﬁ)", &mut f.ligatures),
-                ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
-                ("Alternates (A=BC)", &mut f.alternates),
+                (tl_later!("Ligatures (fi=ﬁ)"), &mut f.ligatures),
+                (tl_later!("Ligature carets in font units (ﬃ=200+400)"), &mut f.ligature_carets),
+                (tl_later!("Alternates (A=BC)"), &mut f.alternates),
             ] {
                 changed |= captioned_text(ui, tr(title), field);
             }
@@ -723,9 +744,9 @@ impl Contents<'_> {
             }
             section(ui, tr("Small caps, fractions and contextual alternates"), |ui| {
                 for (caption, rules) in [
-                    ("Small caps (a=ᴀ)", &mut f.small_caps),
-                    ("Fractions (1/2=½)", &mut f.fractions),
-                    ("Contextual alternates (ABA=C)", &mut f.contextual),
+                    (tl_later!("Small caps (a=ᴀ)"), &mut f.small_caps),
+                    (tl_later!("Fractions (1/2=½)"), &mut f.fractions),
+                    (tl_later!("Contextual alternates (ABA=C)"), &mut f.contextual),
                 ] {
                     changed |= captioned_text(ui, tr(caption), rules);
                 }
@@ -767,27 +788,23 @@ impl Contents<'_> {
         let metadata = &mut self.s.features.metadata;
         let mut changed = false;
         section_from(ui, tr("Font metadata"), true, |ui| {
-            for (caption, value) in [
-                ("Version (for example 1.025)", &mut metadata.version),
-                ("Designer", &mut metadata.designer),
-                ("Designer website", &mut metadata.designer_url),
-                ("Manufacturer", &mut metadata.manufacturer),
-                ("Manufacturer website", &mut metadata.vendor_url),
-                ("Trademark", &mut metadata.trademark),
-                ("License website", &mut metadata.license_url),
-            ] {
-                changed |= captioned_text(ui, tr(caption), value);
+            let pairs = [
+                [(tl_later!("Version (for example 1.025)"), 1, &mut metadata.version), (tl_later!("Trademark"), 1, &mut metadata.trademark)],
+                [(tl_later!("Designer"), 1, &mut metadata.designer), (tl_later!("Designer website"), 1, &mut metadata.designer_url)],
+                [(tl_later!("Manufacturer"), 1, &mut metadata.manufacturer), (tl_later!("Manufacturer website"), 1, &mut metadata.vendor_url)],
+                [(tl_later!("Copyright"), 2, &mut metadata.copyright), (tl_later!("Description"), 2, &mut metadata.description)],
+            ];
+            for (row, mut pair) in pairs.into_iter().enumerate() {
+                field_pair(ui, ("font-metadata", row), |ui| {
+                    for (caption, lines, value) in &mut pair {
+                        changed |= wide_text(ui, tr(caption), *lines, value).1;
+                    }
+                });
             }
-            for (caption, value) in
-                [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
-            {
-                let label = tr(caption);
-                Text::new(label).show(ui);
-                let before = value.clone();
-                TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
-                changed |= *value != before;
-            }
+            changed |= wide_text(ui, tr("License website"), 1, &mut metadata.license_url).1;
+            changed |= wide_text(ui, tr("License text"), 2, &mut metadata.license).1;
         });
+        changed |= localized_names::show(ui, self.s, lang);
         changed
     }
 
@@ -993,7 +1010,7 @@ impl Contents<'_> {
             found(Message::Error, show_error(ui, lang, error).rect);
         }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
-            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::note(lang, warning)).collect();
             found(Message::Warnings, notice(ui, Tone::Warn, warnings.join(" ")));
         }
         if shown.is_positive() {
@@ -1103,6 +1120,24 @@ mod tests {
         assert!(panel.shows("Font metadata") && !panel.shows("Glyph coverage"), "the Info tab shows its settings");
     }
 
+    /// The short fields of the Info tab stand in pairs that share the width of the long ones, and one under another in a
+    /// narrow window.
+    #[test]
+    fn the_info_fields_stand_in_pairs_where_they_fit() {
+        let mut panel = studio_with_a_clean_glyph();
+        open_tab(&mut panel, "Info");
+        let fields = |panel: &Panel| ["Designer", "Designer website", "License website"].map(|name| panel.rect_role(name, Role::TEXT_INPUT));
+        let [designer, website, license] = fields(&panel);
+        assert!((designer.top() - website.top()).abs() < 1. && designer.right() < website.left(), "{designer:?} {website:?}");
+        assert!((designer.left() - license.left()).abs() < 1. && (website.right() - license.right()).abs() < 1., "{license:?}");
+
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let [designer, website, _] = fields(&panel);
+        assert!(designer.bottom() < website.top() && (designer.left() - website.left()).abs() < 1., "{designer:?} {website:?}");
+    }
+
     /// The sample field starts with one line and grows with its text to three.
     #[test]
     fn the_sample_field_grows_with_its_lines() {
@@ -1164,10 +1199,11 @@ mod tests {
         panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(rect.shrink(0.5)))
     }
 
-    /// An import that fails where all parts scroll together scrolls its error into view, above the import far below it.
+    /// A font dialog that fails where all parts scroll together scrolls its error into view, above the import below it.
     #[test]
     fn an_import_error_scrolls_into_view_in_a_short_window() {
         let mut panel = studio_with_a_clean_glyph();
+        let picker = crate::tests::picks::scripted_browser(&mut panel.app());
         panel.exact_window(egui::vec2(800., 260.)).frame();
         let settle = |panel: &mut Panel| {
             for _ in 0..5 {
@@ -1175,16 +1211,16 @@ mod tests {
                 panel.frame();
             }
         };
-        panel.focus_role("Import font outlines", Role::BUTTON);
+        panel.focus_role("Glyph components and anchors", Role::BUTTON);
         settle(&mut panel);
-        assert!(!in_sight(&panel, "Sample"), "the import is below the sample");
+        assert!(!in_sight(&panel, "Sample"), "the settings are below the sample");
+        // The dialog fails while the import button still scrolls into view.
+        panel.focus("Import Fonts…");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        picker.fail("Test font read failed.");
+        file_asks::poll(&mut panel.app());
         settle(&mut panel);
-        // The import runs while its button still scrolls into view.
-        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        settle(&mut panel);
-        assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));
+        assert!(in_sight(&panel, "Test font read failed."));
     }
 
     /// Where all parts scroll together, the errors above the settings and the errors below them scroll into view on
@@ -1199,7 +1235,7 @@ mod tests {
                 panel.frame();
             }
         };
-        let (above, below) = ("Enter 1 to 256 characters to import.", "Use an integer margin from 0 to 500.");
+        let (above, below) = ("Choose a font file of at most 32 MiB.", "Use an integer margin from 0 to 500.");
         for (tab, name) in TABS {
             panel.app().ui.font_studio_view.tab = tab;
             set_import_error(&mut panel.app(), Some(above.into()));
@@ -1326,7 +1362,7 @@ mod tests {
                 panel.frame();
             }
         };
-        for section in ["Import font outlines", "Glyph components and anchors"] {
+        for section in ["Assign glyph artboards", "Glyph components and anchors"] {
             panel.click(section);
             settle(&mut panel);
         }
@@ -1504,20 +1540,6 @@ mod tests {
         assert!(visible(&panel, "Spacing proof ready."), "the new proof is inside the settings' view");
     }
 
-    /// Without a drawing, the window shows the font import and what to do, and no tab, sample or export.
-    #[test]
-    fn without_a_drawing_the_window_offers_the_import() {
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 1000.)).frame();
-        assert!(panel.shows("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
-        assert!(panel.shows("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"), "the import is open");
-        assert!(!panel.shows_role("Glyphs", Role::TAB));
-        assert!(!panel.shows("Sample") && !panel.shows("Export TTF"));
-    }
-
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.
     #[test]
     fn the_task_bar_appears_below_create_font() {
@@ -1550,21 +1572,5 @@ mod tests {
         assert!(window.shows(crate::tests::taskbar::BAR), "the selection shows the bar");
         let top = window.ctx().memory(|memory| memory.areas().top_layer_id(create_font.order));
         assert_eq!(top, Some(create_font));
-    }
-
-    /// A font that waits for a choice brings the user to the tab that shows it once, and leaves the tabs free after.
-    #[test]
-    fn an_import_choice_opens_its_tab_once() {
-        let mut view = View { tab: Tab::Info, ..Default::default() };
-        view.follow_import(false);
-        assert_eq!(view.tab, Tab::Info);
-        view.follow_import(true);
-        assert_eq!(view.tab, Tab::Glyphs);
-        view.tab = Tab::Style;
-        view.follow_import(true);
-        assert_eq!(view.tab, Tab::Style, "the same choice does not open the tab again");
-        view.follow_import(false);
-        view.follow_import(true);
-        assert_eq!(view.tab, Tab::Glyphs, "a later choice does");
     }
 }

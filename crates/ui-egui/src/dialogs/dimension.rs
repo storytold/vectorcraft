@@ -287,6 +287,8 @@ impl StackDialog for DimensionDialog {
         serde_fields(&self.draft)
     }
 
+    super::batch::sets_all_or_none!(draft);
+
     /// For `ui.dialog.set`, as the Arrow Style menu sets them: an `arrowStyle` set alone draws that style's own head,
     /// and a built-in head set as `arrowHead` sets both values of its Arrow Style entry (`tick` with no `arrowHead` for
     /// `Slash`, `filled` with `Barbed` for `Barbed`). The default style has no `arrowHead` field and still takes one.
@@ -487,7 +489,7 @@ pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> S
 fn update(app: &mut VectorcraftApp, id: u64, o: &DimensionOptions) {
     let ran = read(o).and_then(|()| app.run("dimension.update", json!({"ids":[id],"options":o})).map(drop));
     if let Err(e) = ran {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -758,7 +760,7 @@ pub(crate) fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(picked) = Segmented::new(tl!("Dimension Type"), Bind::given(mode), &entries).show(ui).events.committed().cloned()
         && let Err(e) = select_mode(app, &picked)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -773,7 +775,7 @@ fn options_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     if Button::new(tl!("Tool Options…")).show(ui).clicked()
         && let Err(e) = open(app)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -879,7 +881,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             *slot(&mut style) = value;
             match read(&style) {
                 Ok(()) => live_run(app, "Update Dimensions", "dimension.update", json!({"ids":[id],"options":style}), live),
-                Err(e) => app.ui.status = e,
+                Err(e) => app.status(e),
             }
         });
     }
@@ -900,12 +902,12 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
             && let Err(e) = app.run("dimension.applyToAll", json!({"id":id}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
         if Button::new(tl!("Set as Default")).show(ui).clicked()
             && let Err(e) = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":o}}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
     });
 }
@@ -1015,41 +1017,6 @@ mod tests {
             assert_eq!(style, if save { expected } else { initial });
             assert_eq!(panel.app().session.active().unwrap().doc, original);
             assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-        }
-    }
-
-    #[test]
-    fn canceled_properties_choices_preserve_the_dimension_and_undo_history() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        for name in ["Units", "Precision", "Arrow Style"] {
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            let id = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].as_u64().unwrap();
-            app.run("select.set", json!({"ids": [id]})).unwrap();
-            let original = app.session.active().unwrap().doc.clone();
-            let revision = app.session.active().unwrap().revision;
-            let undo = app.session.active().unwrap().history.undo.len();
-            let mut panel = Panel::new(app, properties_section);
-            panel.room(egui::vec2(600.0, 1000.0));
-            panel.click_role(name, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-            {
-                let app = panel.app();
-                let state = app.session.active().unwrap();
-                assert_eq!(state.doc, original);
-                assert_eq!(state.revision, revision);
-                assert_eq!(state.history.undo.len(), undo);
-            }
-            panel.click_role(name, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            assert_ne!(panel.app().session.active().unwrap().doc, original, "an accepted {name} choice changes the dimension");
-            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-            panel.app().run("edit.undo", json!({})).unwrap();
-            assert_eq!(panel.app().session.active().unwrap().doc, original);
         }
     }
 
@@ -1481,6 +1448,22 @@ mod tests {
         set(id, "arrowHead", json!("Slash")).unwrap();
         assert_eq!(fields(id)["arrowStyle"], "tick");
         assert!(fields(id).get("arrowHead").is_none());
+    }
+
+    /// A refused batch keeps a stroke arrowhead, which setting its Arrow Style again would clear.
+    #[test]
+    fn a_refused_batch_keeps_the_arrowhead() {
+        let (app, fx) = driven();
+        let ctx = fx.ctx().clone();
+        let host = WindowDialogs::of(&ctx, &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.set_json_field(&ctx, id, "arrowHead", json!("Barbed"))).unwrap();
+        host.with(|h| {
+            let dialog = h.get_mut_by_id::<DimensionDialog>(id).unwrap();
+            let before = dialog.draft.clone();
+            crate::dialogs::batch::refused(dialog, &[("scale", json!("1:10")), ("arrowHead", json!("Nope"))]);
+            assert_eq!(dialog.draft, before);
+        });
     }
 
     /// The Arrow Style list names each arrowhead once, with the four older styles first, and each

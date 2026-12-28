@@ -40,6 +40,7 @@ mod compositor_gpu;
 mod crash_notice;
 mod cursor_theme;
 mod display_profile;
+mod enlarger;
 #[cfg(feature = "wgpu")]
 mod gpu;
 mod hang_watch;
@@ -51,6 +52,8 @@ mod logging;
 mod mac_apple_events;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_color_space;
+#[cfg(target_os = "macos")]
+mod mac_drag;
 #[cfg(target_os = "macos")]
 mod mac_fonts;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -784,6 +787,7 @@ fn main() -> std::process::ExitCode {
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
+    vectorcraft_render::follow_installed_memory();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -836,6 +840,7 @@ fn main() -> std::process::ExitCode {
     mac_fonts::install();
     // VectorCraft's own Fonts folder, which text.addFontFiles copies fonts into.
     prefs_dir::install_fonts();
+    prefs_dir::install_saved_font_list("app");
     // Language packs: installs and index fetches run on their own threads, so the window keeps
     // working while a pack downloads.
     prefs_dir::use_language_packs();
@@ -1370,6 +1375,7 @@ fn main() -> std::process::ExitCode {
                 // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
                 if !nightly && prefs_enabled() {
                     app.services.artcraft = host_services::artcraft();
+                    app.services.enlarger = enlarger::enlarger();
                 }
                 #[cfg(target_os = "macos")]
                 {
