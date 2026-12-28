@@ -485,10 +485,11 @@ impl shapes::Builder {
         let left = MAX_GUIDES.saturating_sub(shown);
         if art.len() + guides.len() > left {
             self.note(Warning::TooDeep);
-            art.truncate(left);
-            guides.truncate(left - art.len());
         }
+        art.truncate(left);
         art.retain(|path| self.take_room(path.path_data().map_or(0, |p| p.anchor_count()), 1));
+        // A path without room leaves its place to a guide, which takes no anchors.
+        guides.truncate(left - art.len());
         for g in guides {
             if !self.take_room(0, 1) {
                 break;

@@ -124,8 +124,9 @@ const MAX_COMPARED: usize = 1 << 22;
 /// front, each with the member below it that draws alike ([`Comparison::draws_alike`]): one with the same
 /// effects too when there is one. A copy without such a member is left out: a member can be changed apart
 /// from its copy once a document holds both, and an effect can shape the two differently by their ids.
-/// The steps taken are added to `compared`. Past [`MAX_COMPARED`] it becomes [`usize::MAX`], and neither
-/// this call nor a later one with it gives any copies.
+/// The steps taken are added to `compared`. Past [`MAX_COMPARED`], or when a copy without a member could
+/// belong to a blend that was too large to compare, it becomes [`usize::MAX`], and neither this call nor a
+/// later one with it gives any copies.
 pub fn raised_runs(children: &[Arc<Node>], compared: &Cell<usize>) -> Vec<RaisedRun> {
     let mut runs: Vec<RaisedRun> = vec![];
     let mut comparison = Comparison::new(compared);
@@ -156,6 +157,10 @@ pub fn raised_runs(children: &[Arc<Node>], compared: &Cell<usize>) -> Vec<Raised
             if let Some(member) = found {
                 copies.push((start + k, member));
                 next = member + 1;
+            } else if comparison.uncompared {
+                // The copy can be that blend's. Without it the others would be raised and that blend not.
+                compared.set(usize::MAX);
+                return vec![];
             }
         }
         let Some(mut first) = copies.iter().map(|&(_, member)| member).min() else { continue };
@@ -233,6 +238,10 @@ impl Comparison<'_> {
             if children.get(i).is_some_and(|m| !m.extras().raised_copy && self.draws_alike(m, art, effects)) {
                 return Some(i);
             }
+            // The copy can be that of the blend here as well as that of a member with other effects.
+            if self.uncompared && !effects {
+                return None;
+            }
         }
         None
     }
@@ -286,7 +295,11 @@ impl Comparison<'_> {
             (NodeKind::Blend { children: keys, spec }, NodeKind::Group { children: art, clip: false }) => {
                 // The group holds the keys where the blend draws them, which a spine can move and turn.
                 let placed = spec.spine.is_some() || spec.orientation == crate::live::BlendOrientation::AlignToPath;
-                if keys.len() > art.len() || (!placed && !self.same_ends(keys, art, effects)) {
+                if keys.len() > art.len() {
+                    return false;
+                }
+                let ends = if placed { self.same_ends_elsewhere(keys, art) } else { self.same_ends(keys, art, effects) };
+                if !ends {
                     return false;
                 }
                 // The keys at the ends alone do not tell this blend from another one.
@@ -336,6 +349,37 @@ impl Comparison<'_> {
     fn same_ends(&mut self, keys: &[Arc<Node>], art: &[Arc<Node>], effects: bool) -> bool {
         let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
         ends.into_iter().all(|(key, end)| key.zip(end).is_some_and(|(k, e)| self.draws_alike(k, e, effects)))
+    }
+
+    /// Could the first of `keys` draw like the first of `art` once it is moved and turned, and the last of
+    /// `keys` like the last of `art`? This looks at what neither changes: the opacity, the blend mode, the
+    /// number of fills and strokes, that a path is one, and the distances between its anchors. A live shape
+    /// can get other anchors, as its corners are cut again ([`crate::LiveShape::transform`]).
+    fn same_ends_elsewhere(&self, keys: &[Arc<Node>], art: &[Arc<Node>]) -> bool {
+        let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
+        ends.into_iter().all(|(key, end)| {
+            key.zip(end).is_some_and(|(k, e)| {
+                (k.visible, k.opacity, k.blend, k.isolate) == (e.visible, e.opacity, e.blend, e.isolate)
+                    && k.appearance.items.len() == e.appearance.items.len()
+                    && match (&k.kind, &e.kind) {
+                        (NodeKind::Path { path, live: None, .. }, NodeKind::Path { path: p, .. }) => self.same_distances(path, p),
+                        (key, end) => matches!(key, NodeKind::Path { .. }) == matches!(end, NodeKind::Path { .. }),
+                    }
+            })
+        })
+    }
+
+    /// Are the anchors of each subpath of `a` as far from its first one as those of `b` are, but for rounding?
+    /// Both ends of a distance can be off by as much as [`Self::near`] takes.
+    fn same_distances(&self, a: &PathData, b: &PathData) -> bool {
+        a.subpaths.len() == b.subpaths.len()
+            && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
+                let far = |of: &craft_geom::SubPath, i: usize| of.anchors[0].p.distance(of.anchors[i].p);
+                self.takes(1)
+                    && a.closed == b.closed
+                    && a.anchors.len() == b.anchors.len()
+                    && (0..a.anchors.len()).all(|i| self.takes(1) && (far(a, i) - far(b, i)).abs() <= 3e-6)
+            })
     }
 
     /// The group that `blend` draws as ([`crate::live::blend_as_group_to_compare`]).
@@ -1112,22 +1156,44 @@ mod tests {
     }
 
     /// The copy of a blend whose spine turns its last key belongs to that blend, and not to one below it
-    /// that keeps the direction of its keys.
+    /// that keeps the direction of its keys. A last key whose round corners are cut again as it is turned,
+    /// because a file stored a scale with it, belongs to that blend too.
     #[test]
     fn a_copy_belongs_to_the_blend_whose_spine_turns_its_keys() {
         use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
-        let blend = |id: u64, orientation: BlendOrientation| {
+        let round = crate::LiveShape::Rectangle {
+            w: 10.0,
+            h: 10.0,
+            radii: [3.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: craft_geom::Affine::new([2.0, 0.0, 0.0, 1.0, 40.0, 0.0]),
+        };
+        let blend = |id: u64, orientation: BlendOrientation, live: bool| {
             let bent = [Point::new(5.0, 5.0), Point::new(25.0, -35.0), Point::new(45.0, 5.0)];
             let spine = PathData::single(craft_geom::SubPath::polyline(&bent, false));
             let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation, spine: Some(spine), key_anchors: vec![0, 2], ..Default::default() };
-            let keys = vec![moved(&square(id + 1, 0.0)), square(id + 2, 40.0)];
+            let mut last = Node::clone(&square(id + 2, 40.0));
+            if live {
+                last = Node::path(last.id, round.to_path(), crate::Appearance::default());
+                if let NodeKind::Path { live, .. } = &mut last.kind {
+                    *live = Some(Box::new(round.clone()));
+                }
+            }
+            let keys = vec![moved(&square(id + 1, 0.0)), Arc::new(last)];
             Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
         };
-        let members = [Arc::new(blend(10, BlendOrientation::AlignToPage)), raise(blend(20, BlendOrientation::AlignToPath)), square(3, 5.0)];
-        let art = marked_art(&members);
-        let last = |n: &Node| n.children().unwrap().last().unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
-        assert!(last(&art[3].children().unwrap()[1]).distance(last(&members[1])) > 1.0, "the copy holds the turned key");
-        assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)]);
+        for live in [false, true] {
+            let turned = raise(blend(20, BlendOrientation::AlignToPath, live));
+            let members = [Arc::new(blend(10, BlendOrientation::AlignToPage, live)), turned, square(3, 5.0)];
+            let art = marked_art(&members);
+            let last = |n: &Node| n.children().unwrap().last().unwrap().path_data().unwrap().subpaths[0].clone();
+            let (key, copied) = (last(&members[1]), last(&art[3].children().unwrap()[1]));
+            assert!(copied.anchors[0].p.distance(key.anchors[0].p) > 1.0, "the copy holds the turned key");
+            let width = |of: &craft_geom::SubPath| of.anchors[0].p.distance(of.anchors[1].p);
+            assert_eq!((width(&copied) - width(&key)).abs() > 0.1, live, "the corners are cut again");
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "live shape: {live}");
+        }
     }
 
     /// A member whose effect holds an image as text has room for its copy.
@@ -1196,16 +1262,25 @@ mod tests {
         }
     }
 
+    /// A blend of three squares, `steps` steps between each two. The middle one is at `middle` and moves at
+    /// random, so a raised copy is the group of the keys and steps.
+    fn blend(id: u64, middle: f64, steps: u32) -> Node {
+        let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
+        let keys = vec![square(id + 1, 0.0), moved(&square(id + 2, middle)), square(id + 3, 40.0)];
+        Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
+    }
+
+    /// `n` with a Transform effect that moves it by a fixed distance.
+    fn shifted(mut n: Node) -> Node {
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 7}), visible: true });
+        n
+    }
+
     /// A blend with a key that moves at random is copied as the group of its keys and steps. The copy
     /// belongs to the blend that draws all of them, and not to one below it that has only the same first
     /// and last key. Values of the steps that differ by rounding do not matter.
     #[test]
     fn a_copy_belongs_to_the_blend_with_all_its_keys_and_steps() {
-        let blend = |id: u64, middle: f64, steps: u32| {
-            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
-            let keys = vec![square(id + 1, 0.0), moved(&square(id + 2, middle)), square(id + 3, 40.0)];
-            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
-        };
         for (what, below) in [("another key", blend(10, 15.0, 2)), ("another number of steps", blend(10, 20.0, 1))] {
             let mut art = marked_art(&[Arc::new(below), raise(blend(20, 20.0, 2)), square(3, 5.0)]);
             let drawn = art[3].children().unwrap()[1].children().map_or(0, Vec::len);
@@ -1226,22 +1301,92 @@ mod tests {
     }
 
     /// With too few steps left to compare all of a blend, its copy belongs to no member, and never to a
-    /// blend below it with the same first and last key.
+    /// blend below it with the same first and last key. The count then tells that copies were refused.
     #[test]
     fn a_copy_of_a_blend_too_large_to_compare_belongs_to_no_other_blend() {
-        let blend = |id: u64, middle: f64, steps: u32| {
-            let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(steps), ..Default::default() };
-            let keys = vec![square(id + 1, 0.0), moved(&square(id + 2, middle)), square(id + 3, 40.0)];
-            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
-        };
         for (what, below) in [("another key", blend(10, 15.0, 2)), ("fewer steps", blend(10, 20.0, 1)), ("more steps", blend(10, 20.0, 9))] {
             let art = marked_art(&[Arc::new(below), raise(blend(20, 20.0, 2)), square(3, 5.0)]);
             for left in 0..2000 {
-                let found = copies_among(&art, &Cell::new(MAX_COMPARED - left));
-                assert!(found.is_empty() || found == [(3, 1)], "{what} below, {left} steps left: {found:?}");
+                let compared = Cell::new(MAX_COMPARED - left);
+                let found = copies_among(&art, &compared);
+                let expected: &[(usize, usize)] = if compared.get() == usize::MAX { &[] } else { &[(3, 1)] };
+                assert_eq!(found, expected, "{what} below, {left} steps left");
             }
             assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED)), [], "{what} below, no steps left");
             assert_eq!(copies_among(&art, &Cell::new(MAX_COMPARED - 100_000)), [(3, 1)], "{what} below, enough steps left");
+        }
+    }
+
+    /// The copy of a blend that is too large to compare refuses the copies of the other members too, so
+    /// that none of them is raised over that blend. It is not taken for the copy of a blend or a group that
+    /// differs from it in an effect alone.
+    #[test]
+    fn a_blend_too_large_to_compare_refuses_the_copies_of_all_members() {
+        // The random part of no move is none, so blends with other ids draw the same.
+        let unmoved = |mut n: Node| {
+            Arc::make_mut(&mut n.children_mut().unwrap()[1]).appearance.effects[0].params["moveH"] = serde_json::json!(0);
+            n
+        };
+        let beside_a_square = marked_art(&[raise(blend(10, 20.0, 1000)), raise(Node::clone(&square(20, 3.0))), square(30, 5.0)]);
+        let beside_a_blend = marked_art(&[raise(shifted(unmoved(blend(10, 20.0, 2)))), raise(unmoved(blend(20, 20.0, 2))), square(30, 5.0)]);
+        assert!(matches!(beside_a_blend[4].children().unwrap()[1].kind, NodeKind::Group { .. }), "the copy holds the keys and steps");
+        // The blend has another effect than its copy, and so has a group of the same objects above it.
+        let mut beside_a_group = marked_art(&[raise(blend(10, 20.0, 2)), square(30, 5.0)]);
+        let group = shifted(Node::clone(&beside_a_group[2].children().unwrap()[1]));
+        let changed = shifted(Node::clone(&beside_a_group[0]));
+        beside_a_group.splice(..1, [Arc::new(changed), Arc::new(group)]);
+        let both = [(3, 0), (4, 1)];
+        let cases = [
+            ("a square", &beside_a_square, &both[..]),
+            ("a blend with an effect", &beside_a_blend, &both[..]),
+            ("a group", &beside_a_group, &both[..1]),
+        ];
+        for (what, art, all) in cases {
+            assert_eq!(copies_among(art, &Cell::new(0)), all, "beside {what}");
+            for left in 0..2000 {
+                let compared = Cell::new(MAX_COMPARED - left);
+                let found = copies_among(art, &compared);
+                let expected = if compared.get() == usize::MAX { &all[..0] } else { all };
+                assert_eq!(found, expected, "beside {what}, {left} steps left");
+            }
+        }
+        let compared = Cell::new(MAX_COMPARED - 2000);
+        assert_eq!(copies_among(&beside_a_square, &compared), []);
+        assert_eq!(compared.get(), usize::MAX, "the caller is told");
+    }
+
+    /// A blend along a path that is too large to compare does not keep the copy of a group from its member,
+    /// which has other effects by now, when the ends of the group have another size or opacity than those of
+    /// the blend, or are groups where those are paths or the other way around. The blend's own effects do not
+    /// matter. With the same ends in another place the copy could be that of the blend.
+    #[test]
+    fn a_blend_too_large_to_compare_leaves_a_group_its_copy() {
+        let end = |id: u64, x: f64, (width, opacity, grouped): (f64, f32, bool)| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + width, 10.0)), crate::Appearance::default());
+            n.opacity = opacity;
+            Arc::new(if grouped { Node::group(NodeId(id + 10), vec![Arc::new(n)]) } else { n })
+        };
+        let plain = (10.0, 1.0, false);
+        for (what, key, member, refused) in [
+            ("size", plain, (20.0, 1.0, false), false),
+            ("opacity", plain, (10.0, 0.5, false), false),
+            ("kind", plain, (10.0, 1.0, true), false),
+            ("kind of key", (10.0, 1.0, true), plain, false),
+            ("place", plain, plain, true),
+        ] {
+            let mut large = shifted(blend(50, 20.0, 1000));
+            if let NodeKind::Blend { children, spec } = &mut large.kind {
+                spec.orientation = crate::live::BlendOrientation::AlignToPath;
+                *children = vec![end(51, 0.0, key), end(52, 40.0, key)];
+            }
+            let group = Node::group(NodeId(20), vec![end(21, 3.0, member), end(22, 60.0, member)]);
+            let mut art = marked_art(&[Arc::new(large), raise(group), square(30, 5.0)]);
+            art[1] = Arc::new(shifted(Node::clone(&art[1])));
+            assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)], "another {what}, enough steps left");
+            let compared = Cell::new(MAX_COMPARED - 2000);
+            let expected: &[(usize, usize)] = if refused { &[] } else { &[(3, 1)] };
+            assert_eq!(copies_among(&art, &compared), expected, "another {what}");
+            assert_eq!(compared.get() == usize::MAX, refused, "another {what}");
         }
     }
 
