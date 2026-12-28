@@ -23,8 +23,8 @@ use super::{
     BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
     blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
-use crate::adjust::adjust_noting_images;
-use crate::group::{has_plain_group_paint, member_shapes, paints};
+use crate::adjust::{adjust_noting_images, forget_shared_copies};
+use crate::group::{draws, has_plain_group_paint, member_shapes};
 use crate::reshape::{clip_bounds, geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
@@ -288,7 +288,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         // A shape painted anew holds none of the lines of the gradients of what it is the shape of.
         let mut shape = match &art.kind {
             NodeKind::Text(t) if painted && art.visible && *total <= most => {
-                PathData::from_bezpath(&crate::reshape::glyph_outlines(t).1).anchor_count()
+                PathData::from_bezpath(&crate::reshape::glyph_outlines(t)).anchor_count()
             }
             NodeKind::Text(_) => 0,
             _ => own.saturating_sub(paint_lines(art)),
@@ -321,7 +321,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
             // that cross the shape.
             let mut geometry = None;
-            for row in art.appearance.items.iter().filter(|i| paints(i)) {
+            for row in art.appearance.items.iter().filter(|i| draws(i)) {
                 let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
                     let (bounds, members) = geometry.get_or_insert_with(|| {
                         let counted = without_replaced(art, instances);
@@ -354,7 +354,7 @@ pub(super) fn counts_alone(art: &Node) -> bool {
     !INSIDE.get() && COUNTING.with(|c| c.borrow().is_some()) && copies_art(art)
 }
 
-/// The images that a bake has added to a document ([`noting_images`]).
+/// The images that a bake has added to a document ([`ImageAdditions`]).
 struct AddedImages {
     /// Where the document is, to tell it from others that are baked meanwhile. Only compared.
     doc: *const Document,
@@ -362,30 +362,62 @@ struct AddedImages {
 }
 
 thread_local! {
-    static ADDED_IMAGES: RefCell<Option<AddedImages>> = const { RefCell::new(None) };
+    /// Those of the bakes that run now, the innermost last.
+    static ADDED_IMAGES: RefCell<Vec<AddedImages>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
+/// images are then noted for the bake of that document around it.
+pub(super) struct ImageAdditions;
+
+impl ImageAdditions {
+    pub(super) fn start(d: &Document) -> Self {
+        let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
+        Self
+    }
+
+    /// The keys of the images noted so far, which the bake around does not get.
+    fn take(self) -> HashSet<String> {
+        ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
+    }
+
+    /// Takes the images noted so far out of `d`.
+    pub(super) fn discard(self, d: &mut Document) {
+        for key in self.take() {
+            if let Some(blob) = d.images.remove(&key) {
+                forget_shared_copies(&blob.bytes);
+            }
+        }
+    }
+}
+
+impl Drop for ImageAdditions {
+    fn drop(&mut self) {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.pop()
+                && let Some(around) = bakes.iter_mut().rfind(|around| std::ptr::eq(around.doc, added.doc))
+            {
+                around.keys.extend(added.keys);
+            }
+        });
+    }
 }
 
 /// `bake` run on `d`, and the keys of the recolored images it added to it ([`adjusted`]).
 fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> (T, HashSet<String>) {
-    struct Outer(Option<AddedImages>);
-    impl Drop for Outer {
-        fn drop(&mut self) {
-            ADDED_IMAGES.set(self.0.take());
-        }
-    }
-    let added = AddedImages { doc: std::ptr::from_ref::<Document>(d), keys: HashSet::new() };
-    let _outer = Outer(ADDED_IMAGES.replace(Some(added)));
+    let images = ImageAdditions::start(d);
     let out = bake(d);
-    (out, ADDED_IMAGES.take().map(|added| added.keys).unwrap_or_default())
+    (out, images.take())
 }
 
 /// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
-/// are noted for the bake of `d` around it ([`noting_images`]).
+/// are noted for the bake of `d` around it ([`ImageAdditions`]).
 pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
     let doc = std::ptr::from_ref::<Document>(d);
     adjust_noting_images(d, n, None, &mut |key| {
-        ADDED_IMAGES.with_borrow_mut(|added| {
-            if let Some(added) = added.as_mut().filter(|added| std::ptr::eq(added.doc, doc)) {
+        ADDED_IMAGES.with_borrow_mut(|bakes| {
+            if let Some(added) = bakes.iter_mut().rfind(|added| std::ptr::eq(added.doc, doc)) {
                 added.keys.insert(key.to_owned());
             }
         });

@@ -112,9 +112,11 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
 }
 
 /// A linked file's image, as the Links commands read it again: a DCS file's plates
-/// ([`read`]), else the image file ([`fileio::raster_image`]).
-pub(crate) fn raster(bytes: &[u8], path: Option<&str>) -> Result<RasterImage> {
-    if is_dcs(bytes) { read(bytes, path).map(|a| a.img) } else { fileio::raster_image(bytes) }
+/// ([`read`]), else the image file ([`fileio::raster_image`]). An image that keeps its file's bytes
+/// holds the buffer of a file the caller shares.
+pub(crate) fn raster<'a>(file: impl Into<fileio::FileBytes<'a>>, path: Option<&str>) -> Result<RasterImage> {
+    let file = file.into();
+    if is_dcs(file.bytes()) { read(file.bytes(), path).map(|a| a.img) } else { file.raster_image() }
 }
 
 /// The path of the plate file a DCS file at `main` names `name`: the file of that name (its last

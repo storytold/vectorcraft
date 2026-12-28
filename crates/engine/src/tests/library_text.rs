@@ -25,6 +25,130 @@ fn a_text_item_closed_without_a_change_is_not_written() {
     assert_eq!(kept(&s), before);
 }
 
+/// A moved text item that the other library has already joins the one there. A document open for that
+/// one stays the only one that saves to it.
+#[test]
+fn a_text_item_moved_onto_one_open_elsewhere_leaves_its_document_without_a_file() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let items = json!([{"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+    let open = |s: &mut Session, library: &str| -> (u64, NodeId) {
+        run(s, "library.editText", json!({"library": library, "item": "Sale now"}));
+        (s.doc().unwrap().uid, type_object(s))
+    };
+    let (there, id) = open(&mut s, &to);
+    let (moved, _) = open(&mut s, &from);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(r["items"][0]["existing"], true);
+    let doc = |s: &Session, uid: u64| s.docs.iter().position(|d| d.uid == uid).unwrap();
+    let st = &s.docs[doc(&s, moved)];
+    assert!(st.is_dirty(), "no item is saved from it");
+    assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
+    let at = doc(&s, there);
+    s.set_active(at);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now")));
+}
+
+/// The front document closed as a person closes it → its uid.
+fn closed_by_a_person(s: &mut Session) -> u64 {
+    let uid = s.doc().unwrap().uid;
+    s.keep_closed(None, |s| s.execute("file.close", &json!({}))).unwrap();
+    assert_eq!(s.closed_documents()[0].uid(), uid);
+    uid
+}
+
+/// Document `uid` reopened, which no longer saves to its item: Save changes no library and gives the
+/// bytes of a new file.
+fn reopened_without_its_item(s: &mut Session, uid: u64) {
+    assert!(s.closed_item_lost(uid));
+    s.reopen_closed(uid).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.uid, uid);
+    assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
+    assert!(st.is_dirty(), "it counts as not saved");
+    let (items, saves) = (kept(s), s.libraries.saves());
+    let saved = run(s, "document.save", json!({}));
+    assert!(saved.get("item").is_none() && saved["dataBase64"].is_string(), "the drawing for a new file");
+    assert_eq!((kept(s), s.libraries.saves()), (items, saves));
+}
+
+/// A document closed and reopened after its text item was opened again leaves the item to the document
+/// that has it open, whether or not it had changes. That one still saves to it.
+#[test]
+fn a_reopened_document_leaves_its_text_item_to_the_one_that_has_it_open() {
+    for changed in [true, false] {
+        let (mut s, _) = sale();
+        let id = opened(&mut s, "Sale now");
+        if changed {
+            retype(&mut s, id, 0, 4, "Deal");
+        }
+        let first = closed_by_a_person(&mut s);
+        let again = opened(&mut s, "Sale now");
+        let second = s.doc().unwrap().uid;
+        reopened_without_its_item(&mut s, first);
+        assert_eq!(obj(&s, id).plain_text(), if changed { "Deal now" } else { "Sale now" });
+        let at = s.docs.iter().position(|d| d.uid == second).unwrap();
+        s.set_active(at);
+        retype(&mut s, again, 0, 4, "Gala");
+        assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
+        assert_eq!(s.libraries.saves(), 1);
+    }
+}
+
+/// A save from another document that is closed again counts too: the reopened one holds older text.
+#[test]
+fn a_reopened_document_does_not_save_over_a_later_save_of_its_text_item() {
+    let (mut s, _) = sale();
+    opened(&mut s, "Sale now");
+    let first = closed_by_a_person(&mut s);
+    let id = opened(&mut s, "Sale now");
+    retype(&mut s, id, 0, 4, "Gala");
+    run(&mut s, "document.save", json!({}));
+    let second = closed_by_a_person(&mut s);
+    reopened_without_its_item(&mut s, first);
+    // The one that saved last still has the item's text.
+    assert!(!s.closed_item_lost(second));
+    s.reopen_closed(second).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
+}
+
+/// A reopened document whose item no other document opened saves to it as before.
+#[test]
+fn a_reopened_document_saves_to_its_text_item_when_no_other_took_it() {
+    let (mut s, _) = sale();
+    let id = opened(&mut s, "Sale now");
+    retype(&mut s, id, 0, 4, "Deal");
+    run(&mut s, "document.save", json!({}));
+    let uid = closed_by_a_person(&mut s);
+    assert!(!s.closed_item_lost(uid), "its own save does not count");
+    s.reopen_closed(uid).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Gala");
+    assert_eq!(run(&mut s, "document.save", json!({}))["item"], "Sale now");
+    assert_eq!(s.libraries.saves(), 2);
+}
+
+/// The text of an item deleted while its document was closed may be only in that document. Closed and
+/// reopened once more, the document has lost nothing further.
+#[test]
+fn a_reopened_document_of_a_deleted_text_item_counts_as_not_saved() {
+    let (mut s, _) = sale();
+    opened(&mut s, "Sale now");
+    let uid = closed_by_a_person(&mut s);
+    run(&mut s, "library.removeItem", json!({"kind": "text", "item": "Sale now"}));
+    reopened_without_its_item(&mut s, uid);
+    closed_by_a_person(&mut s);
+    assert!(!s.closed_item_lost(uid));
+    s.reopen_closed(uid).unwrap();
+    assert_eq!(s.doc().unwrap().uid, uid);
+}
+
 /// A library file that can't be written keeps the old item, and the document stays open with its
 /// change. Once it can be written, Save puts the text there.
 #[cfg(not(target_arch = "wasm32"))]

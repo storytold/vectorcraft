@@ -34,6 +34,8 @@ struct Waiting {
     reply: PickReply,
     /// The active drawing's UID and Revert counter when asked, if the request is document-owned.
     doc: Option<(u64, u64)>,
+    /// The continuation runs also once that drawing was closed or reverted ([`Owner::MadeFile`]).
+    outlives_doc: bool,
     /// The automation roots in force when asked: the continuation runs under them, not under the
     /// desktop's access of the frame the answer comes in.
     scope: ScopeHandle,
@@ -276,8 +278,9 @@ fn start(
         Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
+    let outlives_doc = owner == Owner::MadeFile;
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.file_asks.waiting.push(Waiting { ticket, reply, doc, scope, automated, current, then: Box::new(then) });
+    app.file_asks.waiting.push(Waiting { ticket, reply, doc, outlives_doc, scope, automated, current, then: Box::new(then) });
     json!({ "pending": "fileDialog" })
 }
 
@@ -492,7 +495,8 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             retired_by = Some(why);
             report_failure = true;
         }
-        if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
+        let doc = w.doc.filter(|&(uid, reverts)| !w.outlives_doc || retired(app, uid, reverts).is_none());
+        if !report_failure && doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;

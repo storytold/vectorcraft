@@ -36,9 +36,9 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
-    inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end, unescape,
-    words,
+    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find,
+    in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end,
+    unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1069,12 +1069,26 @@ pub(super) fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
         let (before, after) = (norm(&m[from..open]), norm(&m[close + 1..to]));
         let and = ".is_err_and";
         let fails = after == ".is_err()" || (after.starts_with(and) && matching(after.as_bytes(), and.len()) == Some(after.len() - 1));
-        // rustfmt puts spaces around a comparison and none around the `<` and `>` of `app::<Fake>()`.
-        let mut words = m[from..open].split(u8::is_ascii_whitespace);
-        let compared = words.any(|word| [&b"=="[..], b"!=", b"<", b"<=", b">", b">="].contains(&word));
-        Some(fails && !before.starts_with('!') && !compared)
+        Some(fails && !before.starts_with('!') && !compares(m, (from, open)))
     };
     [".unwrap_err()", ".expect_err("].iter().any(|e| after.starts_with(e)) || asserted() == Some(true)
+}
+
+/// Whether the code has a comparison outside its brackets. Generic arguments (`app::<Fake>()`) and
+/// the type of a path (`<App as Make>::new()`) are in brackets too.
+fn compares(m: &[u8], (from, to): Span) -> bool {
+    let mut at = from;
+    while at < to {
+        let opens_type = || matches!(m[from..at].trim_ascii_end().last(), None | Some(b':' | b'&'));
+        at = match m[at] {
+            b'(' | b'[' | b'{' => matching(m, at).map_or(to, |close| close + 1),
+            b'<' if opens_type() => angle_end(m, at),
+            b'<' | b'>' => return true,
+            b'=' | b'!' if m[at + 1] == b'=' => return true,
+            _ => at + 1,
+        };
+    }
+    false
 }
 
 /// The operand with the bracket at `at` that has to be true for the condition in `from..to` to be:
@@ -1605,6 +1619,8 @@ mod tests {
             "assert!(refused == app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
             "assert!(true > app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
             "assert!(false <= app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(false==app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
+            "assert!(true>app::<Fake>().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"off\"})).is_err());",
             "app.run(\"edit.colorSettings\", json!({\"askMissingOpen\": true})).unwrap();",
             "app.run(\"command.batch\", json!([{\"command\": \"edit.assignProfile\", \"params\": {\"cmyk\": name}}])).unwrap();",
             "assert_eq!(s.execute(\"command.batch\", &json!([{\"command\": \"edit.assignProfile\", \"params\": {\"rgb\": name}}])).unwrap(), 1);",
@@ -1620,6 +1636,8 @@ mod tests {
             "assert!(app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err_and(|e| e.contains(\"a\") || e.contains(\"b\")));",
             "assert!(extra && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err() && (one || two), \"no such policy\");",
             "assert!(app::<Fake>().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!(<App as Make>::new().run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
+            "assert!((if one > two { &mut app } else { &mut other }).run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
             "assert!(one > two && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err());",
             "assert!(one | two && app.run(\"edit.colorSettings\", json!({\"rgbPolicy\": \"of\"})).is_err() && one | two);",
             "let c = \"edit.colorSettings\";\n    refused(c, json!({\"rgb\": \"none\"}));",

@@ -361,7 +361,7 @@ fn a_reference_point_after_a_distance_at_its_limit_keeps_the_box_of_the_file() {
     for a in turned_placements(false) {
         for reference in 0..9 {
             let turn = json!({"rotate": 30, "reference": reference});
-            let effects = [fx("blur.smart", json!({"radius": 100})), transform(turn.clone())];
+            let effects = [fx("blur.gaussian", json!({"radius": crate::GAUSSIAN_BLUR_MAX_RADIUS})), transform(turn.clone())];
             // The effect adds room in the file.
             if reference == 0 {
                 assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));

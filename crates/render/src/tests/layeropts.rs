@@ -103,6 +103,30 @@ fn dim_images_fades_only_the_images() {
     assert_eq!(render(&d, true).pixel(65, 25), [255, 0, 0, 255], "exports are not dimmed");
 }
 
+/// The part of an image that a clipping path hides, shown in isolation mode
+/// ([`RenderOptions::clipped_art_in_isolation`]), is faded by Dim Images too.
+#[test]
+fn dim_images_fades_an_image_shown_outside_its_clipping_path() {
+    for (dim, strength) in [(None, ISOLATION_DIM), (Some(50), 0.5 * ISOLATION_DIM)] {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { dim_images, .. } = k {
+                *dim_images = dim;
+            }
+        });
+        let (group, clip) = (d.alloc_id(), d.alloc_id());
+        let clip = Node::path(clip, shapes::rectangle(Rect::new(50.0, 10.0, 60.0, 40.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        let members = d.node_mut(layer).unwrap().children_mut().unwrap();
+        let image = members.pop().unwrap();
+        members.push(Arc::new(Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), image], clip: true })));
+        let opts =
+            RenderOptions { background: Some([255, 255, 255, 255]), isolated: Some(group), clipped_art_in_isolation: true, ..Default::default() };
+        let [r, g, ..] = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(75, 25);
+        let want = 255.0 * (1.0 - strength);
+        assert!(r == 255 && (f32::from(g) - want).abs() <= 3.0, "{dim:?}: {g}, want {want}");
+    }
+}
+
 /// #11321: by default Dim Images fades only images (even on a template layer); with Dim All Art
 /// enabled on a template layer, all of its art fades to its Dim Images percentage.
 #[test]
@@ -234,6 +258,27 @@ fn template_layer_preserves_inner_blend_mode() {
         let [r, g, b, _] = check(on_layer);
         assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply on_layer={on_layer}: {r} {g} {b}");
     }
+}
+
+/// A template layer with Dim All Art and an effect of its own dims the art produced by the effect.
+#[test]
+fn template_layer_dim_all_art_dims_layer_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let tpl = d.layers[0].id;
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red);
+    d.insert(Some(tpl), 0, sq).unwrap();
+    let layer = d.node_mut(tpl).unwrap();
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 40.0}),
+        visible: true,
+    });
+    if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut layer.kind {
+        (*template, *dim_images, *dim_all_art) = (true, Some(50), true);
+    }
+    let [r, g, b, _] = render(&d, false).pixel(60, 20);
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "effect-shifted template art dimmed to 50%: {r} {g} {b}");
 }
 
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;

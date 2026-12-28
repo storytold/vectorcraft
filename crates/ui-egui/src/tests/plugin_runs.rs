@@ -4,7 +4,6 @@
 //! light filter that reports its progress runs there too.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use craft::host::{Host, ManualJobs};
 use craft::ui::dialog::DialogId;
@@ -181,7 +180,7 @@ fn cancel_stops_a_heavy_filter_shown_in_its_progress_window() {
     assert_eq!((shown.cancel, shown.hide), ("plugin.cancelRuns", Some("plugin.hideRuns")));
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
     assert!(plugin_runs::shown(&app).is_none(), "a cancelled run isn't shown");
-    wait(&mut app);
+    finish_runs(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
@@ -198,7 +197,7 @@ fn continue_in_background_hides_the_progress_window() {
     assert!(plugin_runs::shown(&app).is_none());
     assert!(app.plugin_runs.running.first().is_some_and(|r| r.hidden), "still running");
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap(), json!({"cancelled": 1}));
-    wait(&mut app);
+    finish_runs(&mut app);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
 
@@ -441,18 +440,25 @@ fn on_the_web_an_install_check_that_ends_during_a_press_waits_for_the_release() 
     plugin_runs::poll(&mut app);
     fake.serve(0);
     fake.serve(1);
+    // As a command refused for want of a worker leaves it.
+    let busy = plugin_runs::WORKERS_BUSY;
+    app.status(busy);
     // The second frame finds the failure the first one kept.
     for _ in 0..2 {
         plugin_runs::poll(&mut app);
         assert!(registry::get(id).is_none(), "the install waits for the release");
         assert!(none_open(&app), "no dialog opens during the press");
         assert!(fake.worker(1).terminated.get(), "the failed check's worker ends");
+        assert_ne!(app.ui.status, busy, "a worker is free");
     }
     // The failed check's worker no longer counts: every other one can start.
     for _ in 1..plugin_runs::MAX_WORKERS {
         app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
     }
     assert_eq!(fake.started.borrow().len(), plugin_runs::MAX_WORKERS + 1);
+    app.status(busy);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "every worker is taken again");
     release(&mut app);
     plugin_runs::poll(&mut app);
     assert!(registry::get(id).is_some(), "{}", app.ui.status);
@@ -488,6 +494,55 @@ fn on_the_web_checked_installs_ask_one_at_a_time() {
     answer_open(&mut app, false);
     plugin_runs::poll(&mut app);
     assert!(asks(&app).contains(second), "{}", asks(&app));
+}
+
+/// While install checks take every worker, another install is refused, and so is a plug-in command, and the status line
+/// shows why without naming a run to cancel. The refusal is cleared once a check ends, also when the module it checked
+/// then asks for approval.
+#[test]
+fn on_the_web_a_refusal_for_want_of_a_worker_clears_when_a_check_ends() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.fullworkers";
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read"]}}"#);
+    let module = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
+    for _ in 0..plugin_runs::MAX_WORKERS {
+        app.run("ui.installPlugin", json!({"dataBase64": module})).unwrap();
+    }
+    let busy = plugin_runs::WORKERS_BUSY;
+    assert_eq!(app.run("ui.installPlugin", json!({"dataBase64": module})).unwrap_err(), busy);
+    assert_eq!(app.run(&format!("plugin.{id}.same"), json!({})).unwrap_err(), busy);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "every worker is still taken");
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(app.pending_plugin_install.is_some(), "the checked module asks for approval");
+    assert_ne!(app.ui.status, busy, "a worker is free");
+}
+
+/// The refusal for want of a worker is also cleared when a filter run, not a check, frees the worker.
+#[test]
+fn on_the_web_a_refusal_for_want_of_a_worker_clears_when_a_run_ends() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.lastworker";
+    install_light(&mut app, id, false, "{}", "");
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    let checked = tpl::returning(&tpl::manifest("test.ui.web.lastworker.checked", "filter", "{}"), TRIANGLE);
+    let module = vectorcraft_format::base64_encode(&wat::parse_str(checked).unwrap());
+    for _ in 1..plugin_runs::MAX_WORKERS {
+        app.run("ui.installPlugin", json!({"dataBase64": module})).unwrap();
+    }
+    let refused = app.run("ui.installPlugin", json!({"dataBase64": module})).unwrap_err();
+    assert_eq!(refused, plugin_runs::WORKERS_BUSY);
+    app.status(refused.clone());
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, refused, "the run goes on");
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty(), "the run ended");
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "it added its triangle");
+    assert!(app.ui.status.is_empty(), "a worker is free: {}", app.ui.status);
 }
 
 /// Plug-in files picked together in File › Open on the web are checked one at a time: the second

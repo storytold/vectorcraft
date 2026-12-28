@@ -7,7 +7,8 @@
 //!
 //! In code that ships, the rule finds calls and references to `std::thread::spawn` and
 //! `Scope::spawn`, including through imports in inline modules. It finds method calls on a scope
-//! from `std::thread::scope`, a parameter typed as `std::thread::Scope`, or a local that holds one.
+//! from `std::thread::scope`, a parameter or a local typed as `std::thread::Scope`, or a local that
+//! holds one.
 //!
 //! Code under a `cfg` that only `test` or a feature for tests turns on, such as
 //! `any(test, feature = "test-access")`, does not ship. Code under `any(test, windows)` does.
@@ -93,16 +94,17 @@ fn is_test_atom(atom: &str) -> bool {
 }
 
 /// A name that a `use` brings in.
-struct Import {
+pub(super) struct Import {
     /// The brace of the block or the module that holds the `use`; `None` at the top of the file.
-    block: Option<usize>,
+    pub(super) block: Option<usize>,
     /// `*` for every name of the path.
-    name: String,
-    path: Vec<String>,
+    pub(super) name: String,
+    /// Path segments, with a leading `::` in `absolute` and a trailing `*` in `name`.
+    pub(super) path: Vec<String>,
     /// Whether the path starts with `::`, so that its first name is always a crate.
-    absolute: bool,
+    pub(super) absolute: bool,
     /// The `use` statement.
-    span: Span,
+    pub(super) span: Span,
 }
 
 /// A target with its `target_vendor` and its `target_env`.
@@ -135,7 +137,7 @@ fn systems() -> Vec<System> {
 /// Features, and other settings whose values the system does not tell, are on and off in every
 /// combination. A file with more than [`COMBINED`] of them is read once for each system, with all the code
 /// that they can turn on.
-fn builds(m: &[u8], cfgs: &[CfgSpan]) -> impl Iterator<Item = Vec<u8>> {
+pub(super) fn builds(m: &[u8], cfgs: &[CfgSpan]) -> impl Iterator<Item = Vec<u8>> {
     let mut left_out = BTreeSet::new();
     for system in &systems() {
         let open: BTreeSet<_> = cfgs.iter().flat_map(|cfg| open_settings(&cfg.pred, system)).collect();
@@ -186,7 +188,8 @@ fn atom_in_build(atom: &str, system: &System) -> Option<bool> {
     }
 }
 
-fn imports(m: &[u8]) -> Vec<Import> {
+/// The names that the `use` statements of the code `m` bring in.
+pub(super) fn imports(m: &[u8]) -> Vec<Import> {
     let mut out = vec![];
     for at in words(m, b"use", 0, m.len()) {
         let (from, end) = (skip_ws(m, at + "use".len()), statement_end(m, at));
@@ -214,7 +217,8 @@ fn around(m: &[u8], at: usize) -> Option<usize> {
     enclosing_block(m, at).map(|(open, _)| open)
 }
 
-fn ends_with_word(code: &[u8], word: &str) -> bool {
+/// Whether `code` ends with `word` as a whole word.
+pub(super) fn ends_with_word(code: &[u8], word: &str) -> bool {
     code.strip_suffix(word.as_bytes()).is_some_and(|before| !before.last().copied().is_some_and(is_ident))
 }
 
@@ -387,7 +391,10 @@ impl Names<'_> {
         let Some(steps) = steps.checked_sub(1).filter(|_| from < to && m[from..to].iter().all(|&c| is_ident(c))) else { return false };
         let name = norm(&m[from..to]);
         match self.bound(&name, from) {
-            Some((_, Some(Source::Let(value)))) => self.is_scope(value, steps),
+            // By the type that the `let` writes, or by the value.
+            Some((start, Some(Source::Let(value)))) => {
+                type_start(m, (start, value.0)).is_some_and(|at| self.is_scope_type(at)) || self.is_scope(value, steps)
+            }
             Some((_, Some(Source::Param(own, index)))) => {
                 let param = self.parameters(&self.all()[own]).get(index).copied();
                 param.and_then(|param| type_start(m, param)).is_some_and(|at| self.is_scope_type(at))
@@ -450,7 +457,7 @@ fn type_start(m: &[u8], (from, to): Span) -> Option<usize> {
 }
 
 /// The parameters of a function or of a closure with a name, without the brackets around them.
-fn parameter_list(m: &[u8], own: &Callable) -> Option<Span> {
+pub(super) fn parameter_list(m: &[u8], own: &Callable) -> Option<Span> {
     if own.scope.is_some() {
         let pipe = (own.span.0..own.body.0).find(|&at| m[at] == b'|')?;
         return Some((pipe + 1, own.body.0));
@@ -588,6 +595,8 @@ mod tests {
                 "use std::thread::Scope;\nfn f<'scope>(count: usize, s: &'scope Scope<'scope, '_>) {\n    s.spawn(read);\n    Scope::spawn(s, read);\n}\n",
                 vec![3, 4],
             ),
+            // The type of the local, whose value the rule cannot read.
+            ("use std::thread::Scope;\nfn f(pool: &Pool) {\n    let s: &Scope<'_, '_> = pool.scope();\n    s.spawn(read);\n}\n", vec![4]),
             (
                 "use std::thread::*;\nfn f(s: &rayon::Scope<'_>) {\n    type Scope<'a> = rayon::Scope<'a>;\n    Scope::spawn(s, |_| read());\n    std::thread::spawn(read);\n}\n",
                 vec![5],

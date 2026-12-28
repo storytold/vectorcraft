@@ -746,6 +746,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "transparency.togglePageIsolatedBlending",
     "transparency.togglePageKnockoutGroup",
     "transparency.viewOpacityMask",
+    "type.breakPathText",
     "type.changeCase",
     "type.compositeFonts.list",
     "type.convertToAreaType",
@@ -754,6 +755,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "type.dynamicText",
     "type.fillPlaceholder",
     "type.fitHeadline",
+    "type.fitTextToPath",
     "type.insert",
     "type.kinsokuSets.base",
     "type.kinsokuSets.list",
@@ -764,6 +766,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "type.pathCenter.bottom",
     "type.pathCenter.top",
     "type.pathOptions",
+    "type.pathTextDistance",
     "type.resetHorizontalScale",
     "type.resetTracking",
     "type.retype",
@@ -801,6 +804,7 @@ pub(super) const ALLOWED: &[&str] = &[
 /// render plate previews, or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
+    "addon.pathtools.closestDistance",
     "addon.pathtools.movePointsTogether",
     "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",

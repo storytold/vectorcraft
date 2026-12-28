@@ -22,7 +22,7 @@ use kurbo::{ParamCurve, PathSeg, Point};
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{alpha_mask, ctm, rule, to_path, white};
 use super::long_stroke::may_be_long;
-use super::nodes::opaque_paint;
+use super::nodes::{has_area, opaque_paint, rounded_out};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, StrokeAlign,
     Surface, TextObject, krilla,
@@ -337,6 +337,12 @@ impl Exporter<'_> {
         }
         // The clipping paths in the art are divided again in each part, while there is some left.
         let outermost = self.repeats_left.replace(left).is_none();
+        let paper = self.paper;
+        // A hidden sublayer can be written in each part. Keep its box valid for all parts.
+        let within = outlines.iter().fold(paper, |area, path| area.intersect(rounded_out(path.bounding_box())));
+        if has_area(within) {
+            self.paper = within;
+        }
         if inner.is_some() {
             self.position_art_links(rest);
         }
@@ -351,6 +357,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         }
+        self.paper = paper;
         if outermost {
             self.repeats_left = None;
         }
@@ -538,6 +545,16 @@ impl ArtClip {
                 fills_some_of(closed, self.outline.1, area)
             });
         }
+    }
+
+    /// Whether the clipping path may fill some of `b`, wherever the numbers of the file put its outline
+    /// and the art in `b`, which they can move by `moved` ([`super::nodes::moved_by_rounding`]).
+    /// `to_page` is as in [`Self::retain_filled`].
+    pub(super) fn may_show(&self, b: Rect, moved: f64, to_page: Affine) -> bool {
+        let off = super::nodes::moved_by_rounding(self.outline().control_box()) + moved;
+        let mut parts = vec![b.inflate(off, off)];
+        self.retain_filled(&mut parts, to_page);
+        !parts.is_empty()
     }
 }
 
@@ -746,6 +763,25 @@ mod tests {
             assert_eq!(fills_some_of(&outline, FillRule::NonZero, area), nonzero, "{path} in {area}");
             assert_eq!(fills_some_of(&outline, FillRule::EvenOdd, area), even_odd, "{path} in {area} by even-odd");
         }
+    }
+
+    /// Art beside the outline of a clipping path may show when the numbers of the file can move the outline
+    /// that far.
+    #[test]
+    fn a_clipping_path_with_far_points_may_show_art_beside_it() {
+        let shows = |path: &str, area| {
+            let outline = Arc::new((BezPath::from_svg(path).unwrap(), FillRule::NonZero));
+            let moved = super::super::nodes::moved_by_rounding(area);
+            ArtClip::new(outline, Affine::IDENTITY).may_show(area, moved, Affine::IDENTITY)
+        };
+        let area = Rect::new(101.0, 10.0, 120.0, 20.0);
+        assert!(!shows("M0 0L100 0L100 100L0 100Z", area));
+        assert!(shows("M-100000001 0L100 0L100 100L-100000001 100Z", area));
+        assert!(!shows("M-100000001 0L100 0L100 100L-100000001 100Z", area + kurbo::Vec2::new(1000.0, 0.0)));
+        // Numbers near 9000 are about 0.001 apart in the file.
+        let near = Rect::new(9000.0012, 10.0, 9020.0, 20.0);
+        assert!(shows("M8000 0L9000.0011 0L9000.0011 100L8000 100Z", near));
+        assert!(!shows("M8000 0L9000 0L9000 100L8000 100Z", near + kurbo::Vec2::new(0.1, 0.0)));
     }
 
     /// `n` × `n` small rings (a circle with a square hole), 10 apart, inside a large ring.

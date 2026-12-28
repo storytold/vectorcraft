@@ -543,6 +543,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ])
                         .collect(),
                 ),
+                c("Fit Text to Path", "type.fitTextToPath"),
+                c("Break Path Text Apart", "type.breakPathText"),
                 c("Dynamic Text", "type.dynamicText"),
                 sub(
                     "Dynamic Text Presets",
@@ -569,6 +571,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
+                c("Mojikumi Settings…", crate::dialogs::mojikumi_sets::COMMAND),
                 sub(
                     "Change Case",
                     crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
@@ -821,6 +824,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             window_items.extend([
                 c("Control", "window.control"),
                 c("Document Bar", "window.documentBar"),
+                c("Status Bar", "window.statusBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),

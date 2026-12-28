@@ -71,6 +71,13 @@ pub(super) fn changed_pixels(
     if opts.mask_view.is_some() {
         return None;
     }
+    // The art shown outside a clipping path reaches past the bounds of its clip group, which the
+    // changes are measured by.
+    if (!std::ptr::eq(std::sync::Arc::as_ptr(shown), doc) || shown_key.placed != key.placed)
+        && (opts.shows_clipped_art(shown) || opts.shows_clipped_art(doc))
+    {
+        return None;
+    }
     let (interacting, dragging) = if starting { (shown_key.interacting, shown_key.dragging) } else { (key.interacting, key.dragging) };
     let same_view = *shown_key == CacheKey { revision: shown_key.revision, placed: shown_key.placed, interacting, dragging, ..key.clone() };
     // A frame waiting to render whole (copied pixels, stacks left for later or an image without its
@@ -202,8 +209,12 @@ struct DragPixels {
     /// the frame's edges.
     at: [i64; 4],
     /// The frame without the objects that move drew art in a way that depends on its size
-    /// ([`vectorcraft_render::FrameStats::view_sized`]).
+    /// ([`vectorcraft_render::FrameStats::view_sized`]), or either holds a draft of a contour
+    /// gradient ([`vectorcraft_render::FrameStats::drafted`]).
     view_sized: bool,
+    /// Either draws a contour gradient at a lower resolution than the view's
+    /// ([`vectorcraft_render::FrameStats::contour_reduced`]).
+    contour_reduced: bool,
 }
 
 /// Why [`DragLayers::frame`] made no frame.
@@ -481,8 +492,9 @@ enum DragPixelsError {
 /// background leaves stacks for later, or either leaves out a CMYK image for want of memory for its
 /// inks. Draw whole if the layers do not fit, a raster is stale,
 /// or a contour gradient falls back to its first color. The moved objects also need a whole
-/// frame if they leave stacks for later or depend on the frame's size or drag resolution.
-/// A separate renderer draws the moved objects so `r` keeps the background's effect rasters.
+/// frame if they leave stacks for later or depend on the frame's size or drag resolution. Drafts of
+/// contour gradients stay in the layers until the drag ends. A separate renderer draws the moved
+/// objects so `r` keeps the background's effect rasters.
 fn drag_pixels(
     r: &mut vectorcraft_render::Renderer,
     job: &crate::render_worker::Job,
@@ -498,7 +510,7 @@ fn drag_pixels(
     let failed = vectorcraft_render::decode_failures();
     let back = r.render_words(&moved.without(&job.doc), w, h, view, &job.opts);
     let s = r.stats;
-    if s.moved > 0 || s.contour_fallbacks > 0 || (back.width, back.height) != (w, h) {
+    if s.moved > s.drafted || s.contour_fallbacks > 0 || (back.width, back.height) != (w, h) {
         return Err(DragPixelsError::Whole);
     }
     if s.stacks_deferred > 0 {
@@ -515,8 +527,10 @@ fn drag_pixels(
         return Err(DragPixelsError::Deferred);
     }
     let t = alone.stats;
-    let clean = t.moved == 0 && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
-    let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized: s.view_sized > 0 };
+    let clean = t.moved == t.drafted && t.view_sized == 0 && t.previewed == 0 && t.stacks_deferred == 0 && t.contour_fallbacks == 0;
+    let view_sized = s.view_sized > 0 || s.drafted > 0 || t.drafted > 0;
+    let contour_reduced = s.contour_reduced + t.contour_reduced > 0;
+    let pixels = DragPixels { back: back.pixels, layer: layer.pixels, at, view_sized, contour_reduced };
     (clean && (layer.width, layer.height) == (aw, ah)).then_some(pixels).ok_or(DragPixelsError::Whole)
 }
 
@@ -559,6 +573,7 @@ fn tile_part(
         && stats.view_sized == 0
         && stats.stacks_deferred == 0
         && stats.contour_fallbacks == 0
+        && stats.contour_reduced == 0
         && stats.moved == 0
         && stats.previewed == 0
         && part.pixels.len() == w as usize * h as usize;
@@ -714,13 +729,17 @@ impl CanvasTiles {
 pub(crate) struct WorkerFrame {
     pub(crate) img: vectorcraft_render::Rendered<Vec<u32>>,
     pub(crate) contour_fallback: bool,
+    /// The frame drew a contour gradient at a lower resolution than the view's
+    /// ([`vectorcraft_render::FrameStats::contour_reduced`]).
+    pub(crate) contour_reduced: bool,
     /// [`vectorcraft_render::FrameStats::moved`] of the renders that made the frame.
     pub(crate) moved: usize,
     /// The frame holds pixels copied from the last frame, or drawn from a drag's layers
     /// ([`DragLayers`]).
     pub(crate) reused: bool,
     /// The frame drew art in a way that depends on its size
-    /// ([`vectorcraft_render::FrameStats::view_sized`]).
+    /// ([`vectorcraft_render::FrameStats::view_sized`]), or a draft of a contour gradient
+    /// ([`vectorcraft_render::FrameStats::drafted`]).
     pub(crate) view_sized: bool,
     /// The frame drew stacked images each on its own, past the frame's budget for making their
     /// pixels ([`vectorcraft_render::FrameStats::stacks_deferred`]): it is rendered again.
@@ -738,6 +757,7 @@ pub(crate) struct WorkerFrame {
 pub(crate) struct IsolationFrame {
     texture: egui::TextureHandle,
     contour_fallback: bool,
+    contour_reduced: bool,
     key: CacheKey,
     shown: (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_render::RenderOptions),
     last_ms: f64,
@@ -755,6 +775,7 @@ impl IsolationFrame {
         Some(IsolationFrame {
             texture: canvas.texture.clone()?,
             contour_fallback: canvas.contour_fallback,
+            contour_reduced: canvas.contour_reduced,
             key: canvas.key.clone()?,
             shown: canvas.shown.clone()?,
             last_ms: canvas.last_ms,
@@ -771,6 +792,7 @@ impl IsolationFrame {
     fn show(self, canvas: &mut crate::CanvasCache) {
         canvas.texture = Some(self.texture);
         canvas.contour_fallback = self.contour_fallback;
+        canvas.contour_reduced = self.contour_reduced;
         canvas.key = Some(self.key);
         canvas.shown = Some(self.shown);
         canvas.last_ms = self.last_ms;
@@ -822,6 +844,25 @@ fn isolation_changed(
         app.canvas.isolation_frame = Some(current);
     }
     None
+}
+
+/// After [`isolation_changed`] showed the kept frame again for `key`: when what changed since was
+/// drawn into it (`drawn`), say which contour gradients in it are not drawn at the view's resolution,
+/// as for a new frame ([`report_contours`]), where the frame shown before it had none (`before`, its
+/// [`crate::CanvasCache::contour_fallback`] and [`crate::CanvasCache::contour_reduced`]). Otherwise
+/// the frame shown before it is shown again until the whole frame is drawn.
+fn went_back(app: &mut VectorcraftApp, key: &CacheKey, drawn: bool, before: (bool, bool)) {
+    if drawn {
+        let kept = (app.canvas.contour_fallback, app.canvas.contour_reduced);
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = before;
+        report_contours(app, key, kept);
+        return;
+    }
+    let now = IsolationFrame::of(&app.canvas);
+    if let Some(was) = app.canvas.isolation_frame.take() {
+        was.show(&mut app.canvas);
+    }
+    app.canvas.isolation_frame = now;
 }
 
 /// The frame kept from before isolation mode last changed shares the texture of the frame shown
@@ -897,9 +938,11 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
-/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
-/// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]),
-/// or a CMYK image out for want of memory for its inks. The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
+/// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]),
+/// draws a draft of a contour gradient ([`vectorcraft_render::FrameStats::drafted`]) or leaves
+/// stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]), or a CMYK
+/// image out for want of memory for its inks.
+/// The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
     mut words: Vec<u32>,
@@ -914,9 +957,12 @@ fn composed_frame(
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
         r.set_stack_spent(r.stack_work());
-        // A part that left stacks for a later frame would keep their wrong pixels in the next pans,
-        // and so would one that lacks an image.
-        if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 || lacks_inks(failed) {
+        // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
+        // So would one that lacks an image and a draft of a contour gradient. A copied frame does not say
+        // that it holds a contour gradient drawn with its first stop or at a lower resolution, so such a
+        // part is not copied.
+        let contours = r.stats.contour_fallbacks + r.stats.contour_reduced;
+        if r.stats.view_sized > 0 || r.stats.drafted > 0 || r.stats.stacks_deferred > 0 || contours > 0 || lacks_inks(failed) {
             return None;
         }
         moved += r.stats.moved;
@@ -954,13 +1000,17 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     r.set_stack_budget(canvas_stack_budget());
     let mut drag = kept.as_mut().and_then(|k| k.drag.take());
     if let Some(words) = drag_frame(r, kept.as_ref(), &mut drag, job) {
-        let view_sized = matches!(&drag, Some(Drag::Layers(layers)) if layers.pixels.as_ref().is_some_and(|p| p.view_sized));
+        let pixels = match &drag {
+            Some(Drag::Layers(layers)) => layers.pixels.as_ref(),
+            _ => None,
+        };
+        let (view_sized, contour_reduced) = pixels.map_or((false, false), |p| (p.view_sized, p.contour_reduced));
         let (key, opts) = (job.key.clone(), job.opts.clone());
         *kept = Some(KeptFrame { key, opts, view: job.view, doc: job.doc.clone(), pixels: None, tiles: None, drag });
         let mut img = vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: words };
         crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), job.w, job.view, job.key.over());
         r.set_stack_budget(u64::MAX);
-        return WorkerFrame { img, contour_fallback: false, moved: 0, reused: true, view_sized, deferred: false, no_inks: false };
+        return WorkerFrame { img, contour_fallback: false, contour_reduced, moved: 0, reused: true, view_sized, deferred: false, no_inks: false };
     }
     let layered = matches!(&drag, Some(Drag::Layers(layers)) if layers.pixels.is_some());
     let mut holds_pixels = !layered && kept.as_ref().is_none_or(|k| only_position_differs(k, job));
@@ -987,18 +1037,20 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         (img, moved)
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
-    let view_sized = !reused && r.stats.view_sized > 0;
+    let view_sized = !reused && (r.stats.view_sized > 0 || r.stats.drafted > 0);
     // A copied frame's parts leave no stacks for later ([`composed_frame`]).
     let deferred = !reused && r.stats.stacks_deferred > 0;
     // Nor do they lack an image ([`composed_frame`], [`tile_part`]).
     let no_inks = lacks_inks(failed);
     let contour_fallback = !reused && r.stats.contour_fallbacks > 0;
+    let contour_reduced = !reused && r.stats.contour_reduced > 0;
     let keeps = job.may_keep
         && moved == 0
         && (reused || r.stats.view_sized == 0)
         && !deferred
         && !no_inks
         && !contour_fallback
+        && !contour_reduced
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
     holds_pixels &= keeps;
@@ -1020,7 +1072,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
     r.set_stack_spent(0);
-    WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred, no_inks }
+    WorkerFrame { img, contour_fallback, contour_reduced, moved, reused, view_sized, deferred, no_inks }
 }
 
 /// [`vectorcraft_render::Renderer::set_stack_budget`] for a frame of the canvas, which draws again:
@@ -1262,6 +1314,7 @@ pub(super) fn cache_key(
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
+        clipped_art: st.isolation.is_some() && app.session.prefs.show_clipped_art_in_isolation,
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
@@ -1465,7 +1518,7 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
 /// with the settings in force while it rendered, which may not be the ones in its key, and the next
 /// frame renders again with the current ones. A frame drawn with a different stroke trimming
 /// setting ([`CacheKey::trim_inner_stroke_lobes`]) is also dropped.
-fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, key_doc: usize) {
+pub(super) fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate::render_worker::Done, key_doc: usize) {
     let not_older = app.canvas.key.as_ref().filter(|k| k.doc == done.key.doc).is_none_or(|k| done.key.revision >= k.revision);
     if done.key.doc != key_doc
         || !not_older
@@ -1474,7 +1527,12 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     {
         return;
     }
-    report_contour_fallback(app, done.key.doc, done.contour_fallback);
+    // The frame replaces the one the failure was about, also when the canvas has moved on from this frame's view. A
+    // deferred frame of the view that failed leaves it given up.
+    if app.ui.status == RENDER_FAILED && !app.canvas.worker.as_ref().is_some_and(crate::render_worker::Worker::gave_any_up) {
+        app.status("");
+    }
+    report_contours(app, &done.key, (done.contour_fallback, done.contour_reduced));
     report_no_inks(app, ctx, done.key.doc, done.no_inks);
     upload(app, ctx, done.img, done.key.pixel.is_some());
     if let Some(d) = app.session.documents().iter().find(|d| d.uid as usize == done.key.doc) {
@@ -1515,12 +1573,26 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     app.canvas.view_sized_bounds = None;
 }
 
-fn report_contour_fallback(app: &mut VectorcraftApp, doc: usize, fallback: bool) {
-    let same_doc = app.canvas.key.as_ref().is_some_and(|key| key.doc == doc);
-    if fallback && (!app.canvas.contour_fallback || !same_doc) {
-        app.status("A contour gradient could not be rasterized. The canvas displays its first color stop.");
+/// Keep whether the frame of `key`, about to be shown, drew a contour gradient with its first stop
+/// (`fallback`) or at a lower resolution than the view's (`reduced`), and say so in the status when
+/// the frame shown did not.
+fn report_contours(app: &mut VectorcraftApp, key: &CacheKey, (fallback, reduced): (bool, bool)) {
+    let same_doc = app.canvas.key.as_ref().is_some_and(|shown| shown.doc == key.doc);
+    let (had_fallback, had_reduced) = (same_doc && app.canvas.contour_fallback, same_doc && app.canvas.contour_reduced);
+    // A frame of an interaction draws drafts, which it does not count as reduced: the still frame
+    // after it tells, without saying again what the one before it said.
+    let reduced = reduced || key.interacting && had_reduced;
+    match (fallback && !had_fallback, reduced && !had_reduced) {
+        (true, true) => app.status(
+            "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+             Another is drawn at a lower resolution, and thin parts of it may be missing.",
+        ),
+        (true, false) => app.status("A contour gradient could not be rasterized. The canvas displays its first color stop."),
+        (false, true) => app.status("A contour gradient is drawn at a lower resolution, and thin parts of it may be missing."),
+        (false, false) => {}
     }
     app.canvas.contour_fallback = fallback;
+    app.canvas.contour_reduced = reduced;
 }
 
 /// Note whether the new frame of document `doc` leaves out a CMYK image there isn't enough memory for
@@ -1597,6 +1669,9 @@ pub(super) fn frame_options(
         smooth_shrunk_images: key.pixel.is_none(),
         // Isolation mode: the art around the isolated group or layer is dimmed (#833).
         isolated: key.isolated.map(vectorcraft_doc::NodeId),
+        // General › Show Clipped Art in Isolation Mode.
+        clipped_art_in_isolation: key.clipped_art,
+        clipped_art_outlines: key.clipped_art,
         // Images far smaller on screen than they are sample their mip levels (#1244).
         image_mips: true,
         // An image whose pixels can't be decoded shows as a crossed box, and the status message
@@ -1631,7 +1706,8 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let (w, h) = frame_size(view.rect.size(), ppp);
     let smooth = smooth_images(&app.session.prefs, pixel.is_some());
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
-    let opts = frame_options(app, &key, st.shown_mask(), smooth);
+    let mut opts = frame_options(app, &key, st.shown_mask(), smooth);
+    opts.clipped_art_outlines = false;
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;
     if !Rect::new(0.0, 0.0, f64::from(w), f64::from(h)).contains(point) {
@@ -1798,10 +1874,12 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         };
         if renderer.stats.view_sized > 0
             || renderer.stats.previewed > 0
+            || renderer.stats.drafted > 0
             || renderer.stats.stacks_deferred > 0
-            || renderer.stats.contour_fallbacks > 0
+            || renderer.stats.contour_fallbacks + renderer.stats.contour_reduced > 0
             || lacks_inks(failed)
             || app.canvas.contour_fallback
+            || app.canvas.contour_reduced
             || app.canvas.from_worker && renderer.stats.moved > 0
         {
             app.canvas.whole_frames = true;
@@ -1876,6 +1954,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
+    let contours_shown = (app.canvas.contour_fallback, app.canvas.contour_reduced);
     let back = if failing { None } else { isolation_changed(app, key, doc, &opts, view, (w, h)) };
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
@@ -1916,13 +1995,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         let cache = app.canvas.patch_renderer.get_or_insert_with(PatchCache::default);
         (cache.last_ms, cache.slow_frame) = (Some(render_ms(patch_start)), slow_frame);
     }
-    if back.is_some() && !drawn {
-        // The part could not be drawn: the frame that was shown stays until the whole frame is drawn.
-        let now = IsolationFrame::of(&app.canvas);
-        if let Some(was) = app.canvas.isolation_frame.take() {
-            was.show(&mut app.canvas);
-        }
-        app.canvas.isolation_frame = now;
+    if back.is_some() {
+        went_back(app, key, drawn, contours_shown);
     }
     let Frame { opts, .. } = part;
     let rendered_inline = match (&mut app.canvas.worker, heavy, drawn) {
@@ -1968,8 +2042,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         let width = img.width;
         crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
         upload(app, ui.ctx(), img, pixel.is_some());
-        let fallback = app.canvas.renderer.stats.contour_fallbacks > 0;
-        report_contour_fallback(app, key.doc, fallback);
+        let stats = app.canvas.renderer.stats;
+        report_contours(app, key, (stats.contour_fallbacks > 0, stats.contour_reduced > 0));
         report_no_inks(app, ui.ctx(), key.doc, lacks_inks(failed));
         if app.canvas.no_inks.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(INKS_RETRY_SECS));
@@ -1980,8 +2054,10 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         app.canvas.last_ms = app.perf.render_ms;
         app.canvas.moved = app.canvas.renderer.stats.moved > 0;
         let stats = app.canvas.renderer.stats;
-        app.canvas.whole_frames = stats.view_sized > 0 || stats.previewed > 0;
-        app.canvas.view_sized_bounds = if app.canvas.waits_for_still && stats.previewed == 0 { stats.view_sized_bounds() } else { None };
+        // A patch over a draft or a preview would have other pixels than the frame around it.
+        let coarse = stats.previewed > 0 || stats.drafted > 0;
+        app.canvas.whole_frames = stats.view_sized > 0 || coarse;
+        app.canvas.view_sized_bounds = if app.canvas.waits_for_still && !coarse { stats.view_sized_bounds() } else { None };
         if app.canvas.view_sized_bounds.is_none() {
             app.canvas.patch_renderer = None;
         } else if let Some(cache) = &mut app.canvas.patch_renderer {
@@ -2420,6 +2496,42 @@ mod tests {
                 fixture.finish(12.0);
                 assert_eq!(fixture.app.canvas.key.as_ref().map(|k| (k.zoom, k.cx)), Some((2.0, 200.0)));
                 assert!(fixture.picture.as_ref() != Some(&before), "the next view shows");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
+            }
+        });
+    }
+
+    /// After a failed view, the frame of the next view takes the failure from the status bar also when
+    /// the canvas has gone on to a third view by the time it is done.
+    #[test]
+    fn a_frame_of_a_view_left_behind_clears_the_render_failure() {
+        with_default_colors(|| {
+            for (newer_message, deferred) in [(None, false), (None, true), (Some("A newer message"), false)] {
+                let mut fixture = OverWorkerFrame::new(12.0);
+                fixture.app.status("");
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                for _ in 0..2 {
+                    let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+                    fixture.completed.fail(job.key).unwrap();
+                    fixture.frame(12.0);
+                }
+                assert_eq!(fixture.app.ui.status, RENDER_FAILED);
+                if let Some(message) = newer_message {
+                    fixture.app.status(message);
+                }
+                fixture.look_at(2.0, Point::new(210.0, 150.0));
+                fixture.frame(12.0);
+                let job = fixture.jobs.try_recv().expect("the worker is asked for the next view");
+                let mut renderer = vectorcraft_render::Renderer::new();
+                renderer.threads = 0;
+                let done = crate::render_worker::render(&mut renderer, &mut None, job);
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(RENDER_FAILED), "nothing new shows yet");
+
+                fixture.look_at(2.0, Point::new(200.0, 150.0));
+                fixture.completed.send(crate::render_worker::Done { deferred, ..done }).unwrap();
+                fixture.frame(12.0);
+                assert_eq!(fixture.app.canvas.key.as_ref().map(|key| key.cx), Some(210.0), "the view left behind shows");
                 assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
             }
         });

@@ -2,10 +2,11 @@
 //! Selection, the Lasso, the Polygonal Lasso) stay picked when another of them is chosen, or lent
 //! for a Cmd-click, so a fill color then recolors just them.
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -248,6 +249,74 @@ fn a_batch_that_renumbers_the_points_keeps_the_mesh_drag_first() {
         assert!(s.doc().unwrap().interaction.is_none(), "{at}");
         assert_eq!(s.doc().unwrap().history.undo.len(), reference.doc().unwrap().history.undo.len(), "{at}");
     }
+}
+
+/// With Real-time Drawing off, a drag has not changed the mesh yet, so a `document.patch` beneath it replaces the mesh.
+/// A patch that adds mesh lines, or puts the points of as many lines in another order, ends the drag, and no point of
+/// the new mesh moves.
+#[test]
+fn a_patch_that_renumbers_a_mesh_beneath_a_point_drag_ends_it() {
+    let v = ViewInfo::default();
+    for (tool, grows) in [("mesh", true), ("directSelection", true), ("mesh", false)] {
+        let (mut s, id) = mesh_session();
+        s.prefs.real_time_drawing = false;
+        s.select_tool(tool, v).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        for (kind, x, y) in [(PointerKind::Down, 10.0, 10.0), (PointerKind::Drag, 20.0, 15.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        }
+        assert!(s.doc().unwrap().interaction.is_some(), "{tool}: the drag is under way");
+        let mut grown = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+        if grows {
+            mesh.add_lines_at(Point::new(35.0, 35.0), 0.0).unwrap();
+        } else {
+            mesh.points.swap(0, 1);
+        }
+        let expected = mesh.points.clone();
+        let base = s.execute("document.inspect", &json!({})).unwrap();
+        let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+        s.execute("document.patch", &patch).unwrap();
+        assert!(s.doc().unwrap().interaction.is_none(), "{tool}: the patch ends the drag");
+        for kind in [PointerKind::Drag, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 30.0, 20.0), v).unwrap();
+        }
+        assert_eq!(sliding_mesh(&s, id).points, expected, "{tool}: the patch stays and the rest of the gesture moves no point");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{tool}");
+    }
+}
+
+/// A press on one of the points picked on two meshes joins the interaction of a panel that previews an edit of another
+/// object. A patch that adds lines to the second mesh ends the press, and its release leaves the panel's preview open.
+#[test]
+fn a_mesh_click_ended_in_a_panels_interaction_leaves_it_open() {
+    let (mut s, id) = mesh_session();
+    let mut square = |x: i32| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": x, "width": 50, "height": 50})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let (other, previewed) = (square(200), square(300));
+    s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 0}, {"id": other.0, "index": 0}]));
+    s.begin_interaction("Panel").unwrap();
+    s.preview("path.moveAnchor", &json!({"id": previewed.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+    let opened = s.doc().unwrap().interaction.as_ref().unwrap().id;
+    let shown = points(&s, previewed);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), v).unwrap();
+
+    let mut grown = s.doc().unwrap().doc.node(other).unwrap().clone();
+    let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+    mesh.add_lines_at(Point::new(225.0, 225.0), 0.0).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+    s.execute("document.patch", &patch).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), v).unwrap();
+
+    assert_eq!(s.doc().unwrap().interaction.as_ref().map(|it| it.id), Some(opened), "the panel's interaction stays open");
+    assert_eq!(points(&s, previewed), shown, "its preview stays on show");
 }
 
 /// A second press during a Mesh tool drag picks a point of another mesh while the preview still
@@ -632,4 +701,815 @@ fn the_lent_direct_selection_carries_the_mesh_tools_picks() {
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     let b = Color::rgb8(0, 0, 255);
     assert_eq!(colors(&s, m), [b, white, white, b], "both points stay picked");
+}
+
+/// [`mesh_session`]'s mesh and a square beside it, its corners at x 100 and 150 and y 10 and 60, with Direct
+/// Selection chosen and the marquee from `from` to `to` drawn.
+fn mesh_and_square(from: Point, to: Point) -> (Session, NodeId, NodeId) {
+    let (mut s, m) = mesh_session();
+    let square = s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    drag(&mut s, from, to);
+    (s, m, NodeId(square))
+}
+
+fn drag(s: &mut Session, from: Point, to: Point) {
+    for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), ViewInfo::default()).unwrap();
+    }
+}
+
+/// The points of the mesh or envelope `id`, or the anchors of the path `id`.
+fn points(s: &Session, id: NodeId) -> Vec<Point> {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    if let Some(path) = n.path_data() {
+        return path.anchors().map(|(_, _, a)| a.p).collect();
+    }
+    let points = vectorcraft_tools::meshedit::EditPoints::of(n).unwrap();
+    (0..points.count()).map(|i| points.get(i).unwrap().0).collect()
+}
+
+/// Where the points that moved between `before` and `after` were, and the one offset they all moved by.
+fn moved(before: &[Point], after: &[Point]) -> (Vec<(f64, f64)>, Option<Vec2>) {
+    assert_eq!(before.len(), after.len());
+    let pairs: Vec<_> = before.iter().zip(after).filter(|(a, b)| a != b).collect();
+    let by = pairs.first().map(|(a, b)| **b - **a);
+    for (a, b) in &pairs {
+        assert!((**b - **a - by.unwrap()).hypot() < 1e-9, "{a:?} moved to {b:?}, others by {by:?}");
+    }
+    (pairs.iter().map(|(a, _)| (a.x, a.y)).collect(), by)
+}
+
+/// A marquee picks a mesh point and a path's anchor. A drag of either moves the two by the same offset in one
+/// undo step, the other points and anchors stay, and the point stays picked.
+#[test]
+fn a_drag_of_a_picked_anchor_or_mesh_point_moves_both() {
+    for from in [Point::new(100.0, 10.0), Point::new(60.0, 10.0)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        drag(&mut s, from, from + Vec2::new(23.0, 31.0));
+        let (points_moved, by) = moved(&mesh, &points(&s, m));
+        assert_eq!(points_moved, [(60.0, 10.0)], "pressed at {from:?}");
+        let (anchors_moved, anchors_by) = moved(&path, &points(&s, square));
+        assert_eq!(anchors_moved, [(100.0, 10.0)], "pressed at {from:?}");
+        assert!((by.unwrap() - anchors_by.unwrap()).hypot() < 1e-9, "{by:?} and {anchors_by:?}");
+        assert!(by.unwrap().hypot() > 20.0, "{by:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        assert_eq!(s.tool_mesh_points().unwrap().len(), 1, "the point stays picked");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((points(&s, m), points(&s, square)), (mesh, path));
+    }
+}
+
+/// A path with every anchor inside the marquee is selected whole. It moves whole with the mesh points picked with
+/// it, held by an anchor, by its fill or by one of the points, and the other mesh points stay.
+#[test]
+fn a_whole_path_moves_with_the_mesh_points_picked_with_it() {
+    for from in [Point::new(100.0, 10.0), Point::new(135.0, 45.0), Point::new(60.0, 60.0)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        assert!(s.doc().unwrap().selection.anchors.is_empty(), "the square is selected whole");
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        drag(&mut s, from, from + Vec2::new(23.0, 31.0));
+        let (points_moved, by) = moved(&mesh, &points(&s, m));
+        assert_eq!(points_moved, [(60.0, 10.0), (60.0, 60.0)], "pressed at {from:?}");
+        let (anchors_moved, anchors_by) = moved(&path, &points(&s, square));
+        assert_eq!(anchors_moved.len(), 4, "pressed at {from:?}");
+        assert!((by.unwrap() - anchors_by.unwrap()).hypot() < 1e-9, "{by:?} and {anchors_by:?}");
+    }
+}
+
+/// A drag of the mesh line between two points picked with a path moves the path's picked anchors, or the whole path,
+/// with the points. A click on the line picks its two ends alone, and the path then stays.
+#[test]
+fn a_drag_of_a_mesh_line_moves_the_path_picked_with_its_ends() {
+    let on_line = Point::new(59.0, 35.0);
+    for (corner, anchors) in [(Point::new(110.0, 70.0), 2), (Point::new(160.0, 70.0), 4)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), corner);
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        drag(&mut s, on_line, on_line + Vec2::new(23.0, 31.0));
+        let (points_moved, by) = moved(&mesh, &points(&s, m));
+        assert_eq!(points_moved, [(60.0, 10.0), (60.0, 60.0)], "marquee to {corner:?}");
+        let (anchors_moved, anchors_by) = moved(&path, &points(&s, square));
+        assert_eq!(anchors_moved.len(), anchors, "marquee to {corner:?}");
+        assert!((by.unwrap() - anchors_by.unwrap()).hypot() < 1e-9, "{by:?} and {anchors_by:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        assert_eq!(s.tool_mesh_points().unwrap().len(), 2, "the points stay picked");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((points(&s, m), points(&s, square)), (mesh.clone(), path.clone()));
+
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), corner);
+        drag(&mut s, on_line, on_line);
+        assert_eq!((points(&s, m), points(&s, square)), (mesh.clone(), path.clone()), "a click moves nothing");
+        drag(&mut s, on_line, on_line + Vec2::new(23.0, 31.0));
+        assert_eq!(moved(&mesh, &points(&s, m)).0, [(60.0, 10.0), (60.0, 60.0)]);
+        assert_eq!(points(&s, square), path, "the points move without the path after the click");
+    }
+}
+
+/// Alt held for a part of the drag shows copies of the whole objects. Without it again, the drag moves the picked
+/// mesh points with the path as before, and leaves no copy.
+#[test]
+fn a_drag_moves_the_mesh_points_again_after_alt_is_let_go() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let plain = Mods::default();
+    for start in [plain, alt] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        for (kind, by, mods) in [
+            (PointerKind::Down, 0.0, start),
+            (PointerKind::Drag, 10.0, start),
+            (PointerKind::Drag, 20.0, alt),
+            (PointerKind::Drag, 30.0, plain),
+            (PointerKind::Up, 30.0, plain),
+        ] {
+            s.pointer(&PointerEvent::new(kind, 100.0 + by, 10.0 + by).with_mods(mods), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(moved(&mesh, &points(&s, m)).0, [(60.0, 10.0), (60.0, 60.0)], "Alt at press: {}", start.alt);
+        assert_eq!(moved(&path, &points(&s, square)).0.len(), 4);
+        assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+        assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2, "no copy is left");
+    }
+}
+
+#[test]
+fn alt_click_clears_mesh_picks_and_alt_drag_copies_whole_objects() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let v = ViewInfo::default();
+    for copy in [false, true] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 10.0).with_mods(alt), v).unwrap();
+        let (x, y) = if copy { (130.0, 40.0) } else { (100.0, 10.0) };
+        if copy {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y).with_mods(alt), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y).with_mods(alt), v).unwrap();
+        assert!(s.tool_mesh_points().is_none());
+        assert_eq!((points(&s, m), points(&s, square)), (mesh.clone(), path));
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + usize::from(copy));
+        assert_eq!(st.doc.layers[0].children().unwrap().len(), if copy { 4 } else { 2 });
+        assert_eq!(st.selection.objects.len(), 2);
+        if copy {
+            assert!(st.selection.objects.iter().all(|id| *id != m && *id != square));
+            let copied_mesh = *st.selection.objects.iter().find(|id| matches!(&st.doc.node(**id).unwrap().kind, NodeKind::Mesh(_))).unwrap();
+            assert_eq!(moved(&mesh, &points(&s, copied_mesh)).0.len(), mesh.len());
+        } else {
+            assert!(st.selection.contains(m) && st.selection.contains(square));
+        }
+    }
+}
+
+/// An Alt-drag that starts on a picked mesh point copies the selected objects whole, with some of the path's anchors
+/// selected and with the path selected whole. The originals stay, and the points picked on them are let go.
+#[test]
+fn an_alt_drag_from_a_picked_mesh_point_copies_whole_objects() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (to, press) in [(Point::new(110.0, 20.0), alt), (Point::new(160.0, 70.0), alt), (Point::new(160.0, 70.0), Mods::default())] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), to);
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        let undo = s.doc().unwrap().history.undo.len();
+        for (kind, by, mods) in [(PointerKind::Down, 0.0, press), (PointerKind::Drag, 30.0, alt), (PointerKind::Up, 30.0, alt)] {
+            s.pointer(&PointerEvent::new(kind, 60.0 + by, 10.0 + by).with_mods(mods), ViewInfo::default()).unwrap();
+        }
+        assert_eq!((points(&s, m), points(&s, square)), (mesh, path), "marquee to {to:?}, Alt at press: {}", press.alt);
+        assert!(s.tool_mesh_points().is_none());
+        let st = s.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(st.doc.layers[0].children().unwrap().len(), 4);
+        assert!(st.selection.objects.len() == 2 && st.selection.objects.iter().all(|id| *id != m && *id != square));
+    }
+}
+
+/// A drag whose `meshPoints` list is empty, or whose only listed mesh is locked, moves no mesh points. Transform
+/// Again repeats it, as it does after `path.moveAnchors` runs with the empty list the journal then holds.
+#[test]
+fn a_drag_that_moved_no_mesh_points_is_repeated_by_transform_again() {
+    for (drag, locked) in [(true, false), (true, true), (false, false)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        if locked {
+            s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+            s.execute("object.lock", &json!({})).unwrap();
+        }
+        s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": [[0, 0]]}]})).unwrap();
+        let list = if locked { json!([{"id": m.0, "points": [1]}]) } else { json!([]) };
+        let params = json!({"dx": 4, "dy": 3, "meshPoints": list});
+        if drag {
+            s.begin_interaction("Move").unwrap();
+            s.preview("path.moveAnchors", &params).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("path.moveAnchors", &params).unwrap();
+        }
+        let Some(LastTransform::Matrix(by, _)) = &s.doc().unwrap().last_transform else {
+            panic!("no transform to repeat: drag {drag}, locked {locked}")
+        };
+        assert_eq!(*by, craft_geom::Affine::translate((4.0, 3.0)));
+    }
+}
+
+/// With Snap to Grid, a drag by the fill of a whole path picked together with mesh points puts the path's edges on the
+/// grid, as it does for the path alone, and the points move by the same offset.
+#[test]
+fn a_drag_by_the_fill_snaps_the_path_picked_with_mesh_points_to_the_grid() {
+    let landed = |corner: Point| {
+        let (mut s, m, square) = mesh_and_square(corner, Point::new(160.0, 70.0));
+        let v = ViewInfo { snap_to_grid: true, ..ViewInfo::default() };
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        for (kind, x, y) in [(PointerKind::Down, 135.0, 45.0), (PointerKind::Drag, 171.3, 88.6), (PointerKind::Up, 171.3, 88.6)] {
+            s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+        }
+        (moved(&mesh, &points(&s, m)), moved(&path, &points(&s, square)).1.unwrap())
+    };
+    // Without mesh points, and with two of them.
+    let ((none, _), alone) = landed(Point::new(80.0, -5.0));
+    let ((picked, by), together) = landed(Point::new(50.0, -5.0));
+    assert_eq!((none.len(), picked), (0, vec![(60.0, 10.0), (60.0, 60.0)]));
+    assert!((together - alone).hypot() < 1e-9 && (by.unwrap() - alone).hypot() < 1e-9, "{together:?}, {by:?} and {alone:?}");
+    assert!((alone - Vec2::new(36.3, 43.6)).hypot() > 1e-6, "the grid moved the path: {alone:?}");
+}
+
+/// The tool leaves an arrow key to the app's window when picked mesh points move with the selection, and makes the
+/// same nudge when it gets the key.
+#[test]
+fn an_arrow_key_sent_to_the_tool_moves_the_mesh_points_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    let v = ViewInfo::default();
+    assert!(!s.tool_claims_key_with(ToolKey::Down, Mods::default(), v));
+    s.tool_key(ToolKey::Down, Mods::default(), v).unwrap();
+    let by = Some(Vec2::new(0.0, 1.0));
+    assert_eq!(moved(&mesh, &points(&s, m)), (vec![(60.0, 10.0)], by));
+    assert_eq!(moved(&path, &points(&s, square)), (vec![(100.0, 10.0)], by));
+}
+
+#[test]
+fn an_empty_shift_marquee_keeps_a_mesh_point_picked_alone() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0, square.0]})).unwrap();
+    press(&mut s, m, 0, Mods::default());
+    let shift = Mods { shift: true, ..Mods::default() };
+    let v = ViewInfo::default();
+    for (kind, at) in [(PointerKind::Down, 300.0), (PointerKind::Drag, 320.0), (PointerKind::Up, 320.0)] {
+        s.pointer(&PointerEvent::new(kind, at, at).with_mods(shift), v).unwrap();
+    }
+    let selection = &s.doc().unwrap().selection;
+    assert!(selection.contains(square) && selection.anchors.is_empty());
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    s.tool_key(ToolKey::Down, Mods::default(), v).unwrap();
+    assert_eq!(moved(&mesh, &points(&s, m)), (vec![(10.0, 10.0)], Some(Vec2::new(0.0, 1.0))));
+    assert_eq!(points(&s, square), path);
+}
+
+/// A press on a mesh point that is not picked picks it alone: this drag and the next one leave the selected
+/// anchor where it is.
+#[test]
+fn a_mesh_point_pressed_alone_leaves_the_selected_anchors() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    drag(&mut s, Point::new(10.0, 60.0), Point::new(5.0, 90.0));
+    let at = points(&s, m)[2];
+    drag(&mut s, at, Point::new(15.0, 120.0));
+    assert_eq!(moved(&mesh, &points(&s, m)).0, [(10.0, 60.0)]);
+    assert_eq!(points(&s, square), path);
+}
+
+/// Two objects selected whole move whole by the fill of one, also after a point of the mesh was picked alone.
+#[test]
+fn objects_selected_whole_move_whole_after_a_mesh_point_was_picked_alone() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0, square.0]})).unwrap();
+    press(&mut s, m, 0, Mods::default());
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    drag(&mut s, Point::new(135.0, 45.0), Point::new(158.0, 76.0));
+    assert_eq!(moved(&mesh, &points(&s, m)).0.len(), mesh.len());
+    assert_eq!(moved(&path, &points(&s, square)).0.len(), path.len());
+}
+
+#[test]
+fn dragging_a_whole_square_moves_the_whole_mesh_after_shift_clicking_its_points() {
+    for from in [Point::new(100.0, 10.0), Point::new(135.0, 45.0)] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        s.execute("select.set", &json!({"ids": [m.0, square.0]})).unwrap();
+        press(&mut s, m, 0, Mods::default());
+        press(&mut s, m, 3, Mods { shift: true, ..Mods::default() });
+        assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        drag(&mut s, from, from + Vec2::new(23.0, 31.0));
+        let (mesh_moved, mesh_by) = moved(&mesh, &points(&s, m));
+        let (path_moved, path_by) = moved(&path, &points(&s, square));
+        assert_eq!((mesh_moved.len(), path_moved.len()), (mesh.len(), path.len()), "pressed at {from:?}");
+        assert!((mesh_by.unwrap() - path_by.unwrap()).hypot() < 1e-9);
+    }
+}
+
+/// Mesh points picked by clicks move with a whole object once a Shift marquee or a Shift-click adds an object or
+/// anchors to the selection. One that only takes art or mesh points away leaves them as they were, and a drag of the
+/// other selected square then moves the whole mesh.
+#[test]
+fn only_a_shift_gesture_that_adds_joins_the_mesh_points_clicked_before() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    let round_square = [Point::new(90.0, -5.0), Point::new(160.0, 70.0)];
+    let under_square = [Point::new(90.0, 70.0), Point::new(160.0, 40.0)];
+    let on_fill = [Point::new(135.0, 45.0); 2];
+    let round_point = [Point::new(75.0, 75.0), Point::new(55.0, 55.0)];
+    // What of the first square is selected before the gesture, and how many mesh points move after it.
+    for (selected, [from, to], moves) in [
+        ("whole", round_square, 4),
+        ("none", round_square, 1),
+        ("top", under_square, 1),
+        ("whole", on_fill, 4),
+        ("none", on_fill, 1),
+        ("none", round_point, 4),
+    ] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        let what = format!("{selected} selected, from {from:?} to {to:?}");
+        let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [m.0, other]})).unwrap();
+        match selected {
+            "whole" => drop(s.execute("select.add", &json!({"ids": [square.0]})).unwrap()),
+            "top" => {
+                let corners = points(&s, square);
+                assert_eq!(corners.len(), 4);
+                let top: Vec<_> = (0..4).filter(|i| corners[*i].y < 30.0).map(|i| [0, i]).collect();
+                s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": top}], "mode": "add"})).unwrap();
+            }
+            _ => {}
+        }
+        press(&mut s, m, 0, Mods::default());
+        if from == round_point[0] {
+            press(&mut s, m, 3, shift);
+        }
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(shift), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 0)], "{what}");
+        assert!(s.doc().unwrap().selection.anchors.is_empty(), "{what}: only whole objects are selected");
+        let mesh = points(&s, m);
+        drag(&mut s, Point::new(235.0, 45.0), Point::new(258.0, 76.0));
+        assert_eq!(moved(&mesh, &points(&s, m)).0.len(), moves, "{what}");
+    }
+}
+
+/// Drag the square of [`mesh_and_square`] by its fill with Direct Selection, which must move it whole, and the mesh
+/// points that move by the same offset. → where those points were.
+fn drag_square(s: &mut Session, m: NodeId, square: NodeId) -> Vec<(f64, f64)> {
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let (mesh, path) = (points(s, m), points(s, square));
+    drag(s, Point::new(135.0, 45.0), Point::new(158.0, 76.0));
+    let (mesh_moved, mesh_by) = moved(&mesh, &points(s, m));
+    let (path_moved, path_by) = moved(&path, &points(s, square));
+    assert!((mesh_by.unwrap() - path_by.unwrap()).hypot() < 1e-9, "{mesh_by:?} and {path_by:?}");
+    assert_eq!(path_moved.len(), path.len());
+    mesh_moved
+}
+
+/// Draw a Lasso loop round the rectangle from `from` to `to`.
+fn lasso(s: &mut Session, from: Point, to: Point, mods: Mods) {
+    let v = ViewInfo::default();
+    s.select_tool("lasso", v).unwrap();
+    for (kind, x, y) in [
+        (PointerKind::Down, from.x, from.y),
+        (PointerKind::Drag, to.x, from.y),
+        (PointerKind::Drag, to.x, to.y),
+        (PointerKind::Drag, from.x, to.y),
+        (PointerKind::Up, from.x, to.y),
+    ] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), v).unwrap();
+    }
+}
+
+/// Points a marquee picked with a whole path still move with it after each of the other tools that keep them picked
+/// was chosen, by a drag of the path and by an arrow key.
+#[test]
+fn marquee_picks_move_with_the_selection_after_another_tool() {
+    let v = ViewInfo::default();
+    for tool in ["mesh", "sharedPoints", "lasso", "polygonalLasso", "eyedropper"] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        s.select_tool(tool, v).unwrap();
+        s.select_tool("directSelection", v).unwrap();
+        let (mesh, path) = (points(&s, m), points(&s, square));
+        s.tool_key(ToolKey::Down, Mods::default(), v).unwrap();
+        assert_eq!(moved(&mesh, &points(&s, m)).0, [(60.0, 10.0), (60.0, 60.0)], "arrow key after {tool}");
+        assert_eq!(moved(&path, &points(&s, square)).0.len(), 4, "arrow key after {tool}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.select_tool(tool, v).unwrap();
+        assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)], "drag after {tool}");
+    }
+}
+
+/// The points a marquee picked still move with the selection when the tool is switched while a preview leaves them
+/// unpicked and the preview is then canceled.
+#[test]
+fn marquee_picks_given_back_after_a_tool_switch_move_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    assert!(s.tool_mesh_points().is_none());
+    s.switch_tool("lasso", ViewInfo::default()).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
+}
+
+/// A Lasso loop round mesh points and a whole path picks them together, as a marquee does.
+#[test]
+fn lasso_picks_move_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    lasso(&mut s, Point::new(50.0, -5.0), Point::new(160.0, 70.0), Mods::default());
+    assert!(s.doc().unwrap().selection.anchors.is_empty(), "the square is selected whole");
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
+}
+
+/// A Shift loop that adds a path joins the mesh points clicked before to the selection, and one round a path that is
+/// selected already leaves them as they were: the mesh then moves whole with a path selected whole.
+#[test]
+fn a_shift_loop_round_a_path_joins_the_points_picked_before() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    for joins in [true, false] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("mesh", ViewInfo::default()).unwrap();
+        press(&mut s, m, 1, Mods::default());
+        if !joins {
+            s.execute("select.add", &json!({"ids": [square.0]})).unwrap();
+        }
+        lasso(&mut s, Point::new(90.0, -5.0), Point::new(160.0, 70.0), shift);
+        assert_eq!(s.tool_mesh_points().unwrap().len(), 1);
+        assert!(s.doc().unwrap().selection.anchors.is_empty(), "the square is selected whole");
+        assert_eq!(drag_square(&mut s, m, square).len(), if joins { 1 } else { 4 }, "the loop adds the square: {joins}");
+    }
+}
+
+#[test]
+fn a_shift_loop_round_selected_segment_endpoints_joins_the_points_picked_before() {
+    let (mut s, m) = mesh_session();
+    let path = NodeId(s.execute("path.create", &json!({"d": "M100 20 L150 20"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    assert!(s.doc().unwrap().selection.segments.contains_key(&path));
+    assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+
+    lasso(&mut s, Point::new(90.0, 10.0), Point::new(160.0, 30.0), Mods { shift: true, ..Mods::default() });
+    s.select_tool("directSelection", v).unwrap();
+    let (mesh, anchors) = (points(&s, m), points(&s, path));
+    s.tool_key(ToolKey::Down, Mods::default(), v).unwrap();
+    let by = Some(Vec2::new(0.0, s.prefs.keyboard_increment));
+    assert_eq!(moved(&mesh, &points(&s, m)), (vec![(60.0, 10.0)], by));
+    assert_eq!(moved(&anchors, &points(&s, path)), (vec![(100.0, 20.0), (150.0, 20.0)], by));
+}
+
+/// An Alt loop that takes one of the points away leaves the other one picked with the selection when a marquee
+/// picked them, and by a click when clicks did.
+#[test]
+fn an_alt_loop_leaves_the_other_points_picked_as_they_were() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    for marquee in [true, false] {
+        let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+        if !marquee {
+            press(&mut s, m, 1, Mods::default());
+            press(&mut s, m, 3, Mods { shift: true, ..Mods::default() });
+            assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+        }
+        lasso(&mut s, Point::new(50.0, 50.0), Point::new(70.0, 70.0), alt);
+        assert_eq!(s.tool_mesh_points().unwrap().len(), 1);
+        assert_eq!(drag_square(&mut s, m, square).len(), if marquee { 1 } else { 4 }, "picked by a marquee: {marquee}");
+    }
+}
+
+/// A marquee drawn with Direct Selection lent to the Mesh tool picks the points with the selection.
+#[test]
+fn a_marquee_of_the_lent_direct_selection_picks_points_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    for (kind, x, y) in [(PointerKind::Down, 50.0, -5.0), (PointerKind::Drag, 160.0, 70.0), (PointerKind::Up, 160.0, 70.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(Mods { cmd: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.tool_id(), s.tool_mesh_points().unwrap().len()), ("mesh", 2));
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
+}
+
+/// Points a marquee picked with a whole path move with it in a drag of one of them by Direct Selection lent to the
+/// Mesh tool.
+#[test]
+fn the_lent_direct_selection_moves_marquee_picks_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    for (kind, x, y) in [(PointerKind::Down, 60.0, 10.0), (PointerKind::Drag, 83.0, 41.0), (PointerKind::Up, 83.0, 41.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(Mods { cmd: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!(s.tool_id(), "mesh");
+    let (points_moved, by) = moved(&mesh, &points(&s, m));
+    assert_eq!(points_moved, [(60.0, 10.0), (60.0, 60.0)]);
+    let (anchors_moved, anchors_by) = moved(&path, &points(&s, square));
+    assert_eq!(anchors_moved.len(), 4);
+    assert!((by.unwrap() - anchors_by.unwrap()).hypot() < 1e-9, "{by:?} and {anchors_by:?}");
+}
+
+/// A Shift marquee of the lent Direct Selection that adds a path and no mesh point joins the point picked before to
+/// the selection.
+#[test]
+fn a_shift_marquee_of_the_lent_direct_selection_joins_the_point_picked_before() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    for (kind, x, y) in [(PointerKind::Down, 90.0, -5.0), (PointerKind::Drag, 160.0, 70.0), (PointerKind::Up, 160.0, 70.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(Mods { cmd: true, shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.tool_id(), s.tool_mesh_points().unwrap().len()), ("mesh", 1));
+    let selection = &s.doc().unwrap().selection;
+    assert!(selection.contains(square) && selection.anchors.is_empty(), "the square is selected whole");
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0)]);
+}
+
+/// A Shift loop that adds a mesh point joins it and the point clicked before to the path selected already.
+#[test]
+fn a_shift_loop_round_a_mesh_point_joins_the_points_to_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    s.execute("select.add", &json!({"ids": [square.0]})).unwrap();
+    lasso(&mut s, Point::new(50.0, 50.0), Point::new(70.0, 70.0), Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
+}
+
+/// A point picked alone with the lent Direct Selection is no longer picked with the selection: the mesh moves whole
+/// with the path.
+#[test]
+fn a_point_the_lent_direct_selection_picks_alone_leaves_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 0, Mods { cmd: true, ..Mods::default() });
+    assert_eq!((s.tool_id(), s.tool_mesh_points().unwrap().len()), ("mesh", 1));
+    assert!(s.doc().unwrap().selection.contains(square));
+    assert_eq!(drag_square(&mut s, m, square).len(), 4);
+}
+
+/// A click of the Mesh tool on one of the points a marquee picked on two meshes picks it alone: with a path added to
+/// the selection, the clicked mesh moves whole.
+#[test]
+fn a_mesh_tool_click_among_marquee_picks_of_two_meshes_picks_the_point_alone() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 100, "width": 50, "height": 50})).unwrap()["id"].clone();
+    s.execute("object.mesh.create", &json!({"ids": [other], "rows": 1, "cols": 1})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    drag(&mut s, Point::new(50.0, -5.0), Point::new(80.0, 170.0));
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 4);
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+    s.execute("select.add", &json!({"ids": [square.0]})).unwrap();
+    assert_eq!(drag_square(&mut s, m, square).len(), 4);
+}
+
+#[test]
+fn a_mesh_tool_click_that_deselects_a_path_picks_the_point_alone() {
+    for picks_square in [true, false] {
+        let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        // Put the lower right mesh point below the square.
+        s.execute("object.mesh.movePoint", &json!({"id": m.0, "index": 3, "x": 60, "y": 80})).unwrap();
+        let right = if picks_square { 160.0 } else { 80.0 };
+        drag(&mut s, Point::new(50.0, -5.0), Point::new(right, 70.0));
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!(selection.contains(square), picks_square);
+        assert!(selection.anchors.is_empty());
+
+        s.select_tool("mesh", ViewInfo::default()).unwrap();
+        press(&mut s, m, 1, Mods::default());
+        assert_eq!(s.doc().unwrap().selection.objects, [m]);
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+        s.execute("select.add", &json!({"ids": [square.0]})).unwrap();
+        assert_eq!(drag_square(&mut s, m, square).len(), if picks_square { 4 } else { 1 }, "marquee picked the square: {picks_square}");
+    }
+}
+
+/// A click, without a drag, on one of the picked mesh points picks it alone, and one on the selected anchor
+/// selects that alone and lets the mesh points go. Neither is an undo step.
+#[test]
+fn a_click_on_a_picked_mesh_point_or_anchor_picks_it_alone() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 70.0));
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+    let undo = s.doc().unwrap().history.undo.len();
+    press(&mut s, m, 1, Mods::default());
+    assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+    s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": [[0, 0]]}, {"id": m.0, "anchors": []}]})).unwrap();
+    assert!(s.tool_mesh_points().is_some());
+    let corner = points(&s, square)[0];
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, corner.x, corner.y), ViewInfo::default()).unwrap();
+    }
+    assert!(s.tool_mesh_points().is_none());
+    assert_eq!(s.doc().unwrap().selection.objects, [square]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A command from outside the tool that renumbers the mesh's points during a drag from a path's anchor ends the
+/// drag without an edit of its own.
+#[test]
+fn an_anchor_drag_ends_when_the_picked_mesh_points_are_renumbered() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+    let path = points(&s, square);
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 10.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 123.0, 41.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 123.0, 41.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    assert_eq!(points(&s, square), path);
+    assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
+}
+
+/// A command that renumbers the mesh's points between the press on a picked point, or on the line between two, and
+/// the first movement drops the press: the path picked with them stays where it is.
+#[test]
+fn a_press_on_picked_mesh_points_is_dropped_when_they_are_renumbered() {
+    let v = ViewInfo::default();
+    for (x, y) in [(60.0, 10.0), (59.0, 35.0)] {
+        for right in [110.0, 160.0] {
+            let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(right, 70.0));
+            let path = points(&s, square);
+            s.pointer(&PointerEvent::new(PointerKind::Down, x, y), v).unwrap();
+            s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+            let mesh = points(&s, m);
+            assert_eq!(mesh.len(), 9);
+            for kind in [PointerKind::Drag, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(kind, x + 23.0, y + 31.0), v).unwrap();
+            }
+            assert!(s.doc().unwrap().interaction.is_none());
+            assert_eq!((points(&s, m), points(&s, square)), (mesh, path), "pressed at ({x}, {y}), marquee to {right}");
+        }
+    }
+}
+
+/// A drag by the fill of a path selected whole ends the same way.
+#[test]
+fn a_whole_path_drag_ends_when_the_picked_mesh_points_are_renumbered() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    assert!(s.doc().unwrap().selection.anchors.is_empty(), "the square is selected whole");
+    let path = points(&s, square);
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 135.0, 45.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 158.0, 76.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    s.pointer(&PointerEvent::new(PointerKind::Up, 158.0, 76.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    assert_eq!(points(&s, square), path);
+    assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
+}
+
+/// Mesh points stay picked when a panel selects only the square. A drag of the square moves none of them, so a
+/// `document.patch` that renumbers them leaves the drag going.
+#[test]
+fn a_drag_goes_on_when_picked_points_of_an_unselected_mesh_are_renumbered() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2, "the mesh points stay picked");
+    let path = points(&s, square);
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 135.0, 45.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 145.0, 60.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    let mut grown = s.doc().unwrap().doc.node(m).unwrap().clone();
+    let NodeKind::Mesh(mesh) = &mut grown.kind else { panic!("expected a gradient mesh") };
+    mesh.add_lines_at(Point::new(35.0, 35.0), 0.0).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [grown]});
+    s.execute("document.patch", &patch).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag goes on");
+    let patched = points(&s, m);
+    assert_eq!(patched.len(), 9);
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 158.0, 76.0), v).unwrap();
+    }
+    let (anchors_moved, by) = moved(&path, &points(&s, square));
+    assert_eq!(anchors_moved.len(), 4);
+    assert!(by.unwrap().hypot() > 20.0, "{by:?}");
+    assert_eq!(points(&s, m), patched, "no mesh point moves");
+}
+
+/// A tool's drag that previews `object.nudge` ends when a command from outside the tool renumbers the mesh points
+/// it names.
+#[test]
+fn a_nudge_preview_ends_when_its_mesh_points_are_renumbered() {
+    use vectorcraft_tools::Action;
+    let (mut s, m) = mesh_session();
+    let nudge = json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]});
+    s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.nudge".into(), nudge)]).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+}
+
+#[test]
+fn committing_a_mesh_point_nudge_preview_keeps_transform_again() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.move", &json!({"dx": 12, "dy": 15})).unwrap();
+    let last = s.doc().unwrap().last_transform.clone().unwrap();
+    let mesh = points(&s, m);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.nudge", &json!({"dy": 1, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(moved(&mesh, &points(&s, m)).0, [(mesh[1].x, mesh[1].y)]);
+    assert_eq!(s.doc().unwrap().last_transform.as_ref(), Some(&last));
+}
+
+/// `path.moveAnchors` and `object.nudge` refuse `meshPoints` that name no point or a locked mesh, and a copy of
+/// whole objects with them; a move by 0 and an empty list of points record no undo step.
+#[test]
+fn mesh_points_that_cannot_move_are_refused() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+    let before = (points(&s, m), points(&s, square));
+    let undo = s.doc().unwrap().history.undo.len();
+    for command in ["path.moveAnchors", "object.nudge"] {
+        let mut refused = |list: Value, why: &str| {
+            let error = s.execute(command, &json!({"dx": 1, "dy": 0, "meshPoints": list})).unwrap_err().to_string();
+            assert!(error.contains(why), "{command}: {error}");
+        };
+        refused(json!([{"id": m.0, "points": [4]}]), "index out of range");
+        refused(json!([{"id": square.0, "points": [0]}]), "not a gradient mesh");
+        refused(json!([{"id": m.0, "anchors": [0]}]), "unknown parameter `meshPoints[0].anchors`");
+        refused(json!(3), "`meshPoints` must be a list");
+        s.execute(command, &json!({"dx": 0, "dy": 0, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let nudge = |extra: Value| {
+        let mut p = json!({"dx": 1, "dy": 0, "meshPoints": [{"id": m.0, "points": [1]}]});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for (extra, why) in [
+        (json!({"copy": true}), "copies whole objects"),
+        (json!({"objects": false}), "`objects` is false"),
+        (json!({"typeAreas": true}), "`meshPoints` and `typeAreas: true` cannot be used together"),
+    ] {
+        let error = s.execute("object.nudge", &nudge(extra)).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 0, "meshPoints": [{"id": m.0, "points": []}]})).unwrap();
+    assert_eq!((points(&s, m), points(&s, square)), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    s.execute("object.lock", &json!({"ids": [m.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    let error = s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 0, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap_err().to_string();
+    assert!(error.contains("locked, hidden or outside"), "{error}");
+    assert_eq!((points(&s, m), points(&s, square)), before);
+}
+
+/// A mesh inside a group that moves whole goes along with it once, and Transform Again does not repeat a move
+/// that left other mesh points in place.
+#[test]
+fn listed_mesh_points_move_once_and_are_not_repeated() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(110.0, 20.0));
+    let mesh = points(&s, m);
+    let list = json!([{"id": m.0, "points": [1]}]);
+    s.execute("path.moveAnchors", &json!({"dx": 4, "dy": 3, "meshPoints": list})).unwrap();
+    assert_eq!(moved(&mesh, &points(&s, m)), (vec![(60.0, 10.0)], Some(Vec2::new(4.0, 3.0))));
+    assert!(s.doc().unwrap().last_transform.is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0, square.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 4, "dy": 3, "meshPoints": list})).unwrap();
+    let (all, by) = moved(&mesh, &points(&s, m));
+    assert_eq!((all.len(), by), (mesh.len(), Some(Vec2::new(4.0, 3.0))));
+}
+
+/// The listed anchors of a top object envelope's outline move with a selected anchor, and its other anchors stay.
+#[test]
+fn listed_outline_anchors_of_an_envelope_move_with_the_selection() {
+    let (mut s, _, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    let mut ids = vec![];
+    for x in [300, 400] {
+        ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 50, "height": 50})).unwrap()["id"].clone());
+    }
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let envelope = NodeId(s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.anchorsMany", &json!({"items": [{"id": square.0, "anchors": [[0, 0]]}, {"id": envelope.0, "anchors": []}]})).unwrap();
+    let (outline, path) = (points(&s, envelope), points(&s, square));
+    let error = s.execute("path.moveAnchors", &json!({"dx": 4, "dy": 3, "meshPoints": [{"id": envelope.0, "points": [9]}]})).unwrap_err();
+    assert!(error.to_string().contains("index out of range"), "{error}");
+    s.execute("path.moveAnchors", &json!({"dx": 4, "dy": 3, "meshPoints": [{"id": envelope.0, "points": [2]}]})).unwrap();
+    let by = Some(Vec2::new(4.0, 3.0));
+    assert_eq!(moved(&outline, &points(&s, envelope)), (vec![(outline[2].x, outline[2].y)], by));
+    assert_eq!(moved(&path, &points(&s, square)), (vec![(path[0].x, path[0].y)], by));
 }

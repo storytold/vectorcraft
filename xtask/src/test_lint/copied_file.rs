@@ -19,7 +19,9 @@
 
 use super::flow::{Callable, Source, Span, arguments, binding, callables, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, blank, calls_at, contains, enclosing_open, matching, name_byte, norm, skip_ws, stringify_args, words};
+use super::reach::param_spans;
+use super::thread_spawn::parameter_list;
+use super::{File, Hit, Rule, blank, calls_at, contains, name_byte, norm, norm_words, skip_ws, stringify_args, words};
 
 /// The types whose `new` keeps the bytes it gets.
 const KEEPERS: &[&str] = &["Arc", "DialogFile"];
@@ -81,7 +83,7 @@ fn held(m: &[u8], all: &[Callable], copy: &WholeCopy) -> Option<String> {
     }
     let (bound, source) = binding(m, all, name, copy.at)?;
     match source? {
-        Source::Param(of, _) => takes_bytes(m, name, &all[of]).then(|| format!("`{name}`, which the caller still holds")),
+        Source::Param(of, index) => takes_bytes(m, name, &all[of], index).then(|| format!("`{name}`, which the caller still holds")),
         Source::Let((from, to)) => {
             let value = norm(&m[from..to]);
             let borrowed = value.trim_start_matches('&');
@@ -92,10 +94,7 @@ fn held(m: &[u8], all: &[Callable], copy: &WholeCopy) -> Option<String> {
                 "[..]" => value.strip_prefix('&') == Some(borrowed),
                 _ => false,
             };
-            let typed_slice = norm(pattern)
-                .split_once(":&")
-                .and_then(|(_, ty)| ty.strip_suffix("[u8]="))
-                .is_some_and(|lifetime| lifetime.is_empty() || lifetime.strip_prefix('\'').is_some_and(is_name));
+            let typed_slice = norm_words(pattern).split_once(':').and_then(|(_, ty)| ty.strip_suffix('=')).is_some_and(is_byte_slice);
             // Without a borrow, the `let` can take the bytes out of the field.
             let borrows = if copy.needs_slice { is_slice || typed_slice } else { place != value };
             let views = is_bytes_field(place) && borrows && !pattern.starts_with(b"mut ");
@@ -167,36 +166,20 @@ fn copied(m: &[u8], (from, to): Span) -> Option<WholeCopy> {
     (is_name(place) || is_bytes_field(place)).then(|| WholeCopy { place: place.to_owned(), at: skip_ws(m, from), end, needs_slice })
 }
 
-/// Whether the parameter `name` of the function or named closure `of` is a `&[u8]` bound without `mut`.
-fn takes_bytes(m: &[u8], name: &str, of: &Callable) -> bool {
-    let (from, to) = (of.span.0, of.body.0);
-    let around = enclosing_open(m, from);
-    // The bracket around the parameters: the `(` of a function, or the one that a closure is in.
-    // `read` in `fn keep(read: fn(bytes: &[u8]))` has a parameter list of its own.
-    let own = |at: usize| {
-        let open = enclosing_open(m, at);
-        if of.scope.is_some() { open == around } else { open.is_some_and(|open| enclosing_open(m, open) == around) }
-    };
-    // The name with a type after it. A lifetime and a module in the type of another parameter
-    // (`bytes::Header`) can have the same name.
-    let typed = |at: &usize| {
-        let colon = skip_ws(m, at + name.len());
-        m[..*at].last() != Some(&b'\'') && m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':')
-    };
-    let param = words(m, name.as_bytes(), from, to).into_iter().find(|at| typed(at) && own(*at));
-    param.is_some_and(|at| {
-        let advances = m[from..at].trim_ascii_end().ends_with(b"mut");
-        let borrow = skip_ws(m, skip_ws(m, at + name.len()) + 1);
-        if advances || m.get(borrow) != Some(&b'&') {
-            return false;
-        }
-        let mut open = skip_ws(m, borrow + 1);
-        if m.get(open) == Some(&b'\'') {
-            let lifetime = m[open + 1..].iter().take_while(|&&c| name_byte(c)).count();
-            open = skip_ws(m, open + 1 + lifetime);
-        }
-        m.get(open) == Some(&b'[') && matching(m, open).is_some_and(|close| norm(&m[open..=close]) == "[u8]")
+/// Whether the parameter `name`, at `index` in the list of the function or named closure `of`, is a
+/// `&[u8]` bound without `mut`.
+fn takes_bytes(m: &[u8], name: &str, of: &Callable, index: usize) -> bool {
+    let param = parameter_list(m, of).and_then(|list| param_spans(m, list).get(index).copied());
+    param.is_some_and(|(from, to)| {
+        let param = norm_words(&m[from..to]);
+        param.rsplit_once(':').is_some_and(|(pattern, ty)| is_byte_slice(ty) && !pattern.ends_with(&format!("mut {name}")))
     })
+}
+
+/// Whether the type is a `&[u8]`, with a lifetime or without one.
+fn is_byte_slice(ty: &str) -> bool {
+    let lifetime = ty.strip_prefix('&').and_then(|ty| ty.strip_suffix("[u8]"));
+    lifetime.is_some_and(|lifetime| lifetime.is_empty() || lifetime.strip_prefix('\'').is_some_and(is_name))
 }
 
 #[cfg(test)]
@@ -226,6 +209,10 @@ mod tests {
             "impl Page {\n    fn read(&self, bytes: &[u8]) {\n        self.keep(Arc::new(Vec::from(bytes)));\n    }\n}\n",
             "fn read<R: Into<Kept>>(\n    bytes: &[u8]) {\n    keep(Arc::new(Vec::from(\n        bytes,\n    )));\n}\n",
             "fn read(app: &mut App) {\n    let keep = |bytes: &[u8]| app.file = Arc::new(bytes.to_vec());\n    keep(&app.icon);\n}\n",
+            // The `>` of the `->` closes no generic list, so `bytes` is the second parameter.
+            "fn keep(_: Result<fn() -> u8, E>, bytes: &[u8]) {\n\n    show(Arc::new(bytes.to_vec()));\n}\n",
+            // A closure with the name of its parameter.
+            "fn read() {\n    let bytes = |bytes: &[u8]| Arc::new(bytes.to_vec());\n    keep(bytes(&[1, 2, 3]));\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n\n    Arc::<Vec<u8>>::new(bytes.to_vec())\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(\n        bytes.to_vec(),\n    )\n}\n",
             "fn read(r#type: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(r#type.to_vec())\n}\n",

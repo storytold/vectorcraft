@@ -20,8 +20,8 @@ use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, linear_key,
-    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette,
-    split_window, tile_raster_side, tile_scale, transparent_bitmap,
+    margin_view, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, shows_pixels,
+    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
@@ -298,7 +298,7 @@ impl Renderer {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
-                self.stats.contour_fallbacks += e.contour_fallbacks;
+                self.stats.add_contours(e.contours);
                 e.failed.count_again();
                 if e.lobe_fallback {
                     note_lobe_fallback();
@@ -399,7 +399,7 @@ impl Renderer {
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
                 let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
                 let before = self.stats.moved;
-                let fallbacks = self.stats.contour_fallbacks;
+                let contours = self.stats.contours();
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
@@ -466,7 +466,7 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+                let contours = self.stats.contours_since(contours);
                 let entry = ShadowEntry {
                     node,
                     linear,
@@ -488,7 +488,7 @@ impl Renderer {
                     charge,
                     short,
                     image_left_out,
-                    contour_fallbacks,
+                    contours,
                     stamp,
                 };
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
@@ -624,7 +624,7 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
-        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
+        let (before, decoded, raster_room) = (self.stats.contours(), crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         // The frame charges the silhouette, and counts the images that failed to decode in it,
@@ -632,8 +632,8 @@ impl Renderer {
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
         let failed = decoded.take();
-        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
-        self.stats.contour_fallbacks = fallbacks;
+        let contours = self.stats.contours_since(before);
+        self.stats.restore_contours(before);
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -644,7 +644,7 @@ impl Renderer {
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contour_fallbacks, e.charge, e.short, e.failed) = (contour_fallbacks, charge, short.to_vec(), failed);
+            (e.contours, e.charge, e.short, e.failed) = (contours, charge, short.to_vec(), failed);
             self.shadows.insert(key, e);
         }
     }
@@ -1050,7 +1050,7 @@ impl Renderer {
             self.outline_shape(ctx, f, g, rule);
             return;
         }
-        let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
+        let gctx = GeomContext { doc: Some(f.symbols.document()), source: Some(n), ..GeomContext::of(paints) };
         // `paints` hides the Transform effects that did not move `g`.
         let rfx = effects::raster_effects_of(&paints.appearance.effects, paints.id.0);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
@@ -1448,6 +1448,7 @@ impl Renderer {
                     self.repeat_charge = charge;
                 }
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
+                self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
@@ -2175,7 +2176,11 @@ impl Renderer {
                 // and the others draw the one it keeps.
                 let size = (f64::from(ctx.width()), f64::from(ctx.height()));
                 let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
-                let taken_from = |visible: Rect| split_window(visible, reach, after, line, f.own_px(), size, budget);
+                // Room for an effect that shows none of these pixels could take the image over the budget
+                // and draw it at a lower resolution.
+                let from_outline = !(content.loose && image.is_none() || paints_image(content.node));
+                let reading: Vec<RasterFx> = after.iter().filter(|fx| shows_pixels(fx, from_outline)).cloned().collect();
+                let taken_from = |visible: Rect| split_window(visible, reach, &reading, line, f.own_px(), size, budget);
                 let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // A tile at the picture's edge can be smaller than the others.

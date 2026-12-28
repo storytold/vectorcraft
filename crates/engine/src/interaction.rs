@@ -52,6 +52,9 @@ pub struct Interaction {
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
+    /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
+    /// caller's preview can be the latest.
+    pub(crate) tool_preview: bool,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
@@ -540,6 +543,9 @@ pub(crate) struct BatchStash {
     pub(crate) open: Vec<u64>,
     /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,

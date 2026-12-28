@@ -562,14 +562,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "blur.radial",
             "Radial Blur…",
             BLUR,
-            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 16, 64 or 256 samples), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
+            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 4, 16 or 32 samples a pixel, the fewer the grainier), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
             json!({"amount": 10.0, "method": "spin", "quality": "good", "centerX": 0.5, "centerY": 0.5}),
         ),
         r(
             "blur.smart",
             "Smart Blur…",
             BLUR,
-            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colours closer than this blur together, so edges stay sharp), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; 5, 7 or 9 samples across), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
+            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colors within this limit blur together, the closer the more; above 25, the blur limit grows more slowly at 5 times the square root of the threshold, or 50 levels at 100), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; the object is blurred 2, 3 or 4 times over), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the full threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
             json!({"radius": 3.0, "threshold": 25.0, "quality": "medium", "blurMode": "normal"}),
         ),
         r(
@@ -674,7 +674,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.charcoal",
             "Charcoal…",
             SKETCH,
-            "{thickness: 1..7 (1; how broad and dense the charcoal along the edges is), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas with detail in them smeared along both diagonals, and thin lines along edges in light areas. Flat areas stay white inside. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{thickness: 1..7 (1; above 1, dark flat areas get an outline inside their edges with lighter art, which widens with it), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas full of detail are hatched along both diagonals with thin lines around the strokes, and an edge that rises to the right gets a line. What is left of flat areas and light ones stays white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"thickness": 1.0, "detail": 5.0, "lightDarkBalance": 50.0}),
         ),
         r(
@@ -710,7 +710,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.halftonePattern",
             "Halftone Pattern…",
             SKETCH,
-            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tone black and its lightest white, keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
+            "{size: 1..12 (1; the screen's dots, rings or lines lie 4 x size + 2 points apart), contrast: 0..50 (5; hardens the tones and the screen, 50 draws pure black and white), patternType: \"circle\"|\"dot\"|\"line\" (\"dot\"; rings round the object's center, dots in staggered rows, horizontal lines), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} redraws the object in grays under a soft halftone screen, its darkest tones black and its lightest white (what it leaves open within its bounds counts as white; an object of nearly even tones keeps them), keeping its coverage. A later Transform effect carries the screen when it moves the art once.Original visual approximation from the public Sketch effects reference; chosen VectorCraft ranges and defaults.",
             json!({"size": 1.0, "contrast": 5.0, "patternType": "dot"}),
         ),
         r(
@@ -738,14 +738,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.reticulation",
             "Reticulation…",
             SKETCH,
-            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the clumped gray grain of wrinkled film: the shadows clump into dark areas and the highlights are light with a sparse grain, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{density: 0..50 (12; the larger, the more of the midtones turn light), foregroundLevel: 0..50 (40; darkens the shadows), backgroundLevel: 0..50 (5; lightens the highlights)} redraws the object in the gray grain of wrinkled film: the shadows are dark clumps between darker cracks and the highlights are light with a sparse grain, keeping its coverage. At the default levels an object of nearly even dark or middle tones stays dark all over. Original visual approximation; chosen VectorCraft defaults.",
             json!({"density": 12.0, "foregroundLevel": 40.0, "backgroundLevel": 5.0}),
         ),
         r(
             "sketch.stamp",
             "Stamp…",
             SKETCH,
-            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{lightDarkBalance: 0..50 (25; the larger, the more of the object prints black), smoothness: 1..50 (5; rounds the shapes)} simplifies the object to solid black and white, as a rubber stamp would print it: the darkest areas print whole, and lighter ones where they are darker than their surroundings, so a large even area beside lighter art prints as an outline. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"lightDarkBalance": 25.0, "smoothness": 5.0}),
         ),
         r(
@@ -759,7 +759,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.waterPaper",
             "Water Paper…",
             SKETCH,
-            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp fibrous paper: they blend into each other, and the dark ones creep along horizontal and vertical fibers into lighter ones, keeping its coverage. Original visual approximation; chosen VectorCraft ranges and defaults.",
+            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp paper woven from horizontal and vertical fibers: they blend into each other, farther along the fibers than across them, and dark ones creep into lighter ones, farthest along two rows of fibers in four, which leaves a regular grid of threads. What the object leaves open within its bounds flows in as white, and its coverage is kept. Original visual approximation; chosen VectorCraft ranges and defaults.",
             json!({"fiberLength": 15.0, "brightness": 60.0, "contrast": 80.0}),
         ),
         r(
@@ -780,7 +780,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.crystallize",
             "Crystallize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid colour around random points about cellSize apart",
+            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid color around random points about 0.7 cellSize apart. The object keeps its outline",
             json!({"cellSize": 10.0}),
         ),
         r(
@@ -829,7 +829,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.stainedGlass",
             "Stained Glass…",
             TEXTURE,
-            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes, half a point wide per step, in the foreground colour: black), lightIntensity: 0..10 (3; a light behind the object's centre, fading out towards its corners)} redraws the object as single-coloured panes around random points about cellSize apart",
+            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes and along the object's bounds, 0.8 pt wide per step up to 0.7 of the distance between panes, in the foreground color: black), lightIntensity: 0..10 (3; a light behind the object's center, fading out towards its sides)} redraws the object as single-colored panes 2 cellSize + 2 pt apart. The object keeps its outline",
             json!({"cellSize": 10.0, "borderThickness": 4.0, "lightIntensity": 3.0}),
         ),
         r(
@@ -850,7 +850,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "video.ntscColors",
             "NTSC Colors",
             VIDEO,
-            "{} makes colours a television signal can't carry (luma plus chroma past 110 % of white, or luma minus chroma below −20 %) less saturated, keeping their brightness",
+            "{} darkens colors too saturated for a television signal, keeping their hue, until the signal can carry them: pure red turns to 181 of 255 and pure green to 210",
             json!({}),
         ),
     ];

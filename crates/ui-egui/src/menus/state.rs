@@ -91,6 +91,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Object › Align's Align To items: the choice the Align panel shows.
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
+        "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         crate::application_frame::FRAME => app.ui.application_frame,
@@ -200,9 +201,10 @@ fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
-/// Fonts… and Type › Kinsoku Shori Settings….
+/// Fonts…, Type › Kinsoku Shori Settings… and Type › Mojikumi Settings….
 fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
-    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND].contains(&id) && !app.session.prefs.show_east_asian_options
+    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND, crate::dialogs::mojikumi_sets::COMMAND].contains(&id)
+        && !app.session.prefs.show_east_asian_options
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on

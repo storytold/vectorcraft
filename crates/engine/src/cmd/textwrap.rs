@@ -273,7 +273,7 @@ fn image_holds_wrap(n: &Node) -> bool {
 
 /// Is `n` a compound path or a live object whose text wrap stands in for that of the objects it is
 /// made of, its children? A Live Paint group's are in its sources group.
-fn stands_in_for_children(n: &Node) -> bool {
+pub(crate) fn stands_in_for_children(n: &Node) -> bool {
     matches!(
         n.kind,
         NodeKind::Compound { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }
@@ -283,9 +283,23 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// The text wrap options that shown object `id`, without any of its own, takes along when it goes
 /// from container `from` to container `to` (`None`: into no container of the document), before or
 /// after the move: those of the innermost live object or compound path it leaves that has some,
-/// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
-/// none.
+/// looking out from `from` as far as the first plain group, layer or hidden object. The boundary of a
+/// Repeater takes none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
+    wrap_to_take_along_among(d, id, from, to, &mut HashMap::new())
+}
+
+/// [`wrap_to_take_along`] for one of several objects that leave together. `outlines` keeps the size of
+/// the outline of each object they leave, so that it is measured once.
+pub(crate) fn wrap_to_take_along_among(
+    d: &Document,
+    id: NodeId,
+    from: NodeId,
+    to: Option<NodeId>,
+    outlines: &mut HashMap<NodeId, usize>,
+) -> Option<TextWrap> {
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
+
     let holder = wrap_holder_left(d, id, from, to)?;
     // The outline of a Live Paint group counts the art drawn in it, also the paths of a compound path,
     // so that art is no larger than the group was before the move.
@@ -298,7 +312,12 @@ pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Opt
             return holder.extras().wrap;
         }
     }
-    wrap_from_holder(holder, d.node(id)?)
+    let units = wrap_outline_units(d.node(id)?);
+    // An object is no larger than the compound path it was in.
+    let fits = matches!(holder.kind, NodeKind::Compound { .. })
+        || units <= MAX_TAKEN_WRAP
+        || units <= *outlines.entry(holder.id).or_insert_with(|| wrap_outline_units(holder));
+    holder.extras().wrap.filter(|_| fits)
 }
 
 /// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None
@@ -328,6 +347,11 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
             }
             if holder.extras().wrap.is_some() {
                 return Some(holder);
+            }
+            // Type does not wrap around what a hidden object holds, so the options of an object around
+            // that one do not apply to it.
+            if !holder.visible {
+                return None;
             }
             is_sources = false;
         } else {
@@ -382,6 +406,7 @@ pub(crate) fn wrap_objects(
 /// Take the text wrap options off the shown objects that live object or compound path `n` is made
 /// of, and those drawn in a Live Paint group, so they do not come back when it is released. The live
 /// objects among them lose the options they hold in the same way, with or without some of their own.
+/// The faces and edges of a Live Paint group keep theirs.
 fn clear_held_wrap(n: &mut Node) {
     fn clear(c: &mut Arc<Node>) {
         let own = c.extras().wrap.is_some() || image_holds_wrap(c);
@@ -400,7 +425,7 @@ fn clear_held_wrap(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         if Some(c.id) == held_in {
             Arc::make_mut(c).children_mut().into_iter().flatten().for_each(clear);
-        } else if Some(c.id) != boundary {
+        } else if Some(c.id) != boundary && !(live_paint && super::buildcmds::is_face_or_edge(c)) {
             clear(c);
         }
     }

@@ -117,9 +117,12 @@ impl<'a> Reader<'a> {
                 // The end may be split across two lines: skip past its first copy, as it is written.
                 let rest = self.lex.rest();
                 let end = crate::import::lex::ascii85_end(rest).and_then(|e| rest.get(e)).unwrap_or(&b"~>"[..]);
+                let from = self.lex.offset();
                 let data = self.lex.skip_past(end);
                 if o.ty == "ForeignObject" {
                     self.foreign_data = Some(data.to_vec());
+                } else if o.ty == "Binary" {
+                    o.data.get_or_insert(from..self.lex.offset());
                 }
             }
         }
@@ -1068,13 +1071,14 @@ impl<'a> Reader<'a> {
         let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
-        // It isn't the last that waits when its opacity mask holds others.
-        let waits_for_type = self.typed_envelopes.iter().any(|e| e.drawn == object.id);
+        // It isn't the last that waits when its opacity mask holds others, and one whose type isn't laid
+        // out doesn't wait: its text slots tell.
+        let of_type = slots > 0 || self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unsure || unresolved_instance(object, self.symbol.is_some());
         // One path as an envelope's drawn art would lose its own paint to a style without any.
         let one_path = art.is_some() && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
-        let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || waits_for_type && !st.reads_on_envelopes());
+        let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || of_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
         let mut put_back = (self.styles.get(&style).filter(|st| !moves_with(object, st)))
             .and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
@@ -1262,8 +1266,9 @@ impl<'a> Reader<'a> {
             self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
-            drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
-            let Some(look) = f.children.pop() else { return };
+            drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art);
+            let Some(at) = f.children.len().checked_sub(1) else { return };
+            let look = super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
             let mut object = put_back.map_or(object, |p| {
                 // What was found out about the group is about the drawn looks it held.
                 self.unread.forget(&p.group);
@@ -1331,6 +1336,8 @@ impl<'a> Reader<'a> {
         let Some(mut object) = f.children.pop() else { return };
         self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
         let Some(f) = self.frames.last_mut() else { return };
+        // The look stands for an object other than type, which goes.
+        f.wraps.forget_from(f.children.len() + usize::from(is_text));
         let Some(look) = f.children.last_mut() else { return };
         // As in [`Self::skip_if`].
         self.skipped += usize::from(look.visible || object.visible || in_compound);
@@ -1368,11 +1375,10 @@ impl<'a> Reader<'a> {
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-                if empty {
-                    *look = object;
-                } else {
-                    f.children.push(object);
+                if empty && let Some(at) = f.children.len().checked_sub(1) {
+                    super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
                 }
+                f.children.push(object);
                 return;
             }
             // The look and the type go into a group that has the transparency.
@@ -1393,6 +1399,7 @@ impl<'a> Reader<'a> {
             self.text_looks.insert(group.id, slot);
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
+                f.wraps.unplace(f.children.len());
             }
             return;
         }

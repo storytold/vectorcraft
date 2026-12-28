@@ -10,6 +10,7 @@ use super::{
 use crate::view_items::ViewItems;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, count_images_around, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
@@ -364,13 +365,18 @@ fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath, carry: &effec
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(carry);
     for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
         let ig = apply(item_effects(item), g, &ctx.item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        r = craft_geom::union_opt(r, drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o)));
+        r = craft_geom::union_opt(r, reshaped_box(&ig, item));
     }
     r
+}
+
+/// The box of what `item`, a fill or stroke whose geometry effects made `path`, paints.
+fn reshaped_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
+    let drawn = drawn_box(path, item_dots(item))?;
+    Some(match item {
+        AppearanceItem::Stroke(s) => drawn.inflate(s.reach(), s.reach()),
+        AppearanceItem::Fill(f) => f.paint.contour().map_or(drawn, |contour| painted_box(contour, drawn, || path.clone())),
+    })
 }
 
 /// The path's ordinary visual bounds, optionally keeping the geometry already evaluated for its
@@ -860,11 +866,7 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
         let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        return drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o));
+        return reshaped_box(&ig, item);
     }
     let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
     drawn_box(&g, item_dots(item)).map(|b| one.stroked_bounds(b, || g.clone()))
@@ -2125,11 +2127,19 @@ fn measured_cull_bounds_in(
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            // Inherited knockout can be on when measuring a subtree on its own.
+            let can_ignore_clear = effects::requires_whole_effects()
+                && !outline_view()
+                && !n.knocks_out(true)
+                && !has_object_fx(n)
+                && !effects::has_pathfinder(n)
+                && n.extras().shaper.is_none();
             // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members = children
-                .iter()
-                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            let members =
+                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
+                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                    craft_geom::union_opt(acc, bounds)
+                });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -2653,6 +2663,21 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
+    // An effect that can't be applied on a clipping path does not count when neither the path nor what
+    // it clips draws anything.
+    if effects::requires_whole_effects()
+        && n.clips()
+        && !n.knocks_out(false)
+        && !has_object_fx(n)
+        && !crate::node_checks::members_may_draw(n, false, &|_| false)
+    {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// [`with_clip_region`], where every effect that can't be applied counts.
+fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
             let Some(c) = n.clipping_path() else { return b };
@@ -2668,7 +2693,7 @@ fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Re
                 _ => None,
             };
             let b = craft_geom::union_opt(Some(b), bars).unwrap_or(b);
-            let background = matches!(c.kind, NodeKind::Text(_)).then(|| c.clip_paint().background).flatten();
+            let background = c.clips_as_type().then(|| c.clip_paint().background).flatten();
             let measure = |part: &Node| {
                 let mut brushed = false;
                 part.walk(&mut |c| brushed = brushed || vectorcraft_brush::has_brush(c) || effects::has_painted_effects(c));
@@ -4707,7 +4732,7 @@ fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Nod
 /// with a Vector Halftone whose dots are not clipped?
 fn paints_past_measure(n: &Node) -> bool {
     let clip = n.children().filter(|_| n.clips()).and_then(|c| c.first());
-    clip.is_some_and(|c| effects::needs_bake(c) || matches!(c.kind, NodeKind::Text(_)) && c.clip_paint().background.is_some())
+    clip.is_some_and(|c| effects::needs_bake(c) || c.clips_as_type() && c.clip_paint().background.is_some())
         || effects::addons::halftone::reach(n) > 0.0
 }
 
@@ -6839,7 +6864,7 @@ mod tests {
         use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
-        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward, ..Default::default() });
         let square = Rect::new(60.0, 60.0, 100.0, 100.0);
         let look = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0);
         let mut n = Node::path(NodeId(1), shapes::rectangle(square), look);

@@ -778,6 +778,28 @@ fn a_batch_an_older_version_journaled_remembers_only_its_last_paint() {
     assert_ne!(s.last_gradient, before, "a marked batch remembers each paint");
 }
 
+/// A `standalonePaints` shape of a trail in a batch remembers the paint applied before it, and a replay does too.
+#[test]
+fn a_standalone_shape_of_a_trail_in_a_batch_remembers_the_paint_before_it() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let before = s.last_gradient.clone();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]});
+    let shape = json!({"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}, "standalonePaints": true});
+    let steps = json!([
+        {"command": "paint.setFill", "params": {"ids": [target.0], "gradient": gradient}},
+        {"command": "shape.drawTrail", "params": {"commands": [shape]}},
+        {"command": "paint.setFill", "params": {"ids": [target.0], "color": "#ff0000"}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert_ne!(s.last_gradient, before, "the shape remembers the gradient");
+    assert_eq!(s.journal.last().unwrap().1["remembersEachPaint"], true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.last_gradient, s.last_gradient);
+    assert_eq!((replayed.last_solid, &replayed.recent_colors), (s.last_solid, &s.recent_colors));
+}
+
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
 /// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
 /// journal still replays.
@@ -3021,6 +3043,321 @@ fn an_anchor_drag_after_a_command_moves_its_path_moves_the_same_anchor() {
         assert_eq!(after, moved, "{at}: the drag moves the same anchor of the moved square");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "{at}: the move and the drag are a step each");
     }
+}
+
+/// A document with a closed path selected, its second segment curved, and `tool` chosen.
+fn curved_path(real_time: bool, tool: &str) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = real_time;
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("path.create", &json!({"d": "M100 100 L140 100 C160 100 160 140 140 140 L100 140 Z"})).unwrap();
+    let id = s.doc().unwrap().selection.objects[0];
+    s.select_tool(tool, view()).unwrap();
+    // With the whole path selected, Direct Selection moves it by its segments.
+    if tool == "directSelection" {
+        s.execute("select.none", &json!({})).unwrap();
+    }
+    (s, id)
+}
+
+/// Anchor Point and Direct Selection hold the pressed anchor or segment by its number. A command that adds an
+/// anchor before it, before the drag begins or during it, ends the gesture, and the rest of it edits nothing.
+#[test]
+fn a_command_that_renumbers_a_path_ends_the_press_or_drag_on_it() {
+    let (curve, anchor) = ((155.0, 120.0), (140.0, 140.0));
+    for (tool, at) in [("anchorPoint", curve), ("anchorPoint", anchor), ("directSelection", curve)] {
+        for (real_time, dragged) in [(true, false), (true, true), (false, false), (false, true)] {
+            let what = format!("{tool} at {at:?}, real time {real_time}, dragged {dragged}");
+            let (mut s, id) = curved_path(real_time, tool);
+            let path = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            pointer(&mut s, PointerKind::Down, at.0, at.1);
+            if dragged {
+                pointer(&mut s, PointerKind::Drag, at.0 + 10.0, at.1);
+                assert!(s.in_interaction(), "{what}: the drag is under way");
+            }
+            s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+            assert!(!s.in_interaction(), "{what}: no drag is left");
+            let after = path(&s);
+            assert_eq!(after.subpaths[0].anchors.len(), 5, "{what}: the command adds its anchor");
+
+            pointer(&mut s, PointerKind::Drag, at.0 + 30.0, at.1);
+            pointer(&mut s, PointerKind::Up, at.0 + 30.0, at.1);
+            assert_eq!(path(&s), after, "{what}: the rest of the gesture edits nothing");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{what}: the command is the one step");
+        }
+    }
+}
+
+/// A click with Anchor Point makes the pressed anchor a corner on the release, unless a command gave its number to
+/// another anchor during the press.
+#[test]
+fn an_anchor_point_click_after_a_command_renumbers_the_path_converts_no_anchor() {
+    let (mut s, id) = curved_path(true, "anchorPoint");
+    let path = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    pointer(&mut s, PointerKind::Down, 140.0, 140.0);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+    let after = path(&s);
+    pointer(&mut s, PointerKind::Up, 140.0, 140.0);
+    assert_eq!(path(&s), after);
+}
+
+/// A command that moves the whole path keeps its numbers, so a press made before it still drags the segment.
+#[test]
+fn an_anchor_point_press_outlasts_a_move_of_its_path() {
+    let (mut s, id) = curved_path(true, "anchorPoint");
+    let path = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    pointer(&mut s, PointerKind::Down, 155.0, 120.0);
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 50})).unwrap();
+    let moved = path(&s);
+    pointer(&mut s, PointerKind::Drag, 175.0, 120.0);
+    pointer(&mut s, PointerKind::Up, 175.0, 120.0);
+    let after = path(&s);
+    assert_ne!(after, moved, "the drag bends the segment");
+    assert_eq!(after.subpaths[0].anchors[0], moved.subpaths[0].anchors[0], "the anchor off the segment stays");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "the move and the drag are a step each");
+}
+
+/// The `document.patch` that replaces the object `id` with `node`.
+fn replace_patch(s: &mut Session, node: &vectorcraft_doc::Node) -> serde_json::Value {
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [node]})
+}
+
+/// With Real-time Drawing off, a drag has not changed the path yet, so a `document.patch` beneath it replaces the path.
+/// A patch that numbers the anchors anew ends the drag and stays. One that keeps the anchors leaves the drag going.
+#[test]
+fn a_patch_that_renumbers_a_path_beneath_a_drag_ends_it() {
+    let (curve, anchor) = ((155.0, 120.0), (140.0, 140.0));
+    for (tool, at) in [("anchorPoint", curve), ("directSelection", curve), ("directSelection", anchor)] {
+        for renumbers in [true, false] {
+            let what = format!("{tool} at {at:?}, the patch renumbers {renumbers}");
+            let (mut s, id) = curved_path(false, tool);
+            let node = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            pointer(&mut s, PointerKind::Down, at.0, at.1);
+            pointer(&mut s, PointerKind::Drag, at.0 + 10.0, at.1);
+            let mut patched = node(&s);
+            if renumbers {
+                let NodeKind::Path { path, .. } = &mut patched.kind else { panic!("not a path") };
+                path.subpaths[0].anchors.rotate_left(1);
+            } else {
+                patched.name = Some("Patched".into());
+            }
+            let patch = replace_patch(&mut s, &patched);
+            s.execute("document.patch", &patch).unwrap();
+            assert_eq!(node(&s), patched, "{what}: the patch replaces the path");
+            assert_eq!(s.in_interaction(), !renumbers, "{what}");
+
+            pointer(&mut s, PointerKind::Drag, at.0 + 30.0, at.1);
+            pointer(&mut s, PointerKind::Up, at.0 + 30.0, at.1);
+            let after = node(&s);
+            assert_eq!(after.name, patched.name, "{what}: the patch stays");
+            assert_eq!(after.kind == patched.kind, renumbers, "{what}: only a drag that goes on edits the path");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + usize::from(!renumbers), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_patch_that_renumbers_an_area_type_frame_beneath_a_drag_ends_it() {
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = false;
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Area type", "area": {"width": 120, "height": 80}})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("directSelection", view()).unwrap();
+    let frame = |s: &Session| vectorcraft_tools::direct::editable_path(s.doc().unwrap().doc.node(id).unwrap()).unwrap().into_owned();
+    let before = frame(&s);
+    let at = before.anchors().last().unwrap().2.p;
+    pointer(&mut s, PointerKind::Down, at.x, at.y);
+    pointer(&mut s, PointerKind::Drag, at.x + 12.0, at.y + 12.0);
+    let (cmd, _) = s.doc().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap();
+    assert_eq!(cmd, "text.reshapeArea");
+    assert_eq!(frame(&s), before, "the drag is queued");
+
+    let mut patched = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let NodeKind::Text(t) = &mut patched.kind else { panic!("expected text") };
+    let vectorcraft_doc::TextKind::Area { frame: outline } = &mut t.kind else { panic!("expected area type") };
+    outline.subpaths[0].anchors.rotate_left(1);
+    let expected = t.area_frame().unwrap();
+    let patch = replace_patch(&mut s, &patched);
+    s.execute("document.patch", &patch).unwrap();
+    assert!(!s.in_interaction(), "the patch ends the drag");
+
+    pointer(&mut s, PointerKind::Drag, at.x + 24.0, at.y + 24.0);
+    pointer(&mut s, PointerKind::Up, at.x + 24.0, at.y + 24.0);
+    assert_eq!(frame(&s), expected, "the reordered frame stays");
+}
+
+#[test]
+fn a_patch_that_renumbers_explicit_corners_ends_the_widget_drag() {
+    use vectorcraft_tools::corners::CornerWidgets;
+
+    let mut s = Session::new();
+    s.prefs.real_time_drawing = false;
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    // The short side hides its two widgets, so a drag sends explicit corners.
+    s.execute("path.create", &json!({"d": "M100 100 L120 100 L180 180 L100 180 Z"})).unwrap();
+    s.select_tool("directSelection", view()).unwrap();
+    let st = s.doc().unwrap();
+    let id = st.selection.objects[0];
+    let node = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().clone();
+    let widgets = CornerWidgets::showing(&st.doc, &st.selection, view().zoom, true, view().corner_widgets, s.prefs.hide_corner_widget_above).unwrap();
+    let at = widgets.visible().last().unwrap();
+    let mut patched = node(&s);
+    let NodeKind::Path { path, .. } = &mut patched.kind else { panic!("expected a path") };
+    let corner = path.anchors().last().unwrap().2.p;
+    let inward = at - corner;
+    path.subpaths[0].anchors.rotate_left(1);
+    let moved = at + inward;
+    pointer(&mut s, PointerKind::Down, at.x, at.y);
+    pointer(&mut s, PointerKind::Drag, moved.x, moved.y);
+    let st = s.doc().unwrap();
+    assert!(st.selection.partial(id).is_none(), "the path is selected whole");
+    let (cmd, params) = st.interaction.as_ref().unwrap().preview.as_ref().unwrap();
+    assert_eq!(cmd, "object.setLiveShape");
+    assert!(params["corners"].is_array(), "only shown corners are edited");
+
+    let patch = replace_patch(&mut s, &patched);
+    s.execute("document.patch", &patch).unwrap();
+    assert!(!s.in_interaction(), "the patch ends the widget drag");
+    let farther = moved + inward;
+    pointer(&mut s, PointerKind::Drag, farther.x, farther.y);
+    pointer(&mut s, PointerKind::Up, farther.x, farther.y);
+    assert_eq!(node(&s), patched, "the reordered path stays");
+}
+
+/// A press on the handle of a selected anchor joins the interaction of a panel field that previews an edit of another
+/// object. A command that adds an anchor to the pressed path ends the press alone.
+#[test]
+fn a_handle_press_ended_in_a_fields_interaction_leaves_the_fields_preview() {
+    let (mut s, id) = curved_path(true, "directSelection");
+    let made = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+    let other = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 1]]}], "mode": "replace"})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.field_preview) = (true, true);
+    s.preview("path.moveAnchor", &json!({"id": other.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+    let node = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().clone();
+    let shown = node(&s, other);
+
+    pointer(&mut s, PointerKind::Down, 160.0, 100.0);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+    let after = node(&s, id);
+    assert!(s.in_interaction(), "the field's interaction stays open");
+    pointer(&mut s, PointerKind::Drag, 180.0, 90.0);
+    pointer(&mut s, PointerKind::Up, 180.0, 90.0);
+    assert!(s.in_interaction(), "the release leaves it open");
+    assert_eq!(node(&s, other), shown, "the field's preview stays on show");
+    assert_eq!(node(&s, id), after, "the gesture edits nothing");
+}
+
+#[test]
+fn a_field_preview_on_the_renumbered_path_ends_with_the_handle_press() {
+    let (mut s, id) = curved_path(true, "directSelection");
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 1]]}], "mode": "replace"})).unwrap();
+    let points = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+    let before = points(&s);
+    s.begin_interaction("Panel").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.field_preview) = (true, true);
+    s.preview("path.moveAnchor", &json!({"id": id.0, "subpath": 0, "anchor": 2, "x": 180, "y": 150})).unwrap();
+    assert_ne!(points(&s), before, "the field previews an anchor move");
+
+    pointer(&mut s, PointerKind::Down, 160.0, 100.0);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+    assert!(!s.in_interaction(), "the field and the press end together");
+    let after = points(&s);
+    assert_eq!(after.len(), before.len() + 1, "the command adds an anchor");
+    assert_eq!([&after[..1], &after[2..]].concat(), before, "the field moves no anchor");
+
+    let path = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+    pointer(&mut s, PointerKind::Drag, 180.0, 90.0);
+    pointer(&mut s, PointerKind::Up, 180.0, 90.0);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data(), Some(&path), "the gesture edits nothing");
+}
+
+#[test]
+fn a_patch_ends_a_joined_anchor_drag_and_keeps_the_panels_preview() {
+    let (mut s, id) = curved_path(true, "directSelection");
+    let made = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+    let other = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "set"})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.field_preview) = (true, true);
+    let panel = it.id;
+    let node = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().clone();
+    let before = node(&s, id);
+    pointer(&mut s, PointerKind::Down, 140.0, 140.0);
+    pointer(&mut s, PointerKind::Drag, 150.0, 150.0);
+    assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().id, panel, "the drag joins the panel");
+    assert_ne!(node(&s, id), before, "the drag previews an anchor move");
+
+    let other_before = node(&s, other);
+    s.preview("path.moveAnchor", &json!({"id": other.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+    let shown = node(&s, other);
+    assert_ne!(shown, other_before, "the panel previews an edit");
+    assert_eq!(node(&s, id), before, "the panel replaces the drag preview");
+
+    let mut patched = before;
+    let NodeKind::Path { path, .. } = &mut patched.kind else { panic!("not a path") };
+    path.subpaths[0].anchors.rotate_left(1);
+    let patch = replace_patch(&mut s, &patched);
+    s.execute("document.patch", &patch).unwrap();
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        pointer(&mut s, kind, 170.0, 160.0);
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().id, panel, "the panel stays open");
+        assert_eq!(node(&s, other), shown, "the panel's preview stays on show");
+        assert_eq!(node(&s, id), patched, "the gesture leaves the patched path alone");
+    }
+}
+
+/// A drag that draws a rectangle names no anchor, so a patch that renumbers the path with the selected anchor leaves
+/// it going.
+#[test]
+fn a_patch_that_renumbers_the_selected_path_keeps_a_drag_that_draws_new_art() {
+    let (mut s, id) = curved_path(false, "rectangle");
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "replace"})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    pointer(&mut s, PointerKind::Drag, 250.0, 250.0);
+    let mut patched = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let NodeKind::Path { path, .. } = &mut patched.kind else { panic!("not a path") };
+    path.subpaths[0].anchors.rotate_left(1);
+    let patch = replace_patch(&mut s, &patched);
+    s.execute("document.patch", &patch).unwrap();
+    assert!(s.in_interaction(), "the drag goes on");
+    pointer(&mut s, PointerKind::Up, 250.0, 250.0);
+    assert_eq!(*s.doc().unwrap().doc.node(id).unwrap(), patched, "the patch stays");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the rectangle is one step");
+}
+
+/// A panel's preview has reshaped the path that Anchor Point presses. A patch of another object leaves the path as
+/// it was, on show and beneath the preview, so the press still drags the segment.
+#[test]
+fn an_anchor_point_press_on_a_previewed_path_outlasts_a_patch_of_another_object() {
+    let (mut s, id) = curved_path(true, "anchorPoint");
+    let made = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+    let other = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    s.preview("path.moveAnchor", &json!({"id": id.0, "subpath": 0, "anchor": 0, "x": 80, "y": 80})).unwrap();
+    let handle = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[1].h_out;
+    let before = handle(&s);
+    pointer(&mut s, PointerKind::Down, 155.0, 120.0);
+    let mut patched = s.doc().unwrap().doc.node(other).unwrap().clone();
+    patched.name = Some("Patched".into());
+    let patch = replace_patch(&mut s, &patched);
+    s.execute("document.patch", &patch).unwrap();
+    pointer(&mut s, PointerKind::Drag, 175.0, 120.0);
+    assert_ne!(handle(&s), before, "the drag bends the segment");
+    pointer(&mut s, PointerKind::Up, 175.0, 120.0);
+    assert_eq!(s.doc().unwrap().doc.node(other).unwrap().name.as_deref(), Some("Patched"), "the patch stays");
 }
 
 /// With the Live Paint Bucket's Selection tool (Cmd+drag), a fill chosen during the drag stays the
