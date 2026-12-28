@@ -3,6 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 use crate::*;
@@ -49,6 +50,20 @@ fn crlf_with_returns_removed_places_one_paragraph_per_block_as_area_type() {
     let (body, frame) = placed(&s, &r);
     assert_eq!(body, "Dear reader,\nthis is the first\nparagraph.\n\nAnd   here\nthe second.");
     assert!(close(frame, Rect::new(10.0, 20.0, 110.0, 70.0)), "{frame:?}");
+}
+
+/// A paragraph that can be read but not set in the memory that is free is refused, and the document stays
+/// as it was.
+#[test]
+fn a_paragraph_too_long_for_the_free_memory_is_not_placed() {
+    let mut s = session();
+    let text = vec![b'a'; (4 << 20) + 1];
+    let params = json!({"name": "notes.txt", "dataBase64": vectorcraft_format::base64_encode(&text)});
+    let before = s.doc().unwrap().doc.clone();
+    let refused = with_free(Some(SPARE_MEMORY + (256 << 20)), None, || s.execute("file.place", &params)).unwrap_err();
+    assert_eq!(refused.to_string(), SourceError::Memory.to_string());
+    let st = s.doc().unwrap();
+    assert!(st.doc == before && st.history.undo.is_empty(), "nothing is placed");
 }
 
 /// Placed at a point on an artboard's right or bottom edge, the frame takes that artboard's size less

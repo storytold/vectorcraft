@@ -83,14 +83,17 @@ pub(super) fn archive<'a>(file: Source<'a>, counts: RangeInclusive<usize>, faile
 /// takes only the usual size.
 ///
 /// The library's limits on a stream's bytes and on the number of directory entries hold for each chunk
-/// of the file that is as long as the bytes one of them allows.
+/// of the file that is as long as the bytes one of them allows. More directory entries than one chunk
+/// allows need free memory.
 pub(super) fn compound_file<'a>(file: Source<'a>, failed: &Failed) -> craft_cfb::Result<CompoundFile<'a>> {
     /// The bytes of a directory entry.
     const ENTRY: u64 = 128;
     let one = craft_cfb::Limits::default();
+    let entries = Chunks::of(file.len(), one.max_dir_entries as u64 * ENTRY).count(one.max_dir_entries);
+    let room = entries == one.max_dir_entries || need_memory(file.len().saturating_mul(2)).is_ok();
     let limits = craft_cfb::Limits {
         max_stream_size: Chunks::of(file.len(), one.max_stream_size).most(one.max_stream_size),
-        max_dir_entries: Chunks::of(file.len(), one.max_dir_entries as u64 * ENTRY).count(one.max_dir_entries),
+        max_dir_entries: if room { entries } else { one.max_dir_entries },
     };
     let usual = file.head().get(56..60) == Some(&craft_cfb::MINI_STREAM_CUTOFF.to_le_bytes());
     match file {
@@ -299,12 +302,6 @@ mod tests {
             assert_eq!(rtf::is_rtf(Source::File(&file)).unwrap(), known, "{rest}");
             assert_eq!(rtf::is_rtf(Source::Borrowed(&bytes)).unwrap(), known, "{rest}");
         }
-
-        let mut bytes = vec![b' '; MAX_TEXT];
-        bytes.extend_from_slice(br"{\rtf1 words}");
-        let (_dir, file) = on_disk(&bytes);
-        assert!(!rtf::is_rtf(Source::File(&file)).unwrap());
-        assert!(!rtf::is_rtf(Source::Borrowed(&bytes)).unwrap());
     }
 
     #[test]

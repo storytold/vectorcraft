@@ -1491,7 +1491,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_longer_file_may_have_more_paragraphs() {
-        use vectorcraft_doc::source::{SourceError, with_free};
+        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
 
         let body = "a\\par ".repeat(MAX_PARAGRAPHS + 1);
         let read = |skipped: usize, free: u64| {
@@ -1501,7 +1501,10 @@ mod tests {
         let refused = read(0, 1 << 40).unwrap_err();
         assert!(refused.contains("at most 100000 paragraphs"), "{refused}");
         assert_eq!(read(text::MAX_TEXT, 1 << 40), Ok(MAX_PARAGRAPHS + 2));
-        assert_eq!(read(text::MAX_TEXT, 0), Err(SourceError::Memory.to_string()));
+        // The second is enough for the file, but not for the paragraphs of its second chunk.
+        for free in [0, SPARE_MEMORY + (64 << 20)] {
+            assert_eq!(read(text::MAX_TEXT, free), Err(SourceError::Memory.to_string()), "{free}");
+        }
     }
 
     #[test]

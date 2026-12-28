@@ -476,7 +476,8 @@ impl Room {
 /// The XML of the part `name`. The elements of one of more than [`MAX_PART`] bytes need free memory.
 fn parse(xml: &str, name: &str, cmd: &str) -> Result<El> {
     let chunks = Chunks::of(xml.len() as u64, MAX_PART as u64);
-    if xml.len() > MAX_PART {
+    // The web app has one chunk, which UTF-16 text can be longer than once it is UTF-8.
+    if chunks.count(1) > 1 {
         let count = |byte: u8| xml.bytes().filter(|b| *b == byte).count() as u64;
         limits::room(count(b'<').saturating_mul(TAG).saturating_add(count(b'=').saturating_mul(ATTRIBUTE)))?;
     }

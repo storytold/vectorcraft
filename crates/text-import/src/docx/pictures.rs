@@ -1214,7 +1214,11 @@ fn unpack(packed: &[u8], most: usize, unchecked: usize) -> (Vec<u8>, Option<Left
         return (bytes, Some(why));
     }
     if vectorcraft_metafile::sniff(&bytes).is_none() {
-        let why = if bytes.len() == most && matches!(gzip.read(&mut [0]), Ok(1)) { LeftOut::Limit } else { LeftOut::Format };
+        let why = match gzip.read(&mut [0]) {
+            Ok(1) if bytes.len() == most => LeftOut::Limit,
+            Err(_) if bytes.len() == most => LeftOut::Unreadable,
+            _ => LeftOut::Format,
+        };
         return (bytes, Some(why));
     }
     if let Err(why) = inflate_to(&mut gzip, &mut bytes, most, unchecked) {
@@ -2019,6 +2023,11 @@ mod tests {
         let (file, packed) = (wmf(), gzip(&wmf()));
         let refused = |packed: &[u8]| unpack(packed, 1 << 20, MAX_PICTURE).1;
         assert_eq!(refused(&packed), None);
+        // Data of another format that ends at the limit, without its checksum.
+        let other = gzip(b"other");
+        for (end, why) in [(other.len(), LeftOut::Format), (other.len() - 1, LeftOut::Unreadable)] {
+            assert_eq!(unpack(&other[..end], 5, MAX_PICTURE).1, Some(why));
+        }
         for end in [3, 12, packed.len() - 8, packed.len() - 1] {
             assert_eq!(refused(&packed[..end]), Some(LeftOut::Unreadable), "cut at {end}");
         }

@@ -21861,8 +21861,8 @@ numbers, which are then those of a document without settings (one whose package 
 this warning), one when a section has a header or footer for even pages, which then have none of their own, and one when
 the document has a page background other than plain white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
-each. List definitions past 16 MiB per 4 MiB of unpacked XML are ignored, with a warning, and a marker is cut to
-256 bytes. `file.place` answers `format: "docx"`.
+each. List definitions past 16 MiB per 4 MiB of the XML read by then (the main, theme and numbering parts) are ignored,
+with a warning, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 
 A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
 names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
