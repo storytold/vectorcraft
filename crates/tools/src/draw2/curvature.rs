@@ -53,6 +53,8 @@ pub struct CurvatureTool {
     hover_raw: Point,
     /// The document the path being drawn is in ([`ToolContext::revision`]).
     doc: Option<u64>,
+    /// The undo step that created the path being drawn, recorded when first observed.
+    created_step: Option<u64>,
     /// Snapshots of the path being drawn, most recently recorded last, with one per known undo
     /// step. They let the tool restore its points and flags after Undo and Redo.
     drawn: Vec<Drawn>,
@@ -70,8 +72,9 @@ pub struct CurvatureTool {
     turned: bool,
 }
 
-/// The most points [`CurvatureTool::drawn`] keeps, over all its shapes.
-const MAX_DRAWN_POINTS: usize = 100_000;
+/// The point budget for the saved shapes in [`CurvatureTool::drawn`]. Undo back past the shapes
+/// kept ends the drawing.
+const MAX_DRAWN_POINTS: usize = 1_000_000;
 
 /// A shape the tool gave the path being drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -680,7 +683,7 @@ impl CurvatureTool {
     /// matching topology supplies the corner flags and current point, and the document supplies
     /// the positions. Other steps are matched by geometry.
     fn drawing_after_edit(&self, cx: &ToolContext, id: NodeId) -> Option<Drawing<'_>> {
-        if self.doc != Some(cx.revision.0) {
+        if self.doc != Some(cx.revision.0) || self.created_step.zip(cx.step_undone).is_some_and(|(step, undone)| undone(step)) {
             return None;
         }
         let sp = drawn::subpath(cx.doc, id, 0)?;
@@ -728,6 +731,7 @@ impl CurvatureTool {
         } else if self.active(cx).is_none() {
             return;
         }
+        self.created_step.get_or_insert(cx.undo_step);
         self.remember(Some(cx.undo_step));
         self.moved = false;
     }
@@ -738,6 +742,7 @@ impl CurvatureTool {
     fn remember(&mut self, step: Option<u64>) {
         if step.is_some() {
             // With no intervening history change, this observation replaces the pending snapshot.
+            // After Undo the pending shape can still be needed for Redo.
             if !self.moved && self.drawn.last().is_some_and(|d| d.step.is_none()) {
                 self.drawn.pop();
             }
@@ -808,6 +813,7 @@ impl CurvatureTool {
         self.drag = None;
         self.current = None;
         self.doc = None;
+        self.created_step = None;
         self.drawn.clear();
         self.moved = false;
         self.placed.clear();
@@ -858,8 +864,8 @@ impl CurvatureTool {
     fn note_placed(&mut self, e: &End, p: Point, corner: bool) {
         // A drag or a nudge may have moved the end the path goes on from.
         let moved = self.placed_end(e).filter(|pl| pl.p != e.p).map(|pl| Placed { p: e.p, ..pl });
-        // Only the ends still under the new one can come back.
-        self.placed.retain(|pl| pl.same_side(e) && pl.anchors <= e.anchors);
+        // Undo can bring back either end of this subpath with as many anchors as now or fewer.
+        self.placed.retain(|pl| (pl.id, pl.si) == (e.id, e.si) && pl.anchors <= e.anchors);
         self.placed.extend(moved);
         self.placed.push(Placed { id: e.id, si: e.si, start: e.start, anchors: e.anchors + 1, corner, p });
     }
@@ -1017,8 +1023,8 @@ impl Tool for CurvatureTool {
                 self.hover = None;
                 match self.drag.take() {
                     Some((grab, _, true)) => {
-                        // An Undo during the drag took back what it did.
-                        if matches!(grab, Grab::Drawn(_)) && !self.moved {
+                        // Undo during the drag can leave this shape available to Redo.
+                        if matches!(grab, Grab::Drawn(_)) {
                             self.remember(None);
                         }
                         vec![Action::Commit]

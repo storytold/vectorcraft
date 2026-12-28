@@ -832,6 +832,9 @@ pub struct History {
     pub byte_budget: usize,
     /// Counts the changes made in place to steps below the newest ([`History::put_back`]).
     pub(crate) rewrites: u64,
+    /// The highest [`HistoryEntry::origin`] of the undo steps let go while the document kept what
+    /// they did (trimmed, or removed by Clear History); 0 with none.
+    kept_through: u64,
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
@@ -893,6 +896,7 @@ impl Default for History {
             limit: 0,
             byte_budget: default_history_budget(),
             rewrites: 0,
+            kept_through: 0,
             held: false,
             set_aside: None,
             symbol_edit_return: Default::default(),
@@ -1212,9 +1216,22 @@ impl History {
     /// Removes every undo and redo step, with the redo steps saved on entry to symbol editing. The
     /// caller prunes the bookmarks.
     pub(crate) fn clear_steps(&mut self) {
+        self.note_kept(self.undo.len());
         self.undo.clear();
         self.redo.clear();
         self.symbol_edit_return = Default::default();
+    }
+
+    /// Notes that the `n` oldest undo steps go while the document keeps what they did.
+    fn note_kept(&mut self, n: usize) {
+        let newest = self.undo.iter().take(n).map(HistoryEntry::origin).max();
+        self.kept_through = self.kept_through.max(newest.unwrap_or(0));
+    }
+
+    /// Whether Undo took back the step made with number `origin` ([`HistoryEntry::origin`]). A step
+    /// that was trimmed or cleared is still in effect.
+    pub(crate) fn undone(&self, origin: u64) -> bool {
+        origin > self.kept_through && !self.undo.iter().any(|e| e.origin == origin)
     }
 
     /// Start collecting trimmed script edits with an empty allocation and byte count.
@@ -1302,6 +1319,7 @@ impl History {
         if n == 0 {
             return;
         }
+        self.note_kept(n);
         let mut dropped: Vec<HistoryEntry> = self.undo.drain(..n).collect();
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.

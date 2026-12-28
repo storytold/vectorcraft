@@ -4,7 +4,7 @@
 use craft_geom::{Point, SubPath};
 use serde_json::json;
 use vectorcraft_tools::draw2::curvature_spline;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind, ToolKey};
 
 use super::session;
 use crate::*;
@@ -106,6 +106,45 @@ fn undo_and_redo_of_the_first_point() {
     assert_drawn(&s, &CLICKS[2..4], false);
 }
 
+/// A selected line that reuses the undone path's id stays unchanged when drawing starts again.
+#[test]
+fn undo_past_creation_leaves_a_selected_path_with_the_reused_id_alone() {
+    let mut s = drawing(&CLICKS[..2]);
+    let original = s.doc().unwrap().selection.objects[0];
+    run(&mut s, "edit.undo");
+    run(&mut s, "edit.undo");
+    assert!(subpaths(&s).is_empty());
+
+    let anchors = json!([{"x": 100, "y": 300}, {"x": 200, "y": 210}]);
+    let id = s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].clone();
+    assert_eq!(id.as_u64(), Some(original.0), "the line reused the path's id");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let line = subpaths(&s).remove(0);
+    assert_eq!(s.cursor(Point::new(200.0, 210.0), Mods::default(), view()), Cursor::PenContinue);
+    click(&mut s, &[NEXT]);
+
+    let st = s.doc().unwrap();
+    let kept = &st.doc.node(original).unwrap().path_data().unwrap().subpaths[0];
+    assert_same(std::slice::from_ref(kept), &line);
+    assert_eq!(subpaths(&s).len(), 2);
+    let new = st.selection.objects[0];
+    assert_ne!(new, original);
+    let start = &st.doc.node(new).unwrap().path_data().unwrap().subpaths[0];
+    assert_same(std::slice::from_ref(start), &curvature_spline(&[(Point::new(NEXT.0, NEXT.1), NEXT.2)], false));
+}
+
+/// Clear History keeps the path, and the next click adds a point to it, after Undo of that click too.
+#[test]
+fn drawing_goes_on_after_clear_history() {
+    let mut s = drawing(&CLICKS[..3]);
+    run(&mut s, "edit.clearHistory");
+    click(&mut s, &CLICKS[3..4]);
+    assert_drawn(&s, &CLICKS[..4], false);
+    run(&mut s, "edit.undo");
+    click(&mut s, &[NEXT]);
+    assert_drawn(&s, &[&CLICKS[..3], &[NEXT]].concat(), false);
+}
+
 /// Undo of the click that closed the path opens it, and the next click adds a point. Redo closes it
 /// again, and the next click starts another path.
 #[test]
@@ -142,6 +181,27 @@ fn undo_of_a_corner_and_of_a_drag_keeps_the_points_as_they_were() {
     run(&mut s, "edit.undo");
     click(&mut s, &CLICKS[3..4]);
     assert_drawn(&s, &CLICKS[..4], false);
+}
+
+/// Redo restores the dragged point as the current one even when Undo came before the release.
+#[test]
+fn redo_of_a_drag_undone_while_held_restores_the_point_backspace_removes() {
+    let (x, y, corner) = CLICKS[1];
+    let to = (x + 40.0, y - 60.0);
+    let mut s = drawing(&CLICKS[..3]);
+    event(&mut s, PointerKind::Down, (x, y), Mods::default());
+    event(&mut s, PointerKind::Drag, to, Mods::default());
+    let dragged = [CLICKS[0], (to.0, to.1, corner), CLICKS[2]];
+    assert_drawn(&s, &dragged, false);
+
+    run(&mut s, "edit.undo");
+    event(&mut s, PointerKind::Up, to, Mods::default());
+    event(&mut s, PointerKind::Move, (NEXT.0, NEXT.1), Mods::default());
+    assert_drawn(&s, &CLICKS[..3], false);
+    run(&mut s, "edit.redo");
+    assert_drawn(&s, &dragged, false);
+    s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap();
+    assert_drawn(&s, &[CLICKS[0], CLICKS[2]], false);
 }
 
 /// Two points draw a straight line, corners or not: Undo of turning one to a corner still makes it
@@ -236,19 +296,21 @@ fn an_unevenly_scaled_path_goes_on_after_undo() {
     assert_drawn(&s, &expected, false);
 }
 
+/// A selected open path with its right endpoint picked, ready to extend with Curvature.
+fn selected_path() -> Session {
+    let mut s = session();
+    let anchors = json!([{"x": 100, "y": 500}, {"x": 200, "y": 420}, {"x": 320, "y": 480}]);
+    let id = s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    s.select_tool("curvature", view()).unwrap();
+    s
+}
+
 /// Going on from the end of a selected path: after Undo the next click curves through the point then
 /// last as if the point taken back had not been placed.
 #[test]
 fn undo_on_a_selected_path_goes_on_as_if_the_point_had_not_been_placed() {
-    let selected = || {
-        let mut s = session();
-        let anchors = json!([{"x": 100, "y": 500}, {"x": 200, "y": 420}, {"x": 320, "y": 480}]);
-        let id = s.execute("path.create", &json!({ "anchors": anchors })).unwrap()["id"].clone();
-        s.execute("select.set", &json!({"ids": [id]})).unwrap();
-        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
-        s.select_tool("curvature", view()).unwrap();
-        s
-    };
     let place = |s: &mut Session, corner: bool, dragged: bool| {
         click(s, &[(430.0, 400.0, corner)]);
         if dragged {
@@ -258,10 +320,10 @@ fn undo_on_a_selected_path_goes_on_as_if_the_point_had_not_been_placed() {
         }
     };
     for (corner, dragged) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut direct = selected();
+        let mut direct = selected_path();
         place(&mut direct, corner, dragged);
         click(&mut direct, &[NEXT]);
-        let mut undone = selected();
+        let mut undone = selected_path();
         place(&mut undone, corner, dragged);
         click(&mut undone, &[(560.0, 480.0, !corner)]);
         run(&mut undone, "edit.undo");
@@ -270,4 +332,22 @@ fn undo_on_a_selected_path_goes_on_as_if_the_point_had_not_been_placed() {
         assert_eq!(want[0].anchors.len(), 5);
         assert_same(&subpaths(&undone), &want[0]);
     }
+}
+
+/// Undo at the left end preserves how the right end curves when extended again.
+#[test]
+fn undo_of_a_left_extension_keeps_the_right_end_smooth_for_the_next_point() {
+    let right = (430.0, 400.0, false);
+    let mut direct = selected_path();
+    click(&mut direct, &[right, NEXT]);
+
+    let mut undone = selected_path();
+    click(&mut undone, &[right, (100.0, 500.0, true), (60.0, 400.0, false)]);
+    assert_eq!(subpaths(&undone)[0].anchors.len(), 5);
+    run(&mut undone, "edit.undo");
+    click(&mut undone, &[(right.0, right.1, true), NEXT]);
+
+    let want = subpaths(&direct);
+    assert_eq!(want[0].anchors.len(), 5);
+    assert_same(&subpaths(&undone), &want[0]);
 }
