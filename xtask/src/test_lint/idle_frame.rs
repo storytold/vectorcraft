@@ -149,24 +149,24 @@ impl Runs<'_, '_> {
             return None;
         }
         let mut run = Run::default();
-        for (_, name, method) in calls_at(self.source.m, body.0, body.1) {
-            for called in self.bodies(&name) {
+        for call in calls_in_order(self.source.m, body) {
+            for called in self.bodies(&call) {
                 if let Some(last) = self.until(called, target, end) {
                     return Some(run.then(last));
                 }
             }
-            run = run.then(self.call(&name, method));
+            run = run.then(self.call(&call));
         }
         None
     }
 
-    fn of(&mut self, (from, to): Span) -> Run {
-        let calls = calls_at(self.source.m, from, to);
-        calls.into_iter().fold(Run::default(), |run, (_, name, method)| run.then(self.call(&name, method)))
+    fn of(&mut self, code: Span) -> Run {
+        calls_in_order(self.source.m, code).iter().fold(Run::default(), |run, call| run.then(self.call(call)))
     }
 
-    /// The run of a call of `name`.
-    fn call(&mut self, name: &str, method: bool) -> Run {
+    /// The run of a call.
+    fn call(&mut self, call: &Call) -> Run {
+        let (_, ref name, method) = *call;
         if waits(self.source, name) {
             return Run { waits: true, frame: None };
         }
@@ -174,7 +174,7 @@ impl Runs<'_, '_> {
             return Run { waits: false, frame: Some(false) };
         }
         let mut run = Run::default();
-        for body in self.bodies(name) {
+        for body in self.bodies(call) {
             let called = if let Some(&known) = self.known.get(&body) {
                 known
             } else {
@@ -188,10 +188,39 @@ impl Runs<'_, '_> {
         run
     }
 
-    /// The bodies of the functions of the file with the name.
-    fn bodies(&self, name: &str) -> Vec<Span> {
-        self.source.functions.get(name).into_iter().flatten().map(|(code, _)| code.body).collect()
+    /// The bodies of the functions of the file that the call can run. A name alone runs the function of
+    /// the innermost block around the call that has one. A method, a call through a path and a name
+    /// that no block around the call has can run each function with the name.
+    fn bodies(&self, (at, name, method): &Call) -> Vec<Span> {
+        let named = self.source.functions.get(name).map_or(&[][..], Vec::as_slice);
+        let bare = !method && !self.source.m[..*at].trim_ascii_end().ends_with(b"::");
+        let around = |scope: Span| bare && scope.0 <= *at && *at < scope.1;
+        let innermost = named.iter().filter(|(_, scope)| around(*scope)).map(|(_, scope)| scope.0).max();
+        let called = named.iter().filter(|(_, scope)| innermost.is_none_or(|start| around(*scope) && scope.0 == start));
+        called.map(|(code, _)| code.body).collect()
     }
+}
+
+/// A call: where its name starts, the name, and whether it is a method.
+type Call = (usize, String, bool);
+
+/// The calls of the code in the order they run: the arguments of a call run before it. A closure among
+/// them runs inside the call, so such a call comes before its first closure. A call that ends after the
+/// code is left out.
+fn calls_in_order(m: &[u8], (from, to): Span) -> Vec<Call> {
+    let is_closure = |start: usize, end: usize| {
+        let argument = m[start..end].trim_ascii_start();
+        argument.starts_with(b"|") || argument.strip_prefix(b"move").is_some_and(|rest| rest.trim_ascii_start().starts_with(b"|"))
+    };
+    let runs_at = |at: usize| {
+        let args = arguments(m, at);
+        let closure = args.iter().find(|(start, end)| is_closure(*start, *end)).map(|(start, _)| *start);
+        closure.or_else(|| args.last().map(|(_, end)| *end)).unwrap_or(at)
+    };
+    let mut calls: Vec<(usize, Call)> = calls_at(m, from, to).into_iter().map(|call| (runs_at(call.0), call)).collect();
+    calls.retain(|&(runs, _)| runs < to);
+    calls.sort_by_key(|&(runs, _)| runs);
+    calls.into_iter().map(|(_, call)| call).collect()
 }
 
 /// Whether a call of `name` draws the app.
@@ -346,6 +375,35 @@ mod tests {
         let wait = "    FontDb::global().wait_for_installed();\n";
         assert_eq!(hits(&(with_tick(&format!("{wait}    settle(&mut app);")) + settle)), []);
         assert_eq!(hits(&(with_tick(&format!("    settle(&mut app);\n{wait}")) + settle)).len(), 1, "a wait after the comparison");
+    }
+
+    /// A function that waits does so after its arguments are worked out, and before it runs a closure.
+    #[test]
+    fn a_wait_inside_a_call_comes_after_its_arguments() {
+        let wait = "    FontDb::global().wait_for_installed();\n";
+        let finish = format!("\nfn finish<T>(value: T) -> T {{\n{wait}    value\n}}\n");
+        for body in [
+            "    assert_eq!(finish(tick(&mut app)), Duration::MAX);",
+            "    assert_eq!(finish(tick(&mut app), || {}), Duration::MAX);",
+            "    assert!(finish(tick(&mut app) == Duration::MAX));",
+        ] {
+            assert_eq!(hits(&(with_tick(body) + &finish)).len(), 1, "{body}");
+        }
+        let with_app = format!("\nfn with_app(run: impl Fn(&mut App)) {{\n{wait}    run(&mut app());\n}}\n");
+        for body in ["    with_app(|app| assert_eq!(tick(app), Duration::MAX));", "    with_app(move |app| assert_eq!(tick(app), Duration::MAX));"] {
+            assert_eq!(hits(&(with_tick(body) + &with_app)), [], "{body}");
+        }
+    }
+
+    /// A function of another module with the same name does not wait for the test.
+    #[test]
+    fn a_wait_in_an_unrelated_function_with_the_same_name_does_not_count() {
+        let wait = "FontDb::global().wait_for_installed();";
+        let test = with_tick("    setup();\n    assert_eq!(tick(&mut app), Duration::MAX);");
+        let empty = format!("\nfn setup() {{}}\n\nmod other {{\n    fn setup() {{\n        {wait}\n    }}\n}}\n");
+        assert_eq!(hits(&(test.clone() + &empty)).len(), 1);
+        let waits = format!("\nfn setup() {{\n    {wait}\n}}\n\nmod other {{\n    fn setup() {{}}\n}}\n");
+        assert_eq!(hits(&(test + &waits)), []);
     }
 
     #[test]

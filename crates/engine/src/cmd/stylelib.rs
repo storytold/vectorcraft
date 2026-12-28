@@ -285,7 +285,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
     }
     let undo_before = s.doc()?.history.undo.len();
-    let (placed, kept_shapes) = add_plain(s, &lib, &picked)?;
+    let (placed, changed, kept_shapes) = add_plain(s, &lib, &picked)?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
@@ -293,7 +293,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let missing = brushes::missing(&s.doc()?.doc, placed.iter().map(|(name, _)| name.as_str()));
     let missing = missing.iter().map(|b| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it"));
-    let lost = if placed.iter().any(|(_, added)| *added) { s.style_libraries.notes(&info.id) } else { &[] };
+    // A style the document has can still bring back its missing brush from the library.
+    let lost = if changed { s.style_libraries.notes(&info.id) } else { &[] };
     let warnings: Vec<String> = lost.iter().cloned().chain(missing).chain(kept_shapes.map(str::to_string)).collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
@@ -319,9 +320,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names of styles in the document, with whether each was added.
 type PlacedStyles = Vec<(String, bool)>;
 
-/// The names of the styles `picked` of `lib` in the document, with whether each was added, and the
-/// warning when type in the patterns added keeps its wrap shapes.
-fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, Option<&'static str>)> {
+/// The names of the styles `picked` of `lib` in the document, with whether each was added, whether a
+/// style or a brush was added, and the warning when type in the patterns added keeps its wrap shapes.
+fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, bool, Option<&'static str>)> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
     let (existing, mut renamed) = loop {
@@ -360,7 +361,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
         }
     };
     if existing.iter().all(Option::is_some) && !brushes.has_additions() {
-        return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), None));
+        return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), false, None));
     }
     s.edit("Add to Graphic Styles", |d, _| {
         let mut wrap = AddedWrap::new();
@@ -378,7 +379,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
             })
             .collect();
         brushes.store(d);
-        Ok((placed, wrap.note()))
+        Ok((placed, true, wrap.note()))
     })
 }
 

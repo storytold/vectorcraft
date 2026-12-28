@@ -71,14 +71,32 @@ fn on_windows(file: &File, m: &[u8], at: usize) -> bool {
     let mut inside = at;
     while let Some(open) = enclosing_open(m, inside) {
         if m[open] == b'{' {
-            let head = statement_start(m, 0, open);
-            if words(m, b"if", head, open).last().is_some_and(|&at| asks_for_windows(&file.src_norm((at + "if".len(), open)))) {
+            let head = condition_start(m, open);
+            // An `if` inside a block of the condition is not the one that `open` belongs to.
+            let outside = enclosing_open(m, open);
+            let own_if = words(m, b"if", head, open).into_iter().rfind(|&at| enclosing_open(m, at) == outside);
+            if own_if.is_some_and(|at| asks_for_windows(&file.src_norm((at + "if".len(), open)))) {
                 return true;
             }
         }
         inside = open;
     }
     false
+}
+
+/// Where the statement that has its block at `open` starts. A block that is an operand of the condition
+/// (`a && { b() }`) does not start another statement.
+fn condition_start(m: &[u8], open: usize) -> usize {
+    let operand = |head: usize| {
+        let block = enclosing_open(m, m[..head].trim_ascii_end().strip_suffix(b"}")?.len())?;
+        let before = m[..block].trim_ascii_end();
+        (before.ends_with(b"&&") || before.ends_with(b"||")).then_some(block)
+    };
+    let mut head = statement_start(m, 0, open);
+    while let Some(block) = operand(head) {
+        head = statement_start(m, 0, block);
+    }
+    head
 }
 
 /// Whether the condition, without whitespace, holds only on Windows.
@@ -148,6 +166,8 @@ mod tests {
             r#"    if !cfg!(windows) { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
             r#"    if cfg!(windows) { String::new() } else { dir.to_string_lossy().replace('\\', "/") }"#,
             r#"    if cfg!(windows) || dir.is_absolute() { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
+            r#"    if cfg!(windows) || { ready() } { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
+            r#"    if cfg!(windows) && { ready() } { String::new() } else { dir.to_string_lossy().replace('\\', "/") }"#,
             r#"    if cfg!(any(windows, target_os = "macos")) { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
         ] {
             assert_eq!(in_function(body), 1, "{body}");
@@ -160,6 +180,9 @@ mod tests {
             r#"    if cfg!(windows) { dir.to_string_lossy().replace('\\', "/") } else { dir.to_string_lossy().into_owned() }"#,
             r#"    if windows && dir.is_absolute() { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
             r#"    if cfg!(windows) && (dir.is_file() || dir.is_dir()) { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
+            r#"    if cfg!(windows) && { ready() } { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
+            r#"    if cfg!(windows) && { if ready() { a } else { b } } { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
+            r#"    if cfg!(windows) && { ready() } && { dir.is_dir() } { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
             r#"    if (windows || cfg!(windows)) { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
             r#"    if cfg!(target_os = "windows") { for d in dir { out.push(d.to_string_lossy().replace('\\', "/")); } }"#,
             "    #[cfg(windows)]\n    let text = dir.to_string_lossy().replace('\\\\', \"/\");\n    text",
