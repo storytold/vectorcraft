@@ -163,6 +163,38 @@ fn copies_of_copies_are_written_within_the_limit() {
     check(copies_of_copies, &[formats.as_slice(), &commands].concat());
 }
 
+#[test]
+fn expand_appearance_leaves_art_that_exceeds_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| square(d, 400));
+    let layer = d.default_layer().unwrap();
+    let large = d.node(layer).unwrap().children().unwrap()[0].clone();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let before = s.doc().unwrap().doc.clone();
+    let err = with_max_generated(300, || s.execute("effect.expandAppearance", &json!({"ids": [large.id.0]}))).unwrap_err();
+    assert!(err.to_string().contains(APPEARANCE_INCOMPLETE), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let small = s
+        .edit("Add a small square", |d, _| {
+            let n = square(d, 2);
+            let id = n.id;
+            d.insert(Some(layer), 1, n).unwrap();
+            Ok(id)
+        })
+        .unwrap();
+    let result = with_max_generated(300, || s.execute("effect.expandAppearance", &json!({"ids": [large.id.0, small.0]}))).unwrap();
+    assert!(result["warning"].is_string(), "{result}");
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.node(large.id), Some(large.as_ref()));
+    d.node(small).unwrap().walk(&mut |n| {
+        assert!(n.appearance.effects.is_empty());
+        assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
+    });
+}
+
 /// The limit is lowered in every thread, and back to what it was also after a panic.
 #[test]
 fn a_panic_restores_the_limit() {

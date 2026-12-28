@@ -383,10 +383,10 @@ fn a_clip_group_stays_inside_an_expansion_past_the_limit() {
     assert!(out.is_empty(), "nothing expands: {out:?}");
 }
 
-/// The facets of a Vector Bevel and the marks of Crop Marks count toward the limit on objects: the
-/// second of two squares that have the effect stays as it is when its art does not fit.
+/// Bevel facets, crop marks, and 3D faces count toward the object limit. The second square stays
+/// as it is when its art does not fit.
 #[test]
-fn facets_and_marks_past_the_objects_left_leave_the_object() {
+fn facets_marks_and_faces_past_the_objects_left_leave_the_object() {
     let expand = |effect: &str, objects_left: usize| {
         let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
         let layer = d.default_layer().unwrap();
@@ -404,13 +404,43 @@ fn facets_and_marks_past_the_objects_left_leave_the_object() {
         let stays = squares.map(|n| d.node(n.id) == Some(&n));
         (objects_left - budget.objects_left, budget.effects_left, stays)
     };
-    for effect in [effects::VECTOR_BEVEL, "cropMarks"] {
+    for effect in [effects::VECTOR_BEVEL, "cropMarks", "threeD.extrude"] {
         let (both, left, stays) = expand(effect, 10_000);
         assert!(both > 2, "{effect}: the art is counted: {both}");
         assert_eq!((left, stays), (0, [false, false]), "{effect}");
         let (_, left, stays) = expand(effect, both - 1);
         assert_eq!((left, stays), (1, [false, true]), "{effect}");
     }
+}
+
+#[test]
+fn vector_bevel_does_not_charge_for_its_retained_mask() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{Document, Node, OpacityMask};
+
+    let used = |masked| {
+        let mut d = Document::new(500.0, 100.0);
+        let layer = d.default_layer().unwrap();
+        let mut n = copying_square(&mut d);
+        n.appearance.fill_mut().unwrap().effects.clear();
+        if masked {
+            let children = (0..100).map(|_| Arc::new(Node { id: d.alloc_id(), ..n.clone() })).collect();
+            let art = Node::group(d.alloc_id(), children);
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        }
+        n.appearance.effects.push(effects::new_effect(effects::VECTOR_BEVEL, &json!({})).unwrap());
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let mut budget = super::RasterBudget { objects_left: 1_000, ..super::RasterBudget::new() };
+        super::expand_node(&mut d, n.id, &[], &mut vec![], &mut budget);
+        let expanded = d.node(n.id).unwrap();
+        assert!(expanded.appearance.effects.is_empty());
+        assert_eq!(expanded.extras().mask, n.extras().mask);
+        1_000 - budget.objects_left
+    };
+    let unmasked = used(false);
+    assert!(unmasked > 0);
+    assert_eq!(used(true), unmasked);
 }
 
 /// The Rasterize image of art longer than an image can be is drawn in bands at its own resolution, for

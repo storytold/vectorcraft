@@ -2105,10 +2105,15 @@ impl Room {
     }
 }
 
-/// The art `make` gives, with its objects taken from the placement limit running here as far as making
-/// it did not take them. `None` as well once they are more than that limit has left.
-fn counted_art(make: impl FnOnce() -> Option<Node>) -> Option<Node> {
-    vectorcraft_doc::live::charging_unreserved(make, |art| art.as_ref().map_or(0, Node::count_with_masks)).flatten()
+/// Charge unreserved objects in the art, excluding the opacity mask retained from `n`.
+fn counted_art(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    vectorcraft_doc::live::charging_unreserved(make, |art| {
+        art.as_ref().map_or(0, |art| {
+            let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+            art.count_with_masks().saturating_sub(mask)
+        })
+    })
+    .flatten()
 }
 
 impl RasterBudget {
@@ -3446,7 +3451,15 @@ fn expanded_art(
         raster.leave_parent(left_before);
     };
     if effects::has_adjustment(&n) {
-        let Some(adjusted) = raster.try_render(|| effects::adjust_in_document(d, &n, symbol_art)) else {
+        let Some(adjusted) = raster
+            .try_render(|| {
+                vectorcraft_doc::live::charging_unreserved(
+                    || effects::adjust_in_document(d, &n, symbol_art),
+                    |art| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks())),
+                )
+            })
+            .flatten()
+        else {
             leave(d, out, raster);
             return None;
         };
@@ -3477,7 +3490,7 @@ fn expanded_art(
     }
     // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
     // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
-    let Some(bevel) = raster.try_complete(|_| counted_art(|| effects::vector_bevel_art(d, &n))) else {
+    let Some(bevel) = raster.try_complete(|_| counted_art(&n, || effects::vector_bevel_art(d, &n))) else {
         leave(d, out, raster);
         return None;
     };
@@ -3508,7 +3521,7 @@ fn expanded_art(
         return Some(m);
     }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
-    let Some(halftone) = raster.try_render(|| counted_art(|| vectorcraft_render::addons::halftone::art(d, &n))) else {
+    let Some(halftone) = raster.try_render(|| counted_art(&n, || vectorcraft_render::addons::halftone::art(d, &n))) else {
         leave(d, out, raster);
         return None;
     };

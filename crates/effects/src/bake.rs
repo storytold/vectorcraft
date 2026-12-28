@@ -4260,11 +4260,17 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work};
 
     let count = |art: &Option<Node>| art.as_ref().map_or(0, Node::count_with_masks);
-    if let Some(m) = charging_unreserved(|| crate::vector_bevel_art(d, n), count)? {
+    let count_without_mask = |art: &Option<Node>| {
+        art.as_ref().map_or(0, |art| {
+            let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+            art.count_with_masks().saturating_sub(mask)
+        })
+    };
+    if let Some(m) = charging_unreserved(|| crate::vector_bevel_art(d, n), count_without_mask)? {
         return Some(bake_pieces(d, m));
     }
     let solids = || crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n));
-    if let Some(m) = charging_unreserved(solids, count)? {
+    if let Some(m) = charging_unreserved(solids, count_without_mask)? {
         return Some(bake_solids(d, n, m));
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
