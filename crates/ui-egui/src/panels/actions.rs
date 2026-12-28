@@ -27,6 +27,7 @@ pub(crate) mod playback;
 pub(crate) use model::prefs;
 use vectorcraft_ui_dialogs::panels::actions::recorded;
 mod recording;
+pub(crate) mod scribble;
 mod step_dialogs;
 #[cfg(test)]
 pub(crate) mod tests_support;

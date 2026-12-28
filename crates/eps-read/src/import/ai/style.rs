@@ -709,7 +709,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
             }
             for f in filters.iter_mut().filter(|f| clockwise_scribbles && f.name == SCRIBBLE) {
                 if let Some(angle) = f.params.get_mut("Angle") {
-                    *angle = crate::ai_editing::scribble_angle(*angle);
+                    *angle = vectorcraft_doc::scribble::turned(*angle);
                 }
             }
             // Only a style that is one paint holds a pattern, a gradient or a swatch colour for
@@ -1705,16 +1705,17 @@ fn stylize(f: &Filter) -> Option<Option<(&'static str, serde_json::Value)>> {
         ROUND_CORNERS => {
             s.only(&["radius"], &[]).then(|| s.real("radius", 0.0..=1e4)).flatten().map(|r| ("stylize.roundCorners", json!({"radius": r})))
         }
-        // `Angle` in degrees, counterclockwise (at 30 the drawn look's lines rise to the right);
-        // widths, spacings and overlaps in points; `Scribbliness` (Curviness) and
-        // `ScribbleVariation` as fractions. The catalog's Scribble has no color, so a Scribble
-        // with `sclr` keeps the drawn look.
+        // `Angle` in degrees, counterclockwise as the effect counts it (at 30 the drawn look's lines
+        // rise to the right), half a turn as the 180 the effect stores; widths, spacings and
+        // overlaps in points; `Scribbliness` (Curviness) and `ScribbleVariation` as fractions. The
+        // catalog's Scribble has no color, so a Scribble with `sclr` keeps the drawn look.
         SCRIBBLE => (|| {
             let keys =
                 ["Angle", "EdgeOverlap", "EdgeOverlapVariation", "StrokeWidth", "Scribbliness", "ScribbleVariation", "Spacing", "SpacingVariation"];
             s.only(&keys, &[]).then_some(())?;
+            let angle = s.real("Angle", -360.0..=360.0)?;
             let params = json!({
-                "angle": crate::ai_editing::scribble_angle(s.real("Angle", -360.0..=360.0)?),
+                "angle": if angle == -180.0 { 180.0 } else { angle },
                 "overlap": s.real("EdgeOverlap", -1000.0..=1000.0)?,
                 "overlapVariation": s.real("EdgeOverlapVariation", 0.0..=100.0)?,
                 "strokeWidth": s.real("StrokeWidth", 0.01..=1000.0)?,

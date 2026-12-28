@@ -28330,7 +28330,7 @@ fn assert_effect_read(got: &vectorcraft_doc::Effect, want: &vectorcraft_doc::Eff
 
 /// A Scribble's angle is written counterclockwise, as the format has it, under a header comment that
 /// says so, and reads back as it was. Data written before that has it clockwise, without the comment,
-/// and reads as it was too.
+/// and opens with the angle that draws the same lines.
 #[test]
 fn a_scribbles_angle_is_written_counterclockwise_and_earlier_data_keeps_its_own() {
     let mark = format!("%{SCRIBBLE_ANGLES}\r\n");
@@ -28340,8 +28340,8 @@ fn a_scribbles_angle_is_written_counterclockwise_and_earlier_data_keeps_its_own(
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(String::from_utf8_lossy(&out.header).contains(&mark));
     let program = String::from_utf8(out.program).unwrap();
-    assert_eq!(program.matches("\r\n-30 /Real (Angle) ,").count(), 1, "{program}");
-    let earlier = program.replacen(&mark, "", 1).replacen("\r\n-30 /Real (Angle) ,", "\r\n30 /Real (Angle) ,", 1);
+    assert_eq!(program.matches("\r\n30 /Real (Angle) ,").count(), 1, "{program}");
+    let earlier = program.replacen(&mark, "", 1).replacen("\r\n30 /Real (Angle) ,", "\r\n-30 /Real (Angle) ,", 1);
     for (what, data) in [("marked", program), ("earlier", earlier)] {
         let back = crate::ai_alone(data.as_bytes()).unwrap().0;
         let n = &back.layers[0].children().unwrap()[0];

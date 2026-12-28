@@ -19687,7 +19687,7 @@ fn a_scribbles_lines_rise_to_the_right_at_a_positive_angle() {
         let file = stream(&body).replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{mark}"), 1);
         let r = read(file.as_bytes()).unwrap();
         let a = art(&r.doc);
-        let want = ("stylize.scribble", Some(if rises { -30.0 } else { 30.0 }));
+        let want = ("stylize.scribble", Some(if rises { 30.0 } else { -30.0 }));
         let [e] = r.doc.symbols[0].art.appearance.effects.as_slice() else { panic!("{what}: {:#?}", r.doc.symbols[0].art) };
         assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), want, "{what}, in a symbol");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };

@@ -455,8 +455,7 @@ fn a_scribble_reads_its_settings() {
     let scribble = only_effect(&style);
     assert_eq!(scribble.id, "stylize.scribble");
     let want = [
-        // Counterclockwise in the file, clockwise in the effect.
-        ("angle", -67.0),
+        ("angle", 67.0),
         ("overlap", -7.0),
         ("overlapVariation", 4.0),
         ("strokeWidth", 2.3),
@@ -469,7 +468,7 @@ fn a_scribble_reads_its_settings() {
         near(&scribble.params, key, v);
     }
     assert!(style.simple);
-    // Level lines and half a turn are the same both ways: no -0, and the end the effect's range has.
+    // Half a turn either way is the end the effect's range has.
     for (file, want) in [("0", "0.0"), ("180", "180.0"), ("-180", "180.0")] {
         let keys = SCRIBBLE_KEYS.replace("67 /Real (Angle)", &format!("{file} /Real (Angle)"));
         let style = effect_style("Adobe Scribble Fill", &keys);

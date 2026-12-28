@@ -193,14 +193,16 @@ fn scribble_param_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Scribble (simplified): a zig-zag hatching across the filled area at `angle`, one per region
-/// of the shape, outlined to `strokeWidth` so the fill paints it. `overlapVariation` moves each
+/// Scribble (simplified): a zig-zag hatching across the filled area at `angle` (counterclockwise
+/// from level: the lines rise to the right at 30), one per region of the shape, outlined to
+/// `strokeWidth` so the fill paints it. `overlapVariation` moves each
 /// line's ends along it by up to that many points, `spacingVariation` moves them across it, and
 /// each turn's curviness moves from `curviness` by up to `curvinessVariation` percent.
 /// If removing overlaps exceeds the path-operations budget, retain the raw outline; in that
 /// fallback, overlapping bands still depend on the inherited fill rule.
 pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
-    let angle = num(p, "angle", 30.0).to_radians();
+    // The page is y down, where a positive rotation turns clockwise.
+    let angle = (0.0 - num(p, "angle", 30.0)).to_radians();
     let overlap = num(p, "overlap", 0.0);
     let width = num(p, "strokeWidth", 3.0).clamp(0.01, 1000.0);
     let curviness = num(p, "curviness", 5.0).clamp(0.0, 100.0);
