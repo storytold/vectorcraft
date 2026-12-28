@@ -702,9 +702,9 @@ impl FontFace {
             features.push(*tag);
             at = (*from)?;
         }
-        let font = self.skrifa()?;
+        let map = self.character_map()?;
         let presentation = |c: u32| (0xFB50..=0xFDFF).contains(&c) || (0xFE70..=0xFEFF).contains(&c);
-        let mut chars: Vec<u32> = font.charmap().mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();
+        let mut chars: Vec<u32> = map.mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();
         chars.sort_by_key(|c| (presentation(*c), *c));
         let ch = chars.first().copied().and_then(char::from_u32)?;
         Some(GlyphOrigin { ch, features })
