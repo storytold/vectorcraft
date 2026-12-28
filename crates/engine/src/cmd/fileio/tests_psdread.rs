@@ -53,6 +53,44 @@ fn multichannel_files_open_and_place_as_their_merged_image() {
 }
 
 #[test]
+fn named_multichannel_printing_channels_survive_open_place_and_pdf_export() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-multichannel-spots");
+    let names = ["Cyan", "Selection", "Blue Ink"];
+    let display = display_info(&[(2, [0, FULL, FULL, FULL], 0, 2), (0, [0; 4], 0, 1), (0, [0, 0, FULL, 0], 0, 2)]);
+    let legacy = resource(1006, b"", b"\x04Cyan\x09Selection\x08Blue Ink");
+    let mut unicode = Vec::new();
+    for name in names {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        unicode.extend((units.len() as u32).to_be_bytes());
+        unicode.extend(units.into_iter().flat_map(u16::to_be_bytes));
+    }
+    for (label, names) in [("pascal", legacy), ("unicode", resource(1045, b"", &unicode))] {
+        let f = multichannel(&[display.clone(), names].concat(), &[&[0, 255], &[0, 0], &[255, 64]]);
+        let path = write_file(&dir, &format!("{label}.psd"), &f);
+        let mut s = Session::new();
+        let note = s.execute("document.open", &json!({"path": path, "layers": false})).unwrap();
+        assert_eq!(note["warnings"], json!([]));
+        let check = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            let image = d.images.values().find_map(|im| im.separated()).unwrap();
+            assert_eq!(image.coverage("Cyan", &|_| true), [255, 0]);
+            assert_eq!(image.coverage("Blue Ink", &|_| true), [0, 191]);
+            assert_eq!(image.spots().map(|ink| ink.name.as_str()).collect::<Vec<_>>(), ["Blue Ink"]);
+        };
+        check(&s);
+        let pdf = exported(&mut s, json!({"format":"pdf", "preserveEditing":false}));
+        let imported = vectorcraft_pdf::import(&pdf).unwrap();
+        let spots: Vec<_> = imported.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, ["Blue Ink"]);
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        assert_eq!(placed["linked"], true);
+        assert_eq!(placed["warnings"], json!([]));
+        check(&s);
+    }
+}
+
+#[test]
 fn cmyk_psd_links_keep_inks_profile_resolution_and_clipping() {
     let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
     let mut res = Vec::new();

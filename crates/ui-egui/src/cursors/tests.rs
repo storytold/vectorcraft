@@ -3,7 +3,8 @@ use super::*;
 include!("../tests/support/cursors/tests.rs");
 
 /// A click lands where the glyph points: in every painted tool cursor's image, the icon's own
-/// mark color (not only its halo) covers the hotspot pixel or one next to it.
+/// mark color (not only its halo) covers the hotspot pixel or one next to it. The pointers left out have nothing to
+/// point at there: the scissors where a click cuts nothing keep the place of the scissors that cut.
 #[test]
 fn every_tool_cursors_hotspot_is_on_its_glyph() {
     use craft::ui::primitives::{painted_image, register_app_icons};
@@ -17,7 +18,12 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
             for &c in GLYPHS {
-                let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
+                let cb::Cursor::Painted(painted @ (PaintedCursor::Tool { .. } | PaintedCursor::Drawn { pointer: None, .. })) = tool_cursor(c) else {
+                    continue;
+                };
+                if c == Cursor::ScissorsNotAllowed {
+                    continue;
+                }
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
                     continue;
@@ -141,15 +147,46 @@ fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
     for &c in GLYPHS {
-        let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
+        let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. } | PaintedCursor::Drawn { icon, .. }) =
+            tool_cursor(c)
+        else {
+            continue;
+        };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
 }
 
+/// The Hand cursor is the app's open hand and the grabbing one its closed hand, with no button held.
+#[test]
+fn the_hands_are_the_apps_own_drawings() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
+    register_app_icons(&CURSOR_ICONS);
+    app_context(2.0, false)
+        .run_ui(Default::default(), |ui| {
+            for (hand, icon) in [(&open, "cursor-hand"), (&closed, "cursor-hand-grab")] {
+                let own = PaintedCursor::drawn(IconId::new(icon), DRAWN_BOX, PALM);
+                let own = painted_image(&Env::of(ui), &own, 2.0).unwrap_or_else(|| panic!("{icon} has no image"));
+                assert_eq!(hand.rgba, own.rgba, "the hand is {icon}");
+            }
+        })
+        .textures_delta
+        .clear();
+}
+
+/// The mark beside a tool's arrow is in one image with the arrow. A badge beside the system's own arrow is painted in the
+/// window, a frame behind the arrow, so no tool uses one.
+#[test]
+fn no_tool_cursor_paints_a_badge_beside_the_systems_arrow() {
+    let trails: Vec<_> = GLYPHS.iter().filter(|c| matches!(tool_cursor(**c), cb::Cursor::Painted(PaintedCursor::Badged { .. }))).collect();
+    assert!(trails.is_empty(), "the badge trails the arrow: {trails:?}");
+}
+
 /// Every painted cursor's window image, at 100%, 150% and 200% display scale, is cut down to its
 /// drawing: each edge of the image holds a drawn pixel or the hotspot, and every drawn pixel keeps
-/// its place against the hotspot. The pen's image is about its drawing's size (24 by 23 pixels at
-/// 100%), not the 49 by 49 square the framework centers its hotspot in.
+/// its place against the hotspot. The pen's image is about its drawing's size (29 by 29 pixels at
+/// 100%), not the larger square the framework centers its hotspot in.
 #[test]
 fn window_cursor_images_are_cut_down_to_their_drawing() {
     use craft::ui::primitives::{painted_image, register_app_icons};
@@ -162,9 +199,6 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
             let env = Env::of(ui);
             for &c in GLYPHS {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
-                if matches!(painted, PaintedCursor::Badged { .. }) {
-                    continue;
-                }
                 for scale in [1.0, 1.5, 2.0] {
                     let Some(bitmap) = painted_image(&env, &painted, scale) else { panic!("{c:?} has no image at {scale}") };
                     let image = egui::CustomCursorImage { rgba: bitmap.rgba.clone(), size: bitmap.size, hotspot: bitmap.hotspot };
@@ -185,7 +219,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
         .textures_delta
         .clear();
     for (scale, [w, h], whole) in sizes {
-        let most = (26.0 * scale) as u16;
+        let most = (31.0 * scale) as u16;
         assert!(w <= most && h <= most, "the pen at {scale} is {w}x{h} (the whole image is {whole:?}), more than {most}");
     }
 }

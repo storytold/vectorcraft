@@ -650,6 +650,10 @@ impl InlineGraph {
 pub(crate) struct KeptInlineSizes(Arc<HashMap<String, Arc<KeptInlineSize>>>);
 
 impl KeptInlineSizes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn get(&self, name: &str) -> Option<&Arc<KeptInlineSize>> {
         self.0.get(name)
     }

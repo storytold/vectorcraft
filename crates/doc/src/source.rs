@@ -115,7 +115,10 @@ impl Version {
 #[derive(Debug)]
 pub struct OpenFile {
     file: File,
+    /// Where it was opened.
     path: PathBuf,
+    /// Whether it has to stay there while it is read ([`Self::again_without_path`]).
+    in_place: bool,
     /// The file as it was when it was opened.
     version: Version,
     /// Its first [`HEAD`] bytes, or all of it when it is shorter.
@@ -155,7 +158,8 @@ impl OpenFile {
         if expected.is_some_and(|expected| expected != version) {
             return Err(SourceError::Changed);
         }
-        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
+        let (head, whole, read) = (Vec::new(), OnceLock::new(), Arc::default());
+        let mut open = Self { file, path: path.to_owned(), in_place: true, version, head, whole, read };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
@@ -193,11 +197,18 @@ impl OpenFile {
         Ok(Self {
             file: self.file.try_clone()?,
             path: self.path.clone(),
+            in_place: self.in_place,
             version: self.version,
             head: self.head.clone(),
             whole: OnceLock::new(),
             read: Arc::default(),
         })
+    }
+
+    /// [`Self::again`] for a read that goes on when the file is removed from its path, or another one takes
+    /// its place there: the bytes are still those of the open file. A change of those bytes is an error.
+    pub fn again_without_path(&self) -> io::Result<Self> {
+        Ok(Self { in_place: false, ..self.again()? })
     }
 
     /// What it takes to open the same version of the file later, without keeping it open until then.
@@ -239,9 +250,10 @@ impl OpenFile {
         Ok(out)
     }
 
-    /// All of it. A second call gives the same buffer.
+    /// All of it. A second call gives the same buffer, or an error when the file changed since.
     fn whole(&self) -> Result<&Arc<Vec<u8>>, SourceError> {
         if let Some(whole) = self.whole.get() {
+            self.unchanged()?;
             return Ok(whole);
         }
         let read = Arc::new(self.read_vec(0, self.len())?);
@@ -249,11 +261,12 @@ impl OpenFile {
         Ok(self.whole.get_or_init(|| read))
     }
 
-    /// Fails unless the open file and the one at its path still are what was opened.
+    /// Fails unless the open file and the one at its path, if it has to stay there, still are what was opened.
     fn unchanged(&self) -> Result<(), SourceError> {
         cancel::check()?;
         let same = |meta: io::Result<Metadata>| meta.is_ok_and(|meta| Version::of(&meta) == self.version);
-        if same(self.file.metadata()) && same(std::fs::metadata(&self.path)) { Ok(()) } else { Err(SourceError::Changed) }
+        let in_place = || !self.in_place || same(std::fs::metadata(&self.path));
+        if same(self.file.metadata()) && in_place() { Ok(()) } else { Err(SourceError::Changed) }
     }
 }
 
@@ -496,11 +509,19 @@ mod tests {
             let (_dir, path, _) = file_of(HEAD * 2);
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
+            let detached = open.again_without_path().unwrap();
+            let held = open.again().unwrap();
+            assert_eq!(Source::File(&held).whole().unwrap().len(), open.len(), "{what}: held whole before");
             assert_eq!(open.to_reopen().open().unwrap().head(), open.head(), "{what}: opened again before");
             change(&path);
+            // Without its path, only a change of its own bytes counts.
+            let own = matches!(what, "cut short" | "longer");
+            assert_eq!(matches!(Source::File(&detached).finish(), Err(SourceError::Changed)), own, "{what}: detached");
+            assert_eq!(Source::File(&detached).whole().is_ok(), !own, "{what}: detached, read whole");
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
             assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
+            assert!(matches!(Source::File(&held).whole(), Err(SourceError::Changed)), "{what}: what is held is of the old version");
             assert!(matches!(open.to_reopen().open(), Err(SourceError::Changed)), "{what}: opened again");
         }
         // Bytes that are gone are never made up.

@@ -233,7 +233,18 @@ pub(crate) fn open_document_then(
 
 /// [`open_document`] of `file`, opened at `path` and left on disk for a reader that takes parts of it.
 pub(crate) fn open_document_on_disk(app: &mut VectorcraftApp, path: &str, file: &OpenFile, p: &Value) -> Result<Value, String> {
-    open_document_read(app, Some(path.to_string()), p, None, |from, p, update_links, low_res_proxy_eps| {
+    open_document_on_disk_then(app, path, file, p, None)
+}
+
+/// [`open_document_on_disk`] with a completion that runs only after the document opens successfully.
+pub(crate) fn open_document_on_disk_then(
+    app: &mut VectorcraftApp,
+    path: &str,
+    file: &OpenFile,
+    p: &Value,
+    then: Option<crate::opening::Then>,
+) -> Result<Value, String> {
+    open_document_read(app, Some(path.to_string()), p, then, |from, p, update_links, low_res_proxy_eps| {
         fileio::read_open_file_for_open(path, file, from, p, update_links, low_res_proxy_eps, true)
     })
 }

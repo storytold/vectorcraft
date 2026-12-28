@@ -21,6 +21,37 @@ const MAX_PAGE_WORK: usize = 1 << 19;
 /// What an outline adds to the work besides its anchors.
 const OUTLINE_WORK: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// How many outlines [`ClipArea::new`] has measured on this thread.
+    static CLIPS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The area of an outline that cuts art, measured once for all the art inside it: an outline of a
+/// raster can have as many anchors as there are pieces of art.
+pub(super) struct ClipArea {
+    /// `None` for an empty outline.
+    bounds: Option<Rect>,
+    /// The outline and its fill rule, `None` for a box, which `bounds` gives whole.
+    outline: Option<(Arc<PathData>, FillRule)>,
+}
+
+impl ClipArea {
+    /// The area `path` fills by `rule`. It keeps the bounds alone for a box, and also the outline for
+    /// any other path.
+    pub(super) fn new(path: PathData, rule: FillRule) -> Self {
+        #[cfg(test)]
+        CLIPS_MEASURED.with(|n| n.set(n.get() + 1));
+        Self { bounds: path.bounds(), outline: (!is_box(&path)).then(|| (Arc::new(path), rule)) }
+    }
+
+    /// `art` limited to this area, without the art whose bounds lie outside it. Art that only the
+    /// outline hides stays, and [`ReplacedArt::shows_in`] finds that it does not show.
+    pub(super) fn cut(&self, art: Vec<ReplacedArt>) -> Vec<ReplacedArt> {
+        art.into_iter().filter_map(|art| art.inside(self)).collect()
+    }
+}
+
 /// Art that flattening changes: the part of `bounds` inside all of `outlines`.
 #[derive(Clone)]
 pub(super) struct ReplacedArt {
@@ -41,12 +72,10 @@ impl ReplacedArt {
         Some(Self { bounds, outlines })
     }
 
-    /// The part inside clipping path `clip`. `None` when the bounds have no part in common.
-    pub(super) fn inside(mut self, clip: &Arc<PathData>, rule: FillRule) -> Option<Self> {
-        self.bounds = self.bounds.intersect(clip.bounds()?);
-        if !is_box(clip) {
-            self.outlines.push((clip.clone(), rule));
-        }
+    /// The part inside `clip`. `None` when the bounds have no part in common.
+    pub(super) fn inside(mut self, clip: &ClipArea) -> Option<Self> {
+        self.bounds = self.bounds.intersect(clip.bounds?);
+        self.outlines.extend(clip.outline.clone());
         (self.bounds.area() > 0.0).then_some(self)
     }
 
@@ -193,17 +222,16 @@ impl Objects<'_> {
         let clip = || effects::clip_outline(path).map(|(outline, rule)| (PathData::from_bezpath(&outline), rule));
         if tiles {
             let Some((clip, rule)) = clip() else { return vec![] };
-            let clip = Arc::new(clip);
             // Art represented by its bounds shares one outline. Other frames retain separate fills,
             // so mirrored frames cannot cancel overlapping frames.
             let (whole, cut): (Vec<_>, Vec<_>) = clipped.flat_map(|c| self.art(c, grid, true)).partition(|art| art.outlines.is_empty());
             let painted = PathData::new(whole.iter().flat_map(|art| shapes::rectangle(art.bounds).subpaths).collect());
-            return ReplacedArt::filling(painted, FillRule::NonZero).into_iter().chain(cut).filter_map(|art| art.inside(&clip, rule)).collect();
+            let art = ReplacedArt::filling(painted, FillRule::NonZero).into_iter().chain(cut).collect();
+            return ClipArea::new(clip, rule).cut(art);
         }
         let mut art: Vec<_> = clipped.flat_map(|c| self.art(c, grid, false)).collect();
         if !art.is_empty() {
-            let clip = clip().map(|(clip, rule)| (Arc::new(clip), rule));
-            art = clip.map_or(vec![], |(clip, rule)| art.into_iter().filter_map(|art| art.inside(&clip, rule)).collect());
+            art = clip().map_or(vec![], |(clip, rule)| ClipArea::new(clip, rule).cut(art));
         }
         // The clipping path itself paints inside the clip groups around this one alone.
         art.extend(self.art(path, grid, false));
@@ -264,16 +292,19 @@ mod tests {
     /// The outlines of clipping paths count, not their bounds.
     #[test]
     fn art_shows_inside_all_the_outlines_around_it() {
-        let triangle = Arc::new(PathData::from_bezpath(&BezPath::from_svg("M0 0H100L0 100Z").unwrap()));
-        let art = [ReplacedArt::filling(rect(0.0, 0.0, 100.0, 100.0), FillRule::NonZero).unwrap().inside(&triangle, FillRule::NonZero).unwrap()];
+        let triangle = ClipArea::new(PathData::from_bezpath(&BezPath::from_svg("M0 0H100L0 100Z").unwrap()), FillRule::NonZero);
+        let art = [ReplacedArt::filling(rect(0.0, 0.0, 100.0, 100.0), FillRule::NonZero).unwrap().inside(&triangle).unwrap()];
         assert!(shown_on(&art, Some(&[Rect::new(10.0, 10.0, 20.0, 20.0)]), MAX_PAGE_WORK));
         assert!(!shown_on(&art, Some(&[Rect::new(80.0, 80.0, 100.0, 100.0)]), MAX_PAGE_WORK));
-        let apart = Arc::new(rect(200.0, 0.0, 300.0, 100.0));
-        assert!(art[0].clone().inside(&apart, FillRule::NonZero).is_none());
+        let apart = ClipArea::new(rect(200.0, 0.0, 300.0, 100.0), FillRule::NonZero);
+        assert!(art[0].clone().inside(&apart).is_none());
+        assert!(art[0].clone().inside(&ClipArea::new(PathData::default(), FillRule::NonZero)).is_none());
     }
 
+    /// The clip outline is also measured once, however many shapes it cuts.
     #[test]
     fn painted_shapes_share_their_clip_outline() {
+        CLIPS_MEASURED.with(|n| n.set(0));
         let clip = Node::path(NodeId(1), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
         let square = |id, x| {
             let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -286,6 +317,7 @@ mod tests {
         let art = builder.replaced(&builder.painting(&elems));
         assert_eq!(art.len(), 2);
         assert!(Arc::ptr_eq(&art[0].outlines[0].0, &art[1].outlines[0].0));
+        assert_eq!(CLIPS_MEASURED.with(std::cell::Cell::get), 1);
     }
 
     /// The see-through images in pattern tiles count where the clipping shape shows them.

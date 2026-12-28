@@ -3961,6 +3961,31 @@ fn psd_info_reports_a_file_that_stops_being_readable() {
     }
 }
 
+/// PSD info that is canceled while the slices of a file held in memory are read says so.
+#[test]
+fn psd_info_canceled_in_the_slices_is_a_cancellation() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    // One slice made by the user, 4 x 4 px, in version 6 of the resource.
+    let mut slices = 6u32.to_be_bytes().to_vec();
+    slices.extend([0; 16 + 4]);
+    for v in [1u32, 1, 0, 2, 0, 1, 0, 0, 4, 4, 0, 0, 0, 0] {
+        slices.extend(v.to_be_bytes());
+    }
+    // No HTML text, an empty cell text, the alignments and the background color.
+    slices.extend([0; 1 + 4 + 8 + 4 + 1]);
+    let mut resource = [b"8BIM".as_slice(), &1050u16.to_be_bytes(), &[0, 0], &(slices.len() as u32).to_be_bytes()].concat();
+    resource.extend(&slices);
+    let f = file_in(8, 8, &[layer("One", [0, 0, 4, 4], [255, 0, 0, 255])], 8, (false, false), 3, &resource);
+    let tell = || super::psdinfo::tell(vectorcraft_doc::source::Source::Borrowed(&f));
+    assert_eq!(tell().unwrap()["slices"], json!(1));
+
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, tell);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{canceled:?}");
+}
+
 /// A file that is canceled or changes while its layers are read opens nothing, not its merged image.
 #[test]
 fn a_layered_file_that_stops_being_readable_opens_nothing() {

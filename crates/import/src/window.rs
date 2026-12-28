@@ -1,7 +1,9 @@
 //! A file read a few bytes at a time, from memory or from disk.
 
 use std::borrow::Cow;
+use std::io::Read as _;
 
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Source, SourceError};
 
 /// The bytes read from disk at a time, after a jump and at most. A reader that uses what it is given
@@ -20,13 +22,40 @@ pub(crate) struct Window<'a> {
     at: u64,
     /// How many of them the reader took or passed.
     taken: usize,
+    /// How often the source was read.
+    #[cfg(test)]
+    pub(crate) reads: usize,
 }
 
 impl<'a> Window<'a> {
     /// One at the start of `source`. It holds the source's first bytes and reads nothing until a range
     /// past them is asked for.
     pub(crate) fn new(source: Source<'a>) -> Self {
-        Self { source, held: Cow::Borrowed(source.head()), at: 0, taken: 0 }
+        Self {
+            source,
+            held: Cow::Borrowed(source.head()),
+            at: 0,
+            taken: 0,
+            #[cfg(test)]
+            reads: 0,
+        }
+    }
+
+    /// Fills `out` with the bytes at `at`, which the file has. A range longer than [`FIRST`] is read
+    /// straight into `out`.
+    pub(crate) fn fill(&mut self, at: u64, out: &mut [u8]) -> Result<(), SourceError> {
+        cancel::check()?;
+        if out.len() <= FIRST
+            && let Some(bytes) = self.get(at, out.len())?
+        {
+            out.copy_from_slice(bytes);
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        Ok(self.source.reader(at).read_exact(out)?)
     }
 
     /// The size of the file.
@@ -64,6 +93,10 @@ impl<'a> Window<'a> {
         let before = at % FIRST as u64;
         let at = at - before;
         let n = (step as u64).max(before + len as u64).min(self.len() - at);
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         self.held = Cow::Owned(self.source.read_at(at, n)?.unwrap_or_default());
         // The bytes before the place count as taken, so a reader that goes on in order gets more.
         (self.at, self.taken) = (at, before as usize);
@@ -74,6 +107,7 @@ impl<'a> Window<'a> {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+    use vectorcraft_doc::cancel::CancelToken;
     use vectorcraft_doc::source::{HEAD, OpenFile};
 
     use super::*;
@@ -101,6 +135,41 @@ mod tests {
             assert_eq!(window.byte(end).unwrap(), None);
             assert_eq!(window.array::<4>(end - 3).unwrap(), None);
             assert_eq!(window.get(u64::MAX, 2).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn fill_copies_short_and_long_ranges() {
+        let (_dir, file, bytes) = file_of(3 * HEAD);
+        let mut window = Window::new(Source::File(&file));
+        for (at, len) in [(HEAD - 3, 9), (2 * HEAD + 7, FIRST + 1)] {
+            let mut out = vec![0; len];
+            window.fill(at as u64, &mut out).unwrap();
+            assert_eq!(out, bytes[at..at + len], "{len} bytes at {at}");
+        }
+    }
+
+    #[test]
+    fn fill_checks_cancellation_for_held_bytes() {
+        let (_dir, file, _) = file_of(2 * HEAD);
+        let mut window = Window::new(Source::File(&file));
+        let token = CancelToken::new();
+        token.cancel();
+        let mut out = [0; 4];
+        let error = cancel::scope(&token, None, || window.fill(5, &mut out)).unwrap_err();
+        assert!(matches!(error, SourceError::Cancelled), "{error:?}");
+        assert_eq!(out, [0; 4]);
+    }
+
+    #[test]
+    fn fill_reports_a_shortened_file_as_changed() {
+        let (dir, file, _) = file_of(2 * HEAD);
+        let mut window = Window::new(Source::File(&file));
+        std::fs::OpenOptions::new().write(true).open(dir.path().join("art.bin")).unwrap().set_len((HEAD + 8) as u64).unwrap();
+        for len in [8, FIRST + 1] {
+            let mut out = vec![0; len];
+            let error = window.fill((HEAD + 4) as u64, &mut out).unwrap_err();
+            assert!(matches!(error, SourceError::Changed), "{error:?}");
         }
     }
 

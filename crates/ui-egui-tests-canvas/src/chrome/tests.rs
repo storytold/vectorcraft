@@ -4256,6 +4256,54 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
     assert_eq!(menu(&mut bar).1.as_deref(), Some("Align to Selection"));
 }
 
+/// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
+/// Each is checked while its preference is on, and a pick turns it on or off. With the Artboard tool chosen the menu
+/// has the choices alone.
+#[test]
+fn the_control_bar_align_to_menu_sets_how_align_measures() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 50, "y": 40, "width": 30, "height": 20})).unwrap();
+    let mut bar = control_shown(app);
+    let open = |bar: &mut Shown| {
+        let opener = bar.settle().named("Align To:");
+        bar.click_on(&opener).settle();
+    };
+    let on = |bar: &Shown| {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
+    };
+    open(&mut bar);
+    let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
+    assert!(last_choice.bottom() < first_row.top(), "the choices come first");
+    bar.key(egui::Key::Escape);
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (name, submenu)) in rows.into_iter().enumerate() {
+        for was_on in [false, true] {
+            open(&mut bar);
+            if submenu {
+                bar.click("Align to Glyph Bounds").settle();
+            }
+            let row = bar.named(name);
+            assert_eq!(bar.tree().toggled_of(row.node), Some(Mixed::Same(was_on)), "{name} checked");
+            bar.click_on(&row).settle();
+            let mut expected = [false; 4];
+            expected[i] = !was_on;
+            assert_eq!(on(&bar), expected, "{name} changes its preference alone");
+            assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+        }
+    }
+    // The Artboard tool's buttons align artboards, which none of the rows changes.
+    bar.app().select_tool("artboard");
+    open(&mut bar);
+    assert!(bar.find("Align to Artboard").is_some(), "the menu is open");
+    for name in ["Use Preview Bounds", "Align by Optical Center", "Align to Glyph Bounds"] {
+        assert!(bar.find(name).is_none(), "{name} is left out");
+    }
+}
+
 /// What the latest frame paints in the Control bar's Style field.
 struct StyleFace {
     /// The field's rect.

@@ -806,6 +806,10 @@ fn a_rasterize_image_drawn_in_bands_counts_its_live_art_once() {
     let before = crate::made_art_left_out();
     let (without_bands, _) = render(Some(made / 2), false);
     let omitted = crate::made_art_left_out() - before;
+    // Bands that are kept leave out the same art, which counts once for all of them.
+    let before = crate::made_art_left_out();
+    render(Some(made / 2), true);
+    assert_eq!(crate::made_art_left_out() - before, omitted, "bands that are kept");
     let before = crate::made_art_left_out();
     let (draws, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
     let band_work = BAND_STACK_WORK.replace(6);
