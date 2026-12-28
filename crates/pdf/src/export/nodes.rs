@@ -577,12 +577,61 @@ impl Exporter<'_> {
             s.push_isolated();
         }
         let unmeasured = children.len().saturating_sub(measured.len());
-        for (i, c) in children.iter().enumerate() {
-            self.measured_node(s, c, page, false, i.checked_sub(unmeasured).and_then(|i| measured.get(i)));
+        let boxes = |i: usize| i.checked_sub(unmeasured).and_then(|i| measured.get(i));
+        let mut i = 0;
+        while let Some(c) = children.get(i) {
+            // A form takes the blend mode it is drawn with for each of its objects, unless something in
+            // it makes it a transparency group: there the objects stay in the stream.
+            if self.stream_is_full() && !s.compositing().blends {
+                i += self.children_in_form(s, children.get(i..).unwrap_or_default(), page, |k| boxes(i + k));
+                continue;
+            }
+            self.count_resources(1);
+            self.measured_node(s, c, page, false, boxes(i));
+            i += 1;
         }
         if isolated {
             s.pop();
         }
+    }
+
+    /// Counts `entries` that an object adds to the resources of the stream written now.
+    pub(super) fn count_resources(&mut self, entries: usize) {
+        if let Some(n) = &mut self.in_stream {
+            *n = n.saturating_add(entries);
+        }
+    }
+
+    /// Whether what follows goes in a form of its own, with its own resources.
+    fn stream_is_full(&self) -> bool {
+        /// PDF 1.4 readers hold 4,095 entries in a dictionary (PDF Reference 1.4, Appendix C). This
+        /// leaves room for the forms that hold the rest, and for an object with several paints.
+        const FULL: usize = 1000;
+        self.in_stream.is_some_and(|n| n >= FULL)
+    }
+
+    /// Draws the first of `children`, with the boxes that `measured` gives, in a form of their own until
+    /// that is full, and returns how many those are: one or more, unless there are none.
+    #[inline(never)]
+    fn children_in_form<'m>(
+        &mut self,
+        s: &mut Surface,
+        children: &[std::sync::Arc<Node>],
+        page: Rect,
+        measured: impl Fn(usize) -> Option<&'m Measured>,
+    ) -> usize {
+        let outer = self.in_stream.replace(0);
+        let mut drawn = 0;
+        crate::forms::plain_form(s, |s| {
+            while let Some(c) = children.get(drawn).filter(|_| !self.stream_is_full()) {
+                self.count_resources(1);
+                self.measured_node(s, c, page, false, measured(drawn));
+                drawn += 1;
+            }
+        });
+        self.in_stream = outer;
+        self.count_resources(1);
+        drawn
     }
 
     /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the

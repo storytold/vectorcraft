@@ -247,6 +247,10 @@ pub(crate) struct Exporter<'a> {
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
+    /// About how many entries the stream written now has in its resources, in a file whose objects go
+    /// in several forms where one resource dictionary would hold too many of them
+    /// ([`entry::splitting_resources`]).
+    in_stream: Option<usize>,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
     /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
     gradients_in_group: bool,

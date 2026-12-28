@@ -62,6 +62,47 @@ fn pdf_1_3_files_are_encrypted_with_40_bit_rc4() {
     assert_eq!(crate::encrypt::user_password(&r.bytes, "owner").as_deref(), Some("open"));
 }
 
+/// PDF 1.4 readers hold 4,095 entries in a dictionary. Objects with more gradients than that go in
+/// several forms, in their order, also inside a group. Fewer go in the page as they are.
+#[test]
+fn objects_with_more_gradients_than_a_dictionary_holds_go_in_several_forms() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for (count, grouped, divided) in [(1200, false, false), (4500, false, true), (4500, true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dots = (0..count).map(|i| {
+            let (x, y) = (2.0 * f64::from(i % 90), 2.0 * f64::from(i / 90));
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 1.5, y + 1.5)), look))
+        });
+        let dots: Vec<_> = dots.collect();
+        let layer = d.layers[0].id;
+        if grouped {
+            let group = Node::group(d.alloc_id(), dots);
+            d.insert(Some(layer), 0, group).unwrap();
+        } else {
+            *d.node_mut(layer).unwrap().children_mut().unwrap() = dots;
+        }
+
+        let bytes = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+
+        let what = format!("{count} gradients, grouped: {grouped}");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("/PatternType 2").count(), count as usize, "{what}");
+        assert_eq!(text.contains("/Subtype/Form"), divided, "{what}");
+        let mut places = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            if let Some(r) = n.geometric_bounds().filter(|_| !n.is_container()) {
+                places.push(((r.x0 / 2.0).round() as i32, (r.y0 / 2.0).round() as i32));
+            }
+        });
+        let expected: Vec<_> = (0..count).map(|i| (i % 90, i / 90)).collect();
+        assert_eq!(places, expected, "{what}: the objects in their order");
+    }
+}
+
 fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
     let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 12.0, 12.0));

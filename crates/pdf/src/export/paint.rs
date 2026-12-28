@@ -1449,6 +1449,7 @@ impl Exporter<'_> {
             Paint::None => None,
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
+                self.count_resources(1);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
@@ -1665,6 +1666,7 @@ impl Exporter<'_> {
         if !writes_tiling(def, at) {
             return None;
         }
+        self.count_resources(1);
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
         let space = ctm(s);

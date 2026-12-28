@@ -139,6 +139,7 @@ impl<'a> Exporter<'a> {
             tiles_overprint: false,
             overprint_blends: false,
             inkless_covers: false,
+            in_stream: None,
             gradients_in_group: false,
             gradients_cover: false,
             slice_inks: [false; 4],

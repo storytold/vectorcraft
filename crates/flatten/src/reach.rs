@@ -9,7 +9,7 @@
 use std::ops::{Range, RangeInclusive};
 
 use craft_geom::kurbo::ParamCurveDeriv;
-use craft_geom::{BezPath, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{BezPath, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 
 /// How far an area goes under the ones over it, in points: a pixel at 72 ppi.
 pub(super) const REACH: f64 = 1.0;
@@ -39,7 +39,7 @@ const HIDDEN: f64 = 0.03;
 
 /// The most straight lines the outlines of all areas are made into, which take a few hundred
 /// megabytes.
-const MAX_LINES: usize = 1 << 21;
+pub(super) const MAX_LINES: usize = 1 << 21;
 
 /// More lines than this are looked up in [`Cells`], and more areas near one in [`Columns`].
 const FEW: usize = 64;
@@ -426,15 +426,19 @@ impl Outline {
 
     /// Whether `p` lies in the area. Each line looked at takes one of `work`.
     fn holds(&self, p: Point, work: &mut usize) -> bool {
+        self.winding(p, work) != 0
+    }
+
+    /// How often the outline goes around `p`. Each line looked at takes one of `work`.
+    fn winding(&self, p: Point, work: &mut usize) -> i32 {
         if !self.bounds.is_some_and(|b| meet(b, Rect::from_points(p, p))) {
-            return false;
+            return 0;
         }
-        let winding: i32 = match &self.cells {
+        match &self.cells {
             Some(cells) => cells.winding(p, &self.lines, work),
             None if spend(work, self.lines.len()) => self.lines.iter().map(|l| to_the_right((l.a, l.b), p)).sum(),
             None => 0,
-        };
-        winding != 0
+        }
     }
 
     /// Whether a line of the outline comes near `window`. Each line looked at takes one of `work`.
@@ -451,6 +455,49 @@ impl Outline {
         let Some(c) = self.curves.get(curve) else { return Default::default() };
         let d = c.direction(t);
         (c.cubic.eval(t), Vec2::new(d.y, -d.x) * self.outward)
+    }
+}
+
+/// The outline of a clipping path, to find the art that lies wholly outside or inside it.
+pub(super) struct ClipReach(Outline);
+
+impl ClipReach {
+    /// The outline of `path`, whose lines are taken from `most_lines`. `None` when it takes more or has
+    /// none.
+    pub(super) fn new(path: &PathData, most_lines: &mut usize) -> Option<Self> {
+        let outline = Outline::new(path, *most_lines).filter(|outline| !outline.lines.is_empty())?;
+        *most_lines = most_lines.saturating_sub(outline.lines.len());
+        Some(Self(outline))
+    }
+
+    /// Whether all of `r` lies outside the clipping path, whatever its fill rule, and further from it
+    /// than the outlines can be off. Each line looked at takes one of `work`: `false` when that runs out.
+    pub(super) fn misses(&self, r: Rect, work: &mut usize) -> bool {
+        if !self.0.bounds.is_some_and(|b| meet(b, r.inflate(CLOSE, CLOSE))) {
+            return true;
+        }
+        let outside = !self.crosses(r, work) && !self.0.holds(r.center(), work);
+        outside && *work > 0
+    }
+
+    /// Whether all of `r` lies inside the clipping path by its fill rule `rule`, and further from its
+    /// outline than that can be off.
+    pub(super) fn surrounds(&self, r: Rect, rule: FillRule) -> bool {
+        let mut work = usize::MAX;
+        let inside = |winding: i32| if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+        !self.crosses(r, &mut work) && inside(self.0.winding(r.center(), &mut work))
+    }
+
+    /// Whether a line of the outline comes as near `r` as the outlines can be off, or lies in it.
+    fn crosses(&self, r: Rect, work: &mut usize) -> bool {
+        let Self(outline) = self;
+        let window = r.inflate(CLOSE, CLOSE);
+        let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
+        let crosses = |l: &Line| meet(window, Rect::from_points(l.a, l.b)) && within((l.a, l.b), &corners, CLOSE);
+        match &outline.cells {
+            Some(cells) => cells.near(window, work).into_iter().filter_map(|i| outline.lines.get(i)).any(crosses),
+            None => spend(work, outline.lines.len()) && outline.lines.iter().any(crosses),
+        }
     }
 }
 
@@ -940,6 +987,12 @@ struct Ahead {
     own: Vec<Own>,
 }
 
+/// Where a line of an area can be nearer than the reach to what the area gains from `r`, in any
+/// direction.
+fn around(r: Rect) -> Rect {
+    r.inflate(2.0 * REACH, 2.0 * REACH)
+}
+
 /// The `walls` that meet `window`.
 fn meeting(walls: &[(Point, Point)], window: Rect, work: &mut usize) -> Vec<(Point, Point)> {
     spend(work, walls.len());
@@ -1007,7 +1060,7 @@ impl Outline {
     /// away from it, and as it is where it can't.
     fn strips(&self, e: &Edge, gap: f64, walls: &Walls, work: &mut usize, pieces: &mut Vec<Piece>) {
         let r = Rect::from_points(e.a, e.b);
-        let near = Ahead { walls: walls.near(r, work), own: self.own(e.contour, e.line, r, work) };
+        let near = Ahead { walls: walls.near(r, work), own: self.own(e.contour, e.line, self.ahead_of(e), work) };
         let (from, to) = (self.place(e.curve, e.t.0, walls, &near, work), self.place(e.curve, e.t.1, walls, &near, work));
         let mut places = vec![from];
         self.measure(e.curve, from, to, walls, &near, &mut places, work);
@@ -1036,9 +1089,21 @@ impl Outline {
         pieces.extend(strip.map(Piece::Under));
     }
 
-    /// The lines of the outline that can matter for an edge in `r` on line `line` of `contour`.
-    fn own(&self, contour: usize, line: usize, r: Rect, work: &mut usize) -> Vec<Own> {
-        let window = r.inflate(2.0 * REACH, 2.0 * REACH);
+    /// Where a line can be nearer than the reach to what edge `e` gains: [`Own::halfway`] is less than
+    /// the reach only for lines that meet the circle of that radius that touches the edge from outside.
+    fn ahead_of(&self, e: &Edge) -> Rect {
+        /// How far the middles of the circles can be from the line between those at the ends.
+        const BESIDE: f64 = 0.2 * REACH;
+        let ((p, p_out), (q, q_out)) = (self.side(e.curve, e.t.0), self.side(e.curve, e.t.1));
+        if p_out.dot(q_out) < 0.8 {
+            return around(Rect::from_points(e.a, e.b));
+        }
+        let far = REACH + BESIDE;
+        Rect::from_points(p + p_out * REACH, q + q_out * REACH).inflate(far, far)
+    }
+
+    /// The lines of the outline in `window` that can matter for an edge on line `line` of `contour`.
+    fn own(&self, contour: usize, line: usize, window: Rect, work: &mut usize) -> Vec<Own> {
         let lines = self.contours.get(contour).cloned().unwrap_or_default();
         let next = if line + 1 == lines.end { lines.start } else { line + 1 };
         let before = if line == lines.start { lines.end.saturating_sub(1) } else { line - 1 };
@@ -1078,9 +1143,11 @@ impl Outline {
         // what the edge reaches.
         let out = (p + p_out * REACH, q + q_out * REACH);
         spend(work, near.own.len());
+        let window = Rect::from_points(out.0, out.1).inflate(FREE, FREE);
+        let nearer = |o: &Own| meet(window, Rect::from_points(o.a, o.b)) && apart((o.a, o.b), out) < FREE;
         let near = Ahead {
             walls: if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) },
-            own: near.own.iter().copied().filter(|o| apart((o.a, o.b), out) < FREE).collect(),
+            own: near.own.iter().copied().filter(nearer).collect(),
         };
         let even = length <= STEP && (from.depth - to.depth).abs() <= STEP / 4.0;
         if (near.walls.is_empty() && near.own.is_empty()) || base <= FINE || *work == 0 || even {
@@ -1100,7 +1167,7 @@ impl Outline {
             return Corner::None;
         }
         let r = Rect::from_points(p, p);
-        let (near, own) = (walls.near(r, work), self.own(contour, a.line, r, work));
+        let (near, own) = (walls.near(r, work), self.own(contour, a.line, around(r), work));
         spend(work, near.len() + own.len());
         // Either way round is the same where the outline turns right back.
         if turn * self.outward > 0.0 || turn.abs() > std::f64::consts::PI - 1e-6 {
@@ -1125,7 +1192,7 @@ impl Outline {
         // What the two gain up to there, which can be further from the corner than the reach.
         let gained = [p, end - from * REACH, end, end - to * REACH];
         let r = gained.iter().skip(1).fold(r, |r, q| r.union_pt(*q));
-        let (near, own) = (walls.near(r, work), self.own(contour, a.line, r, work));
+        let (near, own) = (walls.near(r, work), self.own(contour, a.line, around(r), work));
         spend(work, near.len() + own.len());
         if near.iter().all(|w| !within(*w, &gained, walls.margin)) && own.iter().all(|o| beside(end, o.a, o.b) > REACH - 2.0 * FLAT) {
             return Corner::At(end, along);
@@ -1280,6 +1347,51 @@ mod tests {
             assert_eq!(near(Rect::new(495.0, 5.0, 515.0, 15.0)), [49, 50, 51, 101], "down {down}");
             assert_eq!(near(Rect::new(495.0, 5.0, 515.0, 8.0)), [49, 50, 51], "down {down}");
             assert!(near(Rect::new(2000.0, 5.0, 2010.0, 8.0)).is_empty(), "down {down}");
+        }
+    }
+
+    /// An edge goes as far with the lines ahead of it as with those all around it, and looks at less
+    /// than three quarters of them: dots close together, dots smaller than the reach and a narrow bent shape.
+    #[test]
+    fn an_edge_looks_at_the_lines_ahead_of_it() {
+        let dots = |r: f64, step: f64, hole: bool| {
+            let dot = |i: i32| {
+                let (x, y) = (step * f64::from(i % 6), step * f64::from(i / 6));
+                let mut dot = shapes::ellipse(Rect::new(x - r, y - r, x + r, y + r));
+                if hole {
+                    dot.reverse();
+                }
+                dot.subpaths
+            };
+            (0..36).flat_map(dot).collect::<Vec<_>>()
+        };
+        let back = shapes::rectangle(Rect::new(-3.0, -3.0, 18.0, 18.0)).subpaths;
+        let bent = [(0.0, 0.0), (30.0, 0.0), (30.0, 0.8), (1.0, 1.0), (28.0, 2.2), (27.0, 3.0), (0.0, 1.5)].map(Point::from);
+        for (what, subpaths) in [
+            ("holes", back.into_iter().chain(dots(0.9, 3.0, true)).collect()),
+            ("dots", dots(0.4, 1.1, false)),
+            ("a bent shape", vec![SubPath::polyline(&bent, true)]),
+        ] {
+            let outline = Outline::new(&PathData::new(subpaths), MAX_LINES).unwrap();
+            let (mut ahead, mut all, mut near) = (0, 0, 0);
+            for (contour, lines) in outline.contours.iter().enumerate() {
+                for line in lines.clone() {
+                    let l = &outline.lines[line];
+                    let edge = Edge { contour, line, curve: l.curve, t: l.t, a: l.a, b: l.b, beyond: None };
+                    let work = &mut 1_000_000;
+                    let few = outline.own(contour, line, outline.ahead_of(&edge), work);
+                    let many = outline.own(contour, line, around(Rect::from_points(l.a, l.b)), work);
+                    (ahead, all) = (ahead + few.len(), all + many.len());
+                    for i in 0..=8 {
+                        let (p, out) = outline.side(l.curve, l.t.0 + (l.t.1 - l.t.0) * f64::from(i) / 8.0);
+                        let depth = |own: &[Own]| own.iter().map(|o| o.halfway(p, out)).fold(REACH, f64::min);
+                        assert_eq!(depth(&few), depth(&many), "{what}, line {line} at {p:?}");
+                        near += usize::from(depth(&many) < REACH);
+                    }
+                }
+            }
+            assert!(near > 0, "{what}: some edges come near others");
+            assert!(4 * ahead < 3 * all, "{what}: {ahead} lines of {all}");
         }
     }
 
@@ -1547,5 +1659,32 @@ mod tests {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut areas = Areas::new([(&path, 0), (&square, 0)].into_iter(), 0, 0.25);
         assert!(areas.extended(0, &path, &mut 1_000_000).is_none());
+    }
+
+    /// A path that goes twice around an area has a hole there by the even-odd rule. Its lines are taken
+    /// from the most there can be.
+    #[test]
+    fn a_clipping_path_surrounds_an_area_by_its_fill_rule() {
+        let twice = |around: usize| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            for size in [30.0, 20.0].into_iter().take(around) {
+                [(size, 0.0), (size, size), (0.0, size), (0.0, 0.0)].into_iter().for_each(|p| path.line_to(p));
+            }
+            path.close_path();
+            PathData::from_bezpath(&path)
+        };
+        let inside = Rect::new(5.0, 5.0, 15.0, 15.0);
+        for (around, even_odd) in [(1, true), (2, false)] {
+            let clip = ClipReach::new(&twice(around), &mut 100).unwrap();
+            assert!(clip.surrounds(inside, FillRule::NonZero), "{around}");
+            assert_eq!(clip.surrounds(inside, FillRule::EvenOdd), even_odd, "{around}");
+            assert!(!clip.surrounds(Rect::new(25.0, 25.0, 35.0, 28.0), FillRule::NonZero), "{around}");
+        }
+
+        let mut lines = 6;
+        assert!(ClipReach::new(&twice(1), &mut lines).is_some());
+        assert!(lines < 4, "{lines}");
+        assert!(ClipReach::new(&twice(1), &mut lines).is_none(), "too few lines are left");
     }
 }

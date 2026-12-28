@@ -9,6 +9,7 @@ use vectorcraft_doc::inks::{spot_color, swatch_ink};
 use crate::spots::stops_need_color_mix;
 
 use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
+use super::reach::{CLOSE, ClipReach, meet};
 use super::replaced::{ClipArea, ReplacedArt};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
@@ -648,6 +649,45 @@ impl Builder<'_> {
         extents
     }
 
+    /// Empties the outlines of the shapes that lie wholly outside a clipping path around them, so that
+    /// they do not cut the art under them into regions. The shapes keep their places, and the art
+    /// composites as before. Those that type runs around in the result keep their outlines, and so do
+    /// those left when the operation is canceled or [`HIDING_WORK`] runs out.
+    pub(super) fn leave_out_clipped(&mut self) {
+        let mut work = HIDING_WORK;
+        let mut extents: HashMap<usize, Option<Rect>> = HashMap::new();
+        // The outlines of the clipping paths, for art inside their bounds.
+        let mut clips: HashMap<usize, Option<ClipReach>> = HashMap::new();
+        let mut lines = CLIP_LINES;
+        let mut hidden = vec![];
+        for (i, shape) in self.shapes.iter().enumerate().filter(|(i, _)| !self.wraps[*i]) {
+            let mut clip = self.clip_of[i];
+            let Some(bounds) = shape.path.bounds().filter(|_| clip.is_some()) else { continue };
+            if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
+                break;
+            }
+            while let Some(c) = clip {
+                work = work.saturating_sub(1);
+                let path = &self.shapes[c].path;
+                let extent = *extents.entry(c).or_insert_with(|| path.bounds());
+                let beside = extent.is_some_and(|b| !meet(b.inflate(CLOSE, CLOSE), bounds));
+                let mut misses = || {
+                    let outline = clips.entry(c).or_insert_with(|| ClipReach::new(path, &mut lines));
+                    outline.as_ref().is_some_and(|outline| outline.misses(bounds, &mut work))
+                };
+                if beside || misses() {
+                    hidden.push(i);
+                    break;
+                }
+                clip = self.clip_of[c];
+            }
+        }
+        for i in hidden {
+            self.shapes[i].path = PathData::default();
+            self.gradient_art[i] = false;
+        }
+    }
+
     /// Empties the outlines of the shapes of `elems` (what [`Self::elem`] made of the art) that lie
     /// wholly under one opaque fill, so that they do not cut the art over them into regions. The
     /// shapes keep their places, and the art composites as before. Stops looking when the operation
@@ -801,7 +841,7 @@ impl Builder<'_> {
         if !over_art.contains(&true) {
             return vec![];
         }
-        let silhouette = silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0);
+        let silhouette = silhouette.cloned().unwrap_or_else(|| self.silhouette(elems, 0).0);
         ClipArea::new(silhouette, FillRule::NonZero).cut(self.replaced(&over_art))
     }
 
@@ -830,10 +870,10 @@ impl Builder<'_> {
     /// are not cut by each other as [`po::regions`] cuts them, so art too complex for an
     /// arrangement has a silhouette too. Empty when nothing painted has an area. A canceled
     /// operation leaves shapes out. Also returns the bounds of each outline that can cover more
-    /// than its shape paints ([`Outline::exact`]).
-    pub(super) fn silhouette(&self, elems: &[Elem]) -> (PathData, Vec<PathData>) {
+    /// than its shape paints ([`Outline::exact`]). The shapes before `first` are left out.
+    pub(super) fn silhouette(&self, elems: &[Elem], first: usize) -> (PathData, Vec<PathData>) {
         let paints = self.painting(elems);
-        let shapes = (0..self.shapes.len()).filter(|&i| paints[i]).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
+        let shapes = (first..self.shapes.len()).filter(|&i| paints[i]).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
         let (mut silhouette, mut loose) = (PathData::default(), vec![]);
         for outline in shapes.map(|i| self.outline(i)) {
             if !outline.exact {
@@ -1032,9 +1072,13 @@ impl Builder<'_> {
     }
 }
 
-/// The most work [`Builder::leave_out_hidden`] does for one group, in comparisons of bounds. The
-/// shapes left when it runs out keep their outlines.
+/// The most work [`Builder::leave_out_hidden`] does for one group, in comparisons of bounds, and
+/// [`Builder::leave_out_clipped`], in comparisons with a line. The shapes left when it runs out keep their outlines.
 const HIDING_WORK: usize = 1 << 27;
+
+/// The most lines that the outlines [`Builder::leave_out_clipped`] keeps of the clipping paths of one
+/// group have together. Art inside the bounds of the others keeps its outline.
+const CLIP_LINES: usize = 1 << 21;
 
 /// The comparisons that count as much work as one anchor in the path operations.
 const ANCHOR_WORK: usize = 256;
@@ -2429,7 +2473,7 @@ mod tests {
         ];
         let mut builder = Builder::default();
         let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
-        let (outline, loose) = builder.silhouette(&elems);
+        let (outline, loose) = builder.silhouette(&elems, 0);
         assert!(loose.is_empty(), "every outline follows its shape");
         let outline = outline.to_bezpath();
         for (x, y, painted, what) in [
@@ -2533,7 +2577,7 @@ mod tests {
         let group = Node::new(NodeId(1), NodeKind::Group { children, clip: true });
         let mut builder = Builder::default();
         let elem = builder.elem(&group).unwrap();
-        builder.silhouette(&[elem])
+        builder.silhouette(&[elem], 0)
     }
 
     /// The bars alone have 4 * 1,100 * 1,100 crossing segment pairs, past the intersection budget,
@@ -2720,6 +2764,56 @@ mod tests {
                 assert_eq!(!builder.gradient_extents().is_empty(), painted, "{fill_rule:?}");
             }
         }
+    }
+
+    /// Art wholly outside a clipping path around it, also an outer one, takes no part in the
+    /// arrangement. Art that the path shows a part of and art that type runs around keep their outlines.
+    #[test]
+    fn art_outside_its_clipping_paths_is_left_out() {
+        let look = |fill| Appearance::basic(fill, Paint::None, 0.0);
+        let square =
+            |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 8.0)), look(Paint::solid(Color::BLACK))));
+        let clip = |id: u64, r: Rect| Arc::new(Node::path(NodeId(id), shapes::ellipse(r), look(Paint::None)));
+        let group = |id: u64, children| Node::new(NodeId(id), NodeKind::Group { children, clip: true });
+        let inner = group(10, vec![clip(11, Rect::new(0.0, 0.0, 60.0, 8.0)), square(12, 4.0), square(13, 40.0)]);
+        // The square at 17 is inside the bounds of the outer path, beside its curve.
+        let outer = group(1, vec![clip(2, Rect::new(0.0, 0.0, 24.0, 200.0)), Arc::new(inner), square(3, 17.0), square(4, 90.0)]);
+        let build = || {
+            let mut builder = Builder::default();
+            assert!(builder.elem(&outer).is_some());
+            builder
+        };
+        let (mut builder, mut wraps) = (build(), build());
+        let left = |b: &Builder| -> Vec<f64> {
+            let paints = (0..b.shapes.len()).filter(|&i| b.shapes[i].path.bounds().is_some_and(|r| (r.width() - 8.0).abs() < 1e-6));
+            paints.map(|i| b.shapes[i].path.bounds().unwrap().x0).collect()
+        };
+        assert_eq!(left(&builder), [4.0, 40.0, 17.0, 90.0]);
+        let shapes = builder.shapes.len();
+        wraps.wraps.fill(true);
+
+        builder.leave_out_clipped();
+        wraps.leave_out_clipped();
+
+        assert_eq!(builder.shapes.len(), shapes, "the shapes keep their places");
+        assert_eq!(left(&builder), [4.0], "outside an ellipse's curve or the outer path");
+        assert_eq!(left(&wraps), [4.0, 40.0, 17.0, 90.0], "type runs around these");
+    }
+
+    /// The silhouette of the art from one shape on has no outline of those before it.
+    #[test]
+    fn a_silhouette_leaves_out_the_shapes_before_its_first() {
+        let square = |id: u64, x: f64| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look)
+        };
+        let mut builder = Builder::default();
+        let elems: Vec<Elem> = [square(1, 0.0), square(2, 20.0)].iter().filter_map(|n| builder.elem(n)).collect();
+
+        let bounds = |first: usize| builder.silhouette(&elems, first).0.bounds().unwrap();
+
+        assert_eq!(bounds(0), Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert_eq!(bounds(1), Rect::new(20.0, 0.0, 30.0, 10.0));
     }
 
     /// The outline that type runs around is that of the bars inside the clipping path, without the gaps

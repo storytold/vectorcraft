@@ -136,6 +136,21 @@ fn keeps_process_numbers_tells_which_settings_write_cmyk_as_it_is() {
 }
 
 #[test]
+fn separates_images_as_shown_tells_which_settings_give_rgb_images_the_documents_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let separates = |settings: Value| separates_images_as_shown(&d, &serde_json::from_value(settings).unwrap());
+    let own = cms::active_settings().cmyk;
+    assert!(!separates(json!({})), "images stay in RGB without a conversion");
+    assert!(separates(json!({"output": {"conversion": "destination", "destination": &own}})), "the document's own CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}})), "another CMYK profile");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": SRGB}})), "an RGB destination");
+    assert!(!separates(json!({"output": {"conversion": "destination", "destination": "No Such Profile"}})), "an unusable destination");
+    let mut x1a: PdfSettings = serde_json::from_value(json!({"standard": "pdfX1a"})).unwrap();
+    x1a.compatibility = x1a.standard.version();
+    assert!(separates_images_as_shown(&d, &x1a), "PDF/X-1a converts to the document's inks");
+}
+
+#[test]
 fn printing_tells_which_jobs_keep_process_numbers_and_spot_plates() {
     let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
     let mut set = PrintSettings::default();
