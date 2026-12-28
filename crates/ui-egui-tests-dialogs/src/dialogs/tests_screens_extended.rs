@@ -544,7 +544,7 @@ fn the_controls_of_the_options_pane_start_at_one_edge() {
     };
     let options = [("Export Preset:", Role::COMBO_BOX), ("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Name:", Role::TEXT_INPUT)];
     let pdf = [("Format:", Role::COMBO_BOX), ("PDF Preset:", Role::COMBO_BOX)];
-    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing:", Role::COMBO_BOX)];
+    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing", Role::COMBO_BOX)];
     for (settings, controls) in [("", &options[..]), ("pdf", &pdf[..]), ("png", &png[..])] {
         let lefts = lefts(settings, controls);
         let first = lefts[0];

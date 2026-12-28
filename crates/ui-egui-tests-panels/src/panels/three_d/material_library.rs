@@ -23,7 +23,7 @@ mod tests {
             panel.room(egui::vec2(width, 2400.0));
             panel.frame();
             panel.frame();
-            ["Matte", "Plastic"].map(|name| panel.rect_role(name, Role::LIST_BOX_OPTION))
+            ["Matte", "Plastic"].map(|name| panel.rect_role(name, Role::LIST_ITEM))
         };
         let [matte, plastic] = tiles(250.0);
         assert!(matte.right() <= plastic.left() && matte.top() == plastic.top(), "two tiles share a line: {matte:?} {plastic:?}");

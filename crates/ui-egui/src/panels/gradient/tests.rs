@@ -1770,6 +1770,20 @@ fn a_restored_location_stop_is_announced() {
     assert!(!rig.app().ui.gradient_panel.location_restored, "drawing consumes the notification once");
 }
 
+/// A stop lost while the panel was closed is announced when the panel opens: its first pass measures the panel before
+/// it draws it, and the measuring run leaves the notification to the drawing one.
+#[test]
+fn a_stop_lost_with_the_panel_closed_is_announced_when_it_opens() {
+    let app = lost_in_a_joined_preview(four_stops(), 1, moved_and_recolored());
+    assert!(app.ui.gradient_panel.location_lost, "the loss waits for a panel pass");
+    let rig = Rig::new(app);
+    let message = tl!("The stop was changed by another edit. No stop is selected.");
+    let tree = rig.fixture.tree();
+    let said = |key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message);
+    assert!(tree.keys().into_iter().any(said), "the lost stop is announced");
+    assert!(!rig.app().ui.gradient_panel.location_lost, "drawing consumes the notification once");
+}
+
 /// Removing a Location gesture that joined another edit's preview keeps the original selection until that preview
 /// ends: canceling it keeps the original stop, and committing it selects the moved stop.
 #[test]

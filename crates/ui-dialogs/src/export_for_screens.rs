@@ -1207,6 +1207,9 @@ impl ExportForScreensDialog {
         if only_3d && !text(fields, "__settings").is_empty() {
             fields.insert("__settings".into(), json!(""));
         }
+        // Save Preset… shows the name's row from the next pass on: this pass measured the pane without it, and would
+        // cut the row off.
+        let naming = fields.contains_key("__savePreset");
         // The labeled rows share one label column, and the check boxes among them start where the controls do.
         let labeled = || FieldGroup::new(tl!("Export Settings"));
         if settings_shown(fields) {
@@ -1220,13 +1223,16 @@ impl ExportForScreensDialog {
         } else if self.extended {
             labeled().show(ui, |ui, _| {
                 self.place_options(ui, fields, only_3d);
-                self.format_options(ui, fields, only_3d);
+                self.format_options(ui, fields, only_3d, naming);
             });
         } else {
             // Without the Folders list no row of Export to has a label beside it: its check boxes and Scale and Format
             // stay at the pane's edge.
             self.place_options(ui, fields, only_3d);
-            labeled().show(ui, |ui, _| self.format_options(ui, fields, only_3d));
+            labeled().show(ui, |ui, _| self.format_options(ui, fields, only_3d, naming));
+        }
+        if !naming && fields.contains_key("__savePreset") {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -1249,9 +1255,9 @@ impl ExportForScreensDialog {
         crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended, off));
     }
 
-    /// Export PDFs As, the Preset list (with More Options), the format rows and Save Preset's name. The Preset list and
-    /// the format rows are disabled while `only_3d`: only 3D assets are checked.
-    fn format_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
+    /// Export PDFs As, the Preset list (with More Options), the format rows and, while `naming`, Save Preset's name. The
+    /// Preset list and the format rows are disabled while `only_3d`: only 3D assets are checked.
+    fn format_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool, naming: bool) {
         let off = only_3d.then(asset_export::only_3d_reason);
         pdf_mode(ui, fields);
         if self.extended {
@@ -1265,7 +1271,7 @@ impl ExportForScreensDialog {
             }
         };
         screen_formats::rows(ui, fields, Some(&mut menu), off);
-        let saved = screen_formats::save_preset_row(ui, fields, &mut self.focus_preset_name);
+        let saved = if naming { screen_formats::save_preset_row(ui, fields, &mut self.focus_preset_name) } else { None };
         if let Some(pick) = picked.or(saved) {
             self.pending = Some(pick);
         }

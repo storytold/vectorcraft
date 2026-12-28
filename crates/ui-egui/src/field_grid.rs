@@ -10,6 +10,7 @@ use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::env::Env;
 use craft::ui::text::TextField;
 
 #[cfg(test)]
@@ -35,9 +36,12 @@ pub(crate) fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, fields: im
 }
 
 /// The fields that `fields` shows, in two columns from left to right. The columns share the width equally where both have
-/// room for their widest field, and the fields stand one under the other where the two columns do not fit.
+/// room for their widest field, and the fields stand one under the other where the two columns do not fit. A field that
+/// fills its column gives the grid no least width, so each column also has the theme's width of a number field.
 pub(crate) fn halves(ui: &mut egui::Ui, key: impl egui::AsIdSalt, fields: impl FnMut(&mut egui::Ui)) {
-    columns_of(ui, &FIELD_PAIR, key, fields);
+    let number = Env::of(ui).tokens.size.length.number.md;
+    let columns = if ui.available_width() < 2. * number { 1 } else { 2 };
+    columns_of(ui, &FIELD_PAIR[..columns], key, fields);
 }
 
 /// The fields that `fields` shows, in `columns`, each at the top of its place.
