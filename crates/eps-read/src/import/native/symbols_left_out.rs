@@ -1809,7 +1809,7 @@ mod tests {
         }
         let mut doc = with_an_instance(true);
         let art = instance(&mut doc, "Bad");
-        let waiting = Waiting { art: vec![&art], ..waiting() };
+        let waiting = Waiting { art: vec![(art.id, &art)], ..waiting() };
         let left = LeftOut::take(&mut doc, bad(), &BTreeSet::new(), vec![], &waiting, false);
         assert_eq!(left.err(), Some(SYMBOL_TYPE_UNREAD), "art that waits");
     }
