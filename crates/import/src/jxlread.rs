@@ -46,7 +46,8 @@ const DECODER_BUFFERS: u64 = 16;
 /// copy the pixels are rendered with.
 const PROFILE_BUFFERS: u64 = 4;
 
-const TRUNCATED: &str = "the JPEG XL file is cut short";
+/// The error for a file that ends before its first frame does.
+pub(super) const TRUNCATED: &str = "the JPEG XL file is cut short";
 
 /// Is `bytes` a JPEG XL image (a bare codestream or a container)?
 pub fn is_jxl(bytes: &[u8]) -> bool {

@@ -1272,8 +1272,9 @@ can't start that copy, the call answers with an error; open VectorCraft yourself
 `--env=VECTORCRAFT_CONFIG_DIR=…`, give the absolute path of a folder that is the same one in every sandbox, not
 one in `/tmp`: the tool passes the value on to the copy it opens, which runs in a sandbox of its own. On Windows,
 a client that ends the tool's process tree when it closes also ends a window the tool opened while
-`VECTORCRAFT_CONFIG_DIR` was set. Open VectorCraft yourself to keep it open. See
-[Agents in the open window](#agents-in-the-open-window).
+`VECTORCRAFT_CONFIG_DIR` was set. Open VectorCraft yourself to keep it open. With a client from the Microsoft
+Store, use a folder outside `%APPDATA%`: Windows puts files that such a client's window creates there in the
+client's own package. See [Agents in the open window](#agents-in-the-open-window).
 
 ### Without a window
 

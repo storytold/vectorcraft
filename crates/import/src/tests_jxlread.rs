@@ -1,6 +1,6 @@
 //! JPEG XL images: alpha, the color conversion, the output profile and the boxes read.
 
-use super::jxlread::{Feed, Part, ToSrgb, decode, oriented_resolution, output_profile, pixel_parts, to_rgba, wide_header};
+use super::jxlread::{Feed, Part, TRUNCATED, ToSrgb, decode, oriented_resolution, output_profile, pixel_parts, to_rgba, wide_header};
 use super::load::RasterImage;
 use vectorcraft_doc::source::Source;
 use zune_core::bit_depth::BitDepth;
@@ -142,6 +142,22 @@ fn a_partial_codestream_header_can_cross_the_first_read_boundary() {
         }
         assert_eq!(decode(&file, 1 << 24).unwrap(), want, "a 64-bit size: {wide}");
     }
+}
+
+#[test]
+fn a_cut_off_wide_box_decodes_only_with_a_complete_image() {
+    let bare = rgba8();
+    let mut file = container(&[]);
+    file.truncate(32);
+    file.extend(b"\0\0\0\x01jxlc");
+    file.extend((1u64 << 40).to_be_bytes());
+    file.extend(&bare);
+
+    let (pixels, _, _) = decode(&file, 1 << 20).unwrap();
+    assert_eq!(pixels.pixels().map(|p| p.0).collect::<Vec<_>>(), RGBA);
+
+    file.truncate(file.len() - bare.len() / 2);
+    assert_eq!(decode(&file, 1 << 20).unwrap_err(), TRUNCATED);
 }
 
 #[test]

@@ -17,7 +17,7 @@ const PACKAGES: &[(&str, &str, &str)] = &[
     ("hayro-jbig2", "0.3.0", REV),
     ("hayro-cmap", "0.1.0", REV),
     ("hayro-postscript", "0.1.0", REV),
-    // The JPEG XL decoder whose memory limit counts every buffer (Cargo.toml).
+    // The patched JPEG XL decoder also counts ICC profiles, splines, patches and noise toward its memory limit.
     ("jxl-color", "0.11.0", REV),
     ("jxl-frame", "0.13.3", REV),
     ("jxl-oxide", "0.12.6", REV),

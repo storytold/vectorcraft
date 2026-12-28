@@ -1348,10 +1348,11 @@ mod tests {
         let ctx = crate::testing::ui_context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 400.0));
         let mut gap = 0.0;
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             gap = Gap::Row.points(ui);
             print_jobs(ui, &jobs);
         });
+        out.textures_delta.clear();
         let shapes = crate::testing::labels::painted_shapes(&out.shapes);
         let text = |label: &str| {
             shapes
