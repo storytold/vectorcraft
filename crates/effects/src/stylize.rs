@@ -244,6 +244,7 @@ pub(crate) fn scribble_within(path: &PathData, b: Rect, p: &Value, join_work: u6
     let mut chains: Vec<Chain> = vec![];
     let edges = polys.iter().map(|pl| pl.len().saturating_sub(1) as u64).sum::<u64>().max(1);
     let mut join_work = join_work;
+    let mut visits = MAX_JOIN_TESTS;
     // The chains the previous row ended on (the only ones a span can join), in the order they were made.
     let mut last: Vec<usize> = vec![];
     let mut row = 0u64;
@@ -279,13 +280,21 @@ pub(crate) fn scribble_within(path: &PathData, b: Rect, p: &Value, join_work: u6
             let mut pick = None;
             let mut best = f64::INFINITY;
             for &k in &last {
-                let Some(left) = join_work.checked_sub(edges) else { break };
-                join_work = left;
+                let Some(left) = visits.checked_sub(1) else {
+                    crate::note_incomplete_effect();
+                    break;
+                };
+                visits = left;
                 let c = &chains[k];
                 let distance = (c.end - start).hypot();
                 if c.row == row || distance >= best {
                     continue;
                 }
+                let Some(left) = join_work.checked_sub(edges) else {
+                    crate::note_incomplete_effect();
+                    break;
+                };
+                join_work = left;
                 let n = c.pts.len();
                 if !join_crosses_outline(
                     [c.pts[n - 2], c.end, start, end],
@@ -364,6 +373,17 @@ fn varied_curves(pts: &[Point], bends: &[f64], curviness: f64, variation: f64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_omitted_join_makes_the_effect_incomplete() {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let path = shapes::rectangle(b);
+        let run = |spacing| {
+            crate::try_whole_effects(|| scribble_within(&path, b, &json!({"angle":0,"spacing":spacing,"spacingVariation":0,"overlapVariation":0}), 0))
+        };
+        assert!(run(100).is_ok());
+        assert!(run(10).is_err());
+    }
 
     #[test]
     fn a_curved_connector_can_cross_where_its_chord_is_clear() {
