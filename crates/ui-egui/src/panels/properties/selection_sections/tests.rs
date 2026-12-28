@@ -313,15 +313,14 @@ fn more_align_options_sets_how_align_measures() {
 }
 
 /// Show Panel in the menu of More Align options shows the Align panel, which has the rest of the Align controls, and
-/// leaves it shown when it already floats.
+/// leaves it shown when its flyout is open or it already floats. A panel closed with its tab group comes back with it.
 #[test]
 fn more_align_options_shows_the_align_panel() {
     let mut panel = one_rectangle();
-    if crate::panel_docking::visible(&panel.app(), "align") {
-        panel.app().run("window.panel.close", json!({"panel": "align"})).unwrap();
-        panel.frame();
-    }
-    assert!(!crate::panel_docking::visible(&panel.app(), "align"));
+    panel.app().run("window.workspace", json!({"name": "Layout"})).unwrap();
+    panel.app().ui.open_panel = None;
+    panel.frame();
+    assert!(!crate::panel_docking::visible(&panel.app(), "align"), "its flyout is closed");
     let show = |panel: &mut Panel| {
         panel.click("More Align options");
         panel.click_menu_item("Show Panel");
@@ -329,7 +328,17 @@ fn more_align_options_shows_the_align_panel() {
         let app = panel.app();
         assert!(crate::panel_docking::visible(&app, "align"), "{}", app.ui.status);
     };
+    for _ in 0..2 {
+        show(&mut panel);
+        assert_eq!(panel.app().ui.open_panel.as_deref(), Some("align"), "its flyout is open");
+    }
+    // Closed with its tab group, it comes back with the group's other tabs.
+    crate::panel_docking::hide_group(&mut panel.app(), "align").unwrap();
+    let group = panel.app().ui.docking_hidden_groups.last().cloned().unwrap();
+    assert!(group.len() > 1, "Align shares its group: {group:?}");
+    assert_eq!(group.iter().find(|id| crate::panel_docking::open(&panel.app().ui, id)), None, "the group is closed");
     show(&mut panel);
+    assert_eq!(group.iter().find(|id| !crate::panel_docking::open(&panel.app().ui, id)), None, "the whole group is back");
     panel.app().run("window.panel.float", json!({"panel": "align"})).unwrap();
     panel.frame();
     show(&mut panel);

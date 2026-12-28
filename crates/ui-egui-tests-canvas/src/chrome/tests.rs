@@ -4239,7 +4239,8 @@ fn the_control_bar_align_to_menu_chooses_what_align_aligns_to() {
 }
 
 /// Below the choices, the Control bar's Align To menu has the Align panel's rows that change how Align measures objects.
-/// Each is checked while its preference is on, and a pick turns it on.
+/// Each is checked while its preference is on, and a pick turns it on or off. With the Artboard tool chosen the menu
+/// has the choices alone.
 #[test]
 fn the_control_bar_align_to_menu_sets_how_align_measures() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -4251,26 +4252,35 @@ fn the_control_bar_align_to_menu_sets_how_align_measures() {
         let opener = bar.settle().named("Align To:");
         bar.click_on(&opener).settle();
     };
-    let checked = |bar: &mut Shown, name: &str| {
-        let row = bar.named(name);
-        bar.checked(&row)
+    let on = |bar: &Shown| {
+        let app = bar.app();
+        let prefs = &app.session.prefs;
+        [prefs.use_preview_bounds, prefs.align_optical_centers, prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area]
     };
     open(&mut bar);
     let (last_choice, first_row) = (bar.named("Align to Artboard").rect, bar.named("Use Preview Bounds").rect);
     assert!(last_choice.bottom() < first_row.top(), "the choices come first");
-    assert!(!checked(&mut bar, "Use Preview Bounds") && !checked(&mut bar, "Align by Optical Center"));
-    bar.click("Align to Glyph Bounds").settle();
-    assert!(!checked(&mut bar, "Point Text") && !checked(&mut bar, "Area Text"));
-    bar.click("Point Text").settle();
-    {
-        let app = bar.app();
-        let prefs = &app.session.prefs;
-        assert_eq!((prefs.align_glyph_bounds_point, prefs.align_glyph_bounds_area), (true, false), "{}", app.ui.status);
+    bar.key(egui::Key::Escape);
+    let rows = [("Use Preview Bounds", false), ("Align by Optical Center", false), ("Point Text", true), ("Area Text", true)];
+    for (i, (name, submenu)) in rows.into_iter().enumerate() {
+        for was_on in [false, true] {
+            open(&mut bar);
+            if submenu {
+                bar.click("Align to Glyph Bounds").settle();
+            }
+            let row = bar.named(name);
+            assert_eq!(bar.tree().toggled_of(row.node), Some(Mixed::Same(was_on)), "{name} checked");
+            bar.click_on(&row).settle();
+            let mut expected = [false; 4];
+            expected[i] = !was_on;
+            assert_eq!(on(&bar), expected, "{name} changes its preference alone");
+            assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+        }
     }
-    assert!(bar.find("Align to Artboard").is_none(), "the menu closes");
+    // The Artboard tool's buttons align artboards, which none of the rows changes.
+    bar.app().select_tool("artboard");
     open(&mut bar);
-    bar.click("Align to Glyph Bounds").settle();
-    assert!(checked(&mut bar, "Point Text") && !checked(&mut bar, "Area Text"));
+    assert!(bar.find("Align to Artboard").is_some() && bar.find("Use Preview Bounds").is_none(), "the choices alone");
 }
 
 /// What the latest frame paints in the Control bar's Style field.

@@ -899,7 +899,8 @@ fields measure visual bounds.
 Align to Glyph Bounds: the Align panel flyout's Align to Glyph Bounds submenu shows and toggles the
 `alignGlyphBoundsPoint` (Point Text) and `alignGlyphBoundsArea` (Area Text) preferences (`prefs.set`), checked while on.
 The Control bar's Align To menu and the menu of More Align options (…) in the Properties panel also have Use Preview
-Bounds, Align by Optical Center and Align to Glyph Bounds. The Properties menu's Show Panel shows the Align panel.
+Bounds, Align by Optical Center and Align to Glyph Bounds, which the Align To menu leaves out while the Artboard tool is
+chosen. The Properties menu's Show Panel shows the Align panel.
 
 Measure Type by Glyph Bounds: the Transform panel menu's Measure Type by Glyph Bounds item shows and toggles the
 `typeGlyphBounds` preference (`prefs.set`), checked while on; while it is on, the bounding box and the Transform
