@@ -4,6 +4,8 @@
 //! `Text::new(caption).show(ui);` is such a caption when the next statement that uses the same `ui` gives the
 //! same caption to a control: `TextField::new(caption, …)`, `Slider::new(…).label(caption)` or a function that
 //! shows one, `number_field(ui, caption, …)`. A colon at the end of one of the two captions makes no difference.
+//! The control can also go into a local first (`let field = TextField::new(caption, …);`), when that statement
+//! shows the local or one that is made from it.
 //!
 //! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
 //! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
@@ -15,8 +17,9 @@
 use super::double_borrow::has_left;
 use super::flow::{arguments, path_start, plain_let, receiver};
 use super::{
-    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_ident, matching,
-    name_at, norm, norm_words, shadow_binding, skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, turbofish_head, words,
+    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_assignment,
+    is_ident, let_pattern_end, matching, name_at, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
 /// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
@@ -95,6 +98,9 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
     let caption = caption_text(&m[from..to], &src[from..to])?;
     let (ui, end) = shown_on(m, new)?;
     let code = &m[..matching(m, enclosing_block(m, new)?.0)?];
+    let captioned = |from: usize, to: usize| (from..to).any(|open| code[open] == b'(' && gives_caption(code, src, open, &ui, &caption));
+    // The locals that hold a control with the caption and are not shown yet.
+    let mut controls: Vec<String> = Vec::new();
     let mut from = end + 1;
     loop {
         from = stamp_after_attrs(code, from, code.len());
@@ -103,10 +109,60 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
         }
         let to = block_statement_close(code, from).unwrap_or_else(|| statement_end(code, from));
         if !words(code, ui.as_bytes(), from, to).is_empty() {
-            return Some((from..to).any(|open| code[open] == b'(' && gives_caption(code, src, open, &ui, &caption)));
+            return Some(captioned(from, to) || controls.iter().any(|control| shows(code, (from, to), &ui, control)));
         }
+        bind_control(code, (from, to), &mut controls, &captioned);
         from = to + 1;
     }
+}
+
+/// Reads the statement `m[from..to]` into `controls`, the names of the locals that hold a control with the caption,
+/// when it is a `let` or an assignment to a local: its value makes such a control (`captioned`) or is made from one
+/// (`field.enabled(on)`, `off_for(field, on)`). A statement that gives one of the names another value takes it out.
+fn bind_control(m: &[u8], (from, to): (usize, usize), controls: &mut Vec<String>, captioned: &dyn Fn(usize, usize) -> bool) {
+    let (word, word_end) = name_at(m, from);
+    let is_let = &m[word..word_end] == b"let";
+    let equals = if is_let { let_pattern_end(m, word_end) } else { skip_ws(m, word_end) };
+    let bound = if is_let {
+        plain_let(m, word)
+    } else if word_end > word && is_assignment(m, equals) {
+        Some((String::from_utf8_lossy(&m[word..word_end]).into_owned(), (equals + 1, to)))
+    } else {
+        return;
+    };
+    let bound = bound.filter(|&(_, (from, to))| captioned(from, to) || controls.iter().any(|control| has_local(m, (from, to), control)));
+    let is_rebound =
+        |control: &str| if is_let { pattern_binds(m, control.as_bytes(), word_end, equals) } else { control.as_bytes() == &m[word..word_end] };
+    controls.retain(|control| !is_rebound(control));
+    controls.extend(bound.map(|(name, _)| name));
+}
+
+/// Whether a call in the statement `m[from..to]` puts the local `control` on `ui`: `control.show(ui)`,
+/// `off_for(control, on).show(ui)`, `show_field(ui, control)` or `ui.add(control)`. `control.measure_in(ui, …)` and
+/// other methods whose name starts with `measure` draw nothing.
+fn shows(m: &[u8], (from, to): (usize, usize), ui: &str, control: &str) -> bool {
+    (from..to).filter(|&open| m[open] == b'(').any(|open| {
+        let head = turbofish_head(m[..open].trim_ascii_end());
+        let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        if name == head.len() || head[name..].starts_with(b"measure") {
+            return false;
+        }
+        let mut parts = arguments(m, name);
+        if m[..name].trim_ascii_end().ends_with(b".") {
+            parts.push(receiver(m, name));
+        }
+        parts.iter().any(|&(from, to)| place_name(&m[from..to]).as_deref() == Some(ui)) && parts.iter().any(|&part| has_local(m, part, control))
+    })
+}
+
+/// Whether `m[from..to]` uses the local `name`: a field, a method, a function or a module of that name is none.
+fn has_local(m: &[u8], (from, to): (usize, usize), name: &str) -> bool {
+    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
+        let after = m[at + name.len()..to].trim_ascii_start();
+        let before = m[..at].trim_ascii_end();
+        let is_field = before.ends_with(b".") && !before.ends_with(b"..");
+        !is_field && !before.ends_with(b"::") && !after.starts_with(b":")
+    })
 }
 
 /// The name of the `ui` that the widget made by the `new` at `new` is shown on, and the `;` that ends its
@@ -267,6 +323,40 @@ mod tests {
         }
         assert_eq!(lines("let on = true;\n#[cfg(windows)]\nText::new(a).show(ui);\n#[cfg(windows)]\nTextField::new(a, bind).show(ui);"), [3]);
         assert_eq!(lines("show_in(ui, |ui| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});"), [2]);
+    }
+
+    #[test]
+    fn a_caption_before_a_control_in_a_local_is_found() {
+        for after in [
+            "let field = TextField::new(a, bind);\nfield.show(ui);",
+            "let value = read();\nlet mut field: TextField<'_> = TextField::new(a, bind).id_salt(\"a\");\nlet out = off_for(field, on).show(ui);",
+            "let field = TextField::new(a, bind);\nlet field = field.enabled(on);\nif let Some(text) = field.show(ui).value() { save(text); }",
+            "let field = TextField::new(a, bind);\nlet narrow = if on { field.sizing(fill) } else { field };\nRow::new().show(ui, |ui, _| narrow.show(ui));",
+            "let field = TextField::new(a, bind);\nshow_field(&mut *ui, field);",
+            "let field = TextField::new(a, bind);\nui.add(field);",
+            "let mut field = TextField::new(a, bind);\nfield = field.enabled(on);\nfield.show(ui);",
+            "let field;\nfield = TextField::new(a, bind);\nfield.show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
+        }
+    }
+
+    #[test]
+    fn a_local_that_is_not_the_next_control_does_not_count() {
+        for after in [
+            "let field = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nui.separator();\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nkeep(field);\nother.field.show(ui);",
+            "let field = TextField::new(a, bind);\nlet field = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nlet Some((field, _)) = other() else { return };\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nannounce(ui.ctx(), field);",
+            "let field = TextField::new(a, bind);\nlet row = Entry { field: 1 };\nrow.show(ui);",
+            "let mut field = TextField::new(a, bind);\nfield = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nlet size = field.measure_in(ui, Proposal::Ideal);",
+            "let id = Id::new(a);\nTextField::new(b, bind).id(id).show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
+        }
     }
 
     #[test]

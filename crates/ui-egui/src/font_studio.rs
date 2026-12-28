@@ -9,8 +9,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth,
-    announce,
+    Bind, ColumnSpec, Entry, FieldLayout, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+    WrapWidth, announce,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
@@ -531,9 +531,8 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
             studio.metric_link_source_kind = Some(wide_select(ui, tr("Source metric"), &source, &entries).unwrap_or(source));
         });
         field_pair(ui, "metric-link-amounts", |ui| {
-            field_cell(ui, "scale", |ui| {
-                let label = tr("Scale");
-                Text::new(label).show(ui);
+            let label = tr("Scale");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
                 let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
                 // A step is a twentieth; a typed scale keeps its decimals.
                 let field = NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05);
@@ -541,8 +540,9 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                 // An emptied field keeps the scale.
                 studio.metric_link_scale = scale.or(studio.metric_link_scale);
             });
-            field_cell(ui, "offset", |ui| {
-                captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
+            let label = tr("Offset");
+            Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+                number_field(ui, label, &mut studio.metric_link_offset, -16000..=16000);
             });
         });
         list_row(ui, "metric-link-buttons", |ui| {
