@@ -4881,9 +4881,9 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
         clip.set_clipping_path(true);
         let mut art = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
 
-        assert_eq!(brush_has_knockout(&art, &plate), knocks_out);
+        assert_eq!(brush_has_knockout(&art, &|paint: &Paint| plate.discards_white(paint)), knocks_out);
         if knocks_out {
-            darken_brush_paints(&mut art, &plate);
+            darken_brush_paints(&mut art, &|paint: &Paint| plate.discards_white(paint));
             let frame = art.children().unwrap()[0].clip_paint().background.unwrap();
             let blend = |paint: &Paint| if plate.discards_white(paint) { BlendMode::Normal } else { BlendMode::Darken };
             assert_eq!(frame.appearance.fill().unwrap().blend, blend(&fill));
@@ -4910,7 +4910,7 @@ fn a_clipping_path_counts_above_or_below_the_art_it_clips() {
     for (order, children) in [("below", vec![clip.clone(), art.clone()]), ("above", vec![art, clip])] {
         let children = children.into_iter().map(Arc::new).collect();
         let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
-        assert!(brush_has_knockout(&group, &plate), "the white fill, {order}");
+        assert!(brush_has_knockout(&group, &|paint: &Paint| plate.discards_white(paint)), "the white fill, {order}");
         // The room for a 1 pt stroke, out to the points its art runs to at the right angles.
         let reach = reach_within(&Document::new(1.0, 1.0).symbol_boxes(), &group);
         assert!((reach - 24.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the 1 pt stroke's reach, {order}: {reach}");
