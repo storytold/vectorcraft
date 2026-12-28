@@ -128,18 +128,24 @@ pub(crate) fn asks(app: &VectorcraftApp, name: &str, bytes: &[u8], p: &Value) ->
 
 /// File › Open of the file `name` holding `file` (read from `path`) with `document.open`'s params
 /// `p` asks how to read it first (true) when it is a text file with a question ([`asks`]): OK opens
-/// it as a new document with the options and remembers them for the next text file, and an error
-/// keeps the dialog open. The dialog starts from the options confirmed last.
+/// it as a new document with the options, and an error keeps the dialog open. The options are remembered
+/// for the next text file once the document has opened, so not when a question about its color profile is
+/// canceled. The dialog starts from the options confirmed last.
 pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, p: &Value) -> bool {
     if !asks(app, name, file.bytes(), p) {
         return false;
     }
     let (name, bytes) = (name.to_string(), file.to_shared());
-    ask_to_open(app, p, move |app, mut p| {
-        crate::io::open_document(app, &name, &bytes, path.clone(), &p)?;
-        app.ui.text_import = p["text"].take();
+    ask_to_open(app, p, move |app, p| {
+        crate::io::open_document_then(app, &name, (&bytes).into(), path.clone(), &p, Some(remembering(&p)))?;
         Ok(())
     })
+}
+
+/// Remembers the `text` options of `p` for the next text file, once the document opened with them.
+fn remembering(p: &Value) -> crate::opening::Then {
+    let options = p["text"].clone();
+    Box::new(move |app: &mut VectorcraftApp| app.ui.text_import = options)
 }
 
 /// [`offer_open`] of `file`, opened at `path` and left on disk until OK, which reads it off the UI thread
@@ -149,16 +155,13 @@ pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Ar
         return false;
     }
     let (path, file) = (path.to_string(), Arc::clone(file));
-    ask_to_open(app, p, move |app, mut p| {
+    ask_to_open(app, p, move |app, p| {
+        let then = Some(remembering(&p));
         if !crate::opening::available() {
-            crate::io::open_document_on_disk(app, &path, &file, &p)?;
-            app.ui.text_import = p["text"].take();
-            return Ok(());
+            return crate::io::open_document_on_disk_then(app, &path, &file, &p, then).map(|_| ());
         }
         let file = file.again().map_err(|e| e.to_string())?;
-        let options = p["text"].clone();
-        let then = Box::new(move |app: &mut VectorcraftApp| app.ui.text_import = options);
-        crate::opening::start_with_then(app, &path, file.into(), p, false, Some(then));
+        crate::opening::start_with_then(app, &path, file.into(), p, false, then);
         Ok(())
     })
 }

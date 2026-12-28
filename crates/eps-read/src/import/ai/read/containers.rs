@@ -189,6 +189,11 @@ impl<'a> Reader<'a> {
         let mut n = Node::new(self.doc.alloc_id(), kind);
         n.visible = !gs.hidden;
         n.locked = gs.locked;
+        if n.locked
+            && let Some(origin) = gs.lock_origin
+        {
+            self.lock_origins.insert(n.id, origin);
+        }
         n
     }
 
@@ -2031,6 +2036,9 @@ impl<'a> Reader<'a> {
             let Some(read) = part else { continue };
             self.count_copies(self.copy_weight(&read, 1))?;
             let mut part = self.copy_of(&read);
+            if let Some(origin) = gs.lock_origin.filter(|_| gs.locked) {
+                self.lock_origins.insert(part.id, origin);
+            }
             self.copy_slots(&read, &mut part, false, inside);
             part.set_clipping_path(false);
             // The name, the attributes and the text wrap stay with the clipping path.
@@ -2177,6 +2185,7 @@ impl<'a> Reader<'a> {
         let mut group = self.joined(NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
         give_look(&mut group, look);
         group.locked = n.locked;
+        self.lock_origins.replace(group.id, n);
         if let Some(painted) = self.type_looks.remove(&n.id) {
             self.type_looks.insert(group.id, painted);
             self.masked_types.insert(group.id);
@@ -2816,6 +2825,11 @@ impl<'a> Reader<'a> {
             *clipping = false;
         }
         let mut fill = Node::new(self.doc.alloc_id(), kind);
+        if n.locked
+            && let Some(origin) = self.lock_origins.origin(n.id)
+        {
+            self.lock_origins.insert(fill.id, origin);
+        }
         // Its paint is that of non-native art when `n`'s is.
         if let Some(art) = self.foreign_groups.get(&n.id).cloned() {
             self.foreign_groups.insert(fill.id, art);

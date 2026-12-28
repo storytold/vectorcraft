@@ -21,7 +21,7 @@ use craft_xml::El;
 use vectorcraft_doc::text::{Bullet, LIST_LEVELS, ListCounts, MAX_LIST_START, NumberStyle, ParaList};
 use vectorcraft_doc::{TabAlign, TabStop};
 
-use super::super::limits::{self, past};
+use super::super::limits;
 use super::{MAX_STYLE_ID, NumProps, ParaProps, Reader, RunProps, attr, child, local, on, para_props};
 
 /// The most bytes the list definitions kept from one chunk of a Word document take, counting every
@@ -160,11 +160,12 @@ pub(crate) struct Marker {
 }
 
 impl Lists {
-    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`] for each chunk of the file.
+    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`] for each chunk of the file whose
+    /// memory is free.
     pub(crate) fn keep(&mut self, bytes: usize) -> bool {
         let kept = self.kept.saturating_add(bytes);
-        if past(kept, MAX_LISTS) {
-            self.left_out.get_or_insert_with(|| limits::count(MAX_LISTS));
+        if limits::left_out(kept, MAX_LISTS) {
+            self.left_out.get_or_insert_with(|| limits::allowed(MAX_LISTS));
             return false;
         }
         self.kept = kept;
@@ -787,6 +788,27 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// List definitions past one chunk's are read while there is memory. Without it the document opens
+    /// without them, with the warning of a document of one chunk.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn list_definitions_past_one_chunk_are_left_out_without_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        let read = |free: u64| {
+            with_free(Some(free), None, || {
+                limits::reading(2 * super::super::text::MAX_TEXT as u64, || {
+                    let mut lists = Lists::default();
+                    let kept = [MAX_LISTS, 1].map(|bytes| lists.keep(bytes));
+                    Ok((kept, lists.warnings("Word document")))
+                })
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(0), Ok(([true, false], vec![list_limit_warning("Word document", MAX_LISTS)])));
+        assert_eq!(read(1 << 40), Ok(([true, true], vec![])));
     }
 
     #[test]

@@ -999,7 +999,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
-    let mut fill_effects = FillEffects { objects: vectorcraft_doc::live::max_generated(), left: false };
+    let mut fill_effects = FillEffects { objects: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), left: false };
     if object && e.effects {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
@@ -1257,27 +1257,41 @@ fn end_dimension_links(s: &mut Session, ended: &mut Vec<EndedLink>) -> Result<()
     Ok(())
 }
 
-/// The geometry effects that Expand applies while it expands gradient and pattern fills.
+/// The geometry effects that Expand applies while it outlines strokes and expands gradient and pattern
+/// fills.
 struct FillEffects {
     /// The objects that they may still make: none once Expand Appearance left an object as it is because its
     /// effects made too many.
     objects: usize,
+    /// The paths that kept their strokes because the effects of those make too many objects.
+    whole: HashSet<NodeId>,
     /// Whether a path kept its fills or strokes because its effects could not be applied in full.
     left: bool,
 }
 
 impl FillEffects {
     /// [`effect_objects`] of path `l`, whose fills that `picked` picks expand. Once nothing more may be made,
-    /// those of all its fills and strokes: a path that Expand Appearance left as it is stays whole.
+    /// and for a path that kept its strokes, those of all its fills and strokes: the path stays whole.
     fn objects_of(&self, d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bool) -> usize {
-        effect_objects(d, l, |i| self.objects == 0 || picked(i))
+        let all = self.objects == 0 || self.whole.contains(&l.id);
+        effect_objects(d, l, |i| all || picked(i))
     }
 
-    /// Does path `l` keep its strokes, as nothing more may be made and its effects make objects?
+    /// Does path `l` keep its strokes, as outlining them would make more objects than may still be made?
+    /// Takes the objects of the strokes that are outlined.
     fn keep_strokes(&mut self, d: &Document, l: &Node) -> bool {
-        let keep = self.objects == 0 && effect_objects(d, l, |_| true) > 0;
-        self.left |= keep;
-        keep
+        let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if outlinable(st));
+        if self.objects > 0 && !l.appearance.items.iter().any(stroke) {
+            return false;
+        }
+        let objects = effect_objects(d, l, |i| self.objects == 0 || stroke(i));
+        let left = self.objects.checked_sub(objects);
+        self.objects = left.unwrap_or(self.objects);
+        if left.is_none() {
+            self.whole.insert(l.id);
+            self.left = true;
+        }
+        left.is_none()
     }
 }
 

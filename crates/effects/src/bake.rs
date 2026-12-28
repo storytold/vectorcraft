@@ -28,7 +28,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
@@ -2613,6 +2613,22 @@ fn subtree_makes_copies(n: &Node, drawn_only: bool) -> bool {
     check(n, drawn_only, IN_BLEND.get())
 }
 
+/// Do the effects of `n` or of anything in it make copies? The art of symbols is not looked at.
+pub fn holds_copying_effects(n: &Node) -> bool {
+    subtree_makes_copies(n, false)
+}
+
+/// About how many objects and path points `n` has once its Transform effects and those of everything in
+/// it have made all their copies, counted without making any. A path counts its points once for each fill
+/// and stroke. What live objects and symbols make is not counted.
+pub fn copied_size(n: &Node) -> usize {
+    let copied = |size: usize, effects: &[Effect]| size.saturating_mul(crate::reshape::geometry_copies(effects));
+    let points: usize = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+    let rows = n.appearance.items.iter().map(|item| copied(points + 1, item_effects(item))).fold(0, usize::saturating_add);
+    let members = n.children().into_iter().flatten().map(|c| copied_size(c)).fold(0, usize::saturating_add);
+    copied(rows.max(points + 1).saturating_add(members), &n.appearance.effects)
+}
+
 /// Checks whether `n` and everything in it stay as they are when they exceed the plain-object allowance
 /// ([`made::in_object`]). A symbol instance uses its own allowance. A group or layer without art of its
 /// own to make leaves the decision to each of its members.
@@ -3040,7 +3056,7 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
 /// How many objects `n` has with its blends and Repeats drawn, and each path of several subpaths counted
 /// as the compound path it becomes ([`crate::reshape::compound_members`]). A step of a blend counts as
 /// the larger of the keys beside it. The art of enabled opacity masks counts wherever it is drawn, in an
-/// export that writes masks.
+/// export that writes masks. What the export leaves out ([`unwritten`]) counts nothing.
 fn drawn_objects(d: &Document, n: &Node) -> usize {
     let masks = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.get().masks));
     let drawn = DrawnCount { d, masks, done: HashMap::new() }.of(n);
@@ -3069,13 +3085,9 @@ struct DrawnCount<'a> {
 }
 
 impl DrawnCount<'_> {
-    /// The count of `n`, without masks in what the export leaves out ([`unwritten`]).
+    /// The count of `n`: nothing for what the export leaves out ([`unwritten`]).
     fn of(&mut self, n: &Node) -> Drawn {
-        let mut drawn = self.shown(n);
-        if self.masks && unwritten(n) {
-            (drawn.in_masks, drawn.mask) = (0, 0);
-        }
-        drawn
+        if unwritten(n) { Drawn { art: 0, in_masks: 0, mask: 0 } } else { self.shown(n) }
     }
 
     /// The count of `n` as an object that the export writes, as it writes the root of a mask.
@@ -3506,6 +3518,41 @@ pub fn evaluating_before_raster<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The work allowances and accounting that bound staging before raster effects.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RasterStagingWork {
+    repeaters: Option<usize>,
+    discarded_steps: usize,
+    hidden_repeaters: usize,
+    nested: (u64, u64),
+    made: made::Counts,
+    placed: u64,
+}
+
+/// Snapshot the work state before preparing a shared opacity mask.
+pub fn raster_staging_work() -> RasterStagingWork {
+    RasterStagingWork {
+        repeaters: REPEATER_LEFT.get(),
+        discarded_steps: DISCARDED_STEPS_LEFT.get(),
+        hidden_repeaters: HIDDEN_REPEATERS.get(),
+        nested: nested_counts(),
+        made: made::Counts::now(),
+        placed: PLACED_NODES.get(),
+    }
+}
+
+/// The group effects and artwork the raster staging pass has reported as left out.
+pub fn raster_staging_losses() -> (u64, u64, u64) {
+    (GROUP_EFFECTS_LOST.get(), ART_LOST.get(), LEFT_OUT.get())
+}
+
+/// Attribute the same losses to another use of shared artwork prepared with identical allowances.
+pub fn replay_raster_staging_losses((group_effects, art, refusals): (u64, u64, u64)) {
+    GROUP_EFFECTS_LOST.set(GROUP_EFFECTS_LOST.get().saturating_add(group_effects));
+    ART_LOST.set(ART_LOST.get().saturating_add(art));
+    LEFT_OUT.set(LEFT_OUT.get().saturating_add(refusals));
+}
+
 /// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
 /// generate ([`RepeaterRefused`]), with everything but its own geometry and Pathfinder effects
 /// baked. Those Repeaters stay live, also in the art that takes the place of an instance in `n`
@@ -3801,6 +3848,24 @@ pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::Ha
     fresh_ids_with(d, n, seen, None, &mut |_, _| {});
 }
 
+type SharedMaskPieces = HashMap<vectorcraft_doc::MaskId, (Weak<Node>, Arc<Node>)>;
+
+thread_local! {
+    static SHARED_MASK_PIECES: std::cell::RefCell<Option<SharedMaskPieces>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reuse the identities assigned to one shared mask during final ID repair in a single document.
+pub fn preserving_shared_mask_ids<T>(f: impl FnOnce() -> T) -> T {
+    struct Previous(Option<SharedMaskPieces>);
+    impl Drop for Previous {
+        fn drop(&mut self) {
+            SHARED_MASK_PIECES.with(|p| p.replace(self.0.take()));
+        }
+    }
+    let _previous = Previous(SHARED_MASK_PIECES.with(|p| p.replace(Some(HashMap::new()))));
+    f()
+}
+
 /// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
 /// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
 /// Transform effects, but for the pieces that an object's own effects drew there
@@ -3847,8 +3912,8 @@ fn fresh_ids_in(
     // The pieces of a member's own effects have ids of their own from here on, in masks too.
     if let Some(extras) = n.extras_if_any() {
         (extras.drawn_object, extras.drawn_instance) = (false, false);
-        if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
+        if let Some(mask) = extras.mask.as_mut() {
+            rename_mask_pieces(d, mask, renamed);
         }
     }
     let clip_paint = n.extras().clip_paint_bounds.is_some();
@@ -3891,9 +3956,40 @@ fn fresh_ids_in(
 /// Does `n`, or anything in it or in the masks in it, carry the mark of the art of an object's own
 /// effects ([`vectorcraft_doc::NodeExtras::drawn_object`])?
 fn holds_drawn_object(n: &Node) -> bool {
-    let mut any = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| any |= c.extras().drawn_object);
-    any
+    let mut pending = vec![n];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if node.extras().drawn_object {
+            return true;
+        }
+        if let Some(mask) = &node.extras().mask
+            && seen.insert(Arc::as_ptr(&mask.art))
+        {
+            pending.push(&mask.art);
+        }
+        pending.extend(node.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
+}
+
+fn rename_mask_pieces(d: &mut Document, mask: &mut vectorcraft_doc::OpacityMask, renamed: &mut impl FnMut(NodeId, NodeId)) {
+    let id = mask.id();
+    if let Some(art) = SHARED_MASK_PIECES.with(|p| p.borrow().as_ref()?.get(&id).map(|(_, art)| art.clone())) {
+        mask.art = art;
+        return;
+    }
+    if !holds_drawn_object(&mask.art) {
+        return;
+    }
+    let source = (Arc::strong_count(&mask.art) > 1 && SHARED_MASK_PIECES.with(|p| p.borrow().is_some())).then(|| Arc::downgrade(&mask.art));
+    own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
+    if let Some(source) = source {
+        SHARED_MASK_PIECES.with(|p| {
+            if let Some(shared) = p.borrow_mut().as_mut() {
+                shared.insert(id, (source, mask.art.clone()));
+            }
+        });
+    }
 }
 
 /// Give the pieces of each object in mask art `n` that its own effects drew
@@ -3914,8 +4010,8 @@ fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>, r
             pieces_of = Some(id);
         }
         instance = std::mem::take(&mut extras.drawn_instance);
-        if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
+        if let Some(mask) = extras.mask.as_mut() {
+            rename_mask_pieces(d, mask, renamed);
         }
     }
     if instance {
@@ -4885,7 +4981,7 @@ fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
 
 /// What many pieces of art baked one after another ([`bake_art_within`],
 /// [`bake_document_leaving_files_within`]) may still make together.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ArtAllowance {
     /// What their distorted Repeaters and expanded live objects may still generate.
     repeaters: usize,

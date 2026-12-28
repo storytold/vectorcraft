@@ -1656,6 +1656,41 @@ fn stacked_transform_offsets_check_reach_without_making_copies() {
     assert_eq!(COPIES_MADE.get(), 0);
 }
 
+/// A limit on copies stops a Transform effect before the path has more subpaths than the limit has
+/// objects. Copies that are only placed stop there too.
+#[test]
+fn a_limit_on_copies_stops_an_effect_before_it_makes_them() {
+    use crate::distort::{COPIES_MADE, transform};
+    use vectorcraft_doc::live::with_placement_work_limiting_copies;
+
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let square = shapes::rectangle(bounds);
+    for (copies, fits) in [(3, true), (4, false)] {
+        let params = json!({"moveH": 20, "copies": copies});
+        COPIES_MADE.set(0);
+        let made = with_placement_work_limiting_copies(&mut 4, || (transform(&square, bounds, &params, 0).subpaths.len(), 0));
+        assert_eq!((made, COPIES_MADE.get()), (fits.then_some((4, 0)), 3), "{copies} copies");
+        let placed = with_placement_work_limiting_copies(&mut 4, || (transform_offsets(std::slice::from_ref(&params), &square).is_some(), 0));
+        assert_eq!(placed, fits.then_some((true, 0)), "{copies} copies placed");
+    }
+}
+
+/// The size with copies counts the points and the object of a square once for each time that its effects
+/// and those of its group draw it.
+#[test]
+fn a_size_with_copies_multiplies_what_the_effects_draw() {
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let copying = |copies: usize| fx("distort.transform", json!({"moveH": 20, "copies": copies}));
+    square.appearance.items = vec![AppearanceItem::Fill(FillLayer { effects: vec![copying(2)], ..FillLayer::new(Paint::solid(Color::BLACK)) })];
+    assert_eq!(copied_size(&square), 3 * 5);
+    let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+    assert_eq!(copied_size(&group), 1 + 15);
+    group.appearance.effects = vec![copying(9), copying(1)];
+    assert_eq!(copied_size(&group), 20 * 16);
+    group.appearance.effects[0].visible = false;
+    assert_eq!(copied_size(&group), 2 * 16);
+}
+
 /// A 10 pt square painted with a red to blue gradient and a Transform effect with 2 copies.
 fn gradient_copies(id: u64) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -7795,7 +7830,13 @@ fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
     assert_eq!(more(repeater(masked(901, false)), repeater(square(901))), cells * MASK, "a mask in each cell");
     assert_eq!(more(repeater(masked(901, true)), repeater(square(901))), 0, "a disabled mask draws nothing");
     let hidden = Node { visible: false, ..masked(901, false) };
-    assert_eq!(more(repeater(hidden), repeater(square(901))), 0, "the mask of an object that is not written");
+    let bare = Node { visible: false, ..square(901) };
+    assert_eq!(more(repeater(hidden), repeater(bare.clone())), 0, "the mask of an object that is not written");
+    for masks in [false, true] {
+        write_masks(masks);
+        let written = cells * drawn_objects(&d, &square(901));
+        assert_eq!(more(repeater(square(901)), repeater(bare.clone())), written, "an object that is not written, masks {masks}");
+    }
     let mut whole = repeater(square(901));
     whole.extras_mut().mask = masked(1, false).extras().mask.clone();
     assert_eq!(more(whole, repeater(square(901))), MASK, "the mask of the Repeater itself");
@@ -7841,6 +7882,22 @@ fn masks_in_the_steps_of_a_live_object_stop_at_the_limit() {
     let drawn = drawn_objects(&d, &whole);
     assert_eq!(baked(drawn), (whole.clone(), lost), "all of it fits");
     assert_eq!(baked(drawn - 1), (d.node(NodeId(900)).unwrap().clone(), lost + 1), "one object does not fit");
+}
+
+/// A bake that goes back to an earlier state goes back before the refusal too, so art that fits is made.
+#[test]
+fn a_bake_tried_again_in_an_instance_starts_before_the_refusal() {
+    made::Counts::default().put_back();
+    let before = made::LIMIT.replace(10);
+    let (tries, refused) = made::in_instance(|| {
+        let spent = Spent::now();
+        let first = made::take(|| 11);
+        spent.put_back();
+        (first, made::Counts::now(), made::take(|| 10))
+    });
+    made::LIMIT.set(before);
+    made::Counts::default().put_back();
+    assert_eq!((tries, refused), ((false, made::Counts::default(), true), false));
 }
 
 /// A mask that objects in the art of an instance share counts for each of them, though it is baked once:

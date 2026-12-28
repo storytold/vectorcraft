@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Segment",
             [],
             None,
-            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
+            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
             has_doc,
             line
         ),
@@ -224,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -1003,10 +1003,15 @@ fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(O
     if named.0.is_none() && named.1.is_none() {
         return open_ends_at(s, a, b);
     }
-    if named.0 == named.1 {
+    let doc = &s.doc()?.doc;
+    // Both ends of a subpath of one anchor are that anchor.
+    let anchor = |(id, si, at_first): OpenEnd| {
+        let count = doc.node(id).and_then(|n| n.path_data()?.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
+        (id, si, if at_first { 0 } else { count.saturating_sub(1) })
+    };
+    if named.0.map(anchor) == named.1.map(anchor) {
         return Err(bad(cmd, "joinStart and joinEnd must name different path ends"));
     }
-    let doc = &s.doc()?.doc;
     if named.1.is_some_and(|end| takes_clipping_path(doc, named.0, end)) {
         return Err(bad(cmd, "joinEnd is an end of a clipping path, which is not joined on to another path"));
     }

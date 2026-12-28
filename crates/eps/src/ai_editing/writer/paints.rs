@@ -1358,9 +1358,9 @@ impl Writer<'_> {
 
     /// The instance of a gradient `g` without a placement of its own, at `angle` degrees, naming its
     /// definition ([`unplaced_gradient`]; the swatch `swatch` names, when it holds the same
-    /// gradient): `Bb`, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
+    /// gradient): `Bb` for a fill or `1 Bb` for a stroke, a radial gradient's `0 0 0 0 Bh`, `2 (name) 0 0 angle 1 1 0 0 1 0 0 1 Bg`,
     /// `0 BB`. `None` when the data can't hold it as a gradient.
-    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>) -> Option<String> {
+    pub(super) fn unplaced_instance(&mut self, g: &Gradient, angle: f64, swatch: Option<&str>, stroke: bool) -> Option<String> {
         let held = unplaced_gradient(g, self.doc)?;
         if !g.method.is_classic() {
             self.warn_curve(g);
@@ -1372,7 +1372,8 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
+        let begin = if stroke { "1 Bb" } else { "Bb" };
+        Some(format!("{begin}\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1384,7 +1385,7 @@ impl Writer<'_> {
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
         match &sw.paint {
             Paint::Gradient(g) => {
-                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name));
+                let instance = self.unplaced_instance(&g.gradient, 0.0, Some(&sw.name), false);
                 s.push_str(instance.as_deref().unwrap_or_default());
                 instance.is_some()
             }

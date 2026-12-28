@@ -20,7 +20,7 @@ use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, subtree_make
 type Added = (usize, usize);
 
 /// How many objects baking has added in the outermost bake.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Counts {
     /// Those in the art of symbol instances.
     pub(super) instances: Added,
@@ -130,6 +130,11 @@ pub(super) fn refused() -> bool {
 /// Has the limit refused the instance or other object being baked ([`in_instance`], [`in_object`])?
 pub(super) fn instance_refused() -> bool {
     REFUSED.get()
+}
+
+/// Set what [`instance_refused`] gives, for a bake that starts again from an earlier state.
+pub(super) fn set_instance_refused(refused: bool) {
+    REFUSED.set(refused);
 }
 
 /// Is baking in the art of an instance or in another object with a limit ([`in_object`])?

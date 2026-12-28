@@ -40,8 +40,9 @@ pub struct ReadPreferences {
     /// True when a layout saved in an older shape was converted: the caller keeps a copy of the
     /// file as it was.
     pub converted: bool,
-    /// The other settings with a value that could not be read, by dotted key path without the names
-    /// the user chose. In `ui` each has its default, and a map only lacks its unreadable entries.
+    /// The settings read one value at a time with a value that could not be read, by dotted key path
+    /// without the names the user chose. A docking one among them clears `intact` too. In `ui` each has
+    /// its default, and a map only lacks its unreadable entries.
     pub unread: Vec<String>,
 }
 
@@ -104,6 +105,10 @@ impl UiState {
             fields.insert("workspaces".into(), serde_json::to_value(&workspaces).ok()?);
         }
         let (mut ui, reset) = read_values::<UiState>(fields)?;
+        if !reset.is_empty() && read_values::<LegacyDock>(fields).is_none_or(|(_, dock)| !dock.is_empty()) {
+            // A docking value was reset, so the layout below is not the saved one.
+            outcome.intact = false;
+        }
         unread.extend(reset);
         let outcome = outcome.and(migrate_ui(&mut ui));
         Some(ReadPreferences { ui, intact: outcome.intact, converted: outcome.converted, unread })

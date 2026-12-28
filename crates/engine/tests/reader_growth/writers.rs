@@ -29,6 +29,7 @@ use vectorcraft_doc::{
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
+use vectorcraft_render::effects::TILES_TOO_DETAILED;
 
 use crate::counting::Counts;
 use crate::{measuring, set_up};
@@ -140,10 +141,10 @@ fn check_with_memory(doc: fn(usize) -> Document, over: &[&str], most_bytes: usiz
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Flattening, before EPS export too, expands the Repeater without counting its copies.
+/// Flattening before EPS export holds the paths of the Repeater's copies, which are not counted.
 #[test]
 fn a_distorted_repeater_is_written_within_the_limit() {
-    check(distorted_repeater, &["eps", "object.flattenTransparency"]);
+    check(distorted_repeater, &["eps"]);
 }
 
 /// EPS export holds the paths of the copies in the cells, which are not counted.
@@ -310,10 +311,19 @@ fn a_panic_restores_the_limit() {
     assert_eq!(max_generated(), MAX_GENERATED);
 }
 
-/// EPS and EMF export write the art of each tile again, and do not count it.
+/// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
+/// one color.
 #[test]
 fn a_pattern_fill_is_written_within_the_limit() {
-    check(pattern_fill, &["eps", "emf"]);
+    check(pattern_fill, &[]);
+    let _one = measuring();
+    for format in ["eps", "emf"] {
+        for (copies, one_color) in [(FITS, false), (PAST[0], true)] {
+            let written = with_max_generated(LIMIT, || fileio::encode_with_warnings(&pattern_fill(copies), format, &json!({})));
+            let (_, warnings) = written.unwrap();
+            assert_eq!(warnings.iter().any(|w| w == TILES_TOO_DETAILED), one_color, "{format} with {copies} copies");
+        }
+    }
 }
 
 /// Flattening holds the paths of all the lines' art, which are not counted.

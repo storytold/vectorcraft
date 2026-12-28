@@ -444,12 +444,16 @@ pub(crate) fn continue_read(
 /// `file.place` params `place` in the document active now, where new art goes now and, with
 /// `replace`, in place of the object selected now, or else to open it.
 pub(crate) fn convert_drawing(app: &mut VectorcraftApp, name: &str, file: Held, origin: (Option<String>, ReadOrigin), place: Option<Value>) {
-    convert_drawing_with(app, name, file, origin, place, |file, converts| {
-        let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose()?;
-        let info = vectorcraft_cad::info_of(file.source())?;
-        file.source().finish().map_err(|e| e.to_string())?;
-        Ok((info, held))
-    });
+    convert_drawing_with(app, name, file, origin, place, read_drawing);
+}
+
+/// The layouts and units of the drawing `file`, with its DWG conversion when it `converts` one. When the
+/// file changed meanwhile, the error says that, also where what it holds now can't be read.
+fn read_drawing(file: &Held, converts: bool) -> DrawingInfo {
+    let held = converts.then(|| vectorcraft_cad::dwg::hold_from(file.source())).transpose();
+    let read = held.and_then(|held| Ok((vectorcraft_cad::info_of(file.source())?, held)));
+    file.source().finish().map_err(|e| e.to_string())?;
+    read
 }
 
 /// Runs the drawing reader in a background job under the conversion's cancellation token.
