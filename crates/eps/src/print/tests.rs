@@ -2248,6 +2248,85 @@ fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discar
     assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");
 }
 
+/// An overprinting pattern keeps the cyan below it on the Cyan plate where its tiles have no cyan.
+/// Art without cyan still covers the cyan art below it in its own tile. White knocks out the cyan
+/// below the pattern with Discard White Overprint, as on an In-RIP page, and a pattern that doesn't
+/// overprint knocks out with all of its art.
+#[test]
+fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    let square = |size: f64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+    };
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let cmyk = |c, m| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let document = |art: Node, discard: bool| {
+        let mut d = over(Some(cmyk(1.0, 0.0)), &[art]);
+        d.setup.discard_white_overprint = discard;
+        d.symbols.push(Symbol { name: "Square".into(), art: square(40.0, cmyk(0.0, 1.0)), dynamic: false });
+        // Magenta over the tile, with a light cyan and a white square in its corner.
+        d.patterns.push(PatternDef::new("Art", vec![square(40.0, cmyk(0.0, 1.0)), square(20.0, cmyk(0.5, 0.0)), square(10.0, cmyk(0.0, 0.0))]));
+        d.patterns.push(PatternDef::new("Nested", vec![square(40.0, pattern("Art"))]));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Symbol", vec![Arc::new(instance.clone())]) });
+        d
+    };
+    // In the tile that starts at (80, 40): magenta alone, the light cyan and the white.
+    let (magenta, light, white) = ((110, 70), (95, 55), (85, 45));
+    let stroked = |paint: Paint| {
+        let mut n = overprinting(Paint::None, paint);
+        n.appearance.stroke_mut().unwrap().width = 200.0;
+        n
+    };
+    // A character whose stroke covers the area.
+    let style =
+        CharStyle { fill: Paint::None, stroke: pattern("Art"), stroke_width: 300.0, overprint_stroke: true, size: 40.0, ..Default::default() };
+    let type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(80.0, 80.0), "I", style))));
+    let cases = [
+        ("fill", overprinting(pattern("Art"), Paint::None), true),
+        ("stroke", stroked(pattern("Art")), true),
+        ("nested", overprinting(pattern("Nested"), Paint::None), true),
+        ("type", type_, true),
+        ("symbol", overprinting(pattern("Symbol"), Paint::None), false),
+    ];
+    let mut wrong = vec![];
+    for (name, art, squares) in &cases {
+        for (overprint, discard) in [(true, true), (true, false), (false, true)] {
+            let mut art = art.clone();
+            if !overprint {
+                for it in &mut art.appearance.items {
+                    *it.overprint_mut() = false;
+                }
+                if let NodeKind::Text(t) = &mut art.kind {
+                    t.runs.iter_mut().for_each(|r| r.style.overprint_stroke = false);
+                }
+            }
+            let d = document(art, discard);
+            for level in [Level::Three, Level::Two] {
+                let (_, printed) = plate_of(&d, "Cyan", level);
+                let at = |(x, y): (u32, u32)| printed.over_white(x, y)[0];
+                let mut check = |part: &str, got: u8, expected: std::ops::RangeInclusive<u8>| {
+                    if !expected.contains(&got) {
+                        wrong.push(format!("{name}, {part}, overprint {overprint}, discard {discard}, {level:?}: {got}, not {expected:?}"));
+                    }
+                };
+                let below = if overprint { 0..=2 } else { 253..=255 };
+                check("magenta", at(magenta), below);
+                if *squares {
+                    check("light cyan", at(light), 120..=135);
+                    // The white covers the light cyan, so what is below the pattern shows without the setting.
+                    check("white", at(white), if overprint && !discard { 0..=2 } else { 253..=255 });
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
 /// and what the page draws before the next image stays (#13948).
 #[test]

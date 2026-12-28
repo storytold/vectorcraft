@@ -704,6 +704,9 @@ pub(super) struct Separator<'a> {
     pub image_warning: std::cell::Cell<Option<&'static str>>,
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
+    /// The patterns that only overprinting fills and strokes use, on PostScript plates
+    /// ([`super::tiles::overprinting_tiles`]).
+    pub overprinting_tiles: BTreeSet<String>,
 }
 
 /// Finds the colorized images that separations hide on every plate they print.
@@ -784,6 +787,7 @@ impl<'a> Separator<'a> {
             cmyk_images,
             image_warning: Default::default(),
             postscript,
+            overprinting_tiles: BTreeSet::new(),
         }
     }
 
@@ -987,6 +991,39 @@ impl<'a> Separator<'a> {
         }
     }
 
+    /// Mark to overprint the solid fills, strokes and characters of `n`, art in the tiles of an
+    /// overprinting pattern on a PostScript plate, that put none of ink `plate` down
+    /// ([`Self::no_ink`]) and that `discard_white` doesn't knock out. They become paper white, and
+    /// one marked so is cut out of the tile, not painted. The parts of gradients without the ink
+    /// become paper white, which the writer leaves out in these tiles. Brush art is marked as a whole.
+    fn mark_inkless_tile_art(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
+        let mark = |p: &mut Paint, overprint: &mut bool| {
+            let solid = matches!(p, Paint::Solid { .. });
+            *overprint |= solid && !discard_white.discards(p) && self.no_ink(plate, p);
+            self.clear_inkless_stops(plate, p);
+        };
+        let frame = match &mut n.kind {
+            NodeKind::Text(t) => {
+                for r in &mut t.runs {
+                    mark(&mut r.style.fill, &mut r.style.overprint_fill);
+                    mark(&mut r.style.stroke, &mut r.style.overprint_stroke);
+                }
+                t.type_path_paint.as_deref_mut()
+            }
+            _ => None,
+        };
+        for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+            match it {
+                AppearanceItem::Stroke(st) if defer_stroke(st) => st.overprint = true,
+                AppearanceItem::Stroke(st) => mark(&mut st.paint, &mut st.overprint),
+                AppearanceItem::Fill(fl) => mark(&mut fl.paint, &mut fl.overprint),
+            }
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.mark_inkless_tile_art(plate, Arc::make_mut(c), discard_white, defer_stroke);
+        }
+    }
+
     /// Process components of PSDs for a CMYK print destination, mixed and converted once
     /// per image. The named ink planes are still extracted directly when their plates are drawn.
     pub fn psd_process_images<'ink>(&self, print_inks: impl IntoIterator<Item = &'ink str>) -> Result<ProcessImages<'_>, cancel::Cancelled> {
@@ -1168,18 +1205,20 @@ impl<'a> Separator<'a> {
         }
         // The definitions after those of the source are the copies that isolating objects draw.
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
-        // The symbol the art is of, the art, whether it is a pattern's, and whether an object that
+        // The symbol the art is of, the art, the pattern it is of, and whether an object that
         // isolates blending draws it.
+        let overprinted: Vec<usize> =
+            (0..).zip(d.patterns.iter()).filter(|(_, p)| self.overprinting_tiles.contains(&p.name)).map(|(i, _)| i).collect();
         let nodes = d
             .layers
             .iter_mut()
-            .map(|n| (None, n, false, false))
-            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, false, i >= symbol_count)))
+            .map(|n| (None, n, None, false))
+            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, None, i >= symbol_count)))
             .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
                 let copy = i >= pattern_count;
-                p.art.iter_mut().map(move |n| (None, n, true, copy))
+                p.art.iter_mut().map(move |n| (None, n, Some(i), copy))
             }))
-            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, false, i >= placed_count)));
+            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, None, i >= placed_count)));
         for (symbol, n, tile, inside) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
@@ -1191,7 +1230,10 @@ impl<'a> Separator<'a> {
             }
             keep_brush_paints(Arc::make_mut(n), false);
             self.colors.mesh_pieces(source, plate, Arc::make_mut(n), &mut None);
-            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
+            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile.is_some(), inside);
+            if tile.is_some_and(|i| overprinted.contains(&i)) {
+                self.mark_inkless_tile_art(plate, Arc::make_mut(n), &discard_white, &defer_stroke);
+            }
             if !self.postscript {
                 darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             }
