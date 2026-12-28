@@ -2235,6 +2235,10 @@ fn loaded(
     }
     doc.type_measured.set(fonts_generation);
     initialize_file_threads(&mut doc, restored, !matches!(format.id, "vectorcraft" | "template"));
+    // Native files also carry saved Repeater boundaries, but do not set `restored`.
+    if restored || matches!(format.id, "vectorcraft" | "template") {
+        doc = crate::session::sample_loaded_repeaters(doc)?;
+    }
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }

@@ -96,6 +96,11 @@ pub struct Prefs {
     /// copies fit, and Fixed Tile Count fits the steps to the new boundary
     /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
+    /// The Repeater panel menu's Create Mode: what `object.repeater.make` fills when the call names no `boundary` and
+    /// no `createMode`. `largest` (the default) fills the path, compound path, type or image with the largest bounds,
+    /// `first` the object selected first, and `all` repeats every object without a boundary shape. Saved steps
+    /// and calls from a running filter plug-in do not read it.
+    pub repeater_create_mode: String,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -1201,6 +1206,7 @@ impl Default for Prefs {
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeater_resize_changes_count: false,
+            repeater_create_mode: s("largest"),
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,

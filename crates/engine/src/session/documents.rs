@@ -1606,6 +1606,32 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     Ok(true)
 }
 
+/// Refresh saved Repeater boundaries that depend on the fonts used to open the document.
+pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<Document> {
+    fn holds_text_boundary(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))))
+            || n.extras().mask.as_ref().is_some_and(|mask| holds_text_boundary(&mask.art))
+            || n.children().is_some_and(|children| children.iter().any(|child| holds_text_boundary(child)))
+    }
+
+    if !text_trees(&doc).any(|tree| holds_text_boundary(tree)) {
+        return Ok(doc);
+    }
+    let doc = Arc::new(doc);
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+    let doc = match sample_repeaters(&doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts) {
+        Ok(Some(sampled)) => sampled,
+        Ok(None) => doc,
+        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+        Err(e) => {
+            log::warn!("Repeaters opened with their previous boundary samples: {e}");
+            doc
+        }
+    };
+    Ok(Arc::unwrap_or_clone(doc))
+}
+
 /// `doc` with what its Repeaters store of their boundaries refreshed after `inputs` changed, `None`
 /// when that is as it was. Stage sampling and everything it invalidates together. `selection` and
 /// `inline` are what the document's state holds of it ([`DocState::selection`]).

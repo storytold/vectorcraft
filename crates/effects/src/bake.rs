@@ -1245,12 +1245,12 @@ pub(crate) fn charged_to_repeaters(
 /// Is member `i` of live object `n`, `c`, one that has no part in what `n` draws? It then stays as it
 /// is, as baking it could change the box an envelope or Repeat measures, and takes nothing from the
 /// limits. That is what an envelope, a Repeat or a blend without steps holds that draws nothing
-/// ([`undrawn`]), and the boundary of a Repeater that is neither a path nor a compound path, which
-/// places no copies.
+/// ([`undrawn`]), and the boundary of a Repeater that is not a path, compound path, type or image,
+/// whose own art draws nothing.
 fn unused_content(n: &Node, i: usize, c: &Node) -> bool {
     match &n.kind {
         NodeKind::Repeat(r) if r.boundary().is_some() && n.children().is_some_and(|ch| ch.len() == i + 1) => {
-            !r.distorted() && !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            !r.distorted() && !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_))
         }
         NodeKind::Envelope { .. } | NodeKind::Repeat(_) => undrawn(c),
         // The same inside [`for_members`] of `n` as around it.

@@ -4840,11 +4840,8 @@ pub(crate) fn kind_weight(kind: &NodeKind) -> usize {
             crate::RepeatKind::Repeater(grid) => {
                 let template =
                     grid.template.as_ref().map_or(0, |t| t.areas().iter().map(|a| a.name.len()).fold(t.areas().len(), usize::saturating_add));
-                template.saturating_add(
-                    grid.boundary_distortion
-                        .as_ref()
-                        .map_or(0, |d| effects_weight(&d.effects).saturating_add(d.outline.as_ref().map_or(0, |(p, _)| anchors(p)))),
-                )
+                let effects = grid.boundary_distortion.as_ref().map_or(0, |d| effects_weight(&d.effects));
+                template.saturating_add(effects).saturating_add(grid.boundary_outline_anchors())
             }
             _ => 0,
         },

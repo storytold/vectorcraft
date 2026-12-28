@@ -3735,7 +3735,7 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
             // takes the Repeater's id, as the drawn clip group does, which seeds Random in a
             // Transform effect.
             let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { return None };
-            let mut filled = (**r.boundary()?).clone();
+            let mut filled = r.boundary_area()?;
             filled.appearance = vectorcraft_doc::Appearance::default_art().into();
             let mut group = Node::group(n.id, vec![std::sync::Arc::new(filled)]);
             group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);

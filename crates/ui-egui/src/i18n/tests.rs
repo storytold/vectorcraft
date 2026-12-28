@@ -2708,7 +2708,8 @@ fn message_scan_reads_tool_statuses() {
     use vectorcraft_tools::builder::{NO_REGION, SELECT_ALL_PATHS};
     use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
     let messages = tool_statuses();
-    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, "Click a path or compound path to fill with the selected shapes"] {
+    let literal = "Click a path, compound path, text object or image to fill with the selected shapes";
+    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, literal] {
         assert!(messages.contains(status), "{status}");
     }
     for other in ["`space` must be doc or screen", "tool `{_1}`: {e}", "a Shape Builder merge gate is already waiting on this thread"] {

@@ -30,6 +30,16 @@ pub const MOVED: &[Moved] = &[
         paged: None,
     },
     Moved {
+        key: "repeaterCreateMode",
+        target: "panel:repeater",
+        button: tl_later!("Open Repeater"),
+        place: tl_later!("The control is Create Mode in the Repeater panel menu."),
+        description: tl_later!(
+            "Make fills the largest path, text object or image you select, or the object you select first. Or it repeats every selected object, with no shape around the copies."
+        ),
+        paged: None,
+    },
+    Moved {
         key: "wireframesTraceStrokesAsLines",
         target: "panel:threeD",
         button: tl_later!("Open 3D and Materials"),

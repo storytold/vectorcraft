@@ -222,6 +222,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Resize Repeater Grids by Changing the Copy Count",
         bool
     ),
+    p!(
+        at "Repeater panel menu",
+        "repeaterCreateMode",
+        "General",
+        "Repeat",
+        "Repeater Create Mode",
+        choice(&[("largest", "Create in Largest Object"), ("first", "Create in First Selected"), ("all", "Create from All Selected")])
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
