@@ -433,7 +433,13 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mockup.release";
     let id = target(s, p, C)?;
-    check_editable(&s.doc()?.doc, &[id], C)?;
+    let d = &s.doc()?.doc;
+    check_editable(d, &[id], C)?;
+    // Hidden artwork is released hidden, so only a lock stops it.
+    let (_, envelope, _) = d.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
+    if envelope.locked {
+        return Err(bad(C, format!("object {} is locked", envelope.id)));
+    }
     let ids = s.edit_keeping_template_sources("Release Mockup", &[id], |d, sel| {
         let group = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
         let mut out = vec![];
