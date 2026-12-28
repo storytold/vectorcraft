@@ -423,8 +423,11 @@ fn an_overprinting_pattern_beside_see_through_art_keeps_the_ink_below_on_separat
             Ok(())
         })
         .unwrap();
+        // Paper of the page's size, so that the plate's pixels are the page's.
+        s.execute("print.setup", &json!({"settings": {"media": "custom", "width": 200, "height": 200}})).unwrap();
         for format in ["pdf", "postscript"] {
             let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan");
+            assert_eq!(cyan.len(), 200 * 200);
             let (pattern, faded) = (cyan[75 * 200 + 75], cyan[125 * 200 + 125]);
             assert!(pattern.abs_diff(expected) <= 2, "{format}, overprint {overprint}: {pattern}, not {expected}");
             assert!(faded.abs_diff(128) <= 2, "{format}: the see-through art is flattened: {faded}");
