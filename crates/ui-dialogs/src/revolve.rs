@@ -971,9 +971,6 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 let before = light_record(&selected);
                 let rotation = rotation_to_row(&mut selected);
                 let pick = LIGHT_PICKS.get(light_index(fields, explicit_lights(fields).map_or(1, |list| list.len())));
-                // The light's rows share the page's label column, and in the dialog their sliders stand under their
-                // captions as the page's do, so their controls start where the page's do.
-                let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
                 // Explicit lights share the rendered Light defaults, including for Classic effects.
                 // The legacy single-light Classic fields retain their own intensity default of 100.
                 let list_settings = (classic && explicit_lights(fields).is_some()).then(|| {
@@ -983,9 +980,11 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                     }
                     rows
                 });
+                // The light's rows share the page's label column, and their sliders stand beside their captions as the
+                // page's do.
                 let mut rows = ParamRows::new(tl!("Light Settings"), list_settings.as_deref().unwrap_or(&settings), Bind::bound(&mut selected))
                     .joined(true)
-                    .sliders(sliders);
+                    .sliders(SliderFieldLayout::Inline);
                 if let Some(drawn) = cx.drawn_colors() {
                     rows = rows.drawn_colors(drawn);
                 }

@@ -15,7 +15,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 
-use super::form::{fields_of, grid_params};
+use super::form::{fields_of, grid_params, paired};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -312,7 +312,7 @@ fn rows(app: &VectorcraftApp, kind: Kind, opening: &Map<String, Value>) -> Vec<P
         let row = Param::new(key, label, ParamKind::bool(default));
         if key == "patterns" { row.not_remembered() } else { row }
     }));
-    rows
+    paired(rows, &[("corners", "strokes"), ("objects", "patterns")])
 }
 
 /// `[dx, dy, distance, angle]` of the offset `(dx, dy)`. The angle is counter-clockwise on the page and

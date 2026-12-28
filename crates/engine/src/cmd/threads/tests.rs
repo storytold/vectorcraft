@@ -262,6 +262,23 @@ fn add_threads_into_a_path_a_frame_at_a_point_and_a_rectangle() {
     assert_eq!(threads(&s), [[a, c, d]]);
 }
 
+/// A frame added to a thread is new: its lines are measured by their cap height, also after a frame
+/// from a document without that setting, which keeps its own.
+#[test]
+fn a_frame_added_to_older_type_measures_its_lines_as_new_type_does() {
+    let (mut s, a, b) = setup();
+    s.edit("Older type", |d, _| {
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(a)).map(|n| &mut n.kind) else { panic!("not text") };
+        t.cap_height_lines = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("text.thread.add", &json!({"from": a, "to": b})).unwrap();
+    let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200]})).unwrap());
+    let on = |id: u64| text_of(&s.doc().unwrap().doc, NodeId(id)).map(|t| t.cap_height_lines);
+    assert_eq!([a, b, c].map(on), [Some(false), Some(true), Some(true)]);
+}
+
 /// #2572: the text loaded from an in port threads back: the new frame or the path clicked comes
 /// before the frame it was loaded from, so the story starts there and flows on into it; in the
 /// middle of a thread the new frame goes in between, each in one undo step.

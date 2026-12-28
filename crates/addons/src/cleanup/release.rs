@@ -130,10 +130,9 @@ impl<'a> Release<'a> {
 
     /// Whether releasing from `n` would take apart a container, stopping at the first one.
     pub fn has_container(&self, n: &Node) -> bool {
-        !self.keeps(n)
-            && (self.kinds.container(n).is_some()
-                || self.releases_layer_mask(n)
-                || n.is_layer() && n.children().is_some_and(|children| children.iter().skip(usize::from(n.clips())).any(|c| self.has_container(c))))
+        let clip = n.clipping_path_index();
+        let held = |children: &Vec<Arc<Node>>| children.iter().enumerate().any(|(i, c)| clip != Some(i) && self.has_container(c));
+        !self.keeps(n) && (self.kinds.container(n).is_some() || self.releases_layer_mask(n) || n.is_layer() && n.children().is_some_and(held))
     }
 
     /// `n` with the containers in it released, into `out`; `member` counts what a container left.
@@ -229,25 +228,24 @@ impl<'a> Release<'a> {
             self.made(1)?;
         }
         let before = self.total();
-        let mut clips = n.clips();
         if self.releases_layer_mask(&n) {
             self.counts[1] += 1;
             let n = Arc::make_mut(&mut n);
             n.set_clips(false);
-            clips = false;
             if let Some(children) = n.children_mut() {
                 for child in children.iter_mut().filter(|c| c.is_clipping_path()) {
                     Arc::make_mut(child).set_clipping_path(false);
                 }
             }
         }
+        let clip_at = n.clipping_path_index();
         let Some(children) = n.children() else {
             out.push(n);
             return Ok(());
         };
         let mut kept = Vec::with_capacity(children.len());
         for (k, c) in children.iter().enumerate() {
-            if clips && k == 0 {
+            if clip_at == Some(k) {
                 if member {
                     self.made(1)?;
                 }
@@ -329,11 +327,7 @@ fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
 
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
 pub fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).is_some_and(|chain| {
-        chain
-            .windows(2)
-            .any(|pair| d.node(pair[0]).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1])))
-    })
+    d.ancestry(id).is_some_and(|chain| chain.windows(2).any(|pair| d.node(pair[0]).and_then(Node::clipping_path).is_some_and(|c| c.id == pair[1])))
 }
 
 /// The artwork on locked artboards that stays whole during this release.
@@ -361,7 +355,9 @@ pub fn held_art(d: &Document, roots: &[NodeId], kinds: Kinds) -> HashSet<NodeId>
             let shown = d.ancestry(id).is_some_and(|chain| chain.iter().all(|a| Some(*a) != pattern_layer && d.node(*a).is_some_and(|n| n.visible)));
             if shown
                 && let Some(n) = d.node(id)
-                && n.children().is_some_and(|c| c.iter().skip(1).any(|c| shows_on(&locks, c)))
+                && n.children()
+                    .and_then(|c| vectorcraft_doc::split_clipping_path(c))
+                    .is_some_and(|(_, mut clipped)| clipped.any(|c| shows_on(&locks, c)))
             {
                 held.insert(id);
             }

@@ -182,6 +182,15 @@ impl MenuBarItems {
         self.items.get(*at)
     }
 
+    /// The full name `name` of the Command Palette's result `id` with the menus that hold its row in front of the
+    /// label, for a panel and a `window.` command that has a row. `name` for any other result.
+    pub(crate) fn placed_name(&self, id: &str, name: String) -> String {
+        let in_window = id.starts_with("panel:") || id.starts_with("window.");
+        let Some(item) = self.find(id).filter(|_| in_window) else { return name };
+        let label = name.rsplit(" › ").next().unwrap_or(&name);
+        format!("{} › {label}", item.shown_path(crate::i18n::current()).join(" › "))
+    }
+
     /// Adds the scripts of `rows` that the menus do not list: a toolbar's button or a shortcut names them.
     fn add_unlisted(&mut self, rows: &[ScriptRow]) {
         for row in rows.iter().filter(|row| !row.listed) {
@@ -228,10 +237,12 @@ fn rows_of(nodes: &[Node], places: &HashMap<String, usize>) -> Vec<Row> {
 }
 
 /// The id of the button saved or asked for as `id`: that of the item a menu path or a command with
-/// params finds ([`MenuBarItems::find`]), and `id` for any other.
+/// params finds ([`MenuBarItems::find`]), and `id` for any other. The path can be the item's place in either layout of
+/// the Window menu ([`menu_bar_items_with_panels`]).
 pub(crate) fn current_id(id: &str) -> String {
+    let found_in = |one_list| menu_bar_items_with_panels(one_list).find(id).map(|item| item.id.clone());
     // No other id has a space in it.
-    let found = if id.contains(' ') { menu_bar_items().find(id).map(|item| item.id.clone()) } else { None };
+    let found = if id.contains(' ') { found_in(false).or_else(|| found_in(true)) } else { None };
     found.unwrap_or_else(|| id.to_string())
 }
 
@@ -274,21 +285,30 @@ pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     }
 }
 
-/// The menu bar's items that a toolbar can hold, built again when the interface language changes (the
-/// Window menu is in the language's order) and when the scripts do ([`crate::scripts_menu::rows`]).
+/// The menu bar's items that a toolbar can hold, for a caller that shows no menu path: the ids and what the items run
+/// are the same in both layouts of the Window menu.
 pub(crate) fn menu_bar_items() -> Arc<MenuBarItems> {
+    menu_bar_items_with_panels(false)
+}
+
+/// The menu bar's items that a toolbar can hold, with the Window menu's panels in one list (`one_list`) or some of them
+/// in submenus. Each layout is built again when the interface language changes (the Window menu is in the language's
+/// order) and when the scripts do ([`crate::scripts_menu::rows`]).
+pub(crate) fn menu_bar_items_with_panels(one_list: bool) -> Arc<MenuBarItems> {
     type Kept = (&'static str, Arc<[ScriptRow]>, Arc<MenuBarItems>);
-    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    static GROUPED: Mutex<Option<Kept>> = Mutex::new(None);
+    static ONE_LIST: Mutex<Option<Kept>> = Mutex::new(None);
+    let layout = if one_list { &ONE_LIST } else { &GROUPED };
     let lang = crate::i18n::current().code();
     // Read before the menus are walked: a listing that comes during the walk builds the items again.
     let scripts = crate::scripts_menu::rows();
     let current = |(code, rows, _): &&Kept| *code == lang && (Arc::ptr_eq(rows, &scripts) || **rows == *scripts);
-    let kept = KEPT.lock().ok().and_then(|kept| kept.as_ref().filter(current).map(|(.., items)| items.clone()));
+    let kept = layout.lock().ok().and_then(|kept| kept.as_ref().filter(current).map(|(.., items)| items.clone()));
     kept.unwrap_or_else(|| {
-        let mut items = MenuBarItems::of(menus::menu_tree(), Target::current());
+        let mut items = MenuBarItems::of(menus::menu_tree_with_panels(one_list), Target::current());
         items.add_unlisted(&scripts);
         let items = Arc::new(items);
-        if let Ok(mut kept) = KEPT.lock() {
+        if let Ok(mut kept) = layout.lock() {
             *kept = Some((lang, scripts.clone(), items.clone()));
         }
         items
@@ -302,9 +322,9 @@ pub(crate) fn can_hold(id: &str) -> bool {
 }
 
 /// The listed menu bar items that the Command Palette omits, one entry per id in `lang`, for Add
-/// Command's search.
-pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
-    let items = menu_bar_items();
+/// Command's search. Their paths follow the layout of the Window menu ([`menu_bar_items_with_panels`]).
+pub(crate) fn search_entries(lang: Lang, one_list: bool) -> Vec<HelpEntry> {
+    let items = menu_bar_items_with_panels(one_list);
     let mut seen = HashSet::new();
     items.items[..items.listed]
         .iter()
@@ -361,13 +381,17 @@ fn id_of(item: &Item, full: &str) -> String {
 
 /// What the button for `id` shows and runs where the Command Palette's result `listed` is not the
 /// menu bar's item: an item with params of its own, one not built yet, or a panel, whose Window menu
-/// row also hides it. `listed` for any other button.
-pub(crate) fn button_text(id: &str, listed: Option<ButtonText>) -> Option<ButtonText> {
-    let items = menu_bar_items();
+/// row also hides it. `listed` for any other button. The name's path follows the layout of the Window menu
+/// ([`menu_bar_items_with_panels`], [`MenuBarItems::placed_name`]).
+pub(crate) fn button_text(id: &str, listed: Option<ButtonText>, one_list: bool) -> Option<ButtonText> {
+    let items = menu_bar_items_with_panels(one_list);
     match (listed, items.find(id)) {
         (None, Some(item)) => Some(item.text(crate::i18n::current())),
-        (Some(text), Some(item)) if id.starts_with("panel:") => Some(ButtonText { command: item.run(), ..text }),
-        (listed, _) => listed,
+        (Some(ButtonText { label, name, command }), Some(item)) => {
+            let command = if id.starts_with("panel:") { item.run() } else { command };
+            Some(ButtonText { label, name: items.placed_name(id, name), command })
+        }
+        (listed, None) => listed,
     }
 }
 

@@ -32,6 +32,7 @@ pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
+pub mod mockupwidget;
 pub mod nineslice;
 pub mod objects_on_path;
 pub mod option_check;
@@ -83,7 +84,7 @@ mod readout;
 mod swatch_place;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::{Cursor, TipRing};
@@ -1083,6 +1084,7 @@ pub(crate) mod testutil {
         ToolContext {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
+            ruler_ticks: None,
             revision: (0, 0),
             deferred_text_preview: false,
             selection: s,

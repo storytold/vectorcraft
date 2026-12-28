@@ -91,7 +91,7 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
     rows.push(check("showBrush", tl!("Show Brush Size"), true));
     let hint = crate::i18n::fmt(tl!("{shortcut} with the tool sizes the brush"), &[("shortcut", crate::keymap::chord_text("Alt+Drag").as_str())]);
     rows.push(Param::read_only_text("hint", "", hint).full_width());
-    rows
+    form::paired(rows, &[("width", "height"), ("angle", "intensity"), ("affectIn", "affectOut")])
 }
 
 /// Open the options of Liquify tool `tool` with its current values.

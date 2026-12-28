@@ -18,8 +18,8 @@ const SPOT_MIX_DEPTH: u32 = 6;
 #[derive(Clone, Copy)]
 pub enum SpotMix<'a> {
     /// In CMYK when both stops are CMYK or gray, in Lab ([`lab_to_roots`]) when both inks and their
-    /// stops are Lab and print no process plates and the gradient prints no spot ink of another
-    /// model, otherwise in display RGB.
+    /// stops are Lab and the gradient prints no spot ink of another model and no process plates with
+    /// its spot inks, otherwise in display RGB.
     Color,
     /// In CMYK, using the ink amounts (0..1) for each color. The separation function returns
     /// existing CMYK amounts unchanged. When stops are added to a gradient with RGB or Lab stops,
@@ -78,16 +78,67 @@ fn prints_plates(s: &GradientStop) -> bool {
     s.plates.is_some_and(|p| p.into_iter().any(prints))
 }
 
-/// Does stop `s` print `ink`, a spot ink that isn't defined in Lab? The inks of a gradient share one
-/// DeviceN space, which mixes them in Lab only when every one of them is.
+/// Does stop `s`, linked to the spot ink `ink`, print process plates or an ink that isn't defined in
+/// Lab? The inks of a gradient share one DeviceN space, which mixes them in Lab only when every one of
+/// them is a spot ink defined in Lab.
 fn prints_other_than_lab(s: &GradientStop, ink: Option<Color>) -> bool {
-    (prints(s.tint) || prints_plates(s)) && ink.is_some_and(|c| !matches!(c, Color::Lab { .. }))
+    ink.is_some_and(|c| prints_plates(s) || (prints(s.tint) && !matches!(c, Color::Lab { .. })))
+}
+
+/// Are neighboring stops `a` and `b` linked to one swatch, with room between them?
+fn one_link(a: &GradientStop, b: &GradientStop) -> bool {
+    a.offset < b.offset && a.swatch.is_some() && a.swatch == b.swatch
+}
+
+/// The stops between `a` and `b`, two tints of the spot ink `ink`, that show its tints as a DeviceN
+/// space with a Lab alternate prints them, on a straight line in Lab, with the midpoint on `curve`.
+/// Empty when the ink or a stop isn't in Lab, a stop prints process plates, or display RGB shows the
+/// same line.
+fn between_tints(a: &GradientStop, b: &GradientStop, ink: Color, curve: MidpointCurve) -> Vec<GradientStop> {
+    let (Color::Lab { .. }, Color::Lab { l, a: green_red, b: blue_yellow }, Color::Lab { l: to_l, a: to_green_red, b: to_blue_yellow }) =
+        (ink, a.color, b.color)
+    else {
+        return Vec::new();
+    };
+    if prints_plates(a) || prints_plates(b) {
+        return Vec::new();
+    }
+    mix_stops(a, b, curve, |v| Color::Lab {
+        l: l + (to_l - l) * v,
+        a: green_red + (to_green_red - green_red) * v,
+        b: blue_yellow + (to_blue_yellow - blue_yellow) * v,
+    })
+}
+
+/// The stops between `a` and `b` that show the mix `color`, given for each mix position (0..1), with
+/// the midpoint on `curve`. Empty when the mix is a straight line or no offset lies between the two.
+fn mix_stops(a: &GradientStop, b: &GradientStop, curve: MidpointCurve, color: impl Fn(f32) -> Color) -> Vec<GradientStop> {
+    // The mix is followed as it shows, in CMYK in its inks, which ink planes draw, and itself,
+    // which the opacity takes.
+    let at = |w: f32| {
+        let v = curve.shape(a, w);
+        let c = color(v);
+        let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
+        [r, g, b, cyan, magenta, yellow, black, v]
+    };
+    let mixes = curve_mixes(&at, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH });
+    if let [half] = mixes[..] {
+        let (start, middle, end) = (at(0.0), at(half), at(1.0));
+        if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
+            return Vec::new();
+        }
+    }
+    curve_stops(a, b, mixes, curve)
+        .into_iter()
+        .map(|(t, v, _)| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(t, color(v)) })
+        .collect()
 }
 
 /// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
 /// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]), with the midpoint on `curve`.
-/// `lab_inks` tells whether every spot ink the gradient prints is defined in Lab. Empty when the mix
-/// is a straight line or no offset lies between the two stops.
+/// `lab_inks` tells whether every spot ink the gradient prints is defined in Lab and none of their
+/// stops prints process plates. Empty when the mix is a straight line or no offset lies between the
+/// two stops.
 fn between_inks(
     (a, ink_a): (&GradientStop, Color),
     (b, ink_b): (&GradientStop, Color),
@@ -150,25 +201,7 @@ fn between_inks(
         let [r, g, b, w] = through.map(|v| v.clamp(0.0, 1.0));
         if in_cmyk { Color::cmyk(1.0 - r, 1.0 - g, 1.0 - b, 1.0 - w) } else { Color::from_display_rgb([r, g, b]) }
     };
-    // The mix is followed as it shows, in CMYK in its inks, which ink planes draw, and itself,
-    // which the opacity takes.
-    let at = |w: f32| {
-        let v = curve.shape(a, w);
-        let c = color(v);
-        let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
-        [r, g, b, cyan, magenta, yellow, black, v]
-    };
-    let mixes = curve_mixes(&at, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH });
-    if let [half] = mixes[..] {
-        let (start, middle, end) = (at(0.0), at(half), at(1.0));
-        if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
-            return Vec::new();
-        }
-    }
-    curve_stops(a, b, mixes, curve)
-        .into_iter()
-        .map(|(t, v, _)| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(t, color(v)) })
-        .collect()
+    mix_stops(a, b, curve, color)
 }
 
 impl Gradient {
@@ -190,7 +223,8 @@ impl Gradient {
     /// and Z, as in the tint functions PDF and EPS export write for a DeviceN space of such inks.
     /// The process plates interpolate in CMYK amounts, with missing plates contributing zero ink.
     /// The two spots overlap on those mixed plates, converted to display RGB when needed. Each spot
-    /// layer comes from its stop's color and process plates.
+    /// layer comes from its stop's color and process plates. Where the inks mix in Lab, two tints of
+    /// one ink side by side mix in Lab too, as that DeviceN space prints them.
     ///
     /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
     /// between them within half a color level, with at most 63 between two stops (126 between
@@ -213,10 +247,14 @@ impl Gradient {
         let mut stops = Vec::with_capacity(self.stops.len());
         for (i, a) in self.stops.iter().enumerate() {
             let mut added = Vec::new();
-            if let Some(b) = self.stops.get(i + 1).filter(|b| two_links(a, b))
+            if let Some(b) = self.stops.get(i + 1)
                 && let [Some(ink_a), Some(ink_b)] = [a, b].map(|s| stop_ink(s, &mut inks, &spot_ink))
             {
-                added = between_inks((a, ink_a), (b, ink_b), curve, mix, lab_inks);
+                if two_links(a, b) {
+                    added = between_inks((a, ink_a), (b, ink_b), curve, mix, lab_inks);
+                } else if lab_inks && matches!(mix, SpotMix::Color) && one_link(a, b) {
+                    added = between_tints(a, b, ink_a, curve);
+                }
             }
             let mut a = a.clone();
             if !added.is_empty() {

@@ -255,6 +255,33 @@ fn divide_produces_group_of_faces() {
     assert_eq!(ch.iter().filter(|c| c.appearance.fill_paint() == blue).count(), 2);
 }
 
+/// Open curves that go into a rectangle and come out again on the same side cut it in two (#14849).
+#[test]
+fn divide_cuts_along_an_open_curve_that_turns_around_inside() {
+    for (curve, cut_off) in [
+        ("M10 90C90 10 50 40 30 45", 200.3),
+        ("M12 88C92 10 50 41 30 46", 210.8),
+        ("M10 90C90 10 50 40 30 50", 169.6),
+        ("M0 80C80 0 40 30 20 40", 48.3),
+    ] {
+        let mut s = session();
+        let object = rect(&mut s, 40.0, 10.0, 20.0, 80.0);
+        let cutter = NodeId(s.execute("path.create", &json!({ "d": curve })).unwrap()["id"].as_u64().unwrap());
+        s.edit("no fill", |d, _| {
+            d.node_mut(cutter).unwrap().appearance.set_fill(Paint::None);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [object.0, cutter.0]})).unwrap();
+        let group = ids(&s.execute("object.pathfinder.divide", &json!({})).unwrap())[0];
+        let mut areas: Vec<f64> = node(&s, group).children().unwrap().iter().map(|piece| area_of(&s, piece.id)).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "{curve}: {areas:?}");
+        assert!((areas[0] - cut_off).abs() < 0.5, "{curve}: {areas:?}");
+        assert!((areas[0] + areas[1] - 1600.0).abs() < 0.5, "{curve}: {areas:?}");
+    }
+}
+
 #[test]
 fn trim_and_merge() {
     let mut s = session();
@@ -2192,15 +2219,24 @@ fn hairline_slivers_leave_effects_live_paint_and_clipping_layers_alone() {
     // A layer clipped by a thin compound path: neither Hairline Slivers nor Unpainted Objects
     // removes the clipping path.
     let layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
-    filled(&mut s, "M300 300 L400 300 L400 400 L300 400 Z");
+    let hairline = filled(&mut s, "M300 300 L340 330 L300.001 300.0015 Z");
+    let wide = filled(&mut s, "M300 300 L400 300 L400 400 L300 400 Z");
     let b = filled(&mut s, "M300 300 L340 330 L300.001 300.0015 Z");
     let c = filled(&mut s, "M300 350 L340 380 L300.001 350.0015 Z");
     s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
     let clip = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    assert!(s.doc().unwrap().doc.node(layer).unwrap().clips());
-    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 0);
-    s.execute("object.path.cleanUp", &only).unwrap();
+    // Give the marked compound mask a fill so its geometry would qualify if visited as art.
+    fill_only(&mut s, clip);
+    let n = s.doc().unwrap().doc.node(layer).unwrap();
+    assert_eq!(n.children().unwrap().first().unwrap().id, hairline, "the removable art is bottommost");
+    assert_eq!(n.clipping_path().unwrap().id, clip);
+    assert_eq!(n.children().unwrap().last().unwrap().id, clip, "the marked mask is topmost");
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 1);
+    assert_eq!(s.doc().unwrap().selection.objects, [hairline]);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 1);
+    assert!(s.doc().unwrap().doc.node(hairline).is_none(), "the masked hairline stayed");
+    assert!(s.doc().unwrap().doc.node(wide).is_some(), "wide masked art went");
     assert!(s.doc().unwrap().doc.node(clip).is_some(), "the layer's clipping path went");
     // A clip group whose clipping path is a sliver.
     let art = filled(&mut s, "M300 500 L400 500 L400 600 L300 600 Z");
@@ -2371,7 +2407,7 @@ fn clip_group(s: &mut Session, ids: &[NodeId]) -> NodeId {
 fn clip_path_of(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     let n = node(s, id);
     assert!(n.clips(), "{id:?} still clips");
-    (*n.children().unwrap()[0]).clone()
+    (**n.clipping_path().unwrap()).clone()
 }
 
 /// Unpainted Objects leaves a clipping layer's clipping path, which has no paint of its own.
@@ -2413,19 +2449,28 @@ fn clean_up_keeps_a_group_or_type_used_as_a_clipping_path() {
     let mut s = session();
     let art = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let top = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
-    let g = clip_group(&mut s, &[art, top]);
     let unpainted = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
     let stray = one_anchor_path(&mut s);
     let empty = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": ""})).unwrap()["id"].as_u64().unwrap());
-    let inner = s
+    // Make takes no group as a clipping path, so the clip group is built as a file read gives it:
+    // the group on top of the art, marked as the clipping path.
+    let (g, inner) = s
         .edit("t", |d, _| {
             d.node_mut(unpainted).unwrap().appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+            let layer = d.parent_of(art);
             let members = [top, unpainted, stray, empty].map(|id| d.remove(id)).into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
-            let inner = d.alloc_id();
-            d.children_mut(Some(g))?.insert(0, std::sync::Arc::new(vectorcraft_doc::Node::group(inner, members)));
-            Ok(inner)
+            let art = d.remove(art)?;
+            let mut inner = vectorcraft_doc::Node::group(d.alloc_id(), members);
+            inner.set_clipping_path(true);
+            let inner_id = inner.id;
+            let mut g = vectorcraft_doc::Node::group(d.alloc_id(), vec![art, std::sync::Arc::new(inner)]);
+            g.set_clips(true);
+            let g_id = g.id;
+            d.children_mut(layer)?.push(std::sync::Arc::new(g));
+            Ok((g_id, inner_id))
         })
         .unwrap();
+    assert_eq!(clip_path_of(&s, g).id, inner, "the marked group is the clipping path");
     let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
     assert_eq!(r["removed"], 0);
     let clip = clip_path_of(&s, g);
@@ -2572,8 +2617,14 @@ fn divide_objects_below_cuts_along_an_open_path() {
     near(divided(&[two], "M0 25L50 25"), &[100.0, 300.0, 400.0], "one of two parts; the other stays whole");
     let crossed = "M20 20h60v60h-60zM30 30h40v40h-40z";
     near(divided(&[crossed], "M0 50L100 50"), &[1800.0, 1800.0], "a fill with lines inside it");
-    // A curve that goes in and comes out on the left side, which the planar map misses (#14849).
-    near(divided(&["M40 10h20v80h-20z"], "M10 90C90 10 50 40 30 45"), &[200.3, 1399.7], "a curve that turns around inside");
+    // A curve that goes in and comes out on the left side (#14849).
+    let turning = "M10 90C90 10 50 40 30 45";
+    near(divided(&["M40 10h20v80h-20z"], turning), &[200.3, 1399.7], "a curve that turns around inside");
+    near(
+        divided(&["M40 10h20v80h-20V52h-20V48h20z"], turning),
+        &[280.3, 1399.7],
+        "the same with an arm that the line between the ends of the curve crosses",
+    );
     near(divided(&[SQUARE], "M50 20L50 80L20 80L20 20L50 20"), &[1800.0, 1800.0], "an open path whose ends meet");
 }
 
@@ -3575,7 +3626,7 @@ fn pathfinder_effect_options_edit_as_one_step_and_refuse_bad_values() {
     })
     .unwrap();
     let before = steps(&s);
-    let defaults = json!({"index": 0, "params": {"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false}});
+    let defaults = json!({"index": 0, "params": {"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false, "afterPaint": false}});
     assert_eq!(s.execute("effect.setParams", &defaults).unwrap(), json!({"ids": []}));
     assert_eq!(steps(&s), before);
     s.execute("effect.setParams", &json!({"index": 0, "params": {"precision": 2, "removeRedundantPoints": true}})).unwrap();
@@ -3589,6 +3640,7 @@ fn pathfinder_effect_options_edit_as_one_step_and_refuse_bad_values() {
         json!({"precision": null}),
         json!({"removeRedundantPoints": "yes"}),
         json!({"removeUnpainted": 1}),
+        json!({"afterPaint": "yes"}),
     ] {
         assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "setParams {bad}");
         assert!(s.execute("effect.apply", &json!({"effect": "pathfinder.trim", "params": bad})).is_err(), "apply {bad}");

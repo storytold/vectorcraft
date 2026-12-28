@@ -272,7 +272,7 @@ fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
     let contextual = |context: &str, text: &'static str| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), context, text));
     let mut params = vec![
         reference_param("reference", ""),
-        Param::number("lengthX", tl!("Length X-Axis:"), 100.0, 1.0, 3).length(lengths),
+        Param::number("lengthX", tl!("Length X-Axis:"), 100.0, 1.0, 3).length(lengths).beside_next(),
         Param::number("lengthY", tl!("Length Y-Axis:"), 100.0, 1.0, 3).length(lengths),
         Param::new(
             "arcType",

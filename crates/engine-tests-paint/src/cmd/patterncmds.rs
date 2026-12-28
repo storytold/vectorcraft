@@ -107,7 +107,7 @@ mod expansion_tests {
                     Ok(holder)
                 })
                 .unwrap();
-            let clipping = |s: &Session| s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0].clone();
+            let clipping = |s: &Session| s.doc().unwrap().doc.node(holder).unwrap().clipping_path().unwrap().clone();
             let region = |s: &Session| vectorcraft_render::effects::clip_outline(&clipping(s)).expect("the paths clip").0.bounding_box();
             let before = region(&s);
             let reply = s.execute("object.expand", &json!({"stroke": false, "fill": false})).unwrap();

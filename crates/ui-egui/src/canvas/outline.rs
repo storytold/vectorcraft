@@ -176,7 +176,7 @@ fn more_baselines(n: &Node) -> usize {
 
 /// [`Node::walk`] over what a selection highlight shows: an envelope's content is left out (the
 /// envelope shows its mesh instead), a clip group or clipping layer shows only its clipping path,
-/// its first child, not the art the path clips (#2422), and hidden members
+/// omitting the art it clips (#2422), and hidden members
 /// ([`Node::drawn_children`]) and the members `hides` leaves out are left out.
 pub(super) fn walk_drawn<'a>(n: &'a Node, hides: ViewHides, f: &mut impl FnMut(&'a Node)) {
     f(n);
@@ -184,7 +184,7 @@ pub(super) fn walk_drawn<'a>(n: &'a Node, hides: ViewHides, f: &mut impl FnMut(&
         return;
     }
     if n.clips() {
-        if let Some(clip) = n.children().and_then(|children| children.first()) {
+        if let Some(clip) = n.clipping_path() {
             walk_drawn(clip, hides, f);
         }
         return;

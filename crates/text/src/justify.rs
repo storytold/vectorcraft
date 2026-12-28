@@ -161,21 +161,25 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
             g.adv = base * w_des + aki;
             // The tracking in it scales with it: an aligned line leaves out the last space's.
             g.tracking *= w_des;
+            if let Some(t) = &mut g.turn {
+                t.cell += t.width * (w_des - 1.0) * 0.5;
+                t.width *= w_des;
+            }
             f.word = (base * (w_max - w_des).max(0.0), base * (w_des - w_min).max(0.0));
             continue;
         }
         if g.is_space() || g.inline.is_some() || g.ch == '\u{2028}' {
             continue;
         }
-        let base = g.adv - aki;
+        let mut base = g.adv - aki;
         if g_des != 1.0 {
-            g.adv = base * g_des + aki;
             g.tracking *= g_des;
-            g.sx *= g_des;
-            g.dx *= g_des;
-            g.kern_shift = (g.kern_shift - g.aki_shift) * g_des + g.aki_shift;
-            // The space Mojikumi took off before the glyph scales with it.
-            g.lead *= g_des;
+            g.scale_across(g_des);
+            // A justified line scales a turned glyph after its rotation, so its range is a share of
+            // the turned width at Desired.
+            if g.turn.is_some() && g_des > 0.0 {
+                base = (g.adv - aki) / g_des;
+            }
         }
         f.width = g.adv - aki;
         f.scale = g_des;
