@@ -28,15 +28,22 @@ pub(super) struct Directory {
 impl Directory {
     /// The directory that the end record `record`, at `end` in `zip`, gives. Each value that the
     /// record has no room for comes from the ZIP64 end record. `None` when a record is cut short,
-    /// can't be read, isn't where the locator says, or gives a length that doesn't fit before it, and
-    /// when the ZIP64 records are those of an archive split over several disks.
+    /// can't be read, isn't where the locator says, or gives a length that doesn't fit before it, when
+    /// the ZIP64 records that a size or an offset needs are missing, and when they are those of an archive
+    /// split over several disks.
     pub(super) fn read(zip: &Input<'_>, record: &[u8], end: usize) -> Option<Self> {
         let (count, size, start) = (u16_at(record, 10)?, u32_at(record, 12)?, u32_at(record, 16)?);
         let mut directory = Self { count: count.into(), size: size.into(), start: start.into(), end };
         if count != u16::MAX && size != u32::MAX && start != u32::MAX {
             return Some(directory);
         }
-        let Some(locator_at) = end.checked_sub(LOCATOR) else { return Some(directory) };
+        // Without ZIP64 records, a size or an offset of 4 GiB less a byte is the archive's own only when the
+        // directory fits before its end record.
+        let own = |directory: Self| {
+            let fits = directory.start.checked_add(directory.size).is_some_and(|after| after <= end as u64);
+            (fits || (size != u32::MAX && start != u32::MAX)).then_some(directory)
+        };
+        let Some(locator_at) = end.checked_sub(LOCATOR) else { return own(directory) };
         // A directory that goes past the place of the locator leaves no room for ZIP64 records: the bytes
         // there are its own, and its count is one of 65,535 files.
         if size != u32::MAX && start != u32::MAX && u64::from(start) + u64::from(size) > locator_at as u64 {
@@ -44,7 +51,7 @@ impl Directory {
         }
         let locator = zip.get(locator_at, LOCATOR)?;
         if u32_at(&locator, 0) != Some(0x0706_4b50) {
-            return Some(directory);
+            return own(directory);
         }
         // The disk of the ZIP64 end record and the number of disks: in a split archive, offsets count
         // from the start of a disk.
@@ -202,6 +209,45 @@ mod tests {
         }
         // Without the ZIP64 records that count them, 65,536 files are not taken for 65,535.
         assert_eq!(Archive::open(&listed(65_536), 65_536).err(), Some(ReadError::Damaged(String::new())));
+    }
+
+    /// A 65,536th record that can't be read is not taken for the end of the list.
+    #[test]
+    fn a_file_past_the_count_that_cannot_be_read_is_damage() {
+        let mut zip = listed(65_536);
+        let end = zip.len();
+        // The records of 46 bytes and a name of 1 end at the end record, whose longest comment keeps them out
+        // of the first read. The comment of the record before the last keeps the last out of its read.
+        let last = end - 22 - 47;
+        let comment = usize::from(u16::MAX);
+        zip[end - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip.resize(end + comment, 0);
+        zip[last - 47 + 32..last - 47 + 34].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip.splice(last..last, vec![0; comment]);
+        let last = last + comment;
+        let size = u32_at(&zip, end + comment - 22 + 12).unwrap() + comment as u32;
+        zip[end + comment - 22 + 12..end + comment - 22 + 16].copy_from_slice(&size.to_le_bytes());
+        let open = |unread: bool| {
+            let part = |at: u64, len: usize| {
+                let at = at as usize;
+                if unread && at < last + 47 && at + len > last { None } else { zip.get(at..at + len).map(<[u8]>::to_vec) }
+            };
+            Archive::open_parts(zip.len() as u64, part, 65_536).err()
+        };
+        for unread in [false, true] {
+            assert_eq!(open(unread), Some(ReadError::Damaged(String::new())), "unread: {unread}");
+        }
+    }
+
+    /// A size or an offset that needs ZIP64 records is damage without them.
+    #[test]
+    fn a_directory_that_does_not_fit_is_damage_without_zip64_records() {
+        let zip = store(&[("a", "first")]).unwrap();
+        for field in [zip.len() - 10, zip.len() - 6] {
+            let mut zip = zip.clone();
+            zip[field..field + 4].fill(0xFF);
+            assert_eq!(Archive::open(&zip, 1).err(), Some(ReadError::Damaged(String::new())), "{field}");
+        }
     }
 
     /// The comment of the last of 65,535 files can hold the bytes of a ZIP64 locator. They are no locator

@@ -250,9 +250,10 @@ impl OpenFile {
         Ok(out)
     }
 
-    /// All of it. A second call gives the same buffer.
+    /// All of it. A second call gives the same buffer, or an error when the file changed since.
     fn whole(&self) -> Result<&Arc<Vec<u8>>, SourceError> {
         if let Some(whole) = self.whole.get() {
+            self.unchanged()?;
             return Ok(whole);
         }
         let read = Arc::new(self.read_vec(0, self.len())?);
@@ -509,6 +510,8 @@ mod tests {
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
             let detached = open.again_without_path().unwrap();
+            let held = open.again().unwrap();
+            assert_eq!(Source::File(&held).whole().unwrap().len(), open.len(), "{what}: held whole before");
             assert_eq!(open.to_reopen().open().unwrap().head(), open.head(), "{what}: opened again before");
             change(&path);
             // Without its path, only a change of its own bytes counts.
@@ -518,6 +521,7 @@ mod tests {
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
             assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
+            assert!(matches!(Source::File(&held).whole(), Err(SourceError::Changed)), "{what}: what is held is of the old version");
             assert!(matches!(open.to_reopen().open(), Err(SourceError::Changed)), "{what}: opened again");
         }
         // Bytes that are gone are never made up.

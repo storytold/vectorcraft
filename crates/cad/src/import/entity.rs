@@ -279,6 +279,10 @@ pub(crate) struct Converter {
     /// How many chunks the drawing is read in: the limits of all its entities hold for one. One chunk once
     /// there wasn't the memory for more ([`Self::keep_to_one_chunk`]).
     pub(super) chunks: Chunks,
+    /// Whether there wasn't the memory for more than one chunk.
+    pub(super) is_short: bool,
+    /// What all the items took when there was last the memory for another batch of them.
+    pub(super) checked_at: Option<super::build::Cost>,
     /// How many array copies, and dashes of pattern hatches, there was free memory for when it was last asked.
     cells_room: i64,
     pieces_room: usize,
@@ -397,9 +401,15 @@ impl Converter {
 
     /// Convert block `name` with its own drawing's lookups, keeping shared limits and warnings.
     /// The name of an external reference gets put before the names its art uses. In a drawing of
-    /// more than one chunk, `converted` gets each batch of items, and may keep the rest to one chunk.
+    /// more than one chunk, `converted` gets each batch of items, may keep the rest to one chunk, and leaves
+    /// that batch and the rest out with `false`.
     /// Fails when the entities of a referenced drawing can't be read.
-    pub fn block_items(&mut self, name: &str, def: &BlockDef<'_>, mut converted: impl FnMut(&mut Self, &[Item])) -> Result<Vec<Item>, String> {
+    pub fn block_items(
+        &mut self,
+        name: &str,
+        def: &BlockDef<'_>,
+        mut converted: impl FnMut(&mut Self, &[Item]) -> bool,
+    ) -> Result<Vec<Item>, String> {
         let dimension = block_name(name).get(..2).is_some_and(|s| s.eq_ignore_ascii_case("*D"));
         let prefix = def.prefix.as_ref().map_or_else(String::new, |p| format!("{p}|"));
         // Upper case, as linetypes take it, can be longer.
@@ -409,7 +419,7 @@ impl Converter {
         let in_dimension = std::mem::replace(&mut self.in_dimension, dimension);
         let prefix = std::mem::replace(&mut self.prefix, prefix);
         let prefix_bytes = std::mem::replace(&mut self.prefix_bytes, prefix_bytes);
-        let items = if def.batches.is_none() && self.chunks == Chunks::default() {
+        let items = if def.batches.is_none() && self.chunks == Chunks::default() && !self.is_short {
             Ok(self.items(&def.records))
         } else {
             self.items_in_batches(def, &mut converted)
@@ -419,14 +429,16 @@ impl Converter {
         items
     }
 
-    /// The items of `def`, a batch at a time, each given to `converted`, until a cancel stops them.
-    fn items_in_batches(&mut self, def: &BlockDef<'_>, converted: &mut impl FnMut(&mut Self, &[Item])) -> Result<Vec<Item>, String> {
+    /// The items of `def`, a batch at a time, until `converted` or a cancel stops them.
+    fn items_in_batches(&mut self, def: &BlockDef<'_>, converted: &mut impl FnMut(&mut Self, &[Item]) -> bool) -> Result<Vec<Item>, String> {
         let mut items = Vec::new();
         let mut add = |records: &[EntityRecord<'_>]| {
             let batch = self.items(records);
-            converted(self, &batch);
-            items.extend(batch);
-            !cancel::is_cancelled()
+            let kept = converted(self, &batch);
+            if kept {
+                items.extend(batch);
+            }
+            kept && !cancel::is_cancelled()
         };
         if let Some(parts) = def.batches {
             let mut more = true;
@@ -715,6 +727,7 @@ impl Converter {
     pub fn keep_to_one_chunk(&mut self) {
         self.patterns.keep_to_one_chunk(self.chunks);
         self.chunks = Chunks::default();
+        self.is_short = true;
     }
 
     /// Keeps to one chunk when `more` array copies are past its limit and there isn't the memory for them.

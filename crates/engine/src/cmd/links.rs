@@ -593,10 +593,20 @@ impl Found {
         Some(same)
     }
 
+    /// Whether a placed document's file can be held: its bytes are, or it is no longer than its
+    /// [`file_room`](super::place::document::file_room). Where the free memory isn't known, any file is read.
+    fn has_room(&self) -> bool {
+        use super::place::document::file_room;
+        self.bytes.is_some() || vectorcraft_doc::source::free_memory().is_none() || self.size <= file_room(self.size) as u64
+    }
+
     /// Reads and holds the bytes of a file whose hash was taken on disk and checks that hash.
-    /// Returns `Some(true)` if no hash was taken and `None` if the read fails.
+    /// Returns `Some(true)` if no hash was taken and `None` if the read fails or there isn't the memory for it.
     fn holds_what_was_hashed(&mut self) -> Option<bool> {
         let Some(hash) = self.hash.take() else { return Some(true) };
+        if !self.has_room() {
+            return None;
+        }
         let bytes = self.read().ok()?;
         let same = hash_bytes(&bytes) == hash;
         self.bytes = Some(bytes);
@@ -2214,6 +2224,9 @@ fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut Image
     if let Some((bounding, page_box)) = g.document
         && !(is_unread(d, &g.link, &g.key, true) && is_dcs_file(f))
     {
+        if !f.has_room() {
+            return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
+        }
         let bytes = f.read()?;
         let page = g.link.page.unwrap_or(1);
         let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
@@ -6989,6 +7002,34 @@ mod tests {
         assert_eq!(gone.holds_what_was_hashed(), None);
     }
 
+    /// A placed document's file past the limit of one read is not read without the free memory for it. What is
+    /// held already, and a file where that memory isn't known, are.
+    #[test]
+    fn a_large_document_file_is_read_only_into_free_memory() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::with_free;
+
+        let dir = Folder::new("link-large-room");
+        let path = dir.file("card.pdf");
+        write(&path, b"first");
+        let link = link_info(&path, b"first");
+        let hashed = || {
+            let mut file = found_at(path.clone()).unwrap();
+            assert_eq!(file.is_document_of(&link), Some(true));
+            // As if it were that long: only its size is looked at.
+            file.size = MAX_FILE as u64 + 1;
+            file
+        };
+        let held = |free| with_free(free, None, || hashed().holds_what_was_hashed());
+        assert_eq!([held(Some(0)), held(Some(u64::MAX))], [None, Some(true)]);
+        let mut file = hashed();
+        file.bytes = Some(Arc::new(b"first".to_vec()));
+        assert_eq!(with_free(Some(0), None, || file.holds_what_was_hashed()), Some(true));
+        let mut small = hashed();
+        small.size = 5;
+        assert_eq!(with_free(Some(0), None, || small.holds_what_was_hashed()), Some(true));
+    }
+
     /// Placement keeps a settled time while the file matches the read stamp.
     #[test]
     fn a_file_placed_from_bytes_read_earlier_keeps_only_the_time_of_that_read() {
@@ -7562,6 +7603,16 @@ mod tests {
         assert_eq!(groups.len(), 2);
         for g in groups {
             let mut found = found_at(g.link.path.clone()).unwrap();
+            // A placed document is not read when it is longer than there is free memory for.
+            if g.document.is_some() {
+                use super::super::place::document::{MAX_FILE, no_room};
+                let size = std::mem::replace(&mut found.size, MAX_FILE as u64 + 1);
+                let mut reads = ImageReads::new();
+                let read = vectorcraft_doc::source::with_free(Some(0), None, || read_for(&d, &mut found, &g, "links.update", &mut reads));
+                let error = read.err().unwrap().to_string();
+                assert!(error.contains(&no_room()), "{error}");
+                found.size = size;
+            }
             let bytes = found.read().unwrap();
             found.bytes = Some(bytes.clone());
             let kept = match read_for(&d, &mut found, &g, "links.update", &mut ImageReads::new()).unwrap() {

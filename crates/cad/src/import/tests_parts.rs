@@ -8,12 +8,14 @@ use std::sync::Arc;
 
 use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
 #[cfg(not(target_family = "wasm"))]
-use vectorcraft_doc::source::{OpenFile, SourceError};
-use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, SourceError, with_free};
 
+#[cfg(not(target_family = "wasm"))]
 use super::entity::MANY_ARRAYS;
+#[cfg(not(target_family = "wasm"))]
 use super::parts::{CHUNK_MEMORY, Size};
 use super::*;
+#[cfg(not(target_family = "wasm"))]
 use crate::dwg::NO_MEMORY;
 
 /// Every entity in a batch of its own, and none kept in memory.
@@ -112,6 +114,8 @@ fn the_layouts_of_a_drawing_are_read_without_its_entities() {
     assert_eq!(names, ["Model", "Layout1"]);
 }
 
+/// Not in the web app, where the room is all there is whatever memory is free.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_drawing_past_its_room_in_memory_is_read_again_or_refused() {
     let bytes = lines(20);
@@ -257,6 +261,7 @@ fn an_insert_with_too_much_text_is_kept_without_it_in_batches() {
 }
 
 /// The leaders and regions of a drawing don't count for what `document.dxfInfo` reads of it.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {
     let leader = [(0, "LEADER"), (8, "0"), (340, "B7"), (10, "0"), (20, "0"), (10, "9"), (20, "9")];
@@ -267,6 +272,7 @@ fn the_layouts_of_a_drawing_of_many_leaders_are_read_in_little_room() {
 }
 
 /// Text past what one chunk may hold is kept when the drawing has more chunks, while there is memory.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_drawing_of_many_chunks_has_the_limits_of_one_for_each() {
     let long = "x".repeat(50 << 10);

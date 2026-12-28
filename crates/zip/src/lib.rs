@@ -295,7 +295,8 @@ impl<'a> Archive<'a> {
         // A count of 65,535 can also be one that a damaged ZIP64 record was to give: a file more is listed then.
         if count == usize::from(u16::MAX)
             && directory.start.checked_add(directory.size).is_some_and(|end| (at as u64) < end)
-            && records.get(at, 4).is_some_and(|record| u32_at(record, 0) == Some(0x0201_4b50))
+            // A record that can't be read may be that file.
+            && records.get(at, 4).is_none_or(|record| u32_at(record, 0) == Some(0x0201_4b50))
         {
             return Err(damaged());
         }

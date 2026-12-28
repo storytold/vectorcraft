@@ -175,7 +175,7 @@ enum TrailKey {
 
 /// Objects, path elements, dash lengths and text bytes taken from the import's limits.
 #[derive(Clone, Copy, Debug, Default)]
-struct Cost {
+pub(super) struct Cost {
     nodes: usize,
     elements: usize,
     dash_values: usize,
@@ -305,6 +305,16 @@ impl Most {
     }
 }
 
+/// The warning about items that take `cost`, when that is more than [`KEPT_ITEMS`] times `most`.
+fn past_kept(cost: Cost, most: &Most) -> Option<&'static str> {
+    let limits = [
+        (cost.nodes > most.nodes.saturating_mul(KEPT_ITEMS), TOO_MANY),
+        (cost.elements > most.elements.saturating_mul(KEPT_ITEMS), TOO_MANY_POINTS),
+        (cost.text_bytes > most.text_bytes.saturating_mul(KEPT_ITEMS), TOO_MUCH_TEXT),
+    ];
+    limits.into_iter().find_map(|(past, warning)| past.then_some(warning))
+}
+
 pub(crate) struct Build<'d, 'a> {
     d: &'d Drawing<'a>,
     o: &'d ImportOptions,
@@ -319,6 +329,8 @@ pub(crate) struct Build<'d, 'a> {
     blocks: HashMap<String, Rc<Vec<Item>>>,
     /// What the items of the layout and of `blocks` take ([`item_cost`]).
     held_cost: Cost,
+    /// What the items of `blocks` kept since memory was short take ([`Build::keeps_batch`]).
+    short_cost: Cost,
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
     /// Symbol names by block, what it inherits, the scale its art is drawn at (the bits of
@@ -436,6 +448,7 @@ impl<'d, 'a> Build<'d, 'a> {
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             held_cost: Cost::default(),
+            short_cost: Cost::default(),
             bounds: HashMap::new(),
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
@@ -681,12 +694,40 @@ impl<'d, 'a> Build<'d, 'a> {
     }
 
     /// Has `conv` keep to one chunk when its items, which take `cost`, are past the limits of one and there
-    /// isn't the memory for another batch.
+    /// isn't the memory for another batch. The memory is asked for again once the items take as much more as
+    /// a batch can, not for each of many small blocks.
     fn check_items(conv: &mut Converter, cost: Cost) {
         let past = cost.nodes > MAX_NODES || cost.elements > MAX_ELEMENTS || cost.text_bytes > MAX_TEXT_BYTES || conv.past_one_chunk();
-        if past && conv.chunks != Chunks::default() && need_memory(CHUNK_MEMORY).is_err() {
-            conv.keep_to_one_chunk();
+        if !past || conv.chunks == Chunks::default() {
+            return;
         }
+        let has_room = conv.checked_at.is_some_and(|at| {
+            let more = cost.minus(at);
+            more.nodes < HELD_BATCH && more.elements < MAX_ELEMENTS / MEMORY_CHECKS && more.text_bytes < MAX_TEXT_BYTES / MEMORY_CHECKS
+        });
+        if has_room {
+            return;
+        }
+        if need_memory(CHUNK_MEMORY).is_err() {
+            conv.keep_to_one_chunk();
+        } else {
+            conv.checked_at = Some(cost);
+        }
+    }
+
+    /// Whether a block may keep a batch that takes `cost`. Once memory was short, the blocks together keep
+    /// batches until those take more than a layout of one chunk keeps ([`KEPT_ITEMS`]), counted in `short`,
+    /// and `conv` warns that the rest is left out.
+    fn keeps_batch(conv: &mut Converter, cost: Cost, short: &mut Cost) -> bool {
+        if !conv.is_short {
+            return true;
+        }
+        if let Some(warning) = past_kept(*short, &Most::of(Chunks::default())) {
+            conv.warn(warning);
+            return false;
+        }
+        *short = short.plus(cost);
+        true
     }
 
     /// Converts `records` and adds them to the items of `art`. Past [`KEPT_ITEMS`] times the limits of an
@@ -696,12 +737,7 @@ impl<'d, 'a> Build<'d, 'a> {
         for it in self.conv.items(records) {
             let own = item_cost(&it);
             let cost = art.cost.plus(own);
-            let limit = [
-                (cost.nodes > self.most.nodes.saturating_mul(KEPT_ITEMS), TOO_MANY),
-                (cost.elements > self.most.elements.saturating_mul(KEPT_ITEMS), TOO_MANY_POINTS),
-                (cost.text_bytes > self.most.text_bytes.saturating_mul(KEPT_ITEMS), TOO_MUCH_TEXT),
-            ];
-            if let Some((_, warning)) = limit.into_iter().find(|(past, _)| *past) {
+            if let Some(warning) = past_kept(cost, &self.most) {
                 // The attributes alone may have too much text.
                 if matches!(it.geom, Geom::Insert(_)) {
                     self.warn(warning);
@@ -850,11 +886,14 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut cost = self.held_cost;
+        let (mut cost, mut short) = (self.held_cost, self.short_cost);
         let items = self.conv.block_items(name, def, |conv, batch| {
-            cost = batch.iter().fold(cost, |cost, it| cost.plus(item_cost(it)));
+            let own = batch.iter().fold(Cost::default(), |cost, it| cost.plus(item_cost(it)));
+            cost = cost.plus(own);
             Self::check_items(conv, cost);
+            Self::keeps_batch(conv, own, &mut short)
         });
+        self.short_cost = short;
         let mut items = match items {
             Ok(items) => items,
             Err(why) => {
@@ -2491,6 +2530,52 @@ mod tests {
             two.extend(line.iter());
             assert!(loops.path(&two, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_none());
             assert_eq!((loops.nodes, loops.warnings), (MAX_NODES - 1, vec![TOO_MANY.to_string()]));
+        });
+    }
+
+    /// A block stops keeping items once memory is short and it has more than the limits of one chunk leave
+    /// room for, and the blocks after it keep none. With memory, and in a drawing of one chunk, all of them
+    /// are kept.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_block_keeps_no_more_batches_once_memory_is_short() {
+        let text = format!("  0\nTEXT\n  8\n0\n 10\n0\n 20\n0\n 40\n1\n  1\n{}\n", "x".repeat(20));
+        // The 80 KB of text of one batch is past the limit of one chunk, 64 KB in tests, and that of two
+        // batches past the 128 KB that is kept.
+        let bytes = drawing(&[("B", &text.repeat(4 * HELD_BATCH)), ("After", &text)], "");
+        let tags = craft_dxf::parse(bytes.as_bytes()).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let kept = |chunks, free| {
+            vectorcraft_doc::source::with_free(Some(free), None, || {
+                let mut b = Build::new(&d, &o).in_chunks(chunks);
+                let items = ["B", "AFTER"].map(|name| b.block(name).unwrap().len());
+                (items, b.conv.warnings)
+            })
+        };
+        assert_eq!(kept(Chunks::of(2, 1), 0), ([2 * HELD_BATCH, 0], vec![TOO_MUCH_TEXT.to_string()]));
+        assert_eq!(kept(Chunks::of(2, 1), u64::MAX), ([4 * HELD_BATCH, 1], vec![]));
+        assert_eq!(kept(Chunks::default(), 0), ([4 * HELD_BATCH, 1], vec![]));
+    }
+
+    /// Past the limits of one chunk, the memory is asked for once for each batch, not for each small block.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn the_memory_for_items_is_asked_for_once_for_each_batch() {
+        use vectorcraft_doc::source::with_free;
+
+        let past = Cost { nodes: MAX_NODES + 1, ..Cost::default() };
+        let more = |nodes| past.plus(Cost { nodes, ..Cost::default() });
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let mut conv = Build::new(&d, &o).in_chunks(Chunks::of(2, 1)).conv;
+        with_free(Some(u64::MAX), None, || Build::check_items(&mut conv, past));
+        with_free(Some(0), None, || {
+            Build::check_items(&mut conv, more(HELD_BATCH - 1));
+            assert!(conv.chunks != Chunks::default(), "a small block doesn't ask again");
+            Build::check_items(&mut conv, more(HELD_BATCH));
+            assert!(conv.chunks == Chunks::default());
         });
     }
 
