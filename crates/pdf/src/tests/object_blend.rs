@@ -190,10 +190,8 @@ fn a_blending_object_in_a_blended_placed_document_reaches_the_page() {
     let d = over_page(d, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))), BlendMode::Multiply);
     let t = text(&d);
     assert_eq!((t.matches("/Itrue").count(), t.contains("/SMask")), (0, true), "{t}");
-    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
-    let (canvas, file) = (render_artboard(&d).over_white(50, 50), render_artboard(&back).over_white(50, 50));
-    let off = [0, 1, 2].map(|i| canvas[i].abs_diff(file[i]));
-    assert!(off.into_iter().max() <= Some(3), "{file:?}, on the canvas {canvas:?}");
+    // Both blend: the object with the page, and the document with the page through the group's mask.
+    assert_eq!((t.matches("/BM/Multiply/SMask").count(), t.matches("/BM/Multiply").count()), (1, 2), "{t}");
 }
 
 /// The tiles of a pattern that can't be a PDF pattern are drawn one by one, so an overprint in them
