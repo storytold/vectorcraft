@@ -3859,6 +3859,10 @@ mod mask_tests {
             NodeKind::Text(t) => t.runs[0].style.fill.clone(),
             _ => n.appearance.items.iter().rev().map(|i| i.paint().clone()).find(|p| !p.is_none()).unwrap_or(Paint::None),
         };
+        let width = |n: &Node| match &n.kind {
+            NodeKind::Text(t) => Some(t.runs[0].style.stroke_width),
+            _ => n.appearance.stroke().map(|s| s.width),
+        };
         let ink = |p: &Paint| match p {
             Paint::None => vec![0.0],
             Paint::Solid { color: Color::Gray { k }, .. } => vec![*k],
@@ -3885,7 +3889,7 @@ mod mask_tests {
                     let [knockout, overprint] = ids.map(|id| {
                         let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
                         let steps = blend_expand(children, spec);
-                        let widths: Vec<_> = steps.iter().map(|n| n.appearance.stroke().map(|s| s.width)).collect();
+                        let widths: Vec<_> = steps.iter().map(width).collect();
                         (steps.iter().map(&paint).collect::<Vec<_>>(), widths)
                     });
                     let case = format!("{what}, {name}, PostScript: {postscript}");
