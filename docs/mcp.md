@@ -14269,6 +14269,11 @@ Open Repeat Options After Making a Repeat just like the ordinary menu actions.
 outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
 bounds area, favoring the backmost object in a tie. Guide paths are never chosen as the default boundary.
 If `ids` names a group, its larger child path, and a smaller separate path, the separate path becomes the boundary.
+Text cannot be the boundary. Without `boundary`, the command checks a clipped Grid of 1 to 64 copies when the only
+shapes are type on a path and some type is larger than the chosen path. It returns an error if none of the letters'
+boxes overlap the path's bounding box. The check leaves out type with strokes, effects, inline graphics, perspective
+or paint on its path, a boundary with shape effects, backdrop options, and a `sourceSelection` other than `together`. Name
+the path as `boundary` to make the Repeater anyway. Saved action and journal steps skip this check.
 The Repeater keeps the shapes, then the boundary, as its source.
 The grid is centered on the boundary's bounds and turned by `angle` (degrees, clockwise). The copies keep the shapes'
 own angle, and the flips and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
