@@ -685,7 +685,7 @@ impl MoveSnap {
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
-        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides_visible);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -757,7 +757,7 @@ impl MoveSnap {
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
-        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides_visible);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }

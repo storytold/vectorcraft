@@ -1078,6 +1078,7 @@ impl Session {
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            allow_snapping,
             hide_templates: view.hide_templates,
             snap_to_grid: allow_snapping && view.snap_to_grid,
             show_bbox: view.show_bbox,
