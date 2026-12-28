@@ -123,6 +123,12 @@ impl Builder {
         if !picture.black.is_finite() || !picture.white.is_finite() {
             return None;
         }
+        // The pattern shows the pixels in an image. Without room for that object they are not made.
+        let image = Room { anchors: 0, objects: 1 };
+        if !self.take_room(image.anchors, image.objects) {
+            return None;
+        }
+        self.give_back(image);
         self.recolored_left = self.recolored_left.checked_sub(u64::from(r.width) * u64::from(r.height))?;
         let levels: Vec<u8> = (0..=255u8).map(|gray| level(picture, gray)).collect();
         let pixels = grays.iter().filter_map(|&gray| levels.get(usize::from(gray)).copied()).collect();
@@ -511,6 +517,25 @@ mod tests {
             b.doc.patterns.extend((0..made).map(|i| PatternDef::new(&format!("V{i}"), vec![])));
             assert_eq!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some(), masked, "{made}");
             assert_eq!(b.recolored_left, left, "{made}");
+        }
+    }
+
+    /// A mask whose image has no room left as an object is left out with the limits warning before its
+    /// pixels are made. The shape, the mask's path and the image are an object each.
+    #[test]
+    fn a_mask_without_room_for_its_image_uses_no_pixels() {
+        let bytes = graded_file(MASK_TILE_SIZE, vec![graded_rect()]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
+        let [object] = read.drawing.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.drawing.pages) };
+        for (objects, masked, left) in [(2, false, 2), (3, true, 0)] {
+            let mut b = Builder::new();
+            b.recolored_left = 2;
+            b.room.objects = objects;
+            assert_eq!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some(), masked, "{objects}");
+            assert_eq!((b.recolored_left, b.opacity_pictures.len()), (left, usize::from(masked)), "{objects}");
+            assert_eq!(b.notes.contains(&craft_cdr::Warning::TooDeep), !masked, "{objects}");
+            // The path that did not get its mask is given back.
+            assert_eq!(b.room.objects, usize::from(!masked), "{objects}");
         }
     }
 

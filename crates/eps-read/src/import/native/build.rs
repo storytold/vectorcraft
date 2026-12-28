@@ -26,7 +26,7 @@ use super::{
 };
 use crate::import::ate::{box_center, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
 use vectorcraft_doc::live::BlendSpacing;
@@ -230,7 +230,7 @@ pub(super) fn build_without_page(
 /// in units of `unit` points, when it builds it without the page. `text` keeps what was read of the
 /// text of `data`.
 pub(super) fn alone_scale(structure: &Structure, data: &[u8], pages: &[(f64, f64)], unit: f64, text: &mut ReadText) -> Option<f64> {
-    page_scale_alone(structure, pages, unit).filter(|_| nothing_waits_on_page(structure) && type_all_made(structure, data, text))
+    page_scale_alone(structure, pages, unit).filter(|_| nothing_waits_on_page(structure) && type_all_made(structure, data, text, true))
 }
 
 /// The text objects' frames and the text document of an editing copy, each read the first time it
@@ -311,7 +311,7 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 }
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
-/// that don't show included, with at least one that shows, and none of them type that a look draws? An
+/// that don't show included, with at least one that shows (`shows`) or none, and none of them type that a look draws? An
 /// empty frame or path in data VectorCraft wrote counts as made.
 /// Neither may the type of an opacity mask's art be left out, nor that of a pattern that paints an object,
 /// nor that of a symbol with an instance that shows ([`symbol_type_made`]). The type of the key objects of
@@ -319,7 +319,7 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 /// page there or not. A story that flows from such a key object into a text object outside the keys isn't
 /// made there ([`leave_later_frames`]). The frames and the text document are read into `text` when it
 /// doesn't have them yet.
-fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
+fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText, shows: bool) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
     let of_keys = structure.typed_blends.slots();
@@ -328,13 +328,16 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let left = [structure.frames_of_left_keys.as_slice(), &mask_frames(own_art.iter().copied())].concat();
     let mut broken = stories_broken_by_keys(&infos, &left);
     infos.retain(|i| !i.key);
-    if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
+    if infos.iter().any(|i| i.shown) != shows || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
     let scanned = text.frames(data);
     place_frames(&mut infos, &structure.slot_frames, &scanned, structure.to_doc);
-    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
-    let mut read = StoryReads::of(Some(texts));
+    let texts = text.texts(data, &structure.page_widths);
+    if texts.is_none() && !infos.is_empty() {
+        return false;
+    }
+    let mut read = StoryReads::of(texts);
     let template = type_center(data, structure.template);
     // The symbols' type is made too, or their instances need no page art.
     let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, None);
@@ -606,6 +609,7 @@ pub(super) fn build_weighing(
     page_inks: &mut bool,
     visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
+    let complete = read_without_shown_type(&structure, data, visible, text);
     let Structure {
         mut doc,
         to_doc,
@@ -858,7 +862,10 @@ pub(super) fn build_weighing(
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
-    let as_outlines = page_type_elsewhere(no_slots, none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
+    let mut page_type_outlined = OutlinedType::default();
+    let outlined_in = |others: &[Vec<Arc<Node>>]| outlined_type(others, &doc, frame.as_ref().filter(|_| complete)?);
+    let type_shown = (no_slots, none_shown);
+    let as_outlines = page_type_elsewhere(type_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere, (outlined_in, &mut page_type_outlined))?;
     take_type_proportions(&mut doc.setup, texts);
     let template = center;
     let mut notes = warnings;
@@ -878,7 +885,8 @@ pub(super) fn build_weighing(
     *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows any, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows type).
-    let reflow = reflow || (!symbol_shown.is_empty() && (none_shown || shown.is_empty()));
+    // Type of the page that the layers have as outlines differs from them as type laid out again does.
+    let reflow = reflow || (!symbol_shown.is_empty() && (none_shown || shown.is_empty())) || !page_type_outlined.objects.is_empty();
     // The glyphs left out with the rest of the page's art, and how many text objects take type of
     // the page right next to them (not counted past `MAX_PAIRS` comparisons).
     let compared = lone.len().saturating_mul(shown.iter().chain(&hidden).map(Vec::len).sum());
@@ -982,6 +990,7 @@ pub(super) fn build_weighing(
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             restyled.extend(instance_boxes(&doc, &restyled_instances, frame.non_printing));
             view.restyled(&restyled, frame.rect);
+            view.outlined(&page_type_outlined.areas, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
             // text object at the first placement may not cover it at the other.
@@ -1036,6 +1045,7 @@ pub(super) fn build_weighing(
                             // keeps its drawn art, and that is tried again.
                             None => {
                                 shown.extend(symbol_shown);
+                                shown.extend(page_type_outlined.objects);
                                 let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                                 let Some((kept, unseen, kept_notes, typed)) = found else {
                                     *visual_mismatch = true;
@@ -1118,6 +1128,9 @@ pub(super) fn build_weighing(
     doc.prune_assets();
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
+    doc.large_canvas |= canvas_scale != 1.0;
+    // The page may have given the artboard after the reader centered the drawing area.
+    doc.recenter_canvas();
     Ok((doc, notes))
 }
 
@@ -3235,7 +3248,7 @@ struct Placements<'a> {
 /// page with only the envelopes the page holds put back is used as it is, as one with all the live
 /// envelopes' drawn art put back would have been ([`drawn_or_trusted`]): nothing in it differs to
 /// come in as the page's art. `free` is set to the places of those the page doesn't hold against
-/// the layers as read. `shown` includes the page type that symbol instances draw.
+/// the layers as read. `shown` includes page type drawn by symbol instances or matched to outlines.
 #[allow(clippy::too_many_arguments)]
 fn keep_differing_typed(
     frame: &Frame<'_>,
@@ -3916,14 +3929,16 @@ impl PlacedMoves {
 /// is read as text objects of the layers' own, with no slot (`no_slots`) for the page's type; the
 /// page's type that their words don't hold is outlines on the layers, and the comparison with the
 /// page says whether they draw it. Without such text and with no slot that shows (`none_shown`),
-/// the page's type must all lie inside placed files, which show it.
+/// the page's type must all lie inside placed files, which show it, or where the layers have the
+/// outlines of type: `find` gives those of the type outside placed files ([`outlined_type`]), if it can
+/// be outlines, and they are put in `outlined`.
 fn page_type_elsewhere(
-    no_slots: bool,
-    none_shown: bool,
+    (no_slots, none_shown): (bool, bool),
     shown: &mut Vec<Vec<Arc<Node>>>,
     hidden: &mut Vec<Vec<Arc<Node>>>,
     doc: &Document,
     placed: &[(NodeId, Affine)],
+    (find, outlined): (impl FnOnce(&[Vec<Arc<Node>>]) -> Option<OutlinedType>, &mut OutlinedType),
 ) -> Result<usize, String> {
     let mut own = vec![];
     own_text(&doc.layers, &mut own);
@@ -3934,14 +3949,169 @@ fn page_type_elsewhere(
         hidden.clear();
     }
     if none_shown && !shown.is_empty() && own.is_empty() {
+        // Type inside placed files is theirs, which their previews show, and needs no text object.
         if !in_placed_files(shown, doc, placed) {
-            return Err("its page has text, and its layers have no text objects to put it in".into());
+            *outlined = find(&outside_placed_files(shown, doc, placed)).ok_or(PAGE_TYPE_ALONE)?;
+            as_outlines = outlined.objects.len();
+            outlined.areas.extend(shown.iter().filter_map(|object| extent(object)).map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH)));
         }
-        // The page's type is all inside placed files: it is theirs, which their previews show, and
-        // needs no text object.
         shown.clear();
     }
     Ok(as_outlines)
+}
+
+/// Checks that the page has text and the editing copy was read completely, including hidden art.
+/// No text slot on the layers may show, and [`type_all_made`] must be able to fill the hidden slots.
+fn read_without_shown_type(structure: &Structure, data: &[u8], visible: Option<&Document>, text: &mut ReadText) -> bool {
+    let mut on_page = false;
+    if let Some(visible) = visible {
+        visible.walk(|n| on_page |= matches!(n.kind, NodeKind::Text(_)));
+    }
+    on_page
+        && structure.hidden_unread.is_empty()
+        && nothing_waits_on_page(structure)
+        && !structure.warped_type.has_envelopes()
+        && type_all_made(structure, data, text, false)
+}
+
+/// Minimum ratio of a contour's larger side to the font size for it to count as a glyph outline.
+const MIN_CONTOUR_EMS: f64 = 0.25;
+
+/// Maximum ratio of a contour's larger side to the font size for it to count as a glyph outline.
+const MAX_CONTOUR_EMS: f64 = 1.5;
+
+/// Extra vertical search distance above and below a text object, in multiples of its font size.
+const OUTLINES_APART_EMS: f64 = 3.0;
+
+/// Type of the page that the layers have as outlines ([`outlined_type`]).
+#[derive(Default)]
+struct OutlinedType {
+    /// The page text objects matched to outlines.
+    objects: Vec<Vec<Arc<Node>>>,
+    /// Bounds of nearby outlines and, after matching, of all shown page text with a margin.
+    areas: Vec<Rect>,
+}
+
+/// Counts non-whitespace characters once per string and position rounded to a tenth of a point.
+/// Also finds the largest font size in document coordinates.
+fn outline_text_size(object: &[Arc<Node>]) -> (usize, f64) {
+    let mut seen = HashSet::new();
+    let (mut characters, mut size) = (0, 0.0_f64);
+    let tenths = |v: f64| (v * 10.0).round() as i64;
+    for n in object {
+        if let NodeKind::Text(t) = &n.kind {
+            let [_, _, _, _, x, y] = t.xf.as_coeffs();
+            let words = t.plain_text();
+            let count = words.chars().filter(|c| !c.is_whitespace()).count();
+            if seen.insert((words, tenths(x), tenths(y))) {
+                characters += count;
+            }
+            let scale = t.xf.determinant().abs().sqrt();
+            size = t.runs.iter().map(|r| r.style.size * scale).fold(size, f64::max);
+        }
+    }
+    (characters, size)
+}
+
+/// Finds outlined text when each text object can claim one nearby painted contour of glyph size per
+/// two non-whitespace characters, rounded up. The object's center picks its page, with the first
+/// page as a fallback. Contours must have their centers on that page. The page can have the same
+/// contours, under other art. Objects with the fewest contours to spare go first, with ties ordered by
+/// vertical then horizontal position. Each takes the available contours closest to its vertical
+/// center. The returned areas cover nearby eligible contours.
+fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, frame: &Frame<'_>) -> Option<OutlinedType> {
+    let mut contours = vec![];
+    painted_contours(&doc.layers, (false, frame.non_printing, None), &mut contours);
+    if objects.len().saturating_mul(contours.len()) > MAX_PAIRS {
+        return None;
+    }
+    let pages: Vec<_> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    let first = *pages.first()?;
+    let mut near = vec![false; contours.len()];
+    let mut matches = vec![];
+    let mut found_type = OutlinedType::default();
+    for object in objects {
+        let (characters, size) = outline_text_size(object);
+        if characters == 0 {
+            continue;
+        }
+        let drawn = extent(object)?;
+        let page = pages.iter().copied().find(|p| p.contains(drawn.center())).unwrap_or(first);
+        let reach = drawn.inflate(OUTLINE_REACH, OUTLINE_REACH + size * OUTLINES_APART_EMS);
+        let (least, most) = (size * MIN_CONTOUR_EMS, size * MAX_CONTOUR_EMS);
+        let mut candidates = vec![];
+        for (i, contour) in contours.iter().enumerate() {
+            let side = contour.width().max(contour.height());
+            let middle = contour.center();
+            if side >= least && side <= most && reach.contains(middle) && page.contains(middle) {
+                near[i] = true;
+                candidates.push(((middle.y - drawn.center().y).abs(), i));
+            }
+        }
+        let needed = characters.div_ceil(2);
+        let spare = candidates.len().checked_sub(needed)?;
+        matches.push((spare, drawn, size, needed, candidates));
+        found_type.objects.push(object.clone());
+    }
+    matches.sort_by(|(spare_a, a, size_a, needed_a, _), (spare_b, b, size_b, needed_b, _)| {
+        spare_a
+            .cmp(spare_b)
+            .then_with(|| a.y0.total_cmp(&b.y0))
+            .then_with(|| a.x0.total_cmp(&b.x0))
+            .then_with(|| a.y1.total_cmp(&b.y1))
+            .then_with(|| a.x1.total_cmp(&b.x1))
+            .then_with(|| size_a.total_cmp(size_b))
+            .then_with(|| needed_a.cmp(needed_b))
+    });
+    let mut taken = vec![false; contours.len()];
+    for (_, _, _, needed, mut free) in matches {
+        free.retain(|(_, i)| !taken[*i]);
+        if free.len() < needed {
+            return None;
+        }
+        free.sort_by(|a, b| a.0.total_cmp(&b.0));
+        free.iter().take(needed).for_each(|(_, i)| taken[*i] = true);
+    }
+    found_type.areas.extend(contours.into_iter().zip(near).filter_map(|(contour, near)| near.then_some(contour)));
+    Some(found_type)
+}
+
+/// Collects anchor bounds of visible contours painted by their path or enclosing compound path
+/// (`painted`). Skips masked art and art under clips that do not fill their bounds with a single
+/// contour. A contour's center must lie in the intersection of the clips' bounds (`clip`).
+/// `non_printing` follows [`on_page`].
+fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (bool, bool, Option<Rect>), out: &mut Vec<Rect>) {
+    for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && n.extras().mask.is_none() && on_page(n, non_printing)) {
+        let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let painted = painted || (outline && paint_shows(n) == Some(true));
+        match &n.kind {
+            NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } => {}
+            NodeKind::Path { path, .. } if painted => {
+                let boxes = path.subpaths.iter().filter_map(|s| s.anchors.iter().map(|a| Rect::from_points(a.p, a.p)).reduce(|a, b| a.union(b)));
+                out.extend(boxes.filter(|b| clip.is_none_or(|clip| clip.contains(b.center()))));
+            }
+            _ => {
+                let Some(c) = n.children() else { continue };
+                let clip = if let Some(path) = n.clipping_path() {
+                    let Some(own) = outline_clip_bounds(path) else { continue };
+                    Some(clip.map_or(own, |clip| clip.intersect(own)))
+                } else {
+                    clip
+                };
+                painted_contours(c, (painted, non_printing_in(n, non_printing), clip), out);
+            }
+        }
+    }
+}
+
+/// Bounds of a single-contour clip whose area covers at least 99% of its bounds.
+fn outline_clip_bounds(node: &Node) -> Option<Rect> {
+    let NodeKind::Path { path, .. } = &node.kind else { return None };
+    if path.subpaths.len() != 1 {
+        return None;
+    }
+    let bounds = node.geometric_bounds()?;
+    (kurbo::Shape::area(&path.to_bezpath()).abs() >= 0.99 * bounds.area()).then_some(bounds)
 }
 
 /// Is the page's text object `object` the layers' own text (`own`, from [`own_text`]): one with its
@@ -4213,12 +4383,13 @@ pub fn scale_document(doc: &mut Document, k: f64, styles: bool, own: bool) {
 }
 
 /// Draw `n` `k` times as large, from the origin, with its strokes, effects, pattern tiles, text wrap
-/// offsets and the distances its blends are spaced by. The art of an opacity mask that doesn't move
+/// offsets, blend distances and Live Paint gap sizes. The art of an opacity mask that doesn't move
 /// with its object stays as it is. `own`: as [`data_effect_scaling`] takes it.
 pub fn scale_art(n: &mut Node, k: f64, own: bool) {
     n.transform(Affine::scale(k), document_scaling(own));
     scale_wrap_offsets(n, k);
     scale_blend_distances(n, k);
+    scale_live_paint_gaps(n, k);
 }
 
 pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64, own: bool) {
@@ -4366,7 +4537,9 @@ fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_o
         let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
         if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
-            scale_blend_distances(art, a.determinant().abs().sqrt());
+            let k = a.determinant().abs().sqrt();
+            scale_blend_distances(art, k);
+            scale_live_paint_gaps(art, k);
         }
         transform_unlinked_masks(art, a, scaling, compact_only);
     }
@@ -4466,6 +4639,35 @@ fn scale_wrap_offsets(n: &mut Node, k: f64) {
     }
 }
 
+/// The gap sizes of the Live Paint groups in `n` and what it holds, the opacity masks that move with
+/// their objects included, times `k`, up to the widest there is. Nothing is copied where there is no
+/// such group.
+fn scale_live_paint_gaps(n: &mut Node, k: f64) {
+    use vectorcraft_doc::GapSize;
+
+    fn painted(n: &Node) -> bool {
+        n.extras().live_paint_gaps.is_some()
+            || n.children().into_iter().flatten().any(|c| painted(c))
+            || n.extras().mask.as_ref().is_some_and(|m| m.linked && painted(&m.art))
+    }
+    fn scale(n: &mut Node, k: f64) {
+        if let Some(gaps) = n.extras_if_any().and_then(|e| e.live_paint_gaps.as_mut()) {
+            let points = (gaps.size.points() * k).min(GapSize::MAX);
+            let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+            gaps.size = preset.unwrap_or(GapSize::Custom(points));
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+            scale(Arc::make_mut(&mut mask.art), k);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scale(Arc::make_mut(c), k);
+        }
+    }
+    if k != 1.0 && painted(n) {
+        scale(n, k);
+    }
+}
+
 /// The Specified Distances of the blends in `n` and what it holds, the opacity masks that move with
 /// their objects included, times `k` ([`ai::scaled_distance`]). A [`Node::transform`] leaves them as
 /// they are, so a blend it scales makes more or fewer steps without this. Nothing is copied where
@@ -4508,8 +4710,11 @@ const UNSEEN_TEXT: &str = "text objects that the file keeps but its page doesn't
 /// left out.
 const PAGE_TYPE_WITHOUT_OUTLINES: &str = "text objects hold their type as the page draws it, without the characters the page has only as outlines";
 
+/// Why layers without type can't be used where the page has some that they don't have as outlines.
+pub(crate) const PAGE_TYPE_ALONE: &str = "its page has text, and its layers have no text objects to put it in";
+
 /// The page's text objects that the layers have as outlines, as the editing data keeps them.
-const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on the layers, as the file's editing data keeps them";
+pub(crate) const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on the layers, as the file's editing data keeps them";
 
 /// How much more of the page (0 to 1) the layers may differ without a text object and still look no worse.
 const UNSEEN_MARGIN: f64 = 5e-5;
@@ -5162,6 +5367,113 @@ mod candidate_tests {
     use vectorcraft_doc::ImageObject;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
+
+    /// Visible painted contours of glyph size can count for nearby text. Each contour counts once,
+    /// and text with fewer contours to spare claims its outlines first.
+    #[test]
+    fn outlines_of_type_are_found_lines_away_and_counted_once() {
+        // Ten letters of 8 points with their baseline at `y`.
+        let words = |y: f64| {
+            let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(10.0, y), "Ten letters", style);
+            vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]
+        };
+        // Five contours of `side` points per baseline, changed by `change`.
+        let outlines_at = |side: f64, baselines: &[f64], change: &dyn Fn(&mut Node)| {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            for (y, i) in baselines.iter().copied().flat_map(|y| (0..5).map(move |i| (y, i))) {
+                let (id, x) = (doc.alloc_id(), 10.0 + 5.0 * f64::from(i));
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(x, y - side, x + side, y)), look);
+                change(&mut n);
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            doc
+        };
+        let outlines = |side: f64, change: &dyn Fn(&mut Node)| outlines_at(side, &[100.0], change);
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        let found = |objects: &[Vec<Arc<Node>>], doc: &Document| outlined_type(objects, doc, &frame).map(|found| found.objects.len());
+        let plain = outlines(4.0, &|_| {});
+        assert_eq!(found(&[words(100.0)], &plain), Some(1));
+        let mut stacked = words(100.0);
+        stacked.push(stacked[0].clone());
+        assert_eq!(found(&[stacked], &plain), Some(1), "two paint passes share one set of outlines");
+        assert_eq!(found(&[words(120.0)], &plain), Some(1), "two and a half times its size below");
+        let page_copy = Frame::alone(&plain, plain.artboards[0].rect);
+        assert!(outlined_type(&[words(100.0)], &plain, &page_copy).is_some(), "the page has the same contours");
+        let mut split = Frame::alone(&empty, Rect::new(0.0, 0.0, 200.0, 110.0));
+        split.pages.push((Rect::new(0.0, 200.0, 200.0, 290.0), Affine::translate(Vec2::new(0.0, -90.0))));
+        assert!(outlined_type(&[words(120.0)], &plain, &split).is_none());
+        let second = outlines_at(4.0, &[120.0], &|_| {});
+        assert!(outlined_type(&[words(120.0)], &second, &split).is_some());
+        let with_dots = outlines(4.0, &|n| {
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(15.0, 93.0, 16.0, 94.0)).subpaths);
+            }
+        });
+        let areas = |doc| outlined_type(&[words(100.0)], doc, &frame).map(|found| found.areas);
+        let Some(expected) = areas(&plain) else { panic!("the five glyph contours should match") };
+        assert_eq!(areas(&with_dots), Some(expected));
+        assert_eq!(found(&[words(150.0)], &plain), None, "too far below");
+        assert_eq!(found(&[words(100.0), words(110.0)], &plain), None, "five contours for twenty letters");
+        assert_eq!(found(&[words(100.0)], &outlines(1.0, &|_| {})), None, "dots are too small");
+        // The line at 100 is closest to the only contours the line at 120 can use.
+        let shared = outlines_at(4.0, &[78.0, 100.0], &|_| {});
+        assert_eq!(found(&[words(100.0), words(120.0)], &shared), Some(2));
+        assert_eq!(found(&[words(120.0), words(100.0)], &shared), Some(2));
+        assert_eq!(found(&[words(100.0)], &outlines(13.0, &|_| {})), None, "larger than glyphs");
+        assert_eq!(found(&[words(100.0)], &outlines(4.0, &|n| n.visible = false)), None, "hidden");
+        assert_eq!(found(&[words(100.0)], &outlines(4.0, &|n| n.appearance = Appearance::default().into())), None, "without paint");
+        let clipping = outlines(4.0, &|n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+        });
+        assert_eq!(found(&[words(100.0)], &clipping), None, "clipping paths");
+        let mut unprinted = plain.clone();
+        if let NodeKind::Layer { printable, .. } = &mut Arc::make_mut(&mut unprinted.layers[0]).kind {
+            *printable = false;
+        }
+        assert_eq!(found(&[words(100.0)], &unprinted), None, "a layer that doesn't print");
+        let mut masked = plain.clone();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::group(masked.alloc_id(), vec![]), true);
+        Arc::make_mut(&mut masked.layers[0]).extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(found(&[words(100.0)], &masked), None);
+        // Wrap the outlines in a clip group.
+        let clipped = |shape: PathData| {
+            let mut doc = plain.clone();
+            let mut children = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
+            let mut path = Node::path(doc.alloc_id(), shape, Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut path.kind {
+                *clipping = true;
+            }
+            children.insert(0, Arc::new(path));
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            doc
+        };
+        let clip_rect = |x| craft_geom::shapes::rectangle(Rect::new(x, 90.0, x + 40.0, 110.0));
+        assert_eq!(found(&[words(100.0)], &clipped(clip_rect(0.0))), Some(1), "inside the clipping path");
+        assert_eq!(found(&[words(100.0)], &clipped(clip_rect(100.0))), None, "clipped away");
+        let mut two_contours = clip_rect(0.0);
+        two_contours.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(5.0, 95.0, 30.0, 105.0)).subpaths);
+        assert_eq!(found(&[words(100.0)], &clipped(two_contours)), None);
+        let mut triangle = kurbo::BezPath::new();
+        triangle.move_to((0.0, 90.0));
+        triangle.line_to((40.0, 90.0));
+        triangle.line_to((0.0, 110.0));
+        triangle.close_path();
+        assert_eq!(found(&[words(100.0)], &clipped(PathData::from_bezpath(&triangle))), None, "the triangle only fills half its bounds");
+        // Spaces draw nothing, so they need no outlines.
+        let mut spaces = words(20.0);
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut spaces[0]).kind {
+            t.runs[0].text = "  ".into();
+        }
+        assert_eq!(found(&[spaces], &plain), Some(0));
+    }
 
     /// Spot swatch `name` of gray `k`.
     fn ink(name: &str, k: f32) -> Swatch {
@@ -5832,6 +6144,28 @@ mod candidate_tests {
         assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
     }
 
+    /// The gap sizes of Live Paint groups scale with the art, in the masks that move with it too.
+    #[test]
+    fn scaling_art_scales_the_gap_sizes_of_its_live_paint_groups() {
+        use vectorcraft_doc::{GapOptions, GapSize, OpacityMask};
+        let group = |id: u64, size: GapSize| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size, ..GapOptions::default() }));
+            n
+        };
+        let masked = |id: u64, linked: bool| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(group(id + 1, GapSize::Small), true) }));
+            Arc::new(n)
+        };
+        let widest = Arc::new(group(11, GapSize::Custom(60.0)));
+        let mut art = Node::group(NodeId(1), vec![Arc::new(group(10, GapSize::Small)), widest, masked(20, true), masked(30, false)]);
+        scale_art(&mut art, 2.0, false);
+        let mut sizes = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| sizes.extend(n.extras().live_paint_gaps.as_ref().map(|g| g.size)));
+        assert_eq!(sizes, [GapSize::Medium, GapSize::Custom(GapSize::MAX), GapSize::Medium, GapSize::Small]);
+    }
+
     /// The wrap offsets in the opacity masks that are scaled with the document are scaled with them: all
     /// of them, on the layers and in symbols, or those linked to an object on a layer in data that has the
     /// others at their own size.
@@ -6325,12 +6659,16 @@ mod candidate_tests {
     /// wrote, where that mask's art is at its own size.
     #[test]
     fn scaling_a_read_document_scales_unlinked_opacity_masks() {
+        use vectorcraft_doc::{GapOptions, GapSize};
+
         for own_size in [false, true] {
             let mut doc = Document::new(100.0, 100.0);
             let mut boxes = vec![];
             for linked in [true, false] {
-                let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
-                let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+                let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
+                let mut art = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+                art.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
                 mask.linked = linked;
                 let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
                 n.extras_mut().mask = Some(Box::new(mask));
@@ -6340,9 +6678,11 @@ mod candidate_tests {
             scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
             assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
-                let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
-                let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
-                assert_eq!(mask, Some(want), "linked {linked}, own size {own_size}");
+                let art = &doc.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+                let scaled = linked || !own_size;
+                let want = if scaled { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
+                assert_eq!(art.geometric_bounds(), Some(want), "linked {linked}, own size {own_size}");
+                assert_eq!(art.gap_options().size, if scaled { GapSize::Custom(30.0) } else { GapSize::Small });
             }
         }
     }
@@ -9062,7 +9402,7 @@ mod candidate_tests {
         let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
         assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
         assert_eq!(mask_frames(structure.typed_blends.own_art(&structure.doc)), [(0, 0)]);
-        assert!(!type_all_made(&structure, &data, &mut ReadText::default()));
+        assert!(!type_all_made(&structure, &data, &mut ReadText::default(), true));
         let built = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None);
         assert!(built.is_err(), "opened without the page");
     }
@@ -9078,7 +9418,7 @@ mod candidate_tests {
         let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
         assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
         assert_eq!(structure.typed_blends.slots_where(&structure.doc, masks_hold_type).len(), 2);
-        assert!(type_all_made(&structure, &data, &mut ReadText::default()));
+        assert!(type_all_made(&structure, &data, &mut ReadText::default(), true));
         let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
             panic!("didn't open without the page")
         };
@@ -9115,7 +9455,7 @@ mod candidate_tests {
             let structure = ai::read_over_page(&deep, false, ai::NameEncoding::default()).unwrap();
             assert_eq!(structure.doc.symbols.len(), 1);
             assert_eq!((structure.typed_blends.is_empty(), &structure.frames_of_left_keys[..]), (true, &[(0, 0), (1, 0)][..]));
-            assert!(!type_all_made(&structure, &deep, &mut ReadText::default()), "typed steps {typed}");
+            assert!(!type_all_made(&structure, &deep, &mut ReadText::default(), true), "typed steps {typed}");
         }
     }
 

@@ -48,7 +48,7 @@ fn set(app: &mut VectorcraftApp, field: &str, value: Value) -> Result<(), String
 #[test]
 fn edits_save_saved_presets_and_leave_built_in_ones() {
     let mut app = app();
-    open(&mut app, None);
+    open(&mut app, None).unwrap();
     let shown = fields(&mut app);
     assert_eq!((shown["selected"].clone(), shown["lineArtPpi"].as_f64()), (json!("High Resolution"), Some(1200.0)));
     // Built-in presets refuse edits and keep their values.
@@ -89,7 +89,7 @@ fn import_and_export_go_through_files() {
     app.run("flattener.presets.save", json!({"name": "Mine", "balance": 20})).unwrap();
     // The scripted file service gives the app its window too.
     let picker = crate::tests::picks::scripted(&mut app);
-    open(&mut app, Some("Mine"));
+    open(&mut app, Some("Mine")).unwrap();
     press(&mut app, ManagerAction::Export);
     // The save panel suggests the preset's name.
     let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();

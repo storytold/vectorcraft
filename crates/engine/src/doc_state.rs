@@ -115,6 +115,12 @@ impl WindowView {
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
+    /// Allowed displayed zoom ratios accounting for whether the document is in Large Canvas mode.
+    pub fn zoom_range_for(&self, large: bool) -> (f64, f64) {
+        let (min, max) = self.canvas.zoom_range_for(large);
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
     /// The part of the document the canvas shows: the box around its four corners, which a
     /// rotated view turns.
     pub fn visible(&self) -> craft_geom::Rect {
@@ -270,6 +276,8 @@ pub struct DocState {
     /// groups and locks. Stored in an `Arc` so cloning `DocState` for batch rollback is O(1).
     /// Kept while the document is open: not saved, not undoable.
     pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
+    /// The latest recorded hand-drawn stroke with Keep Selected off.
+    pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
@@ -831,6 +839,7 @@ impl DocState {
     }
 
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        doc.ensure_canvas_center();
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
@@ -892,6 +901,7 @@ impl DocState {
             mask_view: None,
             spelling_ignored: Default::default(),
             action_studio,
+            pending_stroke: None,
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
@@ -1195,6 +1205,25 @@ impl DocState {
     pub(crate) fn saved_from(&self, start: &Arc<Document>) -> Arc<Document> {
         if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
+
+    /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
+    /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
+    /// itself a hand-drawn stroke with Keep Selected off.
+    pub(crate) fn record_live_entry(
+        &mut self,
+        label: &str,
+        command: &str,
+        params: serde_json::Value,
+        ran_on_stroke: Option<u64>,
+        stroke_art: Option<NodeId>,
+    ) -> Option<crate::journal::LiveTakeBack> {
+        let recorded =
+            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+        let previous_stroke =
+            recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
+        Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })
+    }
+
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         it.kept_rollbacks.store(it.taken_back(self.rollbacks), std::sync::atomic::Ordering::Relaxed);

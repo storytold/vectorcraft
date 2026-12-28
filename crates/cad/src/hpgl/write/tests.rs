@@ -2284,6 +2284,34 @@ fn symbol_doc(art: Node, instance: impl FnOnce(&mut Node)) -> Document {
     d
 }
 
+/// `p` with a black stroke that a Transform effect copies `copies` times, each 0.1 pt to the right of the
+/// one before.
+fn copied(d: &mut Document, p: PathData, copies: usize) -> Node {
+    let mut n = stroked(d, p, Color::BLACK);
+    let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+    n.appearance.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    n
+}
+
+/// The copies that effects make in the art of all the instances of a plot count together. An instance
+/// whose copies do not fit is drawn without them, with a warning.
+#[test]
+fn copies_in_symbol_art_stop_at_the_limit() {
+    const COPIES: usize = 400;
+    // Two instances fit the limit of 1,000 objects.
+    for (instances, lines) in [(2, 2 * (COPIES + 1)), (4, 2 * (COPIES + 1) + 2)] {
+        let mut d = doc_with(|d| {
+            let place = |i: u32| NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((0.0, 20.0 * f64::from(i))) };
+            (0..instances).map(|i| Node::new(d.alloc_id(), place(i))).collect()
+        });
+        let art = copied(&mut d, rect(10.0, 10.0, 20.0, 20.0), COPIES);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::ART_LEFT_OUT), instances == 4, "{:?}", out.warnings);
+        assert_eq!(text(&out).matches("PD").count(), lines, "{instances} instances");
+    }
+}
+
 /// Symbols nested more than 8 deep are left out with a warning.
 #[test]
 fn symbols_nested_too_deep_are_left_out_with_a_warning() {

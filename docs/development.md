@@ -785,7 +785,7 @@ To build for `wasm32-unknown-unknown`, a program must select a `getrandom` sourc
 - A value made from `SystemTime::now()`, `now_unix()` or `std::process::id()`. The value goes into a name with the word `entropy`, `guid`, `id`, `key`, `nonce`, `salt`, `secret`, `seed`, `token` or `uuid`, such as `let salt = …` or `seed_from_u64(…)`, or into a hash, such as `h.write_u32(std::process::id())`. The time and the process id can be the same in two runs, and a hash of them is then the same too.
 - A call of `getrandom` or a `try_fill_bytes` whose error is dropped (`let _ = getrandom::fill(&mut salt);`) or replaced with another value (`getrandom::u64().unwrap_or_default()`).
 
-The rule follows the locals of one function. It does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
+The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm hides a local of its name. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
 
@@ -807,7 +807,7 @@ The rule follows the locals of one function. It does not follow the time into an
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
@@ -961,8 +961,9 @@ in the code:
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
+| `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
 
-The last two also apply to tests and examples.
+The last three also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
@@ -1053,6 +1054,23 @@ When the reader refuses larger files at a limit of its own, the row names words 
 `.refused(…)`; the command fails on any other refusal. A file some of whose parts a command skips, by
 its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
 that gives less than half of what files of two and six parts let expect.
+
+### Exports stay within the limit on generated objects
+
+`crates/engine/tests/reader_growth/writers.rs` holds small documents whose effects, symbols, blends,
+repeats, patterns and brushes multiply each other. The test writes each of them with every exporter
+that keeps art as vectors, except the ones for SVGZ files and templates, which write their art as SVG
+and native files do. It also runs Save to a native file, Expand, Expand Appearance and Flatten
+Transparency. It lowers the limit on generated objects (`vectorcraft_doc::live::with_max_generated`)
+and compares two documents that are past it, one with four times the copies of the other. It fails
+when the larger one makes more objects than the limit and more than twice as many as the smaller one,
+or when it holds more memory than that many objects take and more than twice as much as the smaller one.
+
+- Each document names the writers that still pass the limit. When you fix one, remove its name: the
+  test fails while a writer that stays within the limit is named.
+- Read the limit from `vectorcraft_doc::live::max_generated()` rather than `MAX_GENERATED`, so that the
+  test can lower it.
+- For a new kind of object that repeats other art, add a function that builds a document with it.
 
 ## Bidirectional type
 

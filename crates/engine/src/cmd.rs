@@ -71,6 +71,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub mod paired_pdf;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
@@ -535,6 +536,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
+        v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());
@@ -601,7 +603,7 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 // ---------- param helpers ----------
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_param};
+pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
@@ -940,9 +942,11 @@ pub(crate) use addons::{
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
+#[cfg(test)]
+pub(crate) use docinfo::path_metrics_measured;
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
-/// write a resolution and a number of bytes.
-pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
+/// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
+pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
@@ -1015,6 +1019,9 @@ pub use patterncmds::selected_repeats;
 /// Whether Make Repeater can make a Repeater from the selection when the call gives no options, else the reason it
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
+
+/// The reason Make Repeater gives for text that would show no letter in the path it would fill.
+pub use repeater::REPEATER_LARGEST_IS_TEXT;
 
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};

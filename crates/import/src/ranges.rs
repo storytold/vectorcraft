@@ -7,18 +7,27 @@ use craft_doc::ByteSource;
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::{Source, SourceError};
 
+use crate::affinity::MemoryCheck;
+
 /// The ranges of a [`Source`]. When one can't be read, the reader that asked for it gives an error of
 /// its own, and [`Ranges::check`] the source's.
 pub(crate) struct Ranges<'a> {
     source: Source<'a>,
     /// Why the source could not be read, the first time it failed.
     failed: Mutex<Option<SourceError>>,
+    /// Set when the reads check the free memory.
+    memory: Option<MemoryCheck>,
 }
 
 impl<'a> Ranges<'a> {
     /// The ranges of `source`, of which none has been read or has failed.
     pub(crate) fn new(source: Source<'a>) -> Self {
-        Self { source, failed: Mutex::new(None) }
+        Self::checked(source, None)
+    }
+
+    /// [`Self::new`] whose reads fail when `memory` finds that the free memory ran out.
+    pub(crate) fn checked(source: Source<'a>, memory: Option<MemoryCheck>) -> Self {
+        Self { source, failed: Mutex::new(None), memory }
     }
 
     /// Fails when the source could not be read since the last call.
@@ -30,6 +39,10 @@ impl<'a> Ranges<'a> {
         cancel::check()?;
         if offset.checked_add(out.len() as u64).is_none_or(|end| end > self.source.len()) {
             return Err(SourceError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
+        if let Some(memory) = &self.memory {
+            // The reader has the memory for `out` by now.
+            memory.take(out.len() as u64, 0)?;
         }
         Ok(self.source.reader(offset).read_exact(out)?)
     }
@@ -79,5 +92,14 @@ mod tests {
         // A later failure does not take the place of the first.
         ranges.read_at(4, &mut out).unwrap_err();
         assert!(matches!(ranges.check(), Err(SourceError::Cancelled)));
+    }
+
+    #[test]
+    fn a_checked_read_keeps_the_memory_error() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let ranges = Ranges::checked(Source::Borrowed(b"a"), Some(MemoryCheck::due()));
+        with_free(Some(SPARE_MEMORY - 1), None, || ranges.read_at(0, &mut [0])).unwrap_err();
+        assert!(matches!(ranges.check(), Err(SourceError::Memory)));
     }
 }

@@ -34,9 +34,11 @@ pub(crate) static SOURCE: Source = Source {
     run,
 };
 
-/// Open the presets manager on `selected` (default: the app default).
-pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    preset_manager::open(app, &SOURCE, selected.unwrap_or(&default_preset_name(APP)));
+/// Open the presets manager on `selected`. Omission or `default` opens the app default.
+pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) -> Result<(), String> {
+    let selected = selected.unwrap_or("default");
+    let builtin = builtin_preset(selected, APP);
+    preset_manager::open(app, &SOURCE, builtin.as_ref().map_or(selected, |preset| preset.name.as_str()))
 }
 
 /// The presets, the built-in ones first.

@@ -56,6 +56,7 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         return Some(Ok(Value::Null));
     }
     Some(match id {
+        crate::dialogs::paired_pdf::CMD => crate::dialogs::paired_pdf::open(app),
         crate::dialogs::halftone::CMD => crate::dialogs::halftone::open(app),
         crate::dialogs::rearrange_artboards::CMD => crate::dialogs::rearrange_artboards::open(app),
         crate::dialogs::rename_artboards::CMD => crate::dialogs::rename_artboards::open(app),
@@ -222,6 +223,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         keep_case_selection(app, selected, done);
     }
     if let Err(e) = r {
+        if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+            crate::dialogs::confirm::tell(app, &e, "");
+        }
         // The command runner records the status update for Use Profile Defaults.
         if id != "file.newProfiles.applyDefaults" {
             app.status(e);

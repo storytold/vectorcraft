@@ -1054,14 +1054,22 @@ impl Renderer {
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {
-                    // The flag holds while this blend is drawn (see `draw_live`).
-                    if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                        r.draw_knockout(ctx, f, &items);
-                    } else {
-                        for c in items.iter() {
-                            r.draw_arc(ctx, f, c);
+                    r.drawing_made_art(|r| {
+                        // The flag holds while this blend is drawn (see `draw_live`).
+                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                            r.draw_knockout(ctx, f, &items);
+                            if !kept {
+                                items.iter().for_each(|c| r.forget_made(c));
+                            }
+                        } else {
+                            for c in items.iter() {
+                                r.draw_arc(ctx, f, c);
+                                if !kept {
+                                    r.forget_made(c);
+                                }
+                            }
                         }
-                    }
+                    });
                 });
                 self.made_again = outer;
                 self.ask_for_placed_files(f, a, &items);
@@ -1093,6 +1101,7 @@ impl Renderer {
         });
         let m = normalized.as_ref().unwrap_or(m);
         let quads = self.mesh_quads(f, a, m, level, cache);
+        self.count_drawn(quads.len() as u64);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
         if draw_mesh_raster(ctx, f, m, &quads, alpha) {

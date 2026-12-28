@@ -58,6 +58,7 @@ impl Document {
             color_mode,
             normal_char_default_color,
             canvas,
+            canvas_center,
             artboards,
             layers: _,
             swatches,
@@ -99,6 +100,7 @@ impl Document {
             color_profiles,
             profile_owners: _,
             export_settings,
+            large_canvas,
             extra,
             slices,
             slices_clip_to_artboard,
@@ -151,6 +153,7 @@ impl Document {
             && *color_mode == other.color_mode
             && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
+            && *canvas_center == other.canvas_center
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
@@ -202,6 +205,7 @@ impl Document {
             && *layers_open == other.layers_open
             && *color_profiles == other.color_profiles
             && *export_settings == other.export_settings
+            && *large_canvas == other.large_canvas
             && *extra == other.extra
             && *slices == other.slices
             && *slices_clip_to_artboard == other.slices_clip_to_artboard
@@ -296,6 +300,31 @@ impl Document {
         Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
+    /// Center of the union of all artboards (or [`Point::ORIGIN`] when there are none).
+    pub fn artboards_center(&self) -> Point {
+        self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).map_or(Point::ORIGIN, |r| r.center())
+    }
+
+    /// Sets [`Self::canvas_center`] to the center of all current artboards, and switches to Large
+    /// Canvas mode when the union of those artboards exceeds [`crate::DRAWING_AREA_SIDE`].
+    pub fn recenter_canvas(&mut self) {
+        if let Some(u) = self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)) {
+            self.canvas_center = Some(u.center());
+            if !self.canvas.is_infinite() && (u.width() > crate::DRAWING_AREA_SIDE || u.height() > crate::DRAWING_AREA_SIDE) {
+                self.large_canvas = true;
+            }
+        } else {
+            self.canvas_center = Some(Point::ORIGIN);
+        }
+    }
+
+    /// Ensure the document has a fixed canvas center, initializing it from the artboards if unset.
+    pub fn ensure_canvas_center(&mut self) {
+        if self.canvas_center.is_none() {
+            self.recenter_canvas();
+        }
+    }
+
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
     pub fn new(width: f64, height: f64) -> Self {
         Self::new_with_mode(width, height, ColorMode::Rgb)
@@ -316,6 +345,7 @@ impl Document {
             color_mode: mode,
             normal_char_default_color: None,
             canvas: CanvasKind::Standard,
+            canvas_center: Some(Point::new(width / 2.0, height / 2.0)),
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -368,6 +398,7 @@ impl Document {
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
             export_settings: Default::default(),
+            large_canvas: width > crate::DRAWING_AREA_SIDE || height > crate::DRAWING_AREA_SIDE,
             extra: Default::default(),
             slices: vec![],
             slices_clip_to_artboard: true,
@@ -1248,6 +1279,86 @@ impl Document {
 
     pub fn node_count(&self) -> usize {
         self.layers.iter().map(|l| l.count()).sum()
+    }
+
+    /// The object and anchor counts used when reading this document's saved form.
+    pub fn native_read_size(&self) -> (usize, usize) {
+        use crate::geom::path::PathData;
+        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
+
+        fn appearance_anchors(appearance: &Appearance) -> usize {
+            appearance
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
+                    _ => None,
+                })
+                .flatten()
+                .map(|arrow| match arrow {
+                    Some(Arrowhead::Custom(head)) => head.path.anchor_count(),
+                    _ => 0,
+                })
+                .sum()
+        }
+
+        fn repeater_anchors(grid: &crate::repeater::RepeaterGrid) -> usize {
+            grid.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
+        }
+
+        let mut objects = self.saved_guides.len() + self.materials.len();
+        let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
+            + self.repeater_styles.values().map(repeater_anchors).sum::<usize>();
+        let mut count = |node: &Node| {
+            let extras = node.extras();
+            objects += 1
+                + extras.intertwine_tiers.len()
+                + extras.symbol_overrides.len()
+                + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
+            points += appearance_anchors(&node.appearance)
+                + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
+                + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>();
+            points += match &node.kind {
+                NodeKind::Path { path, live, .. } => {
+                    let base = match live.as_deref() {
+                        Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                        _ => 0,
+                    };
+                    path.anchor_count() + base
+                }
+                NodeKind::Text(text) => {
+                    let frame = match &text.kind {
+                        TextKind::Area { frame } => frame.anchor_count(),
+                        TextKind::OnPath { path, .. } => path.anchor_count(),
+                        TextKind::Point => 0,
+                    };
+                    frame
+                        + text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>()
+                        + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
+                }
+                NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, PathData::anchor_count),
+                NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+                    EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                    _ => 0,
+                },
+                NodeKind::Repeat(repeat) => match &repeat.kind {
+                    RepeatKind::Repeater(grid) => repeater_anchors(grid),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+        };
+        self.visit_stored(|node, place| {
+            if !matches!(place.root, StoredRoot::Mounted(_)) {
+                count(node);
+            }
+        });
+        if let Some(original) = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
+            for root in &original.art {
+                crate::swatches::walk_with_masks(root, &mut count);
+            }
+        }
+        (objects, points)
     }
 
     /// Is the node (and every ancestor) visible and unlocked, and not on a locked artboard

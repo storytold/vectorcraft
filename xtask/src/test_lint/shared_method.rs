@@ -14,7 +14,8 @@
 //! The rule reads code: a name in a comment or a string is no hit. It follows the imports of the file
 //! (`use craft_doc::pcraft_layer_rgba as layer;`), `crate::`, `self::` and `super::`. It does not follow a
 //! name that another file exports again, so a row lists each path that a function has. It does not follow a
-//! `type` that renames another one either.
+//! `type` that renames another one either. A `*` import of a module that has the shared method hides an import
+//! of the same name around its block.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -29,9 +30,9 @@ use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
-    CfgSpan, File, angle_end, associated_item_header, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides, enclosing_block,
-    enclosing_open, inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs, norm, opens_angle, parallel, pattern_binds,
-    read_small, shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
+    CfgSpan, File, angle_end, associated_generics, associated_item_header, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides,
+    enclosing_block, enclosing_open, generic_place, generic_span, inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs,
+    norm, opens_angle, parallel, pattern_binds, read_small, shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
 };
 
 /// Where the rows are, for the messages.
@@ -58,7 +59,7 @@ struct Row {
     within: &'static [&'static str],
     /// Include test code and look up names with the imports of all builds together.
     tests: bool,
-    /// The shared method.
+    /// The shared method. A path between backticks is a name that the rule knows in a `*` import.
     instead: &'static str,
     /// What goes wrong without it.
     reason: &'static str,
@@ -559,11 +560,12 @@ impl Call {
         }
     }
 
-    /// The offsets of the call, combined across shipped builds when `cfgs` is given.
-    fn places(&self, file: &File, m: &[u8], functions: &[Callable], cfgs: Option<&[CfgSpan]>) -> Vec<usize> {
+    /// The offsets of the call, combined across shipped builds when `cfgs` is given. `instead` is
+    /// [`Row::instead`].
+    fn places(&self, file: &File, m: &[u8], functions: &[Callable], cfgs: Option<&[CfgSpan]>, instead: &str) -> Vec<usize> {
         let uses = |m: &[u8]| match self {
             Call::Path(target) => {
-                Names { m, functions, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
+                Names { m, functions, instead, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
             }
             Call::Method(name, count) => {
                 let has_count = |at: usize| count.is_none_or(|count| arguments(m, at).len() == count);
@@ -602,7 +604,7 @@ fn direct_calls(rows: &[Row], path: &str, src: &str, preds: &[String]) -> Vec<Di
     for (row, text, call) in asked {
         let (m, cfgs) = if rows[row].tests { (Some(&file.m), None) } else { (code.as_ref(), Some(cfgs.as_slice())) };
         let Some(m) = m else { continue };
-        found.extend(call.places(&file, m, &functions, cfgs).into_iter().map(|at| Direct {
+        found.extend(call.places(&file, m, &functions, cfgs, rows[row].instead).into_iter().map(|at| Direct {
             row,
             call: text,
             path: path.to_owned(),
@@ -724,6 +726,8 @@ fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
 struct Names<'a> {
     m: &'a [u8],
     functions: &'a [Callable],
+    /// The text that names the shared method, with its path between backticks.
+    instead: &'a str,
     module: Vec<String>,
     imports: Vec<Import>,
     /// The paths followed so far for the target of [`Self::uses`], with where each led. Modules that
@@ -822,6 +826,10 @@ impl Names<'_> {
         // An item that a block inside of that one declares hides the import.
         let is_seen = |block: &Option<usize>| declared.is_none_or(|(start, _)| start <= start_of(*block));
         if let Some(block) = named.iter().map(|i| i.block).max().filter(is_seen) {
+            // A `*` import of a block inside of that one comes first.
+            if globs && let Some(led) = self.through_globs(path, at, Some(start_of(block)), target, steps) {
+                return led;
+            }
             return named.into_iter().filter(|i| i.block == block).any(|i| {
                 let full = [&i.path, rest].concat();
                 // The path in `use craft_doc;` starts at the crate, and so does the one in `use ::craft_doc::Limits;`.
@@ -834,14 +842,26 @@ impl Names<'_> {
                 && start.checked_sub(1).is_some_and(|open| inline_module_name(&self.m[..open]).is_none())
         });
         // A module of that name hides the crate from a path without a leading `::`.
-        path == target && declared.is_none()
-            || !is_of_a_block && self.is_item([&module, path].concat(), target, steps)
-            || globs
-                // An item hides what a `*` brings into its own block and into the ones around it.
-                && self.imports.iter().filter(|i| i.name == "*" && self.sees(at, i) && declared.is_none_or(|(start, _)| start < start_of(i.block))).any(|i| {
-                    let full = [&i.path, path].concat();
-                    if i.absolute { full == target } else { self.leads(&full, i.span.0, target, steps, false) }
-                })
+        if path == target && declared.is_none() {
+            return true;
+        }
+        // An item hides what a `*` brings into its own block and into the ones around it.
+        let led = globs.then(|| self.through_globs(path, at, declared.map(|(start, _)| start), target, steps)).flatten();
+        led.unwrap_or_else(|| !is_of_a_block && self.is_item([&module, path].concat(), target, steps))
+    }
+
+    /// Whether the innermost `*` import that has the first name of `path` leads it to `target`, among those that
+    /// the code at `at` sees in a block that starts after `start`, if one is given. `None` when no `*` is known
+    /// to have the name: the rule does not read other files, so it knows the target and the shared method.
+    fn through_globs(&self, path: &[String], at: usize, start: Option<usize>, target: &[&str], steps: usize) -> Option<bool> {
+        let is_inside = |i: &&Import| i.name == "*" && start.is_none_or(|start| start < start_of(i.block)) && self.sees(at, i);
+        let found = self.imports.iter().filter(is_inside).filter_map(|i| {
+            let full = [&i.path, path].concat();
+            let led = if i.absolute { full == target } else { self.leads(&full, i.span.0, target, steps, false) };
+            let is_shared = || self.instead.split('`').any(|name| name == full[..=i.path.len()].join("::"));
+            (led || is_shared()).then(|| (start_of(i.block), led))
+        });
+        found.max().map(|(_, led)| led)
     }
 
     /// Whether the path `full`, which starts at the crate, names `target`, itself or through an import of a
@@ -882,9 +902,9 @@ impl Names<'_> {
         import.block.is_none_or(|open| inline_module_name(&self.m[..open]).is_some())
     }
 
-    /// Where the innermost block starts that declares an item `name` which the code at `at` sees, as
-    /// [`start_of`] gives it, and where the name is in the declaration. The item is a type or a module when the
-    /// path `goes_on` after the name, and a value when it does not.
+    /// Where the innermost block or generic parameter list starts that declares an item or a parameter `name`
+    /// which the code at `at` sees, as [`start_of`] gives it, and where the name is in the declaration. It is a
+    /// type or a module when the path `goes_on` after the name, and a value when it does not.
     fn declared(&self, name: &str, at: usize, goes_on: bool) -> Option<(usize, usize)> {
         let m = self.m;
         let module = self.module_at(at);
@@ -895,8 +915,27 @@ impl Names<'_> {
             // `Self::` leads to an item of an `impl` or a trait, the name alone does not.
             (is_seen && associated_item_header(&m[start..open]).is_none()).then_some(start_of(Some(open)))
         };
-        let own = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&own| is_declared(own) && self.module_at(own) == module);
-        own.filter_map(|own| Some((block(own)?, own))).max()
+        let places = words(m, name.as_bytes(), 0, m.len());
+        // Most names are in no generic parameter list, which is found by reading the code around `at`.
+        let in_a_list = places.iter().any(|&own| {
+            let before = m[..own].trim_ascii_end();
+            matches!(before.last(), Some(b'<' | b',' | b']' | b'#')) || ends_with_word(before, "const")
+        });
+        let generic = in_a_list.then(|| self.generic_parameter(name, at, goes_on)).flatten().filter(|&(_, own)| self.module_at(own) == module);
+        let own = places.into_iter().filter(|&own| is_declared(own) && self.module_at(own) == module);
+        own.filter_map(|own| Some((block(own)?, own))).chain(generic).max()
+    }
+
+    /// The generic parameter `name` of a function, an `impl` or a trait around `at`, as [`Self::declared`]
+    /// gives it: a type when the path `goes_on` after the name, and a constant when it does not.
+    fn generic_parameter(&self, name: &str, at: usize, goes_on: bool) -> Option<(usize, usize)> {
+        let m = self.m;
+        let around = self.functions.iter().filter(|own| own.scope.is_none() && own.span.0 < at && at <= own.span.1);
+        let of_functions = around.filter_map(|own| generic_span(m, skip_ws(m, own.span.0 + "fn".len()) + own.name.len(), own.body.0));
+        let blocks = std::iter::successors(Some(at), |&inside| enclosing_block(m, inside).map(|(open, _)| open));
+        let of_types = blocks.filter_map(|inside| associated_generics(m, inside));
+        let place = |list: (usize, usize)| Some((start_of(Some(list.0)), generic_place(m, list, name.as_bytes(), !goes_on)?));
+        of_functions.chain(of_types).filter_map(place).max()
     }
 }
 
@@ -1225,6 +1264,7 @@ mod tests {
         assert_eq!(found(&format!("mod cpu {{\n{method}}}\n"))[0].function, "cpu::Panel::form");
         let functions = |head: &str| found(&method.replacen("impl Panel", head, 1)).into_iter().map(|direct| direct.function).collect::<Vec<_>>();
         assert_eq!(functions("impl a::Panel"), ["a::Panel::form"]);
+        assert_eq!(functions("impl a :: Panel"), ["a::Panel::form"]);
         assert_eq!(functions("impl<T> Show for b::Panel<T> where T: Copy"), ["b::Panel::form"], "another type of that name");
     }
 
@@ -1250,6 +1290,51 @@ mod tests {
         assert_eq!(lines("crates/engine/src/cmd.rs", value), [7], "a function in a block");
         let parameter = "use craft_doc::*;\nfn rows<const N: u8, const layer: u8>() {}\nfn f() {\n    layer(1);\n}\n";
         assert_eq!(lines("crates/engine/src/cmd.rs", parameter), [4], "a generic parameter of another function");
+    }
+
+    #[test]
+    fn a_generic_parameter_hides_an_imported_name() {
+        let found = |src: &str| direct_calls(LAYOUT, "crates/ui-egui/src/form.rs", src, &[]).iter().map(|direct| direct.line).collect::<Vec<_>>();
+        for import in ["use egui::*;", "use egui::Grid;"] {
+            for own in [
+                "fn form<Grid: Factory>() {\nGrid::new();\n}",
+                "fn form<'a, const N: usize, Grid: Factory<'a>>() {\nGrid::new();\n}",
+                "fn form<#[expect(unused)] Grid>() where Grid: Factory {\nGrid::new();\n}",
+                "impl<Grid: Factory> Form<Grid> {\nfn show() {\nif on {\nGrid::new();\n}\n}\n}",
+                "trait Form<Grid: Factory> {\nfn show() {\nGrid::new();\n}\n}",
+            ] {
+                assert_eq!(found(&format!("{import}\n{own}\n")), [0; 0], "{import} {own}");
+            }
+            let others = "fn rows<Grid: Factory>() {}\nimpl<Grid> Form<Grid> {}\nfn form(rows: Vec<Grid>) {\nGrid::new(1);\n}\n";
+            assert_eq!(found(&format!("{import}\n{others}")), [5], "{import} the parameters of other items");
+            let nearer = format!("fn form<Grid: Factory>() {{\n{import}\nGrid::new(1);\n}}\n");
+            assert_eq!(found(&nearer), [3], "{import} in the body comes before the parameter");
+        }
+        for import in ["use craft_doc::*;", "use craft_doc::layer;"] {
+            let constant = |list: &str| lines("crates/engine/src/cmd.rs", &format!("{import}\nfn f<{list}>() -> u8 {{\nlayer\n}}\n"));
+            assert_eq!(constant("T, const layer: u8"), [0; 0], "{import}");
+            assert_eq!(constant("T, const N: u8"), [3], "{import}");
+        }
+    }
+
+    #[test]
+    fn a_nearer_glob_import_comes_before_the_imports_around_it() {
+        let rows = [Row { instead: "`craft::ui::layout_components::Grid`, which lines up", ..LAYOUT[0] }];
+        let found = |outer: &str, inner: &str| {
+            let src = format!("{outer}\nfn form(ui: &mut Ui) {{\n{inner}\nGrid::new(1).show(ui, rows);\n}}\n");
+            direct_calls(&rows, "crates/ui-egui/src/form.rs", &src, &[]).iter().map(|direct| direct.line).collect::<Vec<_>>()
+        };
+        let shared = "use craft::ui::layout_components::*;";
+        assert_eq!(found("use egui::Grid;", shared), [0; 0]);
+        assert_eq!(found("use egui::*;", shared), [0; 0]);
+        assert_eq!(found("use craft::ui::layout_components::Grid;", "use egui::*;"), [4]);
+        assert_eq!(found(shared, "use egui::*;"), [4]);
+        assert_eq!(found("", &format!("use egui::Grid; {shared}")), [4], "a named import comes before a `*` of its own block");
+        assert_eq!(found("use craft::ui::layout_components::Grid;\nuse egui::*;", ""), [0; 0], "also in the module");
+        assert_eq!(found("use craft::ui::layout_components::*;\nuse egui::Grid;", ""), [5], "also in the module");
+        assert_eq!(found("use egui::Grid;", "use std::fmt::*;"), [4], "a module that is not known to have the name");
+        assert_eq!(found("use egui::Grid;", "use self::*;"), [4], "the module has the import");
+        assert_eq!(found("use egui::*;", "struct Grid; use std::fmt::*;"), [0; 0], "the item of the block");
     }
 
     #[test]

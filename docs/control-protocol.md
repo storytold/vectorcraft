@@ -190,10 +190,16 @@ or a script it runs saves that document itself, the documents after it are confi
 success before the work it starts is refused, for example the save after an answer to Save Changes: the refusal then
 shows in the status bar (`ui.inspect` → `ui.status`) or in a message dialog (`ui.inspect` → `dialogs`), so check both
 after such a confirm. The person at the keyboard is not confined: files opened from the command line, Finder or a file dialog, and everything done with the
-mouse and keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request
+mouse and keyboard, work as usual, except in these cases. A dialog the person answers in the same frame as a `ui.dialog.*` request
 that was not refused, in the first frame drawn after one that a hidden window took, or while the app still carries out
-a request's OK, is confined as the request is. The preferences that move
-folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
+a request's OK, is confined as the request is. When the person answers a dialog that holds a file or folder path
+from a request or injected input, the work stays inside the roots. A follow-up dialog that uses the same path keeps
+the limit. To lift it, type or choose a different path in each field that holds a path from automation, or dismiss
+the dialog and start again. A parameter dialog that a request opened with fixed parameters (a `__params` of
+`ui.paramDialog` that is not empty) runs its command inside the roots whoever answers it and whatever its fields hold;
+only dismissing it lifts the limit. A path the app fills in from its own defaults keeps the person's usual access.
+In Preferences, OK and Apply check each folder value supplied by automation against the window's roots.
+The preferences that move folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
 reads only what is inside it, not what links lead to outside it, until the person clears the field in Preferences,
@@ -343,7 +349,7 @@ tools opens its dialog too (nothing happens without a selection for the first se
 at their reference point. For `lineSegment`, `arc`, `rectangularGrid`, `polarGrid` and `ellipse` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` with the options changed in the dialog and draws nothing; the next drag with the tool and its click dialog use the values
-(the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
+(the line's `fillLine`, the line's and the arc's `join`, which only the tool's Tool Options have, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
 `reference` is an index from 0 to 8, row by row from the top left). The ellipse's has `anchors` and `live` without the
 click dialog's `width` and `height`; `live` holds the `keepEllipseAnchorsLive` preference and the arc's `easeEnds` the
 `easeArcEnds` preference, and OK runs `prefs.set` for them when they changed. For `typeOnPath` and
@@ -1176,10 +1182,14 @@ DXF Import Options: opening a DXF drawing through the app (`app.open`, `file.ope
 (`file.place` with a `.dxf` file and no `dxf` options, which answers `{"dialog": "dxfImport"}`) opens the `dxfImport`
 dialog (`mode`: `open` or `place`; `layouts`, `units` and `version` describe the drawing). Its fields are the
 `document.open` `dxf` options: `layout` (one of `layouts`), `fit`, `unit` (a unit name such as `Millimeters`) and
-`scale` (1 unit = `scale` drawing units; ignored with `fit`), `scaleLineweights`, `center`, `mergeLayers`.
+`scale` (1 unit = `scale` drawing units; ignored with `fit`), `scaleLineweights`, `center`, `mergeLayers`,
+`xrefs` (read-only `[{name, path, found, checked}]`, with `checked` true if the file was looked for or the reference
+names no file and has no located file), `previewed` (read-only, true once the preview of the current choices ends)
+and `previewError` (read-only, the preview's reason for being empty or fitted, or `null`).
 `ui.dialog.confirm` opens or places the drawing (placing keeps the other `file.place` params in `__place`) and
 remembers `fit`, `scaleLineweights`, `center` and `mergeLayers` for the next drawing; an error (an unknown layout,
-art too large at that scale) keeps the dialog open.
+art too large at that scale) keeps the dialog open. If OK fails, the dialog can show that error in place of the
+preview's reason.
 
 Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?}` for agents) opens the
 `placementOptions` dialog for the images `ids` names, or the selected ones (fields `preserve`: `transforms`/`bounds`/
@@ -1321,9 +1331,10 @@ example `format` takes `jpeg`, and the size is `size` or `width` and `height` in
 100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors), `path`
 (the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
 settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
-page's path with HTML output. Setting `path` first saves without a panel. On the web, it ignores `path` and downloads
-the files under the export's own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is
-Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
+page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
+Setting `path` first saves without a panel. On the web, it ignores `path` and downloads the files under the export's
+own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the
+settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
 dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar
@@ -1475,7 +1486,8 @@ keeps: `fidelity` (screen pixels for the Pencil, Paintbrush and Smooth, the same
 Paintbrush, Blob Brush; on by default for the Pencil and Paintbrush and off for the Blob Brush, and while it is off
 the path a stroke draws, continues or merges into is not selected afterwards), `mergeOnlySelection` (Blob Brush;
 off by default, and while it is on a stroke merges only with selected blobs), `closeWithin` and `editWithin`
-(screen pixels, 0 turns it off; Pencil, Paintbrush), `size` (pt; Blob Brush, Eraser), and `angle`
+(screen pixels, 0 turns it off; Pencil, Paintbrush), `join` (Join to Open Path Ends: true or false, off by default;
+Pencil, Paintbrush), `size` (pt; Blob Brush, Eraser), and `angle`
 (°, −180 to 180; 0) and `roundness` (%, 0 to 100 for the Blob Brush, where 0 is drawn as 0.1, and 1 to 100 for
 the Eraser; 100) of the tip (Blob Brush, Eraser); the tip keeps its angle on the page along a stroke, unless `angleMode` varies it. `sizeMode` and
 `sizeVariation` (pt, 0 to 1000), `angleMode` and `angleVariation` (°, 0 to 180), and `roundnessMode` and

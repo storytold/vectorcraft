@@ -748,11 +748,30 @@ fn channel_data(h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Re
     }
 }
 
+/// Whether PackBits data that starts with `src` gives `len` bytes before the end of `src`. A row takes at
+/// most two bytes for each one it gives, but bytes that give nothing (128) may come between them.
+fn fills_row(src: &[u8], len: usize) -> bool {
+    let (mut at, mut given) = (0, 0);
+    while given < len {
+        let Some(&n) = src.get(at) else { return false };
+        let (takes, gives) = match usize::from(n) {
+            n @ 0..=127 => (n + 2, n + 1),
+            128 => (1, 0),
+            n => (2, 257 - n),
+        };
+        at += takes;
+        given += gives;
+    }
+    at < src.len()
+}
+
 /// Undo PackBits: the next bytes of `r` into the rows `out`, as many for each row as its count of
-/// `size` bytes in `counts` says. With `strict`, a row whose data doesn't fill it is an error.
+/// `size` bytes in `counts` says. With `strict`, a row whose data doesn't fill it is an error. What a
+/// large count says comes after the data that fills the row is not read.
 fn unpack_rows<'o>(r: &mut Scan<'_>, counts: &[u8], size: usize, out: impl Iterator<Item = &'o mut [u8]>, strict: bool) -> Result<(), String> {
     for (dst, n) in out.zip(counts.chunks_exact(size)) {
-        let src = r.take(n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)))?;
+        let count = n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
+        let src = r.take_start(count, dst.len().saturating_mul(2), |src| fills_row(src, dst.len()))?;
         if strict {
             craft_psd::compression::packbits::decode_to_slice(src, dst).map_err(|e| e.to_string())?;
         } else {

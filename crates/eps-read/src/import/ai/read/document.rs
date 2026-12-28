@@ -5,9 +5,7 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
-use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
-};
+use super::types::{APPEARANCE_LEFT_OUT, FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
     Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
@@ -1183,7 +1181,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     r.settle_definitions(&mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-    let links = with_copies(links, room.copies());
+    let links = with_copies(links, room.copies(), r.node_room.most);
     if !links.is_empty() {
         for symbol in &mut r.doc.symbols {
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
@@ -1761,6 +1759,7 @@ impl<'a> Reader<'a> {
         self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
+        self.live_paint_dictionary(o);
         self.blend_role(o);
         // An envelope (a distortion, `AIDeformStyle` / `DeformValue`) is written on `%_` lines as
         // a group holding the mesh that shapes it (or its contents, while they are being edited);
@@ -1824,6 +1823,9 @@ impl<'a> Reader<'a> {
             // It had no object to go to, and what it doesn't read matters to none.
         } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
             return self.leave_out_mask_owner(mask, owner_shows);
+        } else if self.leave_out_unread && self.after_unread_object {
+            // It goes with its owner, which isn't read.
+            return Ok(());
         } else if let Some(art) = &mask.art {
             if enabled {
                 self.skipped += mask.skipped;
@@ -2654,7 +2656,7 @@ impl<'a> Reader<'a> {
         // VectorCraft wrote may be sRGB numbers: those images stay untagged.
         let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
         let (groups, tiles) = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.foreign_tiles));
-        let Some(into) = IntoProfile::new(doc, &images, &groups) else { return untagged };
+        let Some(into) = IntoProfile::new(doc, &images, &groups, self.node_room.chunks) else { return untagged };
         let mut into = into.with_tiles(&tiles);
         doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
         if let Some(lib) = brushes {
@@ -2763,9 +2765,16 @@ impl<'a> Reader<'a> {
         for p in std::mem::take(&mut self.envelopes) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        // So does an Image Trace object, and its source image stays hidden.
+        self.settle_unclosed_plugins();
+    }
+
+    /// Warn when Image Trace or Live Paint keeps its drawn art and hidden source.
+    pub(super) fn settle_unclosed_plugins(&mut self) {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
+        }
+        if self.live_paint.pending.take().is_some() {
+            self.warn(super::live_paint::DRAWN);
         }
     }
 
@@ -2864,6 +2873,7 @@ impl<'a> Reader<'a> {
                 guide_label: None,
             }];
         }
+        doc.recenter_canvas();
         doc.opened_artboard = active.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
         if !self.ruler_guides.is_empty() {
             let ids: Vec<u32> = doc.artboards.iter().map(|a| a.id).collect();
@@ -2963,7 +2973,7 @@ impl<'a> Reader<'a> {
         let styles_read = !styles.is_empty();
         if styles_read {
             let links = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
-            let links = with_copies(links, &self.step_copies);
+            let links = with_copies(links, &self.step_copies, self.node_room.most);
             if !links.is_empty() {
                 self.link_art_to_styles(&mut doc, &links, &styles);
                 for art in self.drawn_steps.objects_mut() {
@@ -3145,10 +3155,10 @@ fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links:
 }
 
 /// `links`, the graphic styles of objects by id, with those of the copies `copies` made of them for the
-/// steps of blends ([`StepRoom::copies`]), up to as many as the reader keeps.
-fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)]) -> HashMap<NodeId, u32> {
+/// steps of blends ([`StepRoom::copies`]), up to `most`, as many as the reader keeps.
+fn with_copies(mut links: HashMap<NodeId, u32>, copies: &[(NodeId, NodeId)], most: usize) -> HashMap<NodeId, u32> {
     let copied = for_copies(copies, &links);
-    let room = MAX_NODES.saturating_sub(links.len());
+    let room = most.saturating_sub(links.len());
     links.extend(copied.into_iter().take(room));
     links
 }

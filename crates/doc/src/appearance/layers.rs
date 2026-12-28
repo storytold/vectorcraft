@@ -114,7 +114,7 @@ pub struct FillLayer {
     pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
     #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
@@ -182,13 +182,13 @@ pub struct StrokeLayer {
     pub measure_in_clip_fill: bool,
     /// Weight in points.
     pub width: f64,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub cap: LineCap,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub join: LineJoin,
     #[serde(default = "ten", deserialize_with = "read_miter_limit", skip_serializing_if = "is_ten")]
     pub miter_limit: f64,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub align: StrokeAlign,
     #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Option::is_none")]
     pub dash: Option<Dash>,
@@ -227,14 +227,14 @@ pub struct StrokeLayer {
     pub brush_uses_width_profile: bool,
     #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub blend: BlendMode,
     #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
     pub visible: bool,
     #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<Effect>,
     /// Arrowhead placement at both ends.
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub arrow_align: ArrowAlign,
     /// Overprint Stroke (see [`FillLayer::overprint`]).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -243,7 +243,7 @@ pub struct StrokeLayer {
     #[serde(skip)]
     pub darkened: bool,
     /// How a gradient paint maps onto the stroke (within, along or across it).
-    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
     pub gradient_mode: StrokeGradientMode,
     /// The pen pressure the stroke was drawn with (Paintbrush with a tablet): pressure-sensitive
     /// brushes vary with it. It belongs to this path's shape, so appearances copied to other
