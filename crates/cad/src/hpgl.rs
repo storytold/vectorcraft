@@ -394,7 +394,7 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
-    Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }
+    Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![], checked_xrefs: vec![] }
 }
 
 /// A shape as a path, its plotter units through `to_points`.
