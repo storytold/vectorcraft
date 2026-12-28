@@ -25,7 +25,7 @@ use craft_geom::FillRule;
 use image::DynamicImage;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, ColorSettings, IccProfile, Intent, Policy, ProfileKind};
-use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagged_cmyk_tiff, valid_icc};
+use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, untagged_cmyk_tiff, valid_icc};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
@@ -76,8 +76,9 @@ pub(crate) enum ImageProfile {
 impl ImageProfile {
     /// That of the images of `d`, the document that `file`, a raster image file of format `format`,
     /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
-    /// one. `None` for a file without images. Decodes no pixels.
-    pub(super) fn of(d: &Document, format: &str, file: &[u8]) -> Option<Self> {
+    /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
+    /// ([`super::Reading::stores_rgb`]). Decodes no pixels.
+    pub(super) fn of(d: &Document, format: &str, file: &[u8], stores_rgb: Option<bool>) -> Option<Self> {
         if d.images.is_empty() {
             return None;
         }
@@ -112,10 +113,9 @@ impl ImageProfile {
             "pcx" => !pcxread::is_gray(file),
             "pxr" => !pxrread::is_gray(file),
             "tga" => !tgaread::is_gray(file),
-            "tiff" => tiff_is_rgb(file),
             _ => true,
         };
-        Some(embedded.unwrap_or_else(|| if untagged() { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
+        Some(embedded.unwrap_or_else(|| if stores_rgb.unwrap_or_else(untagged) { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
     /// The question about it under the working settings `working` (whether or not they ask it): none

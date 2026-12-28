@@ -1540,7 +1540,7 @@ fn compacted_source<'a: 'b, 'b>(name: &str, file: FileSource<'a>, compact: &'b m
 
 impl<'a> FileBytes<'a> {
     /// All of `file`, read now when it is on disk.
-    fn whole(file: FileSource<'a>) -> Result<Self> {
+    pub(super) fn whole(file: FileSource<'a>) -> Result<Self> {
         Ok(Self::at_hand(file.whole()?))
     }
 
@@ -1728,11 +1728,12 @@ fn load_through(
     let mut svg_placeholders = vec![];
     let mut inks = None;
     let mut layers_unread = false;
+    let stores_rgb = std::cell::Cell::new(None);
     let (mut doc, mut warnings, restored) = match format.id {
         // The formats after this one are read from `bytes`, the whole file ([`Reader::WholeFile`]).
         _ if let Reader::Source(read) = format.reader => {
             let left_out = std::cell::Cell::new(false);
-            let reading = Reading { name, options: opts, icc_left_out: &left_out };
+            let reading = Reading { name, options: opts, icc_left_out: &left_out, stores_rgb: &stores_rgb };
             // The inks of a raster image file go through the same settings whichever way it is read.
             let result = importing_drawing(&mut inks, format.raster.then_some(&raster_inks), || read(source, &reading));
             source.finish()?;
@@ -2147,7 +2148,7 @@ fn load_through(
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
-    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes) } else { None };
+    let image_profile = if format.raster { ImageProfile::of(&doc, format.id, bytes, stores_rgb.get()) } else { None };
     Ok(Loaded {
         visual_mismatch,
         doc,

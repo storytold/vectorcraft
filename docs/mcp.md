@@ -1939,6 +1939,10 @@ while a long call runs (#2165, #2171, #2172):
   `profileChoice`.
   With `--connect`, the server stops waiting and drops the connection if it observes cancellation
   while waiting for the app's reply. The command can continue in the app.
+  With import options, `document.open` reads the whole TIFF first. Without them, it checks for
+  cancellation and file changes when it reads a TIFF by path. It reads a CMYK TIFF or one with
+  damaged or unusual directories whole. Otherwise it skips runs of pixels of one image when the run
+  is at least 64 KiB and the image isn't shown, such as another page or a reduced copy.
   Print jobs also check for cancellation while reading separated image plates and between output
   sheets. In headless mode, the existing output file stays intact if the job observes cancellation
   before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
