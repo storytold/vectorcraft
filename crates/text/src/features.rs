@@ -24,6 +24,9 @@ pub struct OtFeatures {
     pub vertical: bool,
     /// Turn glyphs about their pens without resizing their cells.
     pub pen_rotation: bool,
+    /// Warichu characters are set in the line at their own size, as other characters are: set by
+    /// layout for type on a path, which stacks no blocks.
+    pub warichu_in_line: bool,
     /// Standard ligatures (`liga`, `clig`). Suppressed automatically when tracking is outside
     /// [`LIGATURE_TRACKING_LIMITS`], unless the character turns them on explicitly.
     pub ligatures: bool,
@@ -100,6 +103,7 @@ impl Default for OtFeatures {
         Self {
             vertical: false,
             pen_rotation: false,
+            warichu_in_line: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: false,
@@ -176,6 +180,7 @@ impl OtFeatures {
         let mut on = Self {
             vertical: false,
             pen_rotation: false,
+            warichu_in_line: false,
             ligatures: true,
             contextual: true,
             discretionary_ligatures: true,

@@ -451,7 +451,7 @@ impl Session {
         live_undo.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (_, tb) in live_undo {
             if let Some(st) = self.docs.iter_mut().find(|st| st.uid == tb.doc_uid && st.reverts == tb.reverts) {
-                Arc::make_mut(&mut st.action_studio).undo_tracked(&tb.recorded);
+                tb.undo(st);
             }
         }
         let below = |n: usize| gone.partition_point(|&m| m < n);

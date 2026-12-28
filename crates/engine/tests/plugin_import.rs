@@ -569,19 +569,19 @@ fn a_file_read_in_parts_may_be_past_the_input_limit() {
     let mut s = Session::new();
     let max = vectorcraft_plugins::import::MAX_INPUT_BYTES;
     let at = max as u64 + 7;
-    let entry = install(&mut s, &tpl::returning_part(&in_parts("test.parts", "tsn"), "", at, RECT.len()));
+    let entry = install(&mut s, &tpl::returning_part(&in_parts("test.parts", "trp"), "", at, RECT.len()));
     assert_eq!((&entry["readsParts"], &entry["api"], &entry["permissions"]), (&json!(true), &json!(10), &json!(["import.read"])));
     let listed = s.execute("plugin.info", &json!({"id": "test.parts"})).unwrap();
     assert_eq!(listed["readsParts"], json!(true));
-    let path = dir.join("big.tsn");
-    sparse(&path, b"TSN", at);
+    let path = dir.join("big.trp");
+    sparse(&path, b"TRP", at);
     for (count, extra) in [(1, json!({})), (2, json!({"importer": "plugin.test.parts"}))] {
         let mut p = json!({"path": path_of(&path)});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         assert_eq!(s.execute("document.open", &p).unwrap()["format"], "plugin.test.parts");
         assert_eq!((s.documents().len(), objects(&s), artboard(&s)), (count, 1, (10.0, 20.0, 110.0, 70.0)));
     }
-    let e = open(&mut s, "big.tsn", &vec![0; max + 1], json!({})).unwrap_err();
+    let e = open(&mut s, "big.trp", &vec![0; max + 1], json!({})).unwrap_err();
     assert!(e.to_string().contains("larger than"), "{e}");
     assert_eq!(s.documents().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -661,9 +661,35 @@ fn a_file_that_may_be_built_in_is_read_in_parts_by_a_named_importer() {
         assert!(fileio::imports_in_parts(name, head, len, &named), "{name}, {head:?}, {len}, named");
         assert!(!fileio::opens_in_parts(name, head, &unnamed), "a template: {name}, {head:?}");
     }
+    // The printer job lines before a plot take up the first bytes.
+    let prolog = [&b"\x1b%-12345X"[..], &b"@PJL COMMENT a job line\r\n".repeat(3000)].concat();
+    let head = &prolog[..vectorcraft_doc::source::HEAD];
+    assert!(!fileio::imports_in_parts("art.tsm", head, max + 1, &unnamed));
+    assert!(fileio::imports_in_parts("art.tsm", head, max + 1, &named));
     assert!(!fileio::imports_in_parts("art.ft11", b"AGD6 and more", 13, &unnamed), "a built-in reader takes it");
     assert!(!fileio::imports_in_parts("art.tsm", b"head", 4, &json!({"linkPages": true})));
     assert!(!fileio::imports_in_parts("art.other", b"head", 4, &named), "an extension it doesn't list");
+}
+
+/// A file that may be a plot by the bytes after its first ones isn't read further when an importer lists its
+/// extension: a canceled read isn't noticed.
+#[test]
+fn a_file_with_an_importer_s_extension_is_not_searched_for_a_plot() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let dir = tmp_dir("plotprolog");
+    let mut s = Session::new();
+    let prolog = "\x1b%-12345X@PJL COMMENT ".to_owned() + &"x".repeat(1 << 17);
+    let checked = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, &prolog).unwrap();
+        let file = fileio::OpenFile::open(&path).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        scope(&token, None, || fileio::file_opens_in_parts(&path_of(&path), &file, &json!({})))
+    };
+    echo(&mut s, "test.plotprolog", r#"["tpp"]"#);
+    assert!(matches!(checked("art.tpp"), Ok(false)));
+    assert!(matches!(checked("art.tpq"), Err(EngineError::Cancelled)));
 }
 
 /// A file past the importer's input limit whose start shows a built-in format opens as that format,

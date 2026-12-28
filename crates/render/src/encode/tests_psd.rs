@@ -10,7 +10,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeId, Slice, SliceKind, Slic
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::jpeg::ColorModel;
-use super::psd::{MAX_APART, MAX_SIDE, MAX_SLICE_TEXT, MAX_SLICES, PsdOptions, room};
+use super::psd::{MAX_APART, MAX_SIDE, MAX_SLICE_TEXT, PsdOptions, room};
 use super::*;
 
 /// A 100 × 60 pt document: a red square on Layer 1, and on "Top" a half-opaque blue multiply
@@ -1896,11 +1896,11 @@ fn slice_ids_count_from_1_and_the_limits_are_errors() {
     let e = export_err(&long);
     assert!(e.contains("characters"), "{e}");
     let mut many = doc.clone();
-    many.slices = (0..=MAX_SLICES as u64)
-        .map(|i| Slice { id: NodeId(1_000_000 + i), rect: Rect::new(0.0, 0.0, 5.0, 5.0), options: SliceOptions::default() })
-        .collect();
-    let e = export_err(&many);
-    assert!(e.contains("slices"), "{e}");
+    // More than the 10,000 that a reader takes at a time.
+    many.slices =
+        (0..10_001).map(|i| Slice { id: NodeId(1_000_000 + i), rect: Rect::new(0.0, 0.0, 5.0, 5.0), options: SliceOptions::default() }).collect();
+    let res = slices_of(&export(&many, &opts(PsdOptions::default()))).unwrap();
+    assert_eq!(res.slices.len(), 10_001);
     // Not clipped to the artboard, a slice keeps bounds that aren't finite.
     let mut bad = doc;
     bad.slices_clip_to_artboard = false;

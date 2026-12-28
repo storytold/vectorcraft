@@ -73,6 +73,33 @@ fn a_group_is_written_non_isolated_unless_it_isolates_blending() {
     }
 }
 
+#[test]
+fn a_non_isolated_group_and_its_only_path_keep_both_blend_modes() {
+    for child_mode in [BlendMode::Multiply, BlendMode::Screen] {
+        let mut d = Document::new(100.0, 100.0);
+        add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0), (0.7, 0.9, 0.7)));
+        let mut path = rect(Rect::new(20.0, 20.0, 80.0, 80.0), (0.9, 0.7, 0.2));
+        (path.id, path.blend) = (d.alloc_id(), child_mode);
+        let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(path)]);
+        group.blend = BlendMode::Multiply;
+        add(&mut d, group);
+
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        let mut kept_both = false;
+        back.walk(|node| {
+            if node.blend == BlendMode::Multiply
+                && !node.isolate
+                && let Some(children) = node.children()
+                && let [only] = children.as_slice()
+                && only.blend == child_mode
+            {
+                kept_both = true;
+            }
+        });
+        assert!(kept_both, "Multiply group with {child_mode:?} child: {:?}", blends(&back));
+    }
+}
+
 /// Whether each object of `d` that blends, or whose fills or strokes do, isolates blending, its blend
 /// mode and those of its fills and strokes, bottom first.
 fn blends(d: &Document) -> Vec<(bool, BlendMode, Vec<BlendMode>)> {

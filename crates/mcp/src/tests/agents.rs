@@ -39,10 +39,10 @@ fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16
             let count = count.clone();
             let folders = folders.clone();
             std::thread::spawn(move || {
-                let mut writer = stream.try_clone().unwrap();
+                let mut writer = &stream;
                 let mut handshake = ServerHandshake::new();
                 let mut signed_in = false;
-                for line in BufReader::new(stream).lines() {
+                for line in BufReader::new(&stream).lines() {
                     let Ok(line) = line else { return };
                     let reply = if signed_in {
                         count.fetch_add(1, Ordering::SeqCst);
@@ -70,25 +70,29 @@ fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16
 /// The app's end of one connection from a [`Window`], signed in with [`TOKEN`].
 struct AppEnd {
     reader: BufReader<TcpStream>,
-    out: TcpStream,
 }
 
 impl AppEnd {
     /// Takes the next connection on `listener` and answers its sign-in.
     fn accept(listener: &TcpListener) -> Self {
-        let (out, _) = listener.accept().unwrap();
-        out.set_read_timeout(Some(WAIT)).unwrap();
-        let mut end = Self { reader: BufReader::new(out.try_clone().unwrap()), out };
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut end = Self { reader: BufReader::new(stream) };
         let mut handshake = ServerHandshake::new();
         loop {
             let mut line = String::new();
             assert_ne!(end.reader.read_line(&mut line).unwrap(), 0, "the client left before it signed in");
             let (reply, step) = handshake.reply(line.trim_end(), TOKEN);
-            writeln!(end.out, "{reply}").unwrap();
+            writeln!(end.out(), "{reply}").unwrap();
             if matches!(step, AuthStep::Authenticated) {
                 return end;
             }
         }
+    }
+
+    /// The connection, to write to it.
+    fn out(&self) -> &TcpStream {
+        self.reader.get_ref()
     }
 
     /// The next request.
@@ -101,7 +105,7 @@ impl AppEnd {
     /// Answers `request` with its own params, followed in the same write by `after`.
     fn answer(&mut self, request: &Value, after: &str) {
         let reply = json!({"id": request["id"], "ok": true, "result": request["params"]});
-        self.out.write_all(format!("{reply}\n{after}").as_bytes()).unwrap();
+        self.out().write_all(format!("{reply}\n{after}").as_bytes()).unwrap();
     }
 
     /// The bytes the client still sends before it closes the connection (or resets it, when it left
@@ -212,7 +216,7 @@ fn a_window_connection_with_a_stray_line_is_not_used() {
             } else {
                 stale.answer(&first, "");
                 first_call_done.recv_timeout(WAIT).unwrap();
-                stale.out.write_all(stray.as_bytes()).unwrap();
+                stale.out().write_all(stray.as_bytes()).unwrap();
             }
             let mut next = AppEnd::accept(&listener);
             let second = next.request();
@@ -278,9 +282,9 @@ fn a_call_that_cannot_reconnect_to_the_window_says_nothing_was_sent() {
 /// tells `waiting` once it read the next one, which it leaves unanswered. Returns what the client
 /// sent before it closed the connection.
 fn leave_sign_in_unanswered(listener: &TcpListener, answered: usize, waiting: &mpsc::Sender<()>) -> String {
-    let (mut out, _) = listener.accept().unwrap();
-    out.set_read_timeout(Some(WAIT)).unwrap();
-    let mut reader = BufReader::new(out.try_clone().unwrap());
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let (mut out, mut reader) = (&stream, BufReader::new(&stream));
     let mut handshake = ServerHandshake::new();
     let mut sent = String::new();
     for _ in 0..answered {
@@ -536,7 +540,7 @@ fn a_long_request_reaches_the_window_whole() {
     let app = std::thread::spawn(move || {
         let mut end = AppEnd::accept(&listener);
         let long = end.request();
-        writeln!(end.out, "{}", json!({"id": long["id"], "ok": true, "result": "long"})).unwrap();
+        writeln!(end.out(), "{}", json!({"id": long["id"], "ok": true, "result": "long"})).unwrap();
         let next = end.request();
         end.answer(&next, "");
         long["params"] == long_edit()
@@ -558,7 +562,7 @@ fn a_refusal_that_ends_the_write_reports_the_reason() {
         let mut end = AppEnd::accept(&listener);
         assert!(!end.reader.fill_buf().unwrap().is_empty());
         // In one write: the reset drops a part the system still holds back.
-        end.out.write_all(format!("{}\n", json!({"id": null, "ok": false, "error": why})).as_bytes()).unwrap();
+        end.out().write_all(format!("{}\n", json!({"id": null, "ok": false, "error": why})).as_bytes()).unwrap();
     });
     let e = window.call("engine.execute", long_edit()).unwrap_err();
     assert!(e.contains(why) && e.contains("nothing was run"), "{e}");
@@ -600,7 +604,7 @@ fn a_request_the_window_refuses_without_an_id_reports_the_reason() {
         let app = std::thread::spawn(move || {
             let mut refused = AppEnd::accept(&listener);
             let first = refused.request();
-            writeln!(refused.out, "{line}").unwrap();
+            writeln!(refused.out(), "{line}").unwrap();
             // This end stays open until the client drops the connection, or for `WAIT`.
             let sent_after = refused.rest();
             let mut next = AppEnd::accept(&listener);
@@ -624,9 +628,9 @@ fn a_connection_the_window_refuses_without_an_id_reports_the_reason() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
         let app = std::thread::spawn(move || {
-            let (mut out, _) = listener.accept().unwrap();
-            out.set_read_timeout(Some(WAIT)).unwrap();
-            let mut reader = BufReader::new(out.try_clone().unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let (mut out, mut reader) = (&stream, BufReader::new(&stream));
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             if challenge_answered {
@@ -659,7 +663,7 @@ fn a_line_without_an_id_that_refuses_nothing_is_skipped() {
         let mut end = AppEnd::accept(&listener);
         let request = end.request();
         for stray in strays {
-            writeln!(end.out, "{stray}").unwrap();
+            writeln!(end.out(), "{stray}").unwrap();
         }
         end.answer(&request, "");
         end
@@ -668,6 +672,37 @@ fn a_line_without_an_id_that_refuses_nothing_is_skipped() {
     assert!(window.is_usable(), "the connection stays open");
     drop(window);
     assert_eq!(app.join().unwrap().rest(), "");
+}
+
+// A child process that starts while the client is connected does not keep the connection open: the
+// app sees it end when the client drops it. (Only Windows passes a copy of a socket on.)
+#[cfg(windows)]
+#[test]
+fn a_child_process_does_not_keep_a_dropped_connection_open() {
+    use std::process::{Command, Stdio};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let (client_left, left) = mpsc::channel();
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let request = end.request();
+        end.answer(&request, "");
+        let _ = left.recv();
+        let mut rest = String::new();
+        // Fails after `WAIT` when the connection stays open.
+        end.reader.read_line(&mut rest).map(|_| rest).map_err(|e| e.kind())
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    // It runs until its input closes.
+    let mut child = Command::new("sort").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    drop(window);
+    client_left.send(()).unwrap();
+    let ended = app.join().unwrap();
+    let running = child.try_wait().unwrap().is_none();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert!(running, "the child process ended first");
+    assert_eq!(ended, Ok(String::new()), "the connection stayed open while a child process ran");
 }
 
 // Without the `AI-MCP` flag, VectorCraft's own consent decides, read from the settings folder on each

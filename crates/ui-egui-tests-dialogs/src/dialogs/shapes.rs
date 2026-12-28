@@ -39,11 +39,16 @@ mod tests {
             app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
             let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
             app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+            app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
             super::super::open_tool_dialog(&mut app, kind, json!({"x": 180.0, "y": 60.0}));
             press_ok(&mut app, &mut fx, kind);
             assert!(!is_open(&app, kind), "{kind}");
             assert_eq!(drawn(&app), 2, "{kind}: the dialog draws");
             assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "{kind}: the dialog keeps the prior selection");
+            let list = app.run("actionStudio.list", json!({})).unwrap();
+            let command = format!("shape.{kind}");
+            let entry = list["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["command"] == command.as_str()).unwrap();
+            assert_eq!(entry["params"].as_object().unwrap().get("select"), None, "{kind}: Action Studio plays it selecting its art");
         }
     }
 

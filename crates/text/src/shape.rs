@@ -2224,7 +2224,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             shape_segment(text, context, &Segment { range: start..end, ..seg.clone() }, feats, out);
         }
     };
-    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && !s.warichu;
+    // The characters of a stacked warichu block turn in the block.
+    let uses_turn_cell = |s: &CharStyle| !feats.vertical && !feats.pen_rotation && (!s.warichu || feats.warichu_in_line);
     let turns = |s: &CharStyle| s.rotation != 0.0 && uses_turn_cell(s);
     let manual = |byte: usize| run_at(byte).1.kerning.is_some();
     let mixed_kerning = boundaries().any(|b| manual(b) != manual(range.start));
