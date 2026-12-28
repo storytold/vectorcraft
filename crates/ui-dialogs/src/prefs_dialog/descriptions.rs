@@ -292,7 +292,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "reflectDragDrawsAxis",
-        "With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where the art was until you release. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.",
+        "With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),

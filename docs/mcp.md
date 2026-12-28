@@ -19066,7 +19066,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an
   Alt-drag that starts on one of several selected width points, or on one half of a discontinuous one, stays a copy.
 - `reflectDragDrawsAxis` (Selection & Anchor Display › Draw the Reflect Axis with One Drag, off by default): what a
-  Reflect tool drag does. Off, it reflects the selection across a line from the reference point to the pointer. On, it
+  Reflect tool drag does. Off, it reflects the selection across a line from the reference point to the pointer.
+  A drag starting on the reference point moves that point and transforms nothing. On, it
   reflects across a line from the point where the drag starts, snapped as a click there is, to the pointer, also when
   it starts on the reference point or after a click that set the first point of an axis. Shift turns the line to the
   nearest 45° step. While the button is down the reflected art shows, with an outline of the art as it was, or with Alt

@@ -753,6 +753,37 @@ fn the_outlines_of_a_one_drag_reflect_axis_follow_an_edit_during_the_drag() {
     assert_eq!(original_boxes(&mut s, v), vec![Rect::new(200.0, 110.0, 240.0, 150.0)]);
 }
 
+#[test]
+fn the_outlines_of_a_one_drag_reflect_axis_follow_real_time_drawing_samples() {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let (mut s, [_, b, _]) = three_squares();
+    s.execute("prefs.set", &json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    s.select_tool("reflect", v).unwrap();
+    let at = |s: &mut Session, kind, y| s.pointer(&PointerEvent::new(kind, 270.0, y), v).unwrap();
+    let real_time = |s: &mut Session, on| s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": on})).unwrap();
+    let from = bounds(&s, b);
+    at(&mut s, PointerKind::Down, 50.0);
+    at(&mut s, PointerKind::Drag, 30.0);
+    let mirrored = bounds(&s, b);
+    assert!(!close(mirrored, from));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+
+    real_time(&mut s, false);
+    assert!(close(bounds(&s, b), mirrored));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+    at(&mut s, PointerKind::Drag, 25.0);
+    assert!(close(bounds(&s, b), from));
+    assert!(original_boxes(&mut s, v).is_empty());
+
+    real_time(&mut s, true);
+    assert!(close(bounds(&s, b), from));
+    assert!(original_boxes(&mut s, v).is_empty());
+    at(&mut s, PointerKind::Drag, 20.0);
+    assert!(close(bounds(&s, b), mirrored));
+    assert_eq!(original_boxes(&mut s, v), vec![from]);
+    at(&mut s, PointerKind::Up, 20.0);
+}
+
 /// With `reflectDragDrawsAxis` on, one drag with the Reflect tool reflects the selection across the
 /// vertical line it draws. While the button is down an outline shows where the art was; the
 /// release leaves the reflected object alone, or with Alt the original and a copy, in one undo step,

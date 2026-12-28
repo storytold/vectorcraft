@@ -93,7 +93,8 @@ struct Drag {
     began: bool,
     /// Alt was down at the press: a click opens the dialog, a drag transforms a copy.
     alt: bool,
-    /// The last preview showed a copy ([`ToolContext::drag_copies`]).
+    /// The last preview, excluding Reflect samples that draw no line, asked for a copy
+    /// ([`ToolContext::drag_copies`]).
     copies: bool,
     bounds: Rect,
     axes: BoxAxes,
@@ -135,10 +136,10 @@ impl Drag {
         self.began && !self.pivot
     }
 
-    /// Did a drag that draws a Reflect axis end on the point it started from? One point sets no line,
-    /// as for a second click on the first point of an axis.
+    /// A Reflect drag draws no line when either the raw or the snapped pointer is back at its start.
     fn draws_no_line(&self, cx: &ToolContext) -> bool {
-        self.began && self.draws_axis && self.pointer.distance(self.origin) < cx.tol(3.0)
+        let tolerance = cx.tol(3.0);
+        self.began && self.draws_axis && (self.moved.hypot() < tolerance || self.pointer.distance(self.origin) < tolerance)
     }
 }
 
@@ -300,6 +301,10 @@ fn axis_direction(v: Vec2) -> Vec2 {
 /// How far (in screen pixels) the line of an axis drawn with one drag runs from its first point each
 /// way: past the edges of any view.
 const AXIS_REACH: f64 = 100_000.0;
+
+/// The notice a one-drag axis that drew no line sends itself after its cancel ([`Action::Notify`]), so
+/// that the axis an earlier click started keeps waiting.
+const AXIS_DRAG_CANCELED: &str = "axisDragCanceled";
 
 impl TransformTool {
     pub fn new(kind: TransformKind) -> Self {
@@ -705,10 +710,15 @@ impl Tool for TransformTool {
                     self.drag = Some(d);
                     return out;
                 }
-                let copy = cx.drag_copies(ev.mods.alt, d.copies);
-                d.copies = copy;
                 let moved = p - d.start;
                 let (p, guides, hit) = self.snap.as_ref().map_or((p, vec![], false), |s| s.snap_hit(cx, p));
+                (d.pointer, d.moved) = (p, moved);
+                let copy = if d.draws_no_line(cx) {
+                    false
+                } else {
+                    d.copies = cx.drag_copies(ev.mods.alt, d.copies);
+                    d.copies
+                };
                 self.hover = guides;
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
@@ -729,7 +739,7 @@ impl Tool for TransformTool {
                 if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote)) {
                     self.hover.extend(level.overlays(cx, d.origin, a));
                 }
-                (d.last, d.pointer, d.shift, d.moved, d.ticks) = (m, p, ev.mods.shift, moved, ticks);
+                (d.last, d.shift, d.ticks) = (m, ev.mods.shift, ticks);
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(d.origin, drag, a);
@@ -757,8 +767,11 @@ impl Tool for TransformTool {
                     }
                     vec![]
                 } else if d.draws_no_line(cx) {
-                    self.drop_axis();
-                    vec![Action::Cancel]
+                    let mut actions = vec![Action::Cancel];
+                    if self.axis.as_ref().is_some_and(|axis| axis.revision == d.revision) {
+                        actions.push(Action::Notify(AXIS_DRAG_CANCELED.into()));
+                    }
+                    actions
                 } else if d.began {
                     // The Alt and backquote states at release decide whether the result is a copy
                     // or moves only pattern tiles, and with anchors selected, whether Shear acts
@@ -858,6 +871,15 @@ impl Tool for TransformTool {
                 }
                 vec![]
             }
+        }
+    }
+
+    /// Keeps the waiting axis current after cancel restores the document and advances its revision.
+    fn notify(&mut self, cx: &ToolContext, what: &str) {
+        if what == AXIS_DRAG_CANCELED
+            && let Some(axis) = &mut self.axis
+        {
+            axis.revision = cx.revision;
         }
     }
 
@@ -2526,6 +2548,70 @@ mod tests {
             assert_eq!(copies(&up[0]), release, "Alt during the drag: {during}, at the release: {release}");
             assert!((matrix(&up[0]) * Point::new(100.0, 120.0)).distance(Point::new(400.0, 120.0)) < 1e-9);
         }
+    }
+
+    #[test]
+    fn a_one_drag_reflect_axis_cancels_near_the_raw_press_with_forced_grid_snapping() {
+        let (mut d, id) = doc_with_rect();
+        d.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..one_drag(&d, &s, &p, true) };
+        for (press, to) in [
+            (Point::new(253.0, 53.0), Point::new(253.0, 53.0)),
+            (Point::new(253.0, 53.0), Point::new(254.0, 53.0)),
+            (Point::new(240.0, 40.0), Point::new(247.0, 47.0)),
+        ] {
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, press.x, press.y));
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 20.0));
+            assert_eq!(drag[0], Action::Begin("Reflect".into()));
+            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Cancel]);
+        }
+    }
+
+    #[test]
+    fn alt_on_a_sample_that_draws_no_reflect_axis_does_not_keep_a_copy() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = ToolContext { alt_drag_keeps_copy: true, ..one_drag(&d, &s, &p, true) };
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+        let back = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 50.0).with_mods(alt()));
+        let drag = t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+        let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 20.0));
+        assert_eq!(up.last(), Some(&Action::Commit));
+        assert!(!copies(&up[0]));
+        assert!(!copies(&back[0]) && !copies(&drag[0]));
+    }
+
+    #[test]
+    fn canceling_a_one_drag_reflect_axis_keeps_the_first_click() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let c = one_drag(&d, &s, &p, true);
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        let none = Mods::default();
+        assert!(click(&mut t, &c, 120.0, 50.0, none).is_empty());
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 50.0));
+        assert!(t.ends_on_escape(&c));
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 20.0));
+        assert!(t.ends_on_escape(&c));
+        t.pointer(&c, &ev(PointerKind::Drag, 250.0, 50.0));
+        let up = t.pointer(&c, &ev(PointerKind::Up, 250.0, 50.0));
+        let [Action::Cancel, Action::Notify(what)] = up.as_slice() else { panic!("{up:?}") };
+        // Cancel restores the document at a new revision before delivering the notification.
+        let restored = ToolContext { revision: (c.revision.0, c.revision.1 + 1), ..c };
+        t.notify(&restored, what);
+        let m = reflected(&click(&mut t, &restored, 120.0, 250.0, none), false);
+        assert!((m * Point::new(150.0, 130.0)).distance(Point::new(90.0, 130.0)) < 1e-9);
     }
 
     /// With the preference on, a press on the reference point draws the axis too, and does not show the
