@@ -1053,12 +1053,14 @@ fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_bytes_after_t
     assert!(!opens_in_parts("art.vectorcraft", b"IN;SP1;PD1016,0;", &Value::Null));
     assert!(!opens_in_parts("graph.plt", b"set terminal png\n", &Value::Null));
     let dir = TempDir::new("reader-prolog");
-    // The prolog ends past the first bytes in the last file.
     let past = plot_prolog(HEAD) + "SI0.2,0.3;";
+    // The prolog spans more than four 256 KiB reads.
+    let multi_read = prolog(16 * HEAD);
     for (start, rest, names) in [
         (&long[..], "SP1;PD1016,0;", &["part.plt", "part.prn"][..]),
         (&long[..], "Hello, world;", &[][..]),
         (past.as_bytes(), "SP1;PD1016,0;", &["part.plt"][..]),
+        (multi_read.as_bytes(), "SP1;PD1016,0;", &["part.plt", "part.prn"][..]),
     ] {
         for name in ["part.plt", "part.prn"] {
             let path = dir.join(name);
