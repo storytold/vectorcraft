@@ -9589,10 +9589,24 @@ values that are drawn. The exception is a blend whose keys have such an effect a
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
-In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members in
-their stacking order, and the parts drawn over others add no shape. `object.expand` keeps that: each such part becomes a
-clip group that adds no shape there. It is drawn only where the operation leaves the members as they are, as Trap does.
-Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip group like any other.
+In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members, and
+the parts drawn over others add no shape of their own. A compound shape and the effects Add, Intersect, Exclude,
+Subtract and Minus Back join the members into one shape, and these effects paint it as the topmost member in the
+stacking order. Outline takes the members in their stacking order. The other effects follow the parts drawn over others.
+Divide, Trim and Merge take the member drawn in front in each place. Trap adds its trap along the edges that show, and
+its options say which of the two colors spreads. Crop takes the member in front inside its cropping shape,
+which is still the topmost one in the stacking order. Soft Mix mixes the members of each place in the order they are
+drawn there. Hard Mix gives the same color in any order, with the opacity and blend mode of the member drawn in front.
+In a group or layer with a fill or stroke of its own, a member that only this fill or stroke below the contents paints
+does not hide the fill of a member that it is drawn over.
+When these effects would need more work for the parts drawn over others than one operation allows, they use the stacking
+order. `object.expand` keeps all of this: each such part becomes a clip group that adds no shape there and tells these
+effects where its member is in front. It does that while the member is below it with the same shapes, fills, strokes,
+opacity and blend mode as the art in it. An image also needs the same changes to its colors, and a symbol instance the
+same stroke scale, Repeater color and changes to the objects in it (their fill, stroke, opacity and blend mode). The clip
+group is drawn only where the operation leaves the members as they
+are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
+group like any other.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -14688,6 +14702,8 @@ the edge, or its edge lies more than 10,000 rings from its middle, the command g
 no traps. A pattern spreads into the color or
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
 `trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
+With the effect, that is the one an Intertwine raises over the other wherever their overlap shows, else the later one
+in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
 edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
 amounts: a spot color still traps next to a process color that looks the same. Two objects painted
