@@ -1,7 +1,10 @@
 //! Whether an object with a blend mode is drawn as a transparency group: the mode applies to the
 //! object as a whole, while PDF applies the mode of the graphics state to each painting operation.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
@@ -50,8 +53,8 @@ struct Parts {
     depth: usize,
     /// How many inline graphics are around the object looked at.
     inline_depth: u32,
-    /// The symbols around it, by the address of their art: an instance inside its own symbol draws
-    /// nothing.
+    /// The symbols opened by instances, by the address of their art. An instance of an open
+    /// symbol draws nothing.
     open: Vec<usize>,
     /// The transform used to place enclosing symbol or inline art.
     placement: Option<Affine>,
@@ -163,13 +166,16 @@ impl Exporter<'_> {
     fn symbol_parts(&self, name: &str, xf: Affine, instance: Option<&Node>, parts: &mut Parts) {
         let Some(symbol) = self.symbols.symbol(name) else { return };
         let art = address(&symbol.art);
-        if parts.open.contains(&art) {
+        let opens_symbol = instance.is_some();
+        if opens_symbol && parts.open.contains(&art) {
             return;
         }
-        parts.open.push(art);
+        if opens_symbol {
+            parts.open.push(art);
+        }
         let placement = parts.placement.replace(xf);
         // A slice map can turn one paint into several clipped copies.
-        let sliced = instance.is_some() && self.doc.symbol_slice_map(name, xf).is_some();
+        let sliced = opens_symbol && self.doc.symbol_slice_map(name, xf).is_some();
         let painted_before = sliced && std::mem::take(&mut parts.paints);
         // An instance can take paints and blend modes away and add them.
         let changes = |n: &&Node| !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
@@ -186,7 +192,9 @@ impl Exporter<'_> {
             parts.paint();
         }
         parts.placement = placement;
-        parts.open.pop();
+        if opens_symbol {
+            parts.open.pop();
+        }
     }
 
     /// Adds what the art of placed document `p` paints to `parts`. One that isn't mounted is
@@ -238,13 +246,22 @@ impl Exporter<'_> {
     /// take the place of the object's.
     fn held_parts(&self, n: &Node, parts: &mut Parts) {
         parts.several |= n.blend != BlendMode::Normal;
-        let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
-        if n.opacity < 1.0 || masked || (n.isolate && draws_members(n)) {
+        if n.opacity < 1.0 || self.held_in_group(n) {
             // A group already: one painting operation, whatever it holds.
             parts.paint();
         } else {
             self.object_parts(n, parts);
         }
+    }
+
+    /// Whether a held object is grouped by its mask or isolation.
+    fn held_in_group(&self, n: &Node) -> bool {
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        if let Some(m) = mask {
+            // The pieces of a distorted image can share the image with its mask already in it.
+            return !self.can_mask_distorted_image(n, m) || self.isolates_paints(n);
+        }
+        n.isolate && draws_members(n)
     }
 
     /// Adds the fills and strokes of `n` that paint to `parts`.
@@ -267,7 +284,10 @@ impl Exporter<'_> {
         parts.paint();
         // Brush art, or the slices of a gradient along or across the stroke, which an opacity makes a
         // group. A line and its arrowheads are one outline, or a group ([`Self::stroke_path`]).
-        parts.several |= st.opacity >= 1.0 && (st.path_gradient().is_some() || self.brushes.stroke(self.doc, st).is_some());
+        let brushed = self.brushes.stroke(self.doc, st).is_some();
+        parts.several |= st.opacity >= 1.0 && (st.path_gradient().is_some() || brushed);
+        // A plate can apply Darken to the brush art outside the stroke's opacity group.
+        parts.several |= brushed && st.overprint && st.blend == BlendMode::Normal && self.brush_plate.is_some_and(|plate| !plate.replaces_ink());
         self.paint_parts(&st.paint, st.opacity, parts);
     }
 
@@ -294,26 +314,47 @@ impl Exporter<'_> {
         self.row_parts(n, parts);
         parts.several |= !t.ruby.is_empty();
         for r in &t.runs {
-            let c = &r.style;
-            let barred = c.underline || c.strikethrough;
-            if r.inline.is_some() || (r.text.trim().is_empty() && !barred) {
-                continue;
-            }
-            if self.paint_shows(&c.fill, 1.0) {
-                parts.paint();
-                parts.several |= barred || self.character_darkens(c.overprint_fill, &c.fill, parts);
-                self.paint_parts(&c.fill, 1.0, parts);
-            }
-            if c.has_stroke() {
-                self.stroke_parts(&c.stroke_layer(), parts);
-                parts.several |= self.paint_shows(&c.stroke, 1.0) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
+            if run_paints(r) {
+                self.character_parts(&r.style, r.style.underline || r.style.strikethrough, parts);
             }
         }
         // Only the layout tells which characters are color glyphs and where the lines are.
         if !parts.several {
             let (text, layout) = super::text_layout(self.doc, t);
+            self.marker_parts(&text, &layout, parts);
             self.inline_parts(n, &text, &layout, parts);
             self.glyph_parts(&text, &layout, parts);
+        }
+    }
+
+    /// Adds the fill and stroke of a run's characters or list marker.
+    fn character_parts(&self, c: &vectorcraft_doc::CharStyle, barred: bool, parts: &mut Parts) {
+        if self.paint_shows(&c.fill, 1.0) {
+            parts.paint();
+            parts.several |= barred || self.character_darkens(c.overprint_fill, &c.fill, parts);
+            self.paint_parts(&c.fill, 1.0, parts);
+        }
+        if c.has_stroke() {
+            self.stroke_parts(&c.stroke_layer(), parts);
+            parts.several |= self.paint_shows(&c.stroke, 1.0) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
+        }
+    }
+
+    /// Counts list marker paints for runs whose character paints have yet to be counted.
+    fn marker_parts(&self, t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
+        let mut checked = HashSet::new();
+        for marker in &layout.markers {
+            let Some(glyphs) = layout.glyphs.get(marker.glyphs.clone()) else { continue };
+            let Some(g) = glyphs.iter().find(|g| !g.off_path && !g.outline.elements().is_empty()) else { continue };
+            if let Some(r) = t.runs.get(g.run)
+                && checked.insert(g.run)
+                && !run_paints(r)
+            {
+                self.character_parts(&r.style, false, parts);
+                if parts.several {
+                    return;
+                }
+            }
         }
     }
 
@@ -352,6 +393,11 @@ impl Exporter<'_> {
         }
         parts.inline_depth -= 1;
     }
+}
+
+/// Whether a run has characters or decorations that can paint without a list marker.
+fn run_paints(r: &vectorcraft_doc::TextRun) -> bool {
+    r.inline.is_none() && (!r.text.trim().is_empty() || r.style.underline || r.style.strikethrough)
 }
 
 /// Whether the boxes of two pieces that the text of `layout` is written in overlap. The letters of a line
@@ -396,7 +442,11 @@ fn boxes_overlap(mut boxes: Vec<Rect>) -> bool {
 mod tests {
     use craft_geom::{Point, shapes};
     use vectorcraft_color::{Color, GradientPaint};
-    use vectorcraft_doc::{Appearance, CharStyle, Document, InlineArt, LinkInfo, NodeId, Symbol, SymbolNineSlice, TextRun};
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    use vectorcraft_doc::{
+        Appearance, BrushPlate, CharStyle, Document, ImageObject, InlineArt, LinkInfo, NodeId, OpacityMask, Symbol, SymbolNineSlice, SymbolOverride,
+        TextRun,
+    };
 
     use super::*;
 
@@ -435,6 +485,125 @@ mod tests {
     fn an_instance_past_the_symbol_limit_opens_no_group() {
         // The group and its two squares.
         assert_eq!([2, 3].map(|limit| group_of(vec![square(), square()], limit)), [Whole::No, Whole::Isolated]);
+    }
+
+    #[test]
+    fn a_symbol_override_changes_whether_the_instance_needs_a_group() {
+        let fill = Paint::solid(Color::BLACK);
+        for (stored, override_paint, expected) in
+            [(Paint::None, fill.clone(), [Whole::No, Whole::Isolated]), (fill.clone(), Paint::None, [Whole::Isolated, Whole::No])]
+        {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = square();
+            art.appearance = Appearance::basic(fill.clone(), stored, 1.0).into();
+            d.symbols.push(Symbol { dynamic: true, name: "Art".into(), art: Arc::new(art) });
+            let set = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &set);
+            let mut n = Node { blend: BlendMode::Multiply, ..instance("Art") };
+            let original = ex.object_group(&n, false, false);
+            n.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(override_paint), ..Default::default() });
+            assert_eq!([original, ex.object_group(&n, false, false)], expected);
+        }
+    }
+
+    #[test]
+    fn a_distorted_image_with_a_pixel_mask_still_paints_in_pieces() {
+        let mut d = Document::new(100.0, 100.0);
+        let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0u8, 102, 255, 0].repeat(4)).unwrap();
+        d.images.insert("image".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+        let mut png = vec![];
+        image::GrayImage::from_pixel(2, 2, image::Luma([128])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        d.images.insert("mask".into(), ImageBlob::png(png));
+        let image = |id, key: &str| {
+            let im = ImageObject {
+                key: key.into(),
+                width: 2,
+                height: 2,
+                xf: Affine::scale(10.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(im)));
+            n.set_image_corners([Point::ORIGIN, Point::new(20.0, 0.0), Point::new(16.0, 20.0), Point::new(0.0, 20.0)]).unwrap();
+            assert!(n.is_distorted_image());
+            n
+        };
+        let masked = image(4, "image").with_mask(Some(Box::new(OpacityMask::new(image(5, "mask"), true))));
+        let cases = [
+            ("Pixel mask", masked.clone()),
+            ("Translucent", Node { opacity: 0.5, ..masked.clone() }),
+            ("Separate mask", masked.with_mask(Some(Box::new(OpacityMask::new(square(), true))))),
+        ];
+        for (name, art) in cases {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let group = |name| ex.object_group(&Node { blend: BlendMode::Multiply, ..instance(name) }, false, false);
+        assert_eq!(["Pixel mask", "Translucent", "Separate mask"].map(group), [Whole::Isolated, Whole::No, Whole::No]);
+    }
+
+    #[test]
+    fn a_translucent_brush_stroke_keeps_its_blend_on_a_simulated_plate() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, store};
+
+        let mut d = Document::new(100.0, 100.0);
+        store(&mut d, &[Brush { name: "Art".into(), kind: BrushKind::Art(ArtBrush { art: square(), ..Default::default() }) }]);
+        d.brush_plate = Some(BrushPlate::new(|_| {}, None));
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = look.stroke_mut().unwrap();
+        st.opacity = 0.5;
+        st.brush = Some("Art".into());
+        let mut n = Node::path(NodeId(1), shapes::line(Point::new(10.0, 20.0), Point::new(40.0, 20.0)), look);
+        n.blend = BlendMode::Multiply;
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        assert!(ex.brushes.stroke(&d, n.appearance.stroke().unwrap()).is_some());
+        assert_eq!(ex.object_group(&n, false, false), Whole::No);
+        n.appearance.stroke_mut().unwrap().overprint = true;
+        assert_ne!(ex.object_group(&n, false, false), Whole::No);
+        ex.brush_plate = None;
+        assert_eq!(ex.object_group(&n, false, false), Whole::No);
+    }
+
+    #[test]
+    fn a_marker_counts_the_paints_of_a_run_of_spaces() {
+        let d = Document::new(100.0, 100.0);
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let group = |text, stroke| {
+            let style = CharStyle { stroke, stroke_width: 1.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(20.0, 40.0), text, style);
+            t.para.list = Some(ParaList::bulleted(Bullet::Dot));
+            t.para.left_indent = 18.0;
+            t.para.first_line_indent = -18.0;
+            let (_, layout) = super::super::text_layout(&d, &t);
+            assert_eq!(layout.markers.len(), 1);
+            let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+            ex.object_group(&Node { blend: BlendMode::Multiply, ..n }, false, false)
+        };
+        assert_eq!(group("   ", Paint::solid(Color::BLACK)), Whole::Isolated);
+        assert_eq!(group("   ", Paint::None), Whole::No);
+        assert_eq!(group("A", Paint::None), Whole::No);
+    }
+
+    #[test]
+    fn an_inline_graphic_can_draw_the_art_of_an_open_symbol() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = Arc::new(square());
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: art.clone() });
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        ex.open_symbols.push(address(&art));
+        let mut t = TextObject::point(Point::new(20.0, 40.0), "A", CharStyle::default());
+        t.runs.push(TextRun::inline(InlineArt::new("Art"), CharStyle::default()));
+        let (_, layout) = super::super::text_layout(&d, &t);
+        assert_eq!(layout.inlines.len(), 1);
+        let n = Node { blend: BlendMode::Multiply, ..Node::new(NodeId(1), NodeKind::Text(Box::new(t))) };
+        assert_eq!(ex.object_group(&n, false, false), Whole::Isolated);
+        ex.inline_depth = MAX_INLINE_DEPTH;
+        assert_eq!(ex.object_group(&n, false, false), Whole::No);
     }
 
     /// A gradient that crosses slice guides draws in separate clips, including inside another symbol.
@@ -495,19 +664,34 @@ mod tests {
         }
     }
 
-    /// Baked art that exceeds the search limit is counted before its members are visited.
-    #[test]
-    fn the_placed_art_budget_counts_the_baked_copy() {
-        let p = PlacedDocument {
-            link: LinkInfo::new("parts-baked.vectorcraft"),
-            key: "parts-baked".into(),
+    fn placement(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
             bounding: false,
             page_box: Default::default(),
             width: 100.0,
             height: 100.0,
             xf: Affine::IDENTITY,
             placement: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn an_unmounted_placed_document_needs_a_group_to_blend() {
+        let d = Document::new(100.0, 100.0);
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let p = placement("parts-unmounted");
+        assert!(d.mounted_placement(&p).is_none());
+        let n = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(p)));
+        assert_ne!(ex.object_group(&Node { blend: BlendMode::Multiply, ..n }, false, false), Whole::No);
+    }
+
+    /// Baked art that exceeds the search limit is counted before its members are visited.
+    #[test]
+    fn the_placed_art_budget_counts_the_baked_copy() {
+        let p = placement("parts-baked");
         let mut d = Document::new(100.0, 100.0);
         let blob = ImageBlob::new("application/json", b"parts-baked".to_vec());
         let frame = Rect::new(0.0, 0.0, 100.0, 100.0);

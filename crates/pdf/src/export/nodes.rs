@@ -1582,13 +1582,7 @@ impl Exporter<'_> {
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
-            // Only images with the same corners share a pixel grid. A separated PSD needs
-            // the mask around its entire group of process and spot images.
-            (NodeKind::Image(im), Some(m))
-                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
-            {
-                Some(self.image_with_mask(n, im, m))
-            }
+            (NodeKind::Image(im), Some(m)) if self.shares_mask_grid(n, im, m) => Some(self.image_with_mask(n, im, m)),
             _ => None,
         };
         // A mask written into its image opens no group.
@@ -4132,6 +4126,37 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    #[test]
+    fn a_blended_mesh_drawn_in_pieces_restores_overprint_state() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+
+        let d = Document::new(100.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let path = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let mut mesh = GradientMesh::for_path(&path, 1, 2, cyan, MeshAppearance::Flat, 0.0).unwrap();
+        for p in &mut mesh.points {
+            p.opacity = 0.5;
+        }
+        let mesh = Node { blend: BlendMode::Multiply, ..Node::new(NodeId(1), NodeKind::Mesh(mesh)) };
+        let mut paint = Node::path(NodeId(2), path, Appearance::basic(Paint::solid(cyan), Paint::None, 0.0));
+        paint.appearance.fill_mut().unwrap().overprint = true;
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &settings);
+        ex.overprint = true;
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        ex.node(&mut surface, &mesh, page, true);
+        assert!(!ex.overprint_blends);
+        assert!(!ex.overprinted);
+        ex.node(&mut surface, &paint, page, true);
+        assert!(ex.overprinted);
+        surface.finish();
+        written.finish();
+    }
 
     /// The stroke of an area type frame is the type path's own, not the object's.
     #[test]
