@@ -10,7 +10,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::VectorcraftApp;
-use crate::panel_docking::PANEL_MIN_WIDTH;
+use crate::panel_docking::{PANEL_MIN_WIDTH, floating_size};
 use crate::tests::panel_harness::{Panel, ROOM};
 
 /// About the width of a panel's body when it opens.
@@ -172,4 +172,62 @@ fn the_tabs_panels_fields_start_at_one_edge() {
     let leader = panel.rect_role(tl!("Leader:"), Role::TEXT_INPUT);
     let align_on = panel.rect_role(tl!("Align On:"), Role::TEXT_INPUT);
     assert!(over(leader, align_on), "{leader:?} {align_on:?}");
+}
+
+/// The room `panel` has for its content when a command floats it: its window less the padding at both sides.
+fn opening_room(panel: &str) -> f32 {
+    floating_size(panel).x - 20.0
+}
+
+/// An app whose document holds one selected line of type.
+fn type_app() -> VectorcraftApp {
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 60, "text": "Sample"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app
+}
+
+#[test]
+fn the_character_and_transform_panels_open_with_two_fields_to_a_line() {
+    let character = at(type_app(), opening_room("character"), crate::panels::character::show);
+    let (kerning, tracking) = (character.rect("Kerning"), character.rect("Tracking"));
+    assert!(beside(kerning, tracking), "{kerning:?} {tracking:?}");
+    let transform = at(app(), opening_room("transform"), crate::panels::transform::show);
+    let [x, y, width, height] = ["X position", "Y position", "Width", "Height"].map(|name| transform.rect_role(name, Role::SPIN_BUTTON));
+    assert!(beside(x, width) && beside(y, height) && over(x, y), "{x:?} {y:?} {width:?} {height:?}");
+}
+
+#[test]
+fn the_glyphs_and_color_effects_panels_open_with_their_buttons_on_one_line() {
+    let glyphs = at(type_app(), opening_room("glyphs"), crate::panels::glyphs::show);
+    let (smaller, larger) = (glyphs.rect("Scale down glyphs"), glyphs.rect("Scale up glyphs"));
+    assert!(beside(smaller, larger), "{smaller:?} {larger:?}");
+    let effects = at(app(), opening_room("colorEffects"), crate::addons::color::show);
+    let [effect, filter, reset] = [tl!("Add as Effect"), tl!("Apply as Filter"), tl!("Reset")].map(|name| effects.rect(name));
+    assert!(beside(effect, filter) && beside(filter, reset), "{effect:?} {filter:?} {reset:?}");
+}
+
+#[test]
+fn the_variables_buttons_fill_each_line_of_the_footer() {
+    let names = [tl!("Make Text Dynamic"), tl!("Lock Variables"), tl!("Capture Data Set"), tl!("Update Data Set")];
+    let panel = at(app(), opening_room("variables"), crate::panels::variables::show);
+    let [first, lock, capture, update] = names.map(|name| panel.rect(name));
+    assert!(over(first, lock), "a second line: {first:?} {lock:?}");
+    assert!(beside(lock, capture) && beside(capture, update), "the rest follow on it: {lock:?} {capture:?} {update:?}");
+    let wide = at(app(), 2.0 * opening_room("variables"), crate::panels::variables::show);
+    let [first, lock, capture, update] = names.map(|name| wide.rect(name));
+    assert!(beside(first, lock) && beside(lock, capture) && beside(capture, update), "one line: {first:?} {lock:?} {capture:?} {update:?}");
+}
+
+/// The dock leaves the padding of a panel with a frame of its own to that frame, so the panel at its least width has room
+/// for its footer on one line.
+#[test]
+fn the_symbols_footer_stays_on_one_line_in_the_narrowest_window() {
+    let mut window = Panel::new(app(), |app, ui| app.ui(ui));
+    window.room(egui::vec2(900.0, 1000.0)).frame();
+    window.app().run("window.panel.float", json!({"panel": "symbols", "x": 60, "y": 90, "width": PANEL_MIN_WIDTH, "height": 400})).unwrap();
+    window.frame();
+    window.frame();
+    let (place, delete) = (window.rect(tl!("Place Symbol Instance")), window.rect(tl!("Delete Symbol")));
+    assert!(beside(place, delete), "{place:?} {delete:?}");
 }
