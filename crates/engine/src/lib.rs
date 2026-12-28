@@ -242,6 +242,8 @@ pub struct Session {
     /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
     /// command's params description doesn't name instead of refusing them.
     replaying: bool,
+    /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
+    drawn_by_hand: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,

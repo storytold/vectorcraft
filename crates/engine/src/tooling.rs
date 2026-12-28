@@ -3524,7 +3524,10 @@ impl Session {
                     if cmd == "text.paste" {
                         self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "text.pasteStarts"));
                     }
-                    let result = self.execute(&cmd, &p)?;
+                    let outer = self.set_drawn_by_hand(true);
+                    let result = self.execute(&cmd, &p);
+                    self.set_drawn_by_hand(outer);
+                    let result = result?;
                     ui.extend(warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
                     pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
@@ -3817,6 +3820,22 @@ pub(crate) fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> boo
     match cmd {
         "perspective.draw" => params["command"].as_str().is_some_and(draws_selectable_art) && params.get_mut("params").is_some_and(preserve),
         _ => draws_selectable_art(cmd) && preserve(params),
+    }
+}
+
+/// Take the `select: false` of [`keep_selection_on_shape_draw`] out of the params of a drawing
+/// command, flat or in perspective: it selects what it draws again.
+pub(crate) fn select_on_shape_draw(cmd: &str, params: &mut Value) {
+    let in_perspective = cmd == "perspective.draw";
+    let draw = if in_perspective { params["command"].as_str().unwrap_or_default() } else { cmd };
+    if !draws_selectable_art(draw) {
+        return;
+    }
+    let fields = if in_perspective { params.get_mut("params") } else { Some(params) };
+    if let Some(Value::Object(fields)) = fields
+        && fields.get("select") == Some(&Value::Bool(false))
+    {
+        fields.remove("select");
     }
 }
 

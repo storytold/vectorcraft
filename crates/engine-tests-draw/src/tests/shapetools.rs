@@ -540,6 +540,74 @@ fn rectangle_drag_in_a_panel_preview(s: &mut Session) -> NodeId {
     newest(s)
 }
 
+/// Action Studio records what `draw` draws, picked by hand, and a move of it. The group of the two
+/// plays with the seed rectangle selected. Returns the bounds of all objects, back to front.
+fn played_drawing_and_move(select_new: bool, draw: fn(&mut Session)) -> Vec<Rect> {
+    let (mut s, seed) = seeded(select_new);
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    draw(&mut s);
+    let drawn = newest(&s);
+    assert_eq!(selected(&s), [if select_new { drawn } else { seed }], "select new: {select_new}");
+    s.execute("select.set", &json!({"ids": [drawn.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 40, "dy": 60})).unwrap();
+    s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+
+    let nodes = s.doc().unwrap().action_studio.nodes.iter().map(vectorcraft_doc::LiveNode::id).collect::<Vec<_>>();
+    assert_eq!(nodes.len(), 2, "the drawing and the move");
+    let group = s.execute("actionStudio.group", &json!({"id": nodes[1], "target": nodes[0]})).unwrap()["group"].as_u64().unwrap();
+    s.execute("actionStudio.play", &json!({"id": group})).unwrap();
+    assert_ne!(newest(&s), drawn, "playback draws again");
+    assert_eq!(selected(&s), [newest(&s)], "select new: {select_new}");
+    let ids: Vec<NodeId> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+    ids.into_iter().map(|id| bounds(&s, id)).collect()
+}
+
+/// The steps after a drawing in Action Studio act on the new art with Select Newly Drawn Objects
+/// off as they do with it on (#16012).
+#[test]
+fn action_studio_plays_a_drawing_alike_with_select_newly_drawn_objects_on_and_off() {
+    let draws: [(&str, fn(&mut Session)); _] = [
+        ("a drag", |s| {
+            s.select_tool("rectangle", view()).unwrap();
+            gesture(s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0), (PointerKind::Up, 200.0, 180.0)]);
+        }),
+        ("a drag with a command run on its preview", |s| {
+            rectangle_drag_in_a_panel_preview(s);
+            s.execute("paint.setFill", &json!({"color": "#c03020"})).unwrap();
+            gesture(s, NONE, &[(PointerKind::Up, 200.0, 180.0)]);
+        }),
+        ("a trail", |s| {
+            s.select_tool("rectangle", view()).unwrap();
+            trail(s, 0.0, true);
+        }),
+        ("a click that draws at once", |s| {
+            s.select_tool("flare", view()).unwrap();
+            gesture(s, Mods { alt: true, ..NONE }, &[(PointerKind::Down, 200.0, 200.0), (PointerKind::Up, 200.0, 200.0)]);
+        }),
+    ];
+    for (what, draw) in draws {
+        let off = played_drawing_and_move(false, draw);
+        assert_eq!(off, played_drawing_and_move(true, draw), "{what}");
+        let copies = off.len().div_ceil(2);
+        assert_eq!(off.last(), off.get(copies - 1), "{what}: the art drawn by hand stays, and playback moves its own copy as far");
+    }
+}
+
+/// A drag that a batch ends before its release is recorded as a released one is.
+#[test]
+fn action_studio_records_a_drag_ended_by_a_batch_selecting_its_art() {
+    let (mut s, _) = seeded(false);
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    s.select_tool("rectangle", view()).unwrap();
+    gesture(&mut s, NONE, &[(PointerKind::Down, 100.0, 100.0), (PointerKind::Drag, 200.0, 180.0)]);
+    s.execute("command.batch", &json!({"commands": [{"command": "paint.setFill", "params": {"color": "#c03020"}}]})).unwrap();
+    let list = s.execute("actionStudio.list", &json!({})).unwrap();
+    let drawing = &list["actionStudio"]["nodes"][0];
+    assert_eq!(drawing["command"], "shape.rectangle");
+    assert_eq!(drawing["params"].as_object().unwrap().get("select"), None);
+}
+
 #[test]
 fn releasing_a_rectangle_drag_keeps_a_command_run_on_its_preview() {
     for select_new in [true, false] {

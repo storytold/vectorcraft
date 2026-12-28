@@ -2526,6 +2526,7 @@ impl Session {
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
         let plugin_gesture = it.tool && plugin_tool;
+        let by_tool = it.tool_preview;
         // Alt pressed or released during a drag of objects, of objects in perspective, of ruler guides
         // or of a width point's center turns a move into a copy or back: name it for what it did in
         // the end.
@@ -2601,7 +2602,9 @@ impl Session {
         self.journal.push(entry.clone());
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
+        let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
         let live = self.record_action_studio(&entry.0, &entry.1);
+        self.set_drawn_by_hand(outer);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);
         }

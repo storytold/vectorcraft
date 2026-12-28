@@ -641,6 +641,42 @@ fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
     assert!((after4.width() - 80.0).abs() < 1e-6 && (after4.height() - 120.0).abs() < 1e-6, "{after4:?}");
 }
 
+/// Drawings lose the `select: false` they run with while Select Newly Drawn Objects is off, and a
+/// batch loses the steps that select the prior art again. Other params and commands stay.
+#[test]
+fn drawings_are_recorded_selecting_their_art() {
+    let rect = |select: Value| json!({ "command": "shape.rectangle", "params": { "x": 1, "select": select } });
+    let drawn = json!({ "command": "shape.rectangle", "params": { "x": 1 } });
+    let pick = json!({ "command": "select.set", "params": { "ids": [7] } });
+    let restored = json!({ "command": "select.set", "params": { "ids": [7] }, "restoredSelection": true });
+    let mut own = rect(json!(false));
+    own["standalonePaints"] = json!(true);
+    for (command, params, recorded_command, recorded) in [
+        ("command.batch", json!({ "commands": [own] }), "command.batch", json!({ "commands": [own] })),
+        ("shape.spiral", json!({ "cx": 1, "select": false }), "shape.spiral", json!({ "cx": 1 })),
+        ("shape.spiral", json!({ "cx": 1, "select": true }), "shape.spiral", json!({ "cx": 1, "select": true })),
+        ("perspective.draw", rect(json!(false)), "perspective.draw", drawn.clone()),
+        ("document.find", json!({ "select": false }), "document.find", json!({ "select": false })),
+        ("shape.drawTrail", json!({ "commands": [drawn, drawn] }), "command.batch", json!({ "commands": [drawn, drawn] })),
+        ("command.batch", json!({ "commands": [rect(json!(false)), pick, restored] }), "command.batch", json!({ "commands": [drawn, pick] })),
+    ] {
+        assert_eq!(crate::cmd::actionstudio::selecting_new_art(command, params), (recorded_command, recorded));
+    }
+}
+
+/// A drawing command run directly keeps its `select: false`, with Select Newly Drawn Objects on or off.
+#[test]
+fn a_direct_drawing_is_recorded_with_its_select_false() {
+    for select_new in [true, false] {
+        let mut s = session_with_doc();
+        s.prefs.select_newly_drawn_objects = select_new;
+        s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60, "select": false })).unwrap();
+        let entry = entry_id(&mut s, "shape.rectangle");
+        let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+        assert_eq!(steps["steps"][0]["params"]["select"], json!(false), "select new: {select_new}");
+    }
+}
+
 #[test]
 fn played_center_scale_matrix_keeps_second_objects_center_in_place() {
     let mut s = session_with_doc();
