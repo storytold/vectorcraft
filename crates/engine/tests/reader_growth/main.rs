@@ -139,7 +139,8 @@ fn not_read(parts: usize, output: Result<usize, String>, few: Result<[usize; 2],
     };
     let added = few[1].saturating_sub(few[0]);
     let expected = few[0] + parts.saturating_sub(FEW[0]) * added / (FEW[1] - FEW[0]);
-    (parts > FEW[1] && size < expected.div_ceil(2)).then(|| format!("parts of the file were left out: it gave {size} bytes, not about {expected}"))
+    (parts > FEW[1] && size < expected.div_ceil(2))
+        .then(|| format!("parts of the file were left out: it gave a size of {size}, not about {expected}"))
 }
 
 #[test]
@@ -151,6 +152,19 @@ fn a_file_that_gives_less_than_its_parts_is_not_read() {
     let left_out = not_read(500, open(200), Ok(few)).unwrap();
     assert!(left_out.starts_with("parts of the file were left out: it gave "), "{left_out}");
     assert_eq!(not_read(500, Err("not a drawing".into()), Ok(few)).as_deref(), Some("not a drawing"));
+}
+
+/// A document without a picture, and a picture whose pixels are damaged, give no pixels to measure.
+#[test]
+fn a_file_without_pixels_to_decode_counts_as_refused() {
+    let _one = measuring();
+    let pixels = |name: &'static str, file: Vec<u8>| Reader::Pixels(name).prepare(file)().map(|o| o.size());
+    assert_eq!(pixels("a.png", pictures::png_rows(4)), Ok(256 * 4 * 4));
+    assert_eq!(pixels("a.svg", files::svg_paths(3)), Err("the document has no picture".into()));
+    let mut damaged = pictures::png_rows(4);
+    // The compressed pixels start 8 bytes after the header chunk, which ends at byte 33.
+    damaged[41..61].fill(0xff);
+    assert_eq!(pixels("a.png", damaged), Err("the picture's pixels weren't decoded".into()));
 }
 
 #[test]

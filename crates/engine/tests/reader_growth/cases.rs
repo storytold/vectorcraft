@@ -64,8 +64,9 @@ pub enum Output {
 }
 
 impl Output {
-    /// How much was read: the bytes of the saved document and of the command's result. The document
-    /// is saved without indentation, which a saved file has only up to a number of objects.
+    /// How much was read: the bytes of the saved document and of the command's result, the bytes of
+    /// the pixels, or the number of font faces. The document is saved without indentation, which a
+    /// saved file has only up to a number of objects.
     pub fn size(&self) -> usize {
         let saved = |d: &Document| vectorcraft_format::save(d, false).len();
         match self {

@@ -9,7 +9,7 @@ use vectorcraft_engine::cmd::fileio;
 
 use crate::files::list;
 
-/// `n` bytes that don't repeat.
+/// `n` pseudorandom bytes, the same ones each time.
 pub fn noise(n: usize) -> Vec<u8> {
     let mut seed = 1u32;
     let next = || {
@@ -19,11 +19,13 @@ pub fn noise(n: usize) -> Vec<u8> {
     std::iter::repeat_with(next).take(n).collect()
 }
 
-/// An encoded RGB picture `width` pixels wide and `rows` high whose pixels don't repeat.
+/// An encoded RGB picture of [`noise`], `width` pixels wide and `rows` high.
 fn picture(width: usize, rows: usize, format: Format) -> Vec<u8> {
     let image = Image::from_raw(width as u32, rows as u32, ChannelLayout::Rgb, SampleType::U8, noise(width * rows * 3)).unwrap();
     craft_image_codecs::encode(&image, format, &EncodeOptions::default()).unwrap()
 }
+
+// The pictures of these builders are 256 pixels wide and `n` high.
 
 pub fn png_rows(n: usize) -> Vec<u8> {
     picture(256, n, Format::Png)
@@ -45,7 +47,7 @@ pub fn gif_rows(n: usize) -> Vec<u8> {
     picture(256, n, Format::Gif)
 }
 
-/// Wider than the others: a WebP picture has at most 16,384 rows.
+/// A picture 1024 pixels wide: a WebP picture has at most 16,383 rows.
 pub fn webp_rows(n: usize) -> Vec<u8> {
     picture(1024, n, Format::WebP)
 }
@@ -81,6 +83,7 @@ pub fn jpeg_comments(n: usize) -> Vec<u8> {
     out
 }
 
+/// A lossless JPEG XL picture, 256 pixels wide.
 pub fn jxl_rows(n: usize) -> Vec<u8> {
     use craft_jxl::{EncodeOptions, ImageRef, Layout, Metadata, Samples};
     let pixels = noise(256 * n * 3);
@@ -176,7 +179,7 @@ fn grid(file: &[u8], coding: (&[u8; 4], &[u8; 4]), rows: usize, tile: impl Fn(us
     let tiles = rows * GRID_COLUMNS;
     let (width, height) = (GRID_COLUMNS as u32 * 64, rows as u32 * 64);
     // Item 1 is the grid, and the tiles follow it.
-    let shape = [0, 0, (rows - 1) as u8, (GRID_COLUMNS - 1) as u8];
+    let shape = [0, 0, u8::try_from(rows - 1).unwrap(), (GRID_COLUMNS - 1) as u8];
     let mut items = vec![[&shape[..], &(width as u16).to_be_bytes(), &(height as u16).to_be_bytes()].concat()];
     items.extend((0..tiles).map(tile));
     let numbered = |entry: &dyn Fn(u16) -> Vec<u8>| (1..=items.len() as u16).flat_map(entry).collect::<Vec<u8>>();
