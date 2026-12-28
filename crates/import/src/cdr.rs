@@ -1,8 +1,9 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
 //! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point
-//! type or type on a path and paragraph text as area type, blends, flat drop shadows, their hidden and
-//! locked states, fill rules, and uniform and graded transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! type or type on a path and paragraph text as area type, blends, hidden and locked object states,
+//! fill rules, uniform and graded transparency, and flat drop shadows with their hidden state.
+//! VectorCraft maps what `craft-cdr` reads to editable art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -36,6 +37,7 @@ const UNSUPPORTED_OBJECTS: &str = concat!(
     "multibyte characters) was not kept"
 );
 const SHADOWS_LEFT_OUT: &str = "CDR drop shadows that fall away from their object, are farther off or softer than a Drop Shadow effect draws, or are a second shadow of one object were left out";
+const SHADOW_INKS: &str = "Registration and spot colors in CDR drop shadows were converted to process colors";
 const BLENDS_APPROXIMATED: &str =
     "CDR blends opened without the turns, hue sweeps and paths a live blend can't follow, and their uneven steps were approximated";
 const BLENDS_SPLIT: &str =
@@ -216,6 +218,9 @@ fn build(
     }
     if b.shadows_left_out {
         warnings.push(SHADOWS_LEFT_OUT.to_string());
+    }
+    if b.shadow_inks_lost {
+        warnings.push(SHADOW_INKS.to_string());
     }
     warnings.extend(blend_warnings(&b, &mut doc));
     doc.limit_depth_noting(&mut warnings);

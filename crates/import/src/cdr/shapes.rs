@@ -125,6 +125,8 @@ pub(super) struct Builder {
     pub(super) shadows: super::effects::Shadows,
     /// A live shadow that the Drop Shadow effect can't draw was left out.
     pub(super) shadows_left_out: bool,
+    /// A kept shadow's Registration or spot color became process color.
+    pub(super) shadow_inks_lost: bool,
     /// The pictures of opacity masks already made.
     pub(super) opacity_pictures: super::effects::OpacityPictures,
     /// Placed copies of a shared CDR paint each take their own editable stops.
@@ -176,6 +178,7 @@ impl Builder {
             blend_steps_lost: false,
             shadows: super::effects::Shadows::new(),
             shadows_left_out: false,
+            shadow_inks_lost: false,
             opacity_pictures: super::effects::OpacityPictures::new(),
             fountain_stops_left: MAX_FOUNTAIN_STOPS,
         }
@@ -293,12 +296,12 @@ impl Builder {
 
     /// A clipping group of `objects` whose clipping path keeps the paint of `container`: its fill
     /// behind the clipped objects and its outline over them, unless the outline is behind the fill.
-    /// Dropping picture transparency leaves both opaque with Normal blending.
+    /// Dropping graded transparency leaves both opaque with Normal blending.
     fn clip(&mut self, container: &cd::Shape, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
         let opaque;
-        let container = if container.opacity_picture.is_some() {
+        let container = if container.opacity_mask.is_some() || container.opacity_picture.is_some() {
             self.note(Warning::Lenses);
-            opaque = cd::Shape { opacity_picture: None, opacity: 1.0, blend: cd::Blend::Normal, ..container.clone() };
+            opaque = cd::Shape { opacity_mask: None, opacity_picture: None, opacity: 1.0, blend: cd::Blend::Normal, ..container.clone() };
             &opaque
         } else {
             container
@@ -308,8 +311,7 @@ impl Builder {
         // two in a group of their own.
         let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
         let (outline, clip) = if behind {
-            // The clipping path takes no graded transparency, so its outline takes none.
-            let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..container.clone() };
+            let only = cd::Shape { fill: None, fountain: None, tiles: None, ..container.clone() };
             let outline = self.shape(&only, to_doc, false);
             (outline, self.shape(&cd::Shape { outline: None, ..container.clone() }, to_doc, true))
         } else {
@@ -394,7 +396,8 @@ impl Builder {
         // mask to the clip path or to the objects it clips (R93).
         let graded = s.opacity_mask.is_some() || s.opacity_picture.is_some();
         let mask = if graded && !clipping { self.graded_transparency(s, &path, &items, m) } else { None };
-        if graded && mask.is_none() {
+        let dropped_mask = graded && mask.is_none();
+        if dropped_mask {
             self.note(Warning::Lenses);
         }
         let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule, live: live.map(Box::new), clipping, guide: false });
@@ -402,10 +405,8 @@ impl Builder {
         if let Some(art) = mask {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         }
-        n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
-        // Without its picture, the shape shows opaque and does not blend, as when the reader leaves
-        // the picture out.
-        if s.opacity_picture.is_none() || n.extras().mask.is_some() {
+        if !dropped_mask {
+            n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
             n.blend = blend(s.blend);
         }
         Some(Arc::new(n))

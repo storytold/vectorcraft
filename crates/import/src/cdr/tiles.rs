@@ -46,6 +46,15 @@ type MadeSwatch = (String, [f64; 2], bool);
 pub(super) type Made = HashMap<TileKey, (Arc<Raster>, Option<MadeSwatch>)>;
 
 impl Builder {
+    /// Whether a gray mask tile can reuse a pattern or has room for a new one.
+    pub(super) fn gray_pattern_has_room(&self, raster: Option<&Arc<Raster>>, xf: Affine) -> bool {
+        self.patterns.len() < MAX_PATTERNS
+            || raster.is_some_and(|r| {
+                let key = (Arc::as_ptr(r) as usize, [None, None], size_class(tile_size(r, xf)));
+                self.patterns.get(&key).is_some_and(|(_, made)| made.is_some())
+            })
+    }
+
     /// Fill `t` of a shape with the box `area` in the document, placed by `to_doc`, as pattern
     /// paint. `None` when its picture shows no pixels, or, with the unsupported-fills warning, when
     /// it is past a limit or can't be stored.
@@ -68,8 +77,7 @@ impl Builder {
         if !lays_tiles(xf, w, h, area) {
             return None;
         }
-        let [a, b, c, d, _, _] = xf.as_coeffs();
-        let size = [a.hypot(b) * w, c.hypot(d) * h];
+        let size = tile_size(r, xf);
         // Taken for every fill, so that the inks of each one drawn with paths count toward the
         // document's color mode.
         let counts = (self.rgb, self.cmyk);
@@ -132,6 +140,12 @@ impl Builder {
         self.pattern_inks_lost |= mono.iter().flat_map(|m| m.foreground.iter().chain(&m.background)).any(is_ink);
         Some(vec![Arc::new(Node::new(self.doc.alloc_id(), image_kind(stored, to_tile)))])
     }
+}
+
+/// The lengths of the picture's tile sides in document space.
+fn tile_size(r: &Raster, xf: Affine) -> [f64; 2] {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    [a.hypot(b) * f64::from(r.width), c.hypot(d) * f64::from(r.height)]
 }
 
 /// Whether tiles of `w` × `h` pixels, the first placed by `xf`, can fill a shape in `area`: that

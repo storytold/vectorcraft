@@ -46,9 +46,10 @@ impl Builder {
     /// mask and blend mode, and the shadow keeps its own blend mode.
     pub(super) fn cast_shadows(&mut self, o: &Object, mut node: Arc<Node>, to_doc: Affine) -> Arc<Node> {
         let Some(shadows) = self.shadows.get(&std::ptr::from_ref(o)) else { return node };
-        let effect = shadows.iter().find_map(|s| shadow_effect(s, to_doc));
-        self.shadows_left_out |= effect.is_none() || shadows.len() > 1;
-        let Some(effect) = effect else { return node };
+        let kept = shadows.iter().find_map(|s| shadow_effect(s, to_doc).map(|effect| (s, effect)));
+        self.shadows_left_out |= kept.is_none() || shadows.len() > 1;
+        let Some((shadow, effect)) = kept else { return node };
+        self.shadow_inks_lost |= matches!(&shadow.color, cd::Color::Registration | cd::Color::Spot { .. });
         if node.extras().mask.is_some() || node.blend != BlendMode::Normal {
             let (visible, locked) = (node.visible, node.locked);
             // The group is the object in the Layers panel, so it alone is hidden or locked.
@@ -72,7 +73,7 @@ impl Builder {
         if !lays_tiles(xf, f64::from(picture.raster.width), f64::from(picture.raster.height), area) {
             return None;
         }
-        let raster = self.graded_picture(picture)?;
+        let raster = self.graded_picture(picture, xf)?;
         let paint = self.pattern_fill(&raster, None, xf, area)?;
         let kind = NodeKind::Path { path: mask_path.clone(), rule: FillRule::EvenOdd, live: None, clipping: false, guide: false };
         let mut art = Node::new(self.doc.alloc_id(), kind);
@@ -80,12 +81,15 @@ impl Builder {
         Some(art)
     }
 
-    /// The pixels of `picture` as the opacities they give, 0 clear and 255 opaque, made once for each
-    /// pair of opacities. Counts toward the pixels of bitmaps stored again in other colors.
-    fn graded_picture(&mut self, picture: &OpacityPicture) -> Option<Arc<Raster>> {
+    /// Convert `picture` to opacity pixels once per pair of opacities, if its tile at `xf` fits.
+    fn graded_picture(&mut self, picture: &OpacityPicture, xf: Affine) -> Option<Arc<Raster>> {
         let r = &picture.raster;
         let key = (Arc::as_ptr(r) as usize, [picture.black, picture.white].map(f32::to_bits));
-        if let Some(made) = self.opacity_pictures.get(&key) {
+        let made = self.opacity_pictures.get(&key);
+        if !self.gray_pattern_has_room(made, xf) {
+            return None;
+        }
+        if let Some(made) = made {
             return Some(Arc::clone(made));
         }
         let Pixels::Gray(grays) = &r.pixels else { return None };
@@ -161,8 +165,11 @@ mod tests {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Document, Knockout};
 
-    use super::super::{BLEND_SHADOWS, LENSES, SHADOWS_LEFT_OUT, UNSUPPORTED_OBJECTS, import};
+    use super::super::tiles::MAX_PATTERNS;
+    use super::super::{BLEND_SHADOWS, LENSES, SHADOW_INKS, SHADOWS_LEFT_OUT, SPOT_LOOKS, UNSUPPORTED_OBJECTS, import};
     use super::*;
+
+    const MASK_TILE_SIZE: [i32; 2] = [70_556, 35_278];
 
     /// A drawing with front-to-back objects, links, fills, and pictures.
     fn file<const N: usize>(version: u16, links: &[[u32; N]], fills: Vec<Vec<u8>>, pictures: Vec<synth::Node>, objects: Vec<synth::Node>) -> Vec<u8> {
@@ -214,6 +221,24 @@ mod tests {
         }
     }
 
+    /// Registration and spot shadows use process colors and warn about the conversion.
+    #[test]
+    fn shadow_inks_are_converted_to_process_colors() {
+        let v = V(1300);
+        let flat = ShadowSettings::flat(1300, [6.0, 0.0]);
+        for (ink, process, expected) in [
+            (synth::color(20, [0; 4]), Color::cmyk(1.0, 1.0, 1.0, 1.0), vec![SHADOW_INKS]),
+            (synth::color(25, [7, 0, 100, 0]), Color::BLACK.tinted(1.0), vec![SPOT_LOOKS, SHADOW_INKS]),
+        ] {
+            let shadow = synth::drop_shadow(v, 7, ShadowSettings { color: ink, ..flat }.record());
+            let (doc, warnings) = import(&file::<3>(1300, &[], vec![], vec![], vec![square(v, 2), shadow])).unwrap();
+            assert_eq!(warnings, expected);
+            let [caster] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let [effect] = caster.appearance.effects.as_slice() else { panic!("{caster:?}") };
+            assert_eq!(effect.params.get("color"), Some(&json!(process)));
+        }
+    }
+
     /// A shadow that falls away from its object, and one softer or farther off than the effect
     /// draws, are left out with a warning.
     #[test]
@@ -234,17 +259,21 @@ mod tests {
         }
     }
 
-    /// An object keeps the first of two shadows, with a warning.
+    /// An object keeps the first supported shadow and warns about the other.
     #[test]
     fn a_second_shadow_of_one_object_is_named() {
         let v = V(2300);
-        let shadow = |number, x| synth::drop_shadow(v, number, ShadowSettings::flat(2200, [x, 0.0]).record());
-        let objects = vec![square(v, 2), shadow(7, 6.0), shadow(8, 9.0)];
-        let (doc, warnings) = import(&file(2300, &[[0xe0, 7, 2], [0xe0, 8, 2]], vec![], vec![], objects)).unwrap();
-        assert_eq!(warnings, [SHADOWS_LEFT_OUT]);
-        let [caster] = art(&doc) else { panic!("{:?}", art(&doc)) };
-        let offsets: Vec<_> = caster.appearance.effects.iter().map(|e| e.params.get("x").and_then(Value::as_f64)).collect();
-        assert_eq!(offsets, [Some(6.0)]);
+        let flat = ShadowSettings::flat(2200, [6.0, 0.0]);
+        let rejected = ShadowSettings { feather: 4000, color: synth::color(20, [0; 4]), ..flat };
+        for (first, x) in [(flat, 6.0), (rejected, 9.0)] {
+            let second = ShadowSettings { offset: [9.0, 0.0], ..flat };
+            let objects = vec![square(v, 2), synth::drop_shadow(v, 7, first.record()), synth::drop_shadow(v, 8, second.record())];
+            let (doc, warnings) = import(&file(2300, &[[0xe0, 7, 2], [0xe0, 8, 2]], vec![], vec![], objects)).unwrap();
+            assert_eq!(warnings, [SHADOWS_LEFT_OUT]);
+            let [caster] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let offsets: Vec<_> = caster.appearance.effects.iter().map(|e| e.params.get("x").and_then(Value::as_f64)).collect();
+            assert_eq!(offsets, [Some(x)]);
+        }
     }
 
     /// A blend warns about shadows on its keys and on objects inside them.
@@ -281,35 +310,41 @@ mod tests {
         }
     }
 
-    /// The shadow of an object with an opacity mask is on a group around it, which the mask does not
-    /// cut.
+    /// A masked caster's wrapper holds the shadow, visibility, and lock.
     #[test]
     fn the_shadow_of_a_masked_object_is_outside_its_mask() {
         let shadow = synth::drop_shadow(V(1300), 7, ShadowSettings::flat(1300, [60.0, 0.0]).record());
-        let (doc, warnings) = import(&graded_file(vec![shadow])).unwrap();
+        let caster = synth::flagged(graded_rect(), [0x10, 1, 0, 0x18]);
+        let (doc, warnings) = import(&graded_file(MASK_TILE_SIZE, vec![caster, shadow])).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         let [group] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let [shape] = group.children().unwrap().as_slice() else { panic!("{group:?}") };
         assert_eq!((group.extras().mask.is_some(), group.appearance.effects.len()), (false, 1));
         assert_eq!((shape.extras().mask.is_some(), shape.appearance.effects.len()), (true, 0));
+        assert_eq!((group.visible, group.locked), (false, true));
+        assert_eq!((shape.visible, shape.locked), (true, false));
     }
 
-    /// A drawing with a rectangle of 20 × 10 points whose transparency a picture of a black and a
-    /// white pixel grades, from clear at black to half opaque at white, and `after` behind it.
-    fn graded_file(after: Vec<synth::Node>) -> Vec<u8> {
+    /// A rectangle with a picture mask grading from clear to half opaque.
+    fn graded_rect() -> synth::Node {
         let v = V(1300);
-        let tile = Tile { picture: 9, size: [70_556, 35_278], start: [0, 0], stagger: 0, flags: 4 };
-        let picture = Bitmap { model: 99, bpp: 8, width: 2, height: 1, palette: vec![], rows: vec![vec![0, 255]] };
         let args = [(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(20.0, 10.0, 0.0)), synth::picture_transparency(50.0, 100.0, 9, 2)];
-        let rect = synth::object(v, 1, &args, Some([0.5, 0.0, 0.0, 0.5, 100.0, 50.0]));
-        file::<3>(1300, &[], vec![v.bitmap_fill(2, tile)], vec![synth::bmp(v, 9, &picture, None)], [vec![rect], after].concat())
+        synth::object(v, 1, &args, Some([0.5, 0.0, 0.0, 0.5, 100.0, 50.0]))
+    }
+
+    /// A drawing with a two-pixel mask tile of the given size.
+    fn graded_file(size: [i32; 2], objects: Vec<synth::Node>) -> Vec<u8> {
+        let v = V(1300);
+        let tile = Tile { picture: 9, size, start: [0, 0], stagger: 0, flags: 0 };
+        let picture = Bitmap { model: 99, bpp: 8, width: 2, height: 1, palette: vec![], rows: vec![vec![0, 255]] };
+        file::<3>(1300, &[], vec![v.bitmap_fill(2, tile)], vec![synth::bmp(v, 9, &picture, None)], objects)
     }
 
     /// Transparency that a picture grades opens as an opacity mask whose tile covers the shape, in
     /// the grays of the opacities.
     #[test]
     fn a_picture_that_grades_a_shape_opens_as_an_opacity_mask() {
-        let (doc, warnings) = import(&graded_file(vec![])).unwrap();
+        let (doc, warnings) = import(&graded_file(MASK_TILE_SIZE, vec![graded_rect()])).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         let [shape] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let mask = shape.extras().mask.as_ref().unwrap();
@@ -326,21 +361,61 @@ mod tests {
         assert_eq!(grays, [0, 128]);
     }
 
-    /// A picture past the pixels that may be stored again leaves its shape opaque with the warning,
-    /// and a picture used again takes no more of them.
+    /// Pictures over the pixel limit leave shapes opaque. Shared pictures need one conversion.
     #[test]
     fn a_picture_past_the_pixel_limit_is_named() {
-        let read = craft_cdr::read_with_effects(&graded_file(vec![]), Limits::default()).unwrap();
+        let bytes = graded_file(MASK_TILE_SIZE, vec![graded_rect(), graded_rect()]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
         for (left, masked) in [(1, false), (2, true)] {
             let mut b = Builder::new();
             b.recolored_left = left;
             let doc = b.document(&read.drawing);
-            let [shape] = art(&doc) else { panic!("{:?}", art(&doc)) };
+            let [first, second] = art(&doc) else { panic!("{:?}", art(&doc)) };
             let mode = if masked { BlendMode::Multiply } else { BlendMode::Normal };
-            assert_eq!((shape.extras().mask.is_some(), shape.blend), (masked, mode), "{left}");
+            for shape in [first, second] {
+                assert_eq!((shape.extras().mask.is_some(), shape.blend), (masked, mode), "{left}");
+            }
             let notes: Vec<&str> = b.notes.iter().map(|w| super::super::note(*w)).collect();
             assert_eq!(notes, if masked { vec![] } else { vec![LENSES] }, "{left}");
+            assert_eq!(b.recolored_left, if masked { 0 } else { left });
         }
+    }
+
+    /// A tiny tile leaves its shape opaque, warns, and uses no pixels.
+    #[test]
+    fn a_mask_tile_that_is_too_small_uses_no_pixels() {
+        let bytes = graded_file([10, 5], vec![graded_rect()]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
+        assert!(read.drawing.warnings.is_empty(), "{:?}", read.drawing.warnings);
+        let mut b = Builder::new();
+        b.recolored_left = 2;
+        let doc = b.document(&read.drawing);
+        let [shape] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        assert!(shape.extras().mask.is_none());
+        assert_eq!((shape.opacity, shape.blend), (1.0, BlendMode::Normal));
+        let notes: Vec<&str> = b.notes.iter().map(|w| super::super::note(*w)).collect();
+        assert_eq!(notes, [LENSES]);
+        assert_eq!(b.recolored_left, 2);
+    }
+
+    /// A full pattern table preserves the pixel budget and allows pattern reuse.
+    #[test]
+    fn a_mask_past_the_pattern_limit_uses_no_pixels() {
+        let bytes = graded_file(MASK_TILE_SIZE, vec![graded_rect()]);
+        let read = craft_cdr::read_with_effects(&bytes, Limits::default()).unwrap();
+        let [object] = read.drawing.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.drawing.pages) };
+        let Object::Shape(shape) = object else { panic!("{object:?}") };
+        let raster = &shape.opacity_picture.as_ref().unwrap().raster;
+        let mut b = Builder::new();
+        b.recolored_left = 2;
+        b.patterns.extend((1..=MAX_PATTERNS).map(|at| ((at, [None, None], [0, 0]), (Arc::clone(raster), None))));
+        assert!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_none());
+        assert_eq!(b.recolored_left, 2);
+        assert!(b.patterns.remove(&(MAX_PATTERNS, [None, None], [0, 0])).is_some());
+        assert!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some());
+        assert_eq!(b.patterns.len(), MAX_PATTERNS);
+        assert!(b.object(object, Affine::IDENTITY, 1).unwrap().extras().mask.is_some());
+        assert_eq!(b.recolored_left, 0);
     }
 
     /// Dropping a clip's picture transparency leaves opaque paint and no knockout.
