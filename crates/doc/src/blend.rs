@@ -5,7 +5,10 @@
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
 //!   tool clicked. Two closed subpaths with different anchor counts are each split where the other
 //!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one runs along itself and back as a
-//!   closed one; a key that is a single point takes the other key's open or closed state. The
+//!   closed one; a key that is a single point takes the other key's open or closed state. Each
+//!   step is the canonical blend in normalised arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`, and
+//!   every cubic is the Hermite interpolant of `F` between two stations, so the steps follow the
+//!   curves rather than the way they were cut into anchors. The
 //!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
 //!   and width profiles and pen recordings follow the anchors between an open key and a closed
 //!   key with one subpath each.
@@ -62,7 +65,7 @@ use std::sync::Arc;
 
 use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathSeg};
 use craft_geom::shapes::CornerKind;
-use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint,
 };
@@ -2149,8 +2152,108 @@ fn collapse_to(sp: &mut SubPath, p: Point) {
     }
 }
 
-fn lerp_anchor(x: &Anchor, y: &Anchor, t: f64) -> Anchor {
-    Anchor { p: x.p.lerp(y.p, t), h_in: x.h_in.lerp(y.h_in, t), h_out: x.h_out.lerp(y.h_out, t), kind: if t < 0.5 { x.kind } else { y.kind } }
+/// Move each key's anchors to its own point where it is one. A point key has no segments to keep
+/// open or closed, so it takes the other key's: every step of a closed path blended to a point
+/// keeps its closing segment, and collapsing keeps a handle that drew nothing on the point from
+/// bending it. Two point keys each go to their own point.
+fn collapse_points(sa: &mut SubPath, sb: &mut SubPath, points: (Option<Point>, Option<Point>)) {
+    match points {
+        (Some(p), Some(q)) => {
+            collapse_to(sa, p);
+            collapse_to(sb, q);
+        }
+        (Some(p), None) => {
+            collapse_to(sa, p);
+            sa.closed = sb.closed;
+        }
+        (None, Some(p)) => {
+            collapse_to(sb, p);
+            sb.closed = sa.closed;
+        }
+        (None, None) => {}
+    }
+}
+
+/// The unit tangent of a cubic at its start. A handle on the anchor (`p1 == p0`) leaves the
+/// derivative zero there, so the direction falls back to the next control point, then to the
+/// chord: a straight segment and a cusp still have a direction.
+fn seg_start_tangent(c: CubicBez) -> Vec2 {
+    for d in [c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0] {
+        let l = d.hypot();
+        if l > 1e-9 {
+            return d / l;
+        }
+    }
+    Vec2::ZERO
+}
+
+/// The unit tangent of a cubic at its end; see [`seg_start_tangent`].
+fn seg_end_tangent(c: CubicBez) -> Vec2 {
+    for d in [c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0] {
+        let l = d.hypot();
+        if l > 1e-9 {
+            return d / l;
+        }
+    }
+    Vec2::ZERO
+}
+
+/// The plain linear blend of two subpaths' control points: exact at the keys, and the same curve
+/// when a key is blended with itself. Used when the keys' parameterisations already agree, so no
+/// approximation is needed.
+fn lerp_linear(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
+    let anchors = a
+        .anchors
+        .iter()
+        .zip(&b.anchors)
+        .map(|(x, y)| Anchor {
+            p: x.p.lerp(y.p, t),
+            h_in: x.h_in.lerp(y.h_in, t),
+            h_out: x.h_out.lerp(y.h_out, t),
+            kind: if t < 0.5 { x.kind } else { y.kind },
+        })
+        .collect();
+    SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
+}
+
+/// The subpath at `t` between two paired subpaths of equal anchor count. With `linear`, the plain
+/// control-point blend ([`lerp_linear`]). Otherwise the blend is the canonical one in normalised
+/// arc length: `F_t(u) = (1 - t)·A(u) + t·B(u)`, and each cubic is the Hermite interpolant of `F`
+/// between two stations, so its handles are `(1/3)·[(1 - t)·lenA·T_A + t·lenB·T_B]` — a weighted
+/// average of the keys' arc-length-scaled tangents. It is affine-covariant (a morph to a turned
+/// copy flattens at the centre), keeps a smooth anchor's two handles in line, leaves a corner a
+/// corner, and does not change when a key is only subdivided.
+fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, linear: bool) -> SubPath {
+    if linear {
+        return lerp_linear(a, b, t);
+    }
+    let n = a.anchors.len();
+    let ps: Vec<Point> = a.anchors.iter().zip(&b.anchors).map(|(x, y)| x.p.lerp(y.p, t)).collect();
+    let mut outs = vec![Vec2::ZERO; n];
+    let mut ins = vec![Vec2::ZERO; n];
+    let (wa, wb) = ((1.0 - t), t);
+    for j in 0..a.segment_count() {
+        let (ca, cb) = (a.segment(j), b.segment(j));
+        let k = (j + 1) % n;
+        let chord = ps[k] - ps[j];
+        let scale = chord.hypot().max(1e-9);
+        let (la, lb) = (segment_length(ca) * wa, segment_length(cb) * wb);
+        let start = (seg_start_tangent(ca) * la + seg_start_tangent(cb) * lb) / 3.0;
+        let end = (seg_end_tangent(ca) * la + seg_end_tangent(cb) * lb) / 3.0;
+        // Where the keys' tangents oppose, the blend's derivative cancels and the cubic would
+        // degenerate (zero speed at the anchor); keep the segment's chord as its direction then,
+        // which is the same straight geometry with a regular parameterisation.
+        outs[j] = if start.hypot() <= 1e-6 * scale { chord / 3.0 } else { start };
+        ins[k] = if end.hypot() <= 1e-6 * scale { -chord / 3.0 } else { -end };
+    }
+    let mut anchors = Vec::with_capacity(n);
+    for (i, &p) in ps.iter().enumerate() {
+        let (x, y) = (&a.anchors[i], &b.anchors[i]);
+        let h_out = if outs[i].hypot() <= 1e-9 { p } else { p + outs[i] };
+        let h_in = if ins[i].hypot() <= 1e-9 { p } else { p + ins[i] };
+        anchors.push(Anchor { p, h_in, h_out, kind: if t < 0.5 { x.kind } else { y.kind } });
+    }
+    SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
 }
 
 /// Start `sp` at anchor `i`: a closed subpath turns round to it, an open one clicked at its last
@@ -2289,6 +2392,101 @@ fn anchor_fractions(sp: &SubPath) -> Option<Vec<f64>> {
     let total = at.last().copied().filter(|total| total.is_finite() && *total > 1e-12)?;
     at.iter_mut().for_each(|p| *p /= total);
     Some(at)
+}
+
+/// The fractions along two open contours where both need an anchor: the union of their own, so a
+/// station on one sits at the same relative length as its partner's. `None` where either contour
+/// has no length to measure.
+fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
+    let mut stations = anchor_fractions(a)?;
+    stations.extend(anchor_fractions(b)?);
+    stations.sort_by(f64::total_cmp);
+    // Arc-length fractions carry numerical error: two anchors that are the same on both contours can
+    // read a few parts in 1e-7 apart, and keeping both would add a second anchor a hair away.
+    stations.dedup_by(|x, y| (*x - *y).abs() <= 1e-5);
+    Some(stations)
+}
+
+/// Insert an anchor into `sp` at every `stations` fraction it lacks, splitting its Béziers there,
+/// and return how many pieces each segment became for [`own_after_growth`]. An anchor the contour
+/// already has is kept as it is, so the contour still draws the same curve.
+fn align_anchors(sp: &mut SubPath, stations: &[f64]) -> Vec<u32> {
+    let positions = sp.anchor_arc_positions();
+    let total = positions.last().copied().filter(|t| t.is_finite() && *t > 1e-12).unwrap_or(0.0);
+    let segments = sp.segment_count();
+    if total <= 0.0 || segments == 0 {
+        return vec![1; segments];
+    }
+    let mut pieces = vec![1u32; segments];
+    let mut out: Vec<Anchor> = Vec::with_capacity(stations.len());
+    for &f in stations {
+        let at = f.clamp(0.0, 1.0);
+        let s = at * total;
+        let j = positions.partition_point(|&p| p < s).saturating_sub(1).min(segments - 1);
+        // Keep the anchor a station lands on, rather than adding a second one in the same place.
+        let exact = [(j, positions.get(j).copied()), (j + 1, positions.get(j + 1).copied())]
+            .into_iter()
+            .find(|(_, p)| p.is_some_and(|p| (p - s).abs() <= 1e-5 * total))
+            .and_then(|(i, _)| sp.anchors.get(i).copied());
+        if let Some(a) = exact {
+            out.push(a);
+            continue;
+        }
+        let c = sp.segment(j);
+        let acc = arclen_accuracy(c);
+        let span = positions.get(j + 1).copied().unwrap_or(total) - positions[j];
+        let t = if span > 1e-12 { c.inv_arclen(s - positions[j], acc) } else { 0.5 }.clamp(1e-9, 1.0 - 1e-9);
+        let p = c.eval(t);
+        let line = sp.segment_is_line(j);
+        let (h_in, h_out) = if line { (p, p) } else { (c.subsegment(0.0..t).p2, c.subsegment(t..1.0).p1) };
+        out.push(Anchor { p, h_in, h_out, kind: if line { AnchorKind::Corner } else { AnchorKind::Smooth } });
+        pieces[j] += 1;
+    }
+    sp.anchors = out.into();
+    pieces
+}
+
+/// How [`pair_open_anchors`] paired two open contours.
+struct OpenAnchors {
+    /// The stations both contours were given, when they were paired along their length rather than
+    /// grown to an anchor count.
+    stations: Option<Vec<f64>>,
+    /// How many pieces each contour's segments became.
+    parts: (Vec<u32>, Vec<u32>),
+}
+
+/// Pair two open contours' anchors along their length. Unless they are matched by position, have
+/// been closed by folding one key out and back, or cannot align at all, both take the stations of
+/// the union of their anchor fractions, so a station on one sits where its partner's is instead of
+/// wherever growing it evenly put it. Otherwise the shorter grows to the longer's anchor count,
+/// split into the stored parts for its side.
+fn pair_open_anchors(
+    sa: &mut SubPath,
+    sb: &mut SubPath,
+    m: usize,
+    drawn: [usize; 2],
+    by_position: bool,
+    can_align: bool,
+    given: Option<&[u32]>,
+) -> OpenAnchors {
+    let alignable = !by_position
+        && can_align
+        && !sa.closed
+        && !sb.closed
+        && sa.anchors.len() > 1
+        && sb.anchors.len() > 1
+        && sa.anchors.len() + sb.anchors.len() <= contours::MAX_ANCHORS;
+    let stations = alignable.then(|| common_stations(sa, sb)).flatten();
+    match stations {
+        Some(stations) => {
+            let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
+            OpenAnchors { stations: Some(stations), parts }
+        }
+        None => OpenAnchors {
+            parts: (grow_by(sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(sb, m, given.filter(|_| drawn[1] < drawn[0]))),
+            stations: None,
+        },
+    }
 }
 
 /// Whether stroke `s` has a width profile or a pen recording, whose samples are placed by length.
@@ -3130,6 +3328,9 @@ pub struct PathPair {
     /// How far along the folded contour each of its anchors sits, as fractions of its length: what
     /// both keys' strokes are read by when they follow the anchors ([`Self::align_fold`]).
     fold_fractions: Option<Vec<f64>>,
+    /// Per contour, whether the keys' parameterisations already agree, so the step is the exact
+    /// control-point blend rather than the arc-length Hermite ([`lerp_subpath`]).
+    linear: Vec<bool>,
 }
 
 /// The ends of an open key's contour that runs out and back.
@@ -3396,6 +3597,7 @@ impl PathPair {
         let mut split_endpoints = Vec::new();
         let mut own_starts = Vec::with_capacity(n);
         let mut folds = Vec::with_capacity(n);
+        let mut linears = Vec::with_capacity(n);
         for i in 0..n {
             let (a_contour, b_contour) = (a.subpaths.get(i), b.subpaths.get(i));
             let drawn = [a_contour, b_contour].map(|p| p.map_or(0, |p| p.anchors.len()));
@@ -3504,33 +3706,17 @@ impl PathPair {
                 contours::split_contour(&mut sb, &m.splits[1]);
             }
             let m = if by_position.is_some() { sa.anchors.len() } else { m };
-            let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
+            let paired = pair_open_anchors(&mut sa, &mut sb, m, drawn, by_position.is_some(), can_align, given);
+            let parts = paired.parts;
             own_after_growth(&mut own, by_position.as_ref().map(|m| &m.splits), [&parts.0, &parts.1]);
             ends = ends.map(|e| e.grown(&parts));
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
-            pad(&mut sa, m);
-            pad(&mut sb, m);
-            // A key that is a single point has no segments to keep open or closed, so it takes the
-            // other key's: every step of a closed path blended to a point keeps its closing segment.
-            // Its anchors and handles all go to the point, so a handle that drew nothing on the
-            // point does not bend the closing segment. When both keys are points, each
-            // goes to its own point, so no step grows a curve out of a handle that drew nothing.
-            match points {
-                (Some(p), Some(q)) => {
-                    collapse_to(&mut sa, p);
-                    collapse_to(&mut sb, q);
-                }
-                (Some(p), None) => {
-                    collapse_to(&mut sa, p);
-                    sa.closed = sb.closed;
-                }
-                (None, Some(p)) => {
-                    collapse_to(&mut sb, p);
-                    sb.closed = sa.closed;
-                }
-                (None, None) => {}
+            if paired.stations.is_none() {
+                pad(&mut sa, m);
+                pad(&mut sb, m);
             }
+            collapse_points(&mut sa, &mut sb, points);
             let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
             if matched || by_position.is_some() || (align_closed && !parts.is_empty()) {
                 // A stored start indexes the anchors after its stored splits.
@@ -3595,6 +3781,9 @@ impl PathPair {
                     orient.1 = Orient::default();
                 }
             }
+            // The parameterisations agree only when nothing was inserted or split: then anchor `i`
+            // of one key is the same local parameter of anchor `i` of the other.
+            linears.push(sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1]);
             va.push(sa);
             vb.push(sb);
         }
@@ -3611,6 +3800,7 @@ impl PathPair {
             folds,
             dashes_kept: false,
             fold_fractions: None,
+            linear: linears,
         }
     }
 
@@ -3938,14 +4128,19 @@ impl PathPair {
 
     /// The prepared path at `t` (0 = `a`, 1 = `b`), including interpolation anchors.
     pub fn at(&self, t: f64) -> PathData {
+        // The keys themselves, exactly: interpolation would round their handles through angles.
+        if t == 0.0 {
+            return PathData::new(self.a.clone());
+        }
+        if t == 1.0 {
+            return PathData::new(self.b.clone());
+        }
         let subs = self
             .a
             .iter()
             .zip(&self.b)
-            .map(|(sa, sb)| {
-                let anchors = sa.anchors.iter().zip(&sb.anchors).map(|(x, y)| lerp_anchor(x, y, t)).collect();
-                SubPath::new(anchors, if t < 0.5 { sa.closed } else { sb.closed })
-            })
+            .enumerate()
+            .map(|(i, (sa, sb))| lerp_subpath(sa, sb, t, self.linear.get(i).copied().unwrap_or(false)))
             .collect();
         PathData::new(subs)
     }
@@ -8923,6 +9118,418 @@ mod tests {
     use crate::live::BlendSplit;
     use crate::node::Knockout;
     use craft_geom::{Rect, shapes};
+
+    /// Counts the turns of a cubic's signed curvature along its length: how often it bends the other
+    /// way, so a convex key reads 0 and an S-shaped segment reads 1.
+    fn curvature_sign_changes(p0: Point, p1: Point, p2: Point, p3: Point) -> usize {
+        let d1 = |t: f64| {
+            let mt = 1.0 - t;
+            Vec2::new(
+                3.0 * mt * mt * (p1.x - p0.x) + 6.0 * mt * t * (p2.x - p1.x) + 3.0 * t * t * (p3.x - p2.x),
+                3.0 * mt * mt * (p1.y - p0.y) + 6.0 * mt * t * (p2.y - p1.y) + 3.0 * t * t * (p3.y - p2.y),
+            )
+        };
+        let d2 = |t: f64| {
+            let mt = 1.0 - t;
+            Vec2::new(
+                6.0 * mt * (p2.x - 2.0 * p1.x + p0.x) + 6.0 * t * (p3.x - 2.0 * p2.x + p1.x),
+                6.0 * mt * (p2.y - 2.0 * p1.y + p0.y) + 6.0 * t * (p3.y - 2.0 * p2.y + p1.y),
+            )
+        };
+        let (mut changes, mut prev) = (0, 0i8);
+        for k in 0..=32 {
+            let (a, b) = (d1(k as f64 / 32.0), d2(k as f64 / 32.0));
+            let cross = a.x * b.y - a.y * b.x;
+            let s = if cross > 1e-9 {
+                1
+            } else if cross < -1e-9 {
+                -1
+            } else {
+                0
+            };
+            if s != 0 && prev != 0 && s != prev {
+                changes += 1;
+            }
+            if s != 0 {
+                prev = s;
+            }
+        }
+        changes
+    }
+
+    /// Signed curvature of the cubic through `p0..p3` at parameter `t`: `cross(B', B'') / |B'|³`.
+    fn cubic_kappa(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> f64 {
+        let mt = 1.0 - t;
+        let d1 = Vec2::new(
+            3.0 * mt * mt * (p1.x - p0.x) + 6.0 * mt * t * (p2.x - p1.x) + 3.0 * t * t * (p3.x - p2.x),
+            3.0 * mt * mt * (p1.y - p0.y) + 6.0 * mt * t * (p2.y - p1.y) + 3.0 * t * t * (p3.y - p2.y),
+        );
+        let d2 = Vec2::new(
+            6.0 * mt * (p2.x - 2.0 * p1.x + p0.x) + 6.0 * t * (p3.x - 2.0 * p2.x + p1.x),
+            6.0 * mt * (p2.y - 2.0 * p1.y + p0.y) + 6.0 * t * (p3.y - 2.0 * p2.y + p1.y),
+        );
+        let speed = d1.hypot();
+        if speed <= 1e-12 { 0.0 } else { d1.cross(d2) / speed.powi(3) }
+    }
+
+    /// The shortest arm a key draws at any anchor, ignoring the zero arms of a corner.
+    fn shortest_key_arm(sp: &SubPath) -> f64 {
+        sp.anchors.iter().flat_map(|a| [(a.h_in - a.p).hypot(), (a.h_out - a.p).hypot()]).filter(|l| *l > 1e-9).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Every step between `a` and `b` keeps each segment bending one way, and no arm shrinks below
+    /// half the keys' shortest: a shorter arm pulls its segment back on itself (#12166).
+    fn steps_stay_single_curvature(a: &PathData, b: &PathData, ts: &[f64]) {
+        let floor = 0.5 * shortest_key_arm(&a.subpaths[0]).min(shortest_key_arm(&b.subpaths[0]));
+        let pair = PathPair::new(a, b, (None, None));
+        for &t in ts {
+            let sp = &pair.at(t).subpaths[0];
+            for i in 0..sp.segment_count() {
+                let x = &sp.anchors[i];
+                let y = &sp.anchors[(i + 1) % sp.anchors.len()];
+                assert_eq!(curvature_sign_changes(x.p, x.h_out, y.h_in, y.p), 0, "the step at {t} segment {i} bends both ways");
+                for (h, p) in [(x.h_out, x.p), (y.h_in, y.p)] {
+                    assert!((h - p).hypot() >= floor, "the step at {t} segment {i} folds an arm shorter than {floor}");
+                }
+            }
+        }
+    }
+
+    /// A straight line blended to an open curve grows no step with an inflection: each key's
+    /// segments bend one way, so every step's segment does too (#12166). The line is grown to the
+    /// curve's three anchors, which puts its middle anchor where the curve has a smooth one; the
+    /// old linear handle interpolation turned the controls to opposite sides of the chord there.
+    #[test]
+    fn a_line_blended_to_a_curve_grows_no_inflection() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let line = PathData::single(SubPath::polyline(&[at((142.7402, 187.9973)), at((142.7402, 329.4563))], false));
+        let curve = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: at((239.5093, 187.9973)), h_in: at((239.5093, 187.9973)), h_out: at((265.7695, 231.4942)), kind: AnchorKind::Corner },
+                Anchor { p: at((239.5093, 329.4563)), h_in: at((265.7695, 285.9595)), h_out: at((230.8722, 343.7626)), kind: AnchorKind::Smooth },
+                Anchor { p: at((206.5099, 366.6424)), h_in: at((219.6879, 356.3659)), h_out: at((206.5099, 366.6424)), kind: AnchorKind::Corner },
+            ],
+            false,
+        ));
+        let pair = PathPair::new(&line, &curve, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            for i in 0..sp.segment_count() {
+                let a = &sp.anchors[i];
+                let b = &sp.anchors[(i + 1) % sp.anchors.len()];
+                assert_eq!(curvature_sign_changes(a.p, a.h_out, b.h_in, b.p), 0, "the step at {t} segment {i}");
+            }
+            // The smooth middle anchor keeps its two sides at much the same curvature (#12166).
+            let p = sp.anchors[1].p;
+            let left = cubic_kappa(sp.anchors[0].p, sp.anchors[0].h_out, sp.anchors[1].h_in, p, 1.0);
+            let right = cubic_kappa(p, sp.anchors[1].h_out, sp.anchors[2].h_in, sp.anchors[2].p, 0.0);
+            let scale = left.abs().max(right.abs());
+            assert!(
+                left * right >= 0.0 && (left - right).abs() <= 0.5 * scale.max(1e-9),
+                "the step at {t} kinks at its smooth anchor: {left} vs {right}"
+            );
+        }
+    }
+
+    /// A four-anchor arc blended to a two-point line, as in #12166's second demo: the line grows
+    /// to the arc's anchors, and no step grows a segment that bends both ways or an arm that
+    /// collapses towards the flat key.
+    #[test]
+    fn an_arc_blended_to_a_line_grows_no_inflection() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let arc = PathData::single(SubPath::new(
+            vec![
+                anc((117.0568, 160.5700), (117.0568, 160.5700), (90.8060, 160.5700)),
+                anc((69.5255, 113.0387), (69.5255, 139.2895), (69.5255, 100.7432)),
+                anc((81.8556, 81.0993), (74.1942, 89.5380), (90.5510, 71.5215)),
+                anc((117.0568, 65.5074), (103.1016, 65.5074), (117.0568, 65.5074)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at((175.5723, 65.5074)), at((175.5723, 160.5700))], false));
+        steps_stay_single_curvature(&arc, &line, &[0.1, 0.25, 0.5, 0.75, 0.9]);
+    }
+
+    /// Two congruent mirrored semicircles read their own anchor fractions a few parts in 1e-7 apart;
+    /// aligning them must not add near-duplicate anchors, whose zero-length segments spike the steps'
+    /// curvature (#12166).
+    #[test]
+    fn mirrored_arcs_align_without_duplicate_anchors() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let a = PathData::single(SubPath::new(
+            vec![
+                anc((117.0568, 280.4725), (117.0568, 280.4725), (90.8060, 280.4725)),
+                anc((69.5255, 232.9412), (69.5255, 259.1920), (69.5255, 220.6456)),
+                anc((81.8556, 201.0017), (74.1942, 209.4404), (90.5510, 191.4240)),
+                anc((117.0568, 185.4099), (103.1016, 185.4099), (117.0568, 185.4099)),
+            ],
+            false,
+        ));
+        let b = PathData::single(SubPath::new(
+            vec![
+                anc((128.0410, 280.4725), (128.0410, 280.4725), (154.2918, 280.4725)),
+                anc((175.5723, 232.9412), (175.5723, 259.1920), (175.5723, 220.6456)),
+                anc((163.2423, 201.0017), (170.9036, 209.4404), (154.5468, 191.4240)),
+                anc((128.0410, 185.4099), (141.9962, 185.4099), (128.0410, 185.4099)),
+            ],
+            false,
+        ));
+        let max_kappa = |sp: &SubPath| {
+            (0..sp.segment_count())
+                .flat_map(|i| {
+                    (0..=8).map(move |k| cubic_kappa(sp.segment(i).p0, sp.segment(i).p1, sp.segment(i).p2, sp.segment(i).p3, k as f64 / 8.0))
+                })
+                .map(f64::abs)
+                .fold(0.0, f64::max)
+        };
+        let key_max = max_kappa(&a.subpaths[0]).max(max_kappa(&b.subpaths[0]));
+        let pair = PathPair::new(&a, &b, (None, None));
+        for t in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            let sp = &pair.at(t).subpaths[0];
+            let chords: Vec<f64> = (0..sp.segment_count()).map(|i| (sp.segment(i).p3 - sp.segment(i).p0).hypot()).collect();
+            let length: f64 = chords.iter().sum();
+            let shortest = chords.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(shortest > 1e-6 * length, "the step at {t} grows a duplicate anchor: {shortest} of {length}");
+            assert!(max_kappa(sp) <= 5.0 * key_max, "the step at {t} spikes its curvature: {} over {key_max}", max_kappa(sp));
+        }
+    }
+
+    /// An S-shaped five-anchor curve blended to a two-point line, as in #12166's third demo: each
+    /// cubic of either key bends one way, so every step keeps that instead of flattening and
+    /// flipping a handle as it heads for the flat key.
+    #[test]
+    fn an_s_curve_blended_to_a_line_grows_no_inflection() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let s = PathData::single(SubPath::new(
+            vec![
+                anc((249.7357, 65.5074), (249.7357, 65.5074), (236.6103, 65.5074)),
+                anc((225.9701, 89.2731), (225.9701, 76.1477), (225.9701, 102.3985)),
+                anc((249.7357, 113.0387), (236.6103, 113.0387), (262.8612, 113.0387)),
+                anc((273.5014, 136.8044), (273.5014, 123.6790), (273.5014, 149.9298)),
+                anc((249.7357, 160.5700), (262.8612, 160.5700), (249.7357, 160.5700)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at((317.2393, 65.5074)), at((317.2393, 160.5700))], false));
+        steps_stay_single_curvature(&s, &line, &[0.1, 0.25, 0.5, 0.75, 0.9]);
+    }
+
+    /// The arc and the line of #12166's first demo, as `(arc, line)`.
+    fn arc_and_line() -> (PathData, PathData) {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let arc = PathData::single(SubPath::new(
+            vec![
+                anc((117.0568, 160.5700), (117.0568, 160.5700), (90.8060, 160.5700)),
+                anc((69.5255, 113.0387), (69.5255, 139.2895), (69.5255, 100.7432)),
+                anc((81.8556, 81.0993), (74.1942, 89.5380), (90.5510, 71.5215)),
+                anc((117.0568, 65.5074), (103.1016, 65.5074), (117.0568, 65.5074)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at((175.5723, 65.5074)), at((175.5723, 160.5700))], false));
+        (arc, line)
+    }
+
+    /// The S and the line of #12166's third demo, as `(s, line)`.
+    fn s_and_line() -> (PathData, PathData) {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let s = PathData::single(SubPath::new(
+            vec![
+                anc((249.7357, 65.5074), (249.7357, 65.5074), (236.6103, 65.5074)),
+                anc((225.9701, 89.2731), (225.9701, 76.1477), (225.9701, 102.3985)),
+                anc((249.7357, 113.0387), (236.6103, 113.0387), (262.8612, 113.0387)),
+                anc((273.5014, 136.8044), (273.5014, 123.6790), (273.5014, 149.9298)),
+                anc((249.7357, 160.5700), (262.8612, 160.5700), (249.7357, 160.5700)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at((317.2393, 65.5074)), at((317.2393, 160.5700))], false));
+        (s, line)
+    }
+
+    /// The two mirrored arcs of #12166's arc-to-arc demo.
+    fn mirrored_arcs() -> (PathData, PathData) {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let a = PathData::single(SubPath::new(
+            vec![
+                anc((117.05682706412959, 280.4724512666055), (117.05682706412959, 280.4724512666055), (90.80601690352394, 280.4724512666055)),
+                anc((69.52553062936788, 232.9411548318437), (69.52553062936788, 259.19196499244947), (69.52553062936788, 220.64557410882284)),
+                anc((81.85556149042974, 201.00171203168654), (74.19421179340848, 209.44042229841713), (90.55103470409635, 191.4239506731652)),
+                anc((117.05682706412959, 185.40985839708193), (103.10159762654472, 185.40985839708193), (117.05682706412959, 185.40985839708193)),
+            ],
+            false,
+        ));
+        let b = PathData::single(SubPath::new(
+            vec![
+                anc((128.04101018531983, 280.4724512666055), (128.04101018531983, 280.4724512666055), (154.2918203459255, 280.4724512666055)),
+                anc((175.57230662008155, 232.94115483184373), (175.57230662008155, 259.19196499244947), (175.57230662008155, 220.64557410882287)),
+                anc((163.2422757590197, 201.00171203168657), (170.90362545604094, 209.44042229841716), (154.54680254535307, 191.42395067316522)),
+                anc((128.04101018531983, 185.40985839708196), (141.9962396229047, 185.40985839708196), (128.04101018531983, 185.40985839708196)),
+            ],
+            false,
+        ));
+        (a, b)
+    }
+
+    /// `sp` sampled at `n + 1` equal arc-length fractions.
+    fn sample_subpath(sp: &SubPath, n: usize) -> Vec<Point> {
+        let segs = sp.segment_count();
+        if segs == 0 {
+            return sp.anchors.iter().map(|a| a.p).collect();
+        }
+        let lens: Vec<f64> = (0..segs).map(|i| segment_length(sp.segment(i))).collect();
+        let total: f64 = lens.iter().sum();
+        let mut out = Vec::with_capacity(n + 1);
+        for k in 0..=n {
+            let target = total * k as f64 / n as f64;
+            let mut acc = 0.0;
+            for (i, len) in lens.iter().enumerate() {
+                if acc + len >= target || i + 1 == segs {
+                    let c = sp.segment(i);
+                    let tt = if *len > 1e-12 { c.inv_arclen((target - acc).clamp(0.0, *len), arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
+                    out.push(c.eval(tt));
+                    break;
+                }
+                acc += len;
+            }
+        }
+        out
+    }
+
+    /// The largest distance between two subpaths sampled at the same arc-length fractions.
+    fn sample_distance(a: &SubPath, b: &SubPath) -> f64 {
+        let (pa, pb) = (sample_subpath(a, 60), sample_subpath(b, 60));
+        pa.iter().zip(&pb).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max)
+    }
+
+    /// The diagonal of the box around both paths.
+    fn spread(a: &PathData, b: &PathData) -> f64 {
+        let ra = a.bounds().unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let rb = b.bounds().unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let (x0, x1) = (ra.x0.min(rb.x0), ra.x1.max(rb.x1));
+        let (y0, y1) = (ra.y0.min(rb.y0), ra.y1.max(rb.y1));
+        ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt()
+    }
+
+    /// Splitting a key at an extra anchor — a pure subdivision, the key's geometry unchanged — must
+    /// not change the steps: the blend is a function of the curves, not of their anchor cut (#12166).
+    /// The arc-length Hermite keeps the change under 1% of the keys' size (measured: under 0.6%).
+    #[test]
+    fn splitting_a_key_does_not_change_the_steps() {
+        for (a, b) in [arc_and_line(), s_and_line()] {
+            let size = spread(&a, &b);
+            let pair = PathPair::new(&a, &b, (None, None));
+            for &split in &[0.3, 0.5, 0.7] {
+                for seg in 0..a.subpaths[0].segment_count() {
+                    let mut k = a.clone();
+                    k.subpaths[0].insert_anchor(seg, split);
+                    let p = PathPair::new(&k, &b, (None, None));
+                    for &t in &[0.25, 0.5, 0.75] {
+                        let d = sample_distance(&pair.at(t).subpaths[0], &p.at(t).subpaths[0]);
+                        assert!(d <= 0.01 * size, "splitting one key at {split} moved the step at {t} by {d} of {size}");
+                    }
+                }
+                for seg in 0..b.subpaths[0].segment_count() {
+                    let mut k = b.clone();
+                    k.subpaths[0].insert_anchor(seg, split);
+                    let p = PathPair::new(&a, &k, (None, None));
+                    for &t in &[0.25, 0.5, 0.75] {
+                        let d = sample_distance(&pair.at(t).subpaths[0], &p.at(t).subpaths[0]);
+                        assert!(d <= 0.01 * size, "splitting the other key at {split} moved the step at {t} by {d} of {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blending a shape with itself, and with a translated copy of itself, keeps it: the steps are
+    /// the key, only moved (#12166). A pure arc-length Hermite fails this — its handle is
+    /// `len/3·T`, shorter than the cubic's own arm, so the steps shrink a little.
+    #[test]
+    fn a_blend_of_a_shape_with_itself_keeps_it() {
+        let a = shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let shifted = shapes::ellipse(Rect::new(100.0, 0.0, 110.0, 10.0));
+        let same = PathPair::new(&a, &a, (None, None));
+        let moved = PathPair::new(&a, &shifted, (None, None));
+        let key = sample_subpath(&a.subpaths[0], 60);
+        for &t in &[0.1, 0.25, 0.5, 0.75, 0.9] {
+            let step = sample_subpath(&same.at(t).subpaths[0], 60);
+            let d = step.iter().zip(&key).map(|(p, q)| (*p - *q).hypot()).fold(0.0, f64::max);
+            assert!(d <= 1e-6, "the step at {t} of a shape with itself moved by {d}");
+            let step = sample_subpath(&moved.at(t).subpaths[0], 60);
+            let d = step.iter().zip(&key).map(|(p, q)| Vec2::new(p.x - q.x - 100.0 * t, p.y - q.y).hypot()).fold(0.0, f64::max);
+            assert!(d <= 1e-6, "the step at {t} of a shape and its translate moved by {d}");
+        }
+    }
+
+    /// A morph to a turned copy flattens at the centre (#12166): the mirrored arcs' middle step
+    /// collapses to a straight line.
+    #[test]
+    fn a_mirror_blend_flattens_at_the_centre() {
+        let (a, b) = mirrored_arcs();
+        let pair = PathPair::new(&a, &b, (None, None));
+        let width = pair.at(0.5).bounds().unwrap().width();
+        let key_width = a.bounds().unwrap().width();
+        assert!(width <= 1e-6 * key_width, "the centre step keeps a width of {width} over {key_width}");
+    }
+
+    /// A smooth anchor's two handles stay in line in every step (#12166).
+    #[test]
+    fn smooth_anchor_handles_stay_collinear() {
+        let (a, b) = mirrored_arcs();
+        let pair = PathPair::new(&a, &b, (None, None));
+        for t in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9] {
+            let sp = &pair.at(t).subpaths[0];
+            for i in 0..sp.anchors.len() {
+                let an = &sp.anchors[i];
+                if an.kind != AnchorKind::Smooth || i == 0 || i + 1 == sp.anchors.len() {
+                    continue;
+                }
+                let (v, w) = (an.h_in - an.p, an.h_out - an.p);
+                let (li, lo) = (v.hypot(), w.hypot());
+                if li <= 1e-9 || lo <= 1e-9 {
+                    continue;
+                }
+                let cross = (v / li).cross(w / lo);
+                assert!(cross.abs() <= 1e-6, "the step at {t} kinks at its smooth anchor {i}: {cross}");
+            }
+        }
+    }
+
+    /// A corner in both keys stays a corner: its handles stay at the anchor, not rounded (#12166).
+    #[test]
+    fn a_corner_in_both_keys_stays_a_corner() {
+        let a = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let b = shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0));
+        let pair = PathPair::new(&a, &b, (None, None));
+        let sp = &pair.at(0.5).subpaths[0];
+        let mut corners = 0;
+        for an in &sp.anchors {
+            if an.kind != AnchorKind::Corner {
+                continue;
+            }
+            assert!((an.h_in - an.p).hypot() <= 1e-9 && (an.h_out - an.p).hypot() <= 1e-9, "a corner of the rectangle grew handles");
+            corners += 1;
+        }
+        assert!(corners >= 4, "the rectangle's corners stay corners");
+    }
+
+    /// The ends of a blend are the keys themselves (#12166).
+    #[test]
+    fn the_keys_are_exact_at_the_ends() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let a = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((10.0, 0.0))], false));
+        let b = PathData::single(SubPath::polyline(&[at((0.0, 100.0)), at((10.0, 100.0))], false));
+        let pair = PathPair::new(&a, &b, (None, None));
+        assert_eq!(pair.at(0.0), a);
+        assert_eq!(pair.at(1.0), b);
+    }
 
     #[test]
     fn clicked_start_points_pair_up() {
