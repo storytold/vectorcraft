@@ -3,7 +3,7 @@
 use craft::ui::contract::Role;
 use egui::Modifiers;
 
-use super::tests::{name_row, two_rects, undo_len};
+use super::tests::{name_row, rows_of, two_rects, undo_len};
 use super::*;
 use crate::tests::panel_harness::Panel;
 
@@ -77,6 +77,22 @@ fn a_typed_value_sets_the_highlighted_rows_in_one_step() {
     }
 }
 
+/// Clicking another row commits the typed value to the row that was highlighted when it was typed.
+#[test]
+fn clicking_another_row_commits_opacity_to_the_previous_row() {
+    let (mut panel, rows) = opacity_rig([false; 3]);
+    highlight(&mut panel, "A", &[]);
+    let steps = undo_len(&panel.app());
+    panel.click_at(panel.rect_role("Opacity", Role::SPIN_BUTTON).center());
+    panel.key(egui::Key::A, Modifiers::COMMAND);
+    panel.type_text("40");
+    assert_eq!(undo_len(&panel.app()), steps);
+    panel.click_role("B", Role::TREE_ITEM);
+    assert_eq!(percents(&panel, rows), [100, 100, 40]);
+    assert_eq!(undo_len(&panel.app()), steps + 1);
+    assert_eq!(rows_of(&panel.app()), vec![rows[1]]);
+}
+
 /// Rows with different opacities leave the field blank, and a value gives them all the same one.
 #[test]
 fn rows_that_differ_leave_the_field_blank() {
@@ -136,6 +152,24 @@ fn with_no_row_highlighted_the_control_sets_the_selection_or_the_current_layer()
         panel.type_into("Opacity", &set[row].to_string());
         assert_eq!(percents(&panel, rows), set, "{command}");
     }
+}
+
+/// With only a ruler guide selected and no row highlighted, the opacity control is dimmed.
+#[test]
+fn a_selected_ruler_guide_dims_the_opacity_control() {
+    let (mut panel, _) = opacity_rig([false; 3]);
+    panel.app().run("guide.add", json!({"vertical": false, "pos": 150})).unwrap();
+    panel.app().run("layer.highlight", json!({"ids": []})).unwrap();
+    panel.frame();
+    assert!(rows_of(&panel.app()).is_empty());
+    assert!(panel.enabled_role("Opacity", Role::SLIDER));
+
+    let selected = panel.app().run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(selected, json!({"selected": [0]}));
+    assert!(rows_of(&panel.app()).is_empty());
+    assert!(panel.app().session.active().unwrap().selection.subjects().is_empty());
+    panel.frame();
+    assert!(!panel.enabled_role("Opacity", Role::SLIDER));
 }
 
 /// While an opacity mask is edited the control sets the masked object, as the Transparency panel does, until a row of

@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency Info",
             [],
             None,
-            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, with an object of a dynamic symbol instance selected by Direct Selection, opacity and blend are that object's for this instance, as transparency.set changes them; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
+            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, the masked object supplies opacity and blend while its mask is edited. Outside mask editing, an object of a dynamic symbol instance selected by Direct Selection supplies its opacity and blend for this instance; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
             has_doc,
             info
         ),
@@ -560,9 +560,9 @@ impl Session {
         }
     }
 
-    /// The values that `transparency.set` with `ids` edits, whatever is selected: `transparency.info` with those `ids`.
-    /// Gradient meshes with points picked give the opacity of the points. The opacity is `None` when no id names an
-    /// object.
+    /// Reports the objects the ids name, as `transparency.info` with those `ids` does, including art a graph draws
+    /// from a design, which `transparency.set` leaves out. Gradient meshes with points picked give the opacity of the
+    /// points. The opacity is `None` when no id names an object.
     pub fn transparency_info_of(&self, ids: &[NodeId]) -> TransparencyInfo {
         let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
         named_info(self, &json!({ "ids": ids })).unwrap_or_default()
