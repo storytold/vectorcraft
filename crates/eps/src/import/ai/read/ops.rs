@@ -866,7 +866,9 @@ impl<'a> Reader<'a> {
         };
         // Each reference builds its own appearance: charged by the style's items, so many
         // references to a big style stop at the allowance and the objects keep their drawn look.
-        let items = self.styles.get(&style).map_or(0, |st| st.items.len().max(1));
+        let items = self.styles.get(&style).map_or(0, |st| {
+            st.looks.iter().fold(st.items.len().saturating_add(st.effects.len()), |n, look| n.saturating_add(look.effects.len())).max(1)
+        });
         let allowed = self.style_items.saturating_add(items) <= max_style_items();
         if allowed {
             self.style_items += items;

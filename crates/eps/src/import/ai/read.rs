@@ -709,7 +709,7 @@ struct Reader<'a> {
     palette: super::palette::Palette,
     /// See [`Structure::restyled`].
     restyled: Vec<Rect>,
-    /// The art-style items the objects styled so far were given (each reference to a style
+    /// The art-style items and effects the objects styled so far were given (each reference to a style
     /// builds its own appearance), against [`types::MAX_STYLE_ITEMS`].
     style_items: usize,
     /// See [`Structure::placeholders`].

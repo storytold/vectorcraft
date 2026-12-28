@@ -53,8 +53,14 @@ impl<'a> StoryReads<'a> {
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
 /// whose story describes them, including hidden slots.
-fn match_page_objects(infos: &[SlotInfo], lines: &[Option<Vec<(String, Point)>>], open: &[bool], shown: &[Vec<Arc<Node>>]) -> Vec<Option<usize>> {
-    match_page_objects_within(infos, lines, open, shown, MAX_MATCH_BYTES)
+fn match_page_objects(
+    infos: &[SlotInfo],
+    lines: &[Option<Vec<(String, Point)>>],
+    open: &[bool],
+    shown: &[Vec<Arc<Node>>],
+    warn: &mut Vec<String>,
+) -> Vec<Option<usize>> {
+    match_page_objects_within(infos, lines, open, shown, MAX_MATCH_BYTES, warn)
 }
 
 /// [`match_page_objects`] searching at most `allowance` story bytes.
@@ -64,10 +70,11 @@ fn match_page_objects_within(
     open: &[bool],
     shown: &[Vec<Arc<Node>>],
     allowance: usize,
+    warn: &mut Vec<String>,
 ) -> Vec<Option<usize>> {
     let mut pairs: Vec<(f64, usize, usize)> = vec![];
     // The story bytes searched so far: each node of the page is searched against every line of a slot, so
-    // long lines and many nodes multiply. Past the allowance the rest stay unmatched (the page keeps its type).
+    // long lines and many nodes multiply. Unmatched type falls back to painting order with a warning.
     let mut searched = 0usize;
     'slots: for (k, _) in infos.iter().enumerate() {
         if !open.get(k).copied().unwrap_or(false) {
@@ -76,10 +83,24 @@ fn match_page_objects_within(
         let Some(l) = lines.get(k).and_then(Option::as_ref) else { continue };
         // Normalized once for every node of the page, not for each comparison.
         let l: Vec<(String, Point)> = l.iter().map(|(text, at)| (letters(text), *at)).collect();
-        let bytes: usize = l.iter().map(|(t, _)| t.len()).sum();
+        let bytes = l.iter().fold(0usize, |n, (t, _)| n.saturating_add(t.len().max(1))).max(1);
         for (j, object) in shown.iter().enumerate() {
             searched = searched.saturating_add(bytes.saturating_mul(object.len().max(1)));
+            for node in object {
+                if let NodeKind::Text(t) = &node.kind {
+                    for run in &t.runs {
+                        searched = searched.saturating_add(run.text.len().max(1));
+                        if searched > allowance {
+                            break;
+                        }
+                    }
+                }
+                if searched > allowance {
+                    break;
+                }
+            }
             if searched > allowance {
+                note_unchecked(warn);
                 break 'slots;
             }
             if let Some(d) = object.iter().filter_map(|n| same_type(n, &l)).min_by(f64::total_cmp) {
@@ -2368,7 +2389,7 @@ pub(super) fn plan(
     // text object can't say that the page's type there is its own.
     let made_stories: std::collections::BTreeSet<u32> = infos.iter().zip(&made).filter(|(_, m)| m.is_some()).filter_map(|(i, _)| i.story).collect();
     let open: Vec<bool> = infos.iter().zip(&made).map(|(i, m)| m.is_none() && i.story.is_none_or(|s| !made_stories.contains(&s))).collect();
-    let owner = match_page_objects(infos, &lines, &open, shown);
+    let owner = match_page_objects(infos, &lines, &open, shown, warn);
     // Where the made type that doesn't show lies, and the letters of its lines (it has lines).
     let hidden_at: Vec<(Rect, Vec<String>)> = infos
         .iter()
@@ -4237,7 +4258,7 @@ mod tests {
     }
 
     /// Matching the page's type to the slots' lines searches the lines for every node of the page,
-    /// within an allowance of bytes: past it the rest of the type stays the page's.
+    /// within an allowance of bytes. Past it painting order is used with a warning.
     #[test]
     fn matching_page_type_to_story_lines_stops_at_its_allowance() {
         let at = Point::new(20.0, 50.0);
@@ -4245,9 +4266,16 @@ mod tests {
         let infos = vec![slot_info(Some(0), 0)];
         let lines = vec![Some(vec![("ONE".to_string(), at)])];
         let open = [true];
-        let all = match_page_objects_within(&infos, &lines, &open, &shown, usize::MAX);
+        let mut warn = vec![];
+        let all = match_page_objects_within(&infos, &lines, &open, &shown, usize::MAX, &mut warn);
+        assert!(warn.is_empty());
         assert!(all.iter().any(Option::is_some), "the lines match without a limit: {all:?}");
-        let none = match_page_objects_within(&infos, &lines, &open, &shown, 1);
+        let none = match_page_objects_within(&infos, &lines, &open, &shown, 1, &mut warn);
+        assert_eq!(warn, [PAGE_TYPE_UNCHECKED]);
+        warn.clear();
+        let blank = vec![Some(vec![("!".to_owned(), at); 100])];
+        let _ = match_page_objects_within(&infos, &blank, &open, &shown, 50, &mut warn);
+        assert_eq!(warn, [PAGE_TYPE_UNCHECKED]);
         assert!(none.iter().all(Option::is_none), "nothing is searched past the allowance: {none:?}");
     }
 

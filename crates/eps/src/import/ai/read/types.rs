@@ -14,7 +14,7 @@ pub(super) const MAX_STACK: usize = 1 << 20;
 /// Most objects read. The `.ai` editing data writer writes no more ([`crate::import::MAX_EDITING_OBJECTS`]).
 pub(crate) const MAX_NODES: usize = 4_000_000;
 
-/// The most art-style items all the style references of one import may expand into appearances
+/// The most art-style items and effects all the style references of one import may expand into appearances
 /// (a style of many items used by many objects multiplies). Real files use thousands; past it,
 /// objects keep their drawn look instead of a live appearance.
 pub(crate) const MAX_STYLE_ITEMS: usize = 1 << 20;

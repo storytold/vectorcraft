@@ -669,6 +669,9 @@ impl Interp<'_> {
             return Ok(d.clone());
         }
         let text = k.text().map(|t| t.to_string()).unwrap_or_default();
+        // Both generated fonts and CID composites retain the name and
+        // dictionary in the cache. Charge before allocating either one.
+        self.alloc(text.len().saturating_add(GENERATED_FONT_BYTES))?;
         let unicode = text
             .match_indices('-')
             .map(|(i, _)| i)
@@ -689,9 +692,6 @@ impl Interp<'_> {
         d.insert(Key::name("FontMatrix"), matrix_obj(Affine::scale(0.001)));
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
-        // Each distinct name makes a font with its own encoding array, kept in the font cache for good:
-        // counted against the memory budget, so a loop of `findfont` over many names ends with an error.
-        self.alloc(GENERATED_FONT_BYTES)?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)

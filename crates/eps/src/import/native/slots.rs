@@ -52,7 +52,7 @@ pub(crate) const MAX_TEXT: usize = 16 << 20;
 /// kept as outlines and a node of the page's type.
 pub(super) const MAX_PAIRS: usize = 4_000_000;
 /// The most story bytes the page's type is searched for when it is matched to the slots' lines
-/// (nodes times line bytes); past it the rest of the page's type stays page art.
+/// (line visits and node text included). Past it, painting order is used with a warning.
 pub(super) const MAX_MATCH_BYTES: usize = 1 << 31;
 
 /// Most pairs of a text object whose type is made and a piece of the page's type weighed only by
