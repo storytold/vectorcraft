@@ -494,6 +494,9 @@ pub struct Prefs {
     /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
     /// contrast the system's settings ask for.
     pub ui_contrast: String,
+    /// User Interface › Panel Dividers: the lines between the sections of panels, "gray" (the default), "tint" (toned
+    /// with the accent color) or "glow" (a soft glow in the accent color).
+    pub panel_dividers: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -1331,6 +1334,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
             ui_contrast: s("standard"),
+            panel_dividers: s("gray"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,

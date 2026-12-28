@@ -474,6 +474,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
+        "panelDividers",
+        "The lines between the sections of panels. Blue Tint and Blue Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+    ),
+    (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
