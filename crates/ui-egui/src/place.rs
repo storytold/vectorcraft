@@ -27,10 +27,10 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, ScopeHandle};
 
-use crate::dialogs::import_pdf::DialogFile;
+use crate::dialogs::import_opens::Held;
 use crate::file_asks::Owner;
 use crate::font_studio::import_fonts;
-use crate::placing::GivenFile;
+use crate::placing::{GivenFile, ReadOrigin};
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -221,13 +221,14 @@ pub fn run_for_user(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String
     place_file(app, p, Read::ForUser { dropped: false })
 }
 
-/// [`run_for_user`] for the OK of import options that showed `file`, read from `path`: the bytes the
-/// dialog holds are placed, not the file as it is on disk now. The link and the journal keep the path.
+/// [`run_for_user`] for the OK of import options that showed `file`, which was `origin` when it was read from
+/// `path`: the bytes the dialog holds are placed, not the file as it is on disk now. A file the dialog left
+/// on disk is an error when it changed since. The link and the journal keep the path.
 /// An error when the caller may not read the file the bytes came from ([`crate::placing::check_given`]),
 /// or the file `path` leads to now.
 /// Without `path`, `p` alone names the file: by its bytes, or by the path the dialog's was changed to.
-pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: &DialogFile) -> Result<(), String> {
-    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), bytes: Arc::clone(&file.bytes), origin: file.origin.clone() });
+pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<&str>, file: Held, origin: &ReadOrigin) -> Result<(), String> {
+    app.placing.bytes_next = path.map(|path| GivenFile { path: path.to_string(), file, origin: origin.clone() });
     let r = run_for_user(app, p).map(|_| ());
     app.placing.bytes_next = None;
     r
@@ -290,6 +291,17 @@ pub(crate) fn within_asked_roots<T>(
     vectorcraft_engine::file_access::confine(Some(&roots), || run(app))
 }
 
+/// Reads `file.place`'s `paths` as a list of strings. Returns `None` for a missing or null value and an error for other types.
+fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
+    let list = match p.get("paths") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("`paths` must be a list".into()),
+    };
+    let paths: Option<Vec<String>> = list.iter().map(|path| path.as_str().map(str::to_owned)).collect();
+    paths.map(Some).ok_or_else(|| "paths must be strings".into())
+}
+
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
     crate::placing::check_given(app)?;
     let show = match p.get("showImportOptions") {
@@ -298,6 +310,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
         Some(_) => return Err("`showImportOptions` must be true or false".into()),
     };
     let ask = show.unwrap_or(true);
+    let paths = given_paths(p)?;
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
@@ -320,11 +333,11 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     if builtin && p.get("text").is_none() && crate::dialogs::text_import::is_text(&p) {
         return Ok(crate::dialogs::text_import::open(app, &p));
     }
-    if p.get("path").is_none() && p.get("dataBase64").is_none() {
-        let files: Vec<Value> = match p.get("paths").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(Value::as_str).map(|path| with_importer(json!({ "path": path }), &p)).collect(),
-            None => return Ok(pick(app, &p)),
-        };
+    // Beside a list of files, a null `path` or `dataBase64` is one left out.
+    let left_out = |key: &str| p.get(key).is_none_or(|v| v.is_null() && paths.is_some());
+    if left_out("path") && left_out("dataBase64") {
+        let Some(paths) = paths else { return Ok(pick(app, &p)) };
+        let files: Vec<Value> = paths.into_iter().map(|path| with_importer(json!({ "path": path }), &p)).collect();
         if files.is_empty() {
             return Err("paths: give at least one file".into());
         }
@@ -388,7 +401,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 if let Some(e) = failed {
                     return Err(e);
                 }
-                let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(file.bytes).read_when(file.origin.stamp).read());
+                let job = app.session.prepare_place(&p).and_then(|job| file.given_to(job).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
                 match &r {

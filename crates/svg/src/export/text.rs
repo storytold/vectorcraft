@@ -1122,6 +1122,10 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
+        let outer_xf = self.outer_xf;
+        if !moved {
+            self.outer_xf = outer_xf * m;
+        }
         // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
         let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
         let mut base = self.char_props(&first_run.style, space, None, separate);
@@ -1195,7 +1199,7 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
         s.push_str("</textPath></text>");
-        self.decimals = decimals;
+        (self.outer_xf, self.decimals) = (outer_xf, decimals);
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }

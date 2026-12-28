@@ -108,10 +108,12 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
 /// image, Width Point Edit against the selected stroke, Transform Each against the canvas), follow a preference (the
-/// tools' dialogs) or check a name against a list (Tracing Presets), and loads the tool settings of a machine chosen in
-/// Cut.
+/// tools' dialogs) or check a name against a list (the preset managers), and loads the tool settings of a machine chosen
+/// in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::tracing_presets::sync(app);
+    super::preset_manager::sync(app);
+    super::perspective_presets::sync(app);
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
     super::transform_each::sync(app);

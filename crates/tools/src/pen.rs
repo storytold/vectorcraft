@@ -309,7 +309,6 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
 
     let editable = cx.doc.editable();
-    let clipping = |id: NodeId| cx.doc.node(id).is_some_and(Node::is_clipping_path);
     let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
     let around = compound(drawn.0);
     let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
@@ -342,8 +341,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     let found = ends.into_iter().find(|&(.., at, stored, (id, ..))| {
         let whole = compound(id);
         // A join removes the path it takes, and a group without its clipping path would clip to other art.
-        let clips = id != drawn.0 && (clipping(id) || whole != around && whole.is_some_and(clipping));
-        if clips || !editable(id) {
+        if cx.doc.join_takes_clipping_path(drawn.0, id) || !editable(id) {
             return false;
         }
         if shown.contains(&id) {

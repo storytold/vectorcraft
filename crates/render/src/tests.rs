@@ -19,6 +19,7 @@ mod container;
 mod curvedstrokeedges;
 mod dither;
 mod effectorder;
+mod filetiles;
 pub(super) mod fontchange;
 mod framebuffer;
 mod freeform;
@@ -2708,17 +2709,20 @@ fn a_png_past_the_allowance_draws_at_reduced_size() {
     };
     assert_eq!(with_allowance(600_000, || paint::reduced_size(&wide(1310))), Some((1310, 60)));
     assert_eq!(with_allowance(600_000, || paint::reduced_size(&wide(1311))), None);
-    // An image of more pixels than the allowance has bytes is not read: 1,000 × 400 8-bit gray
-    // pixels are drawn at 500 × 200 within 400,000 bytes, and 1,000 × 401 are not.
+    // An image of more pixels than the allowance has bytes is read when its file is long enough for
+    // them: 1,000 × 601 8-bit gray pixels are, and as many after a header alone are not.
     let gray = |h: u32| encoded(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(1000, h, image::Luma([90]))), image::ImageFormat::Png);
-    assert_eq!(with_allowance(400_000, || paint::reduced_size(&gray(400))), Some((500, 200)));
-    assert_eq!(with_allowance(400_000, || paint::reduced_size(&gray(401))), None);
+    assert_eq!(with_allowance(600_000, || paint::reduced_size(&gray(600))), Some((500, 300)));
+    let past = gray(601);
+    let pm = with_allowance(600_000, || paint::decode_pixmap(&past)).expect("read a row at a time");
+    assert_eq!((pm.width(), pm.height(), pm.sample(9, 9).r), (499, 300, 90));
+    assert_eq!(with_allowance(600_000, || paint::reduced_size(&past[..64])), None);
 }
 
 /// A JPEG whose RGB samples are within the allowance but whose RGBA is past it is decoded whole
 /// and shrunk to the largest size within the allowance; an image whose decoded samples are past it
-/// and can't be read a row at a time (a GIF, 4 bytes a pixel) is still not decoded, counted, and
-/// noted as undecodable.
+/// and can't be read a row at a time (a GIF, 4 bytes a pixel) is not decoded while the free memory
+/// isn't known, counted, and noted as undecodable.
 #[test]
 fn a_jpeg_past_the_allowance_as_rgba_is_shrunk_and_a_gif_past_it_is_not_decoded() {
     let jpeg = encoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(80, 60, image::Rgb([30, 120, 200]))), image::ImageFormat::Jpeg);

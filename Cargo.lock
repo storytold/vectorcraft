@@ -9737,6 +9737,7 @@ dependencies = [
  "craft-stream-codecs",
  "craft-texture",
  "flate2",
+ "fs4",
  "image",
  "jpeg-encoder 0.6.1",
  "kurbo 0.13.1",
@@ -10255,6 +10256,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-brush",
  "vectorcraft-doc",
+ "vectorcraft-format",
  "vectorcraft-testkit",
 ]
 
@@ -10788,6 +10790,7 @@ dependencies = [
  "vectorcraft-freehand",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",

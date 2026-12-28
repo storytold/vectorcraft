@@ -468,7 +468,7 @@ fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     }
 }
 
-/// `view.statusBarShow` takes only the five readouts, leaving the choice as it was otherwise, and the
+/// `view.statusBarShow` takes only the readouts of the Show menu, leaving the choice as it was otherwise, and the
 /// choice is saved with the UI state, which reads a value it does not know as Current Tool.
 #[test]
 fn the_status_bar_show_choice_is_checked_and_saved() {
@@ -477,7 +477,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(app.run("view.statusBarShow", json!({"show": "dateTime"})).unwrap(), json!("dateTime"));
     for bad in [json!({}), json!({"show": "zoom"}), json!({"show": 2}), json!({"show": null}), json!({"show": "DateTime"})] {
         let err = app.run("view.statusBarShow", bad.clone()).unwrap_err();
-        assert!(err.contains("`show` must be one of artboardName, currentTool, dateTime, undos, colorProfile"), "{bad}: {err}");
+        let choices = "artboardName, currentTool, dateTime, undos, colorProfile, selectedObjects, selectionPathMetrics";
+        assert!(err.contains(&format!("`show` must be one of {choices}")), "{bad}: {err}");
         assert_eq!(app.ui.status_bar_show, super::StatusBarShow::DateTime, "{bad} leaves the choice");
     }
     let saved = serde_json::to_value(&app.ui).unwrap();
@@ -486,6 +487,8 @@ fn the_status_bar_show_choice_is_checked_and_saved() {
     assert_eq!(read.status_bar_show, super::StatusBarShow::DateTime);
     for (stored, shown) in [
         (json!("colorProfile"), super::StatusBarShow::ColorProfile),
+        (json!("selectedObjects"), super::StatusBarShow::SelectedObjects),
+        (json!("selectionPathMetrics"), super::StatusBarShow::SelectionPathMetrics),
         (json!("zoom"), super::StatusBarShow::CurrentTool),
         (json!(7), super::StatusBarShow::CurrentTool),
     ] {
@@ -1945,6 +1948,21 @@ fn the_zoom_hint_follows_animated_zoom() {
     bar.app().run("prefs.set", json!({"key": "animatedZoom", "value": false})).unwrap();
     let off = hint(&mut bar);
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
+}
+
+/// The Reflect tool's hint says that a drag draws the line while Selection & Anchor Display › Draw the
+/// Reflect Axis with One Drag is on.
+#[test]
+fn the_reflect_hint_follows_the_one_drag_axis() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.select_tool("reflect");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let hint = |bar: &mut Shown| bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+    let off = hint(&mut bar);
+    assert!(off.contains(" to transform") && !off.contains(" along the line"), "{off}");
+    bar.app().run("prefs.set", json!({"key": "reflectDragDrawsAxis", "value": true})).unwrap();
+    let on = hint(&mut bar);
+    assert!(on.contains(" along the line to reflect across") && !on.contains(" to transform"), "{on}");
 }
 
 /// With no document the window's title names the app.

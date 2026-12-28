@@ -248,7 +248,7 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
         let path = dir.join(format!("{name}.ttf"));
         std::fs::write(&path, build(name, &['x'])).unwrap();
         assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces), "{name}");
-        let page = super::pdfimport::import(&file, &opened, &opts, true);
+        let page = super::pdfimport::import(&file, &opened, &opts, true, None);
         let editing = load_with("carried.ai", &file, &opts);
         db.release_document_fonts(user);
 
@@ -276,7 +276,7 @@ fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
     assert!(first.editing_data);
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
-    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let page = super::pdfimport::import(&file, &opened, &opts, true, None).unwrap().document;
 
     let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("the unused font must not trigger a second read"));
 
@@ -291,7 +291,7 @@ fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
     assert!(first.editing_data);
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
-    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let page = super::pdfimport::import(&file, &opened, &opts, true, None).unwrap().document;
     let mut kept = false;
     page.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
