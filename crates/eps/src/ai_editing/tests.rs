@@ -2529,10 +2529,11 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
     };
     let [masked, plain] = back.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
     let inks = middle(plain).to_cmyk();
-    assert!(inks.iter().zip([0.5, 0.0, 0.0, 0.5]).all(|(got, want)| (got - want).abs() < 0.01), "{inks:?}");
+    let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(apart(&inks, &[0.5, 0.0, 0.0, 0.5]) < 0.01, "{inks:?}");
     let shown = middle(&masked.extras().mask.as_ref().unwrap().art).to_rgb();
     let mix = Color::lerp(&black, &cyan, 0.5).to_rgb();
-    assert!(shown.iter().zip(mix).all(|(got, want)| (got - want).abs() < 0.03), "{shown:?}, on screen {mix:?}");
+    assert!(apart(&shown, &mix) < 0.03, "{shown:?}, on screen {mix:?}");
 }
 
 /// An opacity mask whose art doesn't all fit within the object limit is left out with its art,
