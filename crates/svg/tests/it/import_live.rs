@@ -1213,7 +1213,11 @@ fn a_group_filter_paints_at_full_opacity_over_its_translucent_child() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let actual = render_artboard(&doc).over_white(65, 45);
     let expected = resvg_render(&source, 200, 120).over_white(65, 45);
-    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 8), "{actual:?} != {expected:?}");
+    let [red, green, blue] = actual;
+    let [expected_red, expected_green, expected_blue] = expected;
+    assert!(red.abs_diff(expected_red) < 8, "red: {actual:?} != {expected:?}");
+    assert!(green.abs_diff(expected_green) < 8, "green: {actual:?} != {expected:?}");
+    assert!(blue.abs_diff(expected_blue) < 8, "blue: {actual:?} != {expected:?}");
 }
 
 #[test]
