@@ -475,7 +475,7 @@ Performance changes count as improvements to existing workflows.
 | Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript inside a document, VBScript, more `.aia` steps with values |
 | UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, Discover articles |
 | Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked |
-| Generative AI | ArtCraft sign-in and credits ([#14801](https://github.com/storytold/vectorcraft/pull/14801)); AI Enlarge ([#14928](https://github.com/storytold/vectorcraft/pull/14928)); Generate Image and the ArtCraft Library ([#15219](https://github.com/storytold/vectorcraft/pull/15219), [#15243](https://github.com/storytold/vectorcraft/pull/15243)) | Turntable ([#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+| Generative AI | None; Concept to Vector makes offline styles without a generative model | Turntable ([#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
 
 The application still builds its local `vectorcraft-trace` crate. Adoption of
 shared trace improvements requires a separate integration and output validation
@@ -508,9 +508,9 @@ inventory and remaining feature work.
 | 2026-10-21 | minor | PDF import: letter-spaced type keeps its word spaces and gains none between letters; synthetic Tc and glyph-by-glyph regressions. Scores and hours unchanged. |
 | 2026-10-15 | minor | Image Trace retains nonzero positioned boundaries when a fixed-end returning piece has fewer than two fitted cubics. Source-generated tests check survival, winding, shared-edge reversal and Noise controls; see `image-trace-quality.md`. Scores and hours unchanged. |
 | **Feature breadth** (does each Illustrator menu item, tool, effect and format exist?) | **~99%** (98.9%) | measured in part: menu tree 816 of 816 items wired, including Effect › 3D and Materials › Materials…; tools 91 of 92 (99%) at the count of 2026-10-10, vector effects 50 of 50 (100%), Photoshop-style effects 57 of 57 (100%), 3D 4 of 4 (Extrude & Bevel, Revolve, Inflate, Rotate) plus 3 of 3 Classic; blended by the area weights below (presence per area × weight / 103) |
-| **Feature depth** (each area scored by behaviour, weighted) | **~90%** (90.5%) | estimated, area table below; 90.5% with generative AI too, and ~96% without the [allowance](#how-this-was-measured-2026-10-10) |
+| **Feature depth** (each area scored by behaviour, weighted) | **~90%** (90.5%) | estimated, area table below; ~89% with generative AI at 0%, and ~96% without the [allowance](#how-this-was-measured-2026-10-10) |
 | **Ready for real work, mainstream illustrator** | **~71%** (66–76%) | estimated, see [Ready for real work](#ready-for-real-work) |
-| **Ready for real work, full Illustrator** (decides the stage) | **~75%** (70–80%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
+| **Ready for real work, full Illustrator** (decides the stage) | **~72%** (67–77%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
 | **Ready for real work, essentials user** (core features only, see [Essentials user](#essentials-user)) | **~77%** (72–82%) | estimated |
 | **Remaining to beta** | **~170–270 h** one agent | estimated, [gaps.md](gaps.md) beta list |
 | **Remaining to full parity** | **~250–440 h** one agent · ~65–125 h wall clock with 4–6 agents | estimated, sum of the area table + fidelity pass + hardening; Turntable views have no estimate |
@@ -604,10 +604,10 @@ depth = Σ weight × score / Σ weight. "Done" follows the counting rule in
 | Automation (Actions, Variables, scripting, batch) | 3 | 88.2% | [Main gaps](#parity-area-automation-actions-variables-scripting-batch) | 12–24 | [Estimated](#parity-area-automation-actions-variables-scripting-batch-basis) |
 | UI chrome (panels, Properties, workspaces, preferences) | 6 | 86.5% | [Main gaps](#parity-area-ui-chrome-panels-properties-workspaces-preferences) | 11–17 | [Estimated](#parity-area-ui-chrome-panels-properties-workspaces-preferences-basis) |
 | Libraries, Links, Package | 2 | 91.2% | [Main gaps](#parity-area-libraries-links-package) | 5–9 | [Estimated](#parity-area-libraries-links-package-basis) |
-| Generative AI (Text to Vector, Generative Recolor, Shape Fill, Concept to Vector, Prompt to Edit, Rewrite Text) | 2 | 90% | [Main gaps](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) | not estimated | [Estimated](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis) |
+| Generative AI (Text to Vector, Generative Recolor, Shape Fill, Concept to Vector, Prompt to Edit, Rewrite Text) | 2 | 0% | [Main gaps](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) | not estimated | [Measured absence](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis) |
 | **Feature depth, generative AI apart** | **103** | **~90%** (90.5%) | | **~138–268** | |
 | The same without the allowance, which lowers the weighted average by an estimated 5.9 points | 103 | ~96% (96.4%, estimated) | | | |
-| Feature depth with the generative AI row | 105 | ~90% (90.5%) | | ~138–268 | |
+| Feature depth with the generative AI row | 105 | ~89% (88.8%) | | ~138–268 | |
 | Interaction-fidelity pass (every tool's modifiers, cursors, Properties per context) | | | [ui-parity.md](ui-parity.md) | 60–90 | estimated |
 | Hardening (real-file corpus, cross-platform and browser QA, launch failures, performance budgets) | | | [gaps.md](gaps.md) | 50–80 | estimated; PngSuite fetch integrity and size budgets regression-tested (#1729) |
 | **Full parity** | | **~58%** (2026-10-10, not rescored) | | **~250–440** | |
@@ -1459,13 +1459,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- generative AI in VectorCraft works through an ArtCraft account. The sign-in with the credit balance ([#14801](https://github.com/storytold/vectorcraft/pull/14801)) and AI Enlarge in Image Trace, which uses no credits ([#14928](https://github.com/storytold/vectorcraft/pull/14928)), are done. So are Generate Image, which makes a picture from a description with ArtCraft credits and places or traces it ([#15219](https://github.com/storytold/vectorcraft/pull/15219)), and the ArtCraft Library panel ([#15243](https://github.com/storytold/vectorcraft/pull/15243));
+- VectorCraft has no generative AI features;
 
 - Window › Images › Concept to Vector makes five offline styles of an image, without a generative model;
 
-- VectorCraft does not have Text to Vector Graphic, Generative Recolor, Generative Shape Fill, Generative Expand, Concept to Vector's prompt-led generation and raster output, Prompt to Edit or Rewrite Text. VectorCraft leaves them out by its own choice, so they are not counted as gaps;
+- VectorCraft does not have Text to Vector Graphic, Generative Recolor, Generative Shape Fill, Generative Expand, Concept to Vector's prompt-led generation and raster output, Prompt to Edit or Rewrite Text. VectorCraft leaves them out by its own choice, so they are not listed as gaps;
 
-- estimated
+- measured (absent)
 
 ## Ready for real work
 
@@ -1479,7 +1479,7 @@ at ~95%, so the named hours can add up to more.
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](#feature-areas) has lower ones. |
+| **Full Illustrator** (ready for real work; decides the stage) | **~72%** (67–77%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](#feature-areas) has lower ones. |
 | **Mainstream illustrator** | **~71%** (66–76%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
@@ -1490,7 +1490,7 @@ Values are from [By dimension](#by-dimension).
 
 | Dimension | Weight | Value | Contribution |
 |---|---:|---:|---:|
-| Features (depth, with generative AI) | 35 | 90% | 31.5 |
+| Features (depth, with generative AI) | 35 | 89% | 31.1 |
 | UI/UX fidelity | 15 | 60% | 9.0 |
 | File formats | 12 | 90% | 10.8 |
 | Stability | 10 | 55% | 5.5 |
@@ -1499,8 +1499,8 @@ Values are from [By dimension](#by-dimension).
 | Hardware | 4 | 45% | 1.8 |
 | Localization | 4 | 87% | 3.5 |
 | Ecosystem and plug-ins | 4 | 30% | 1.2 |
-| AI features | 3 | 90% | 2.7 |
-| **Ready for real work** | **100** | | **~75%** |
+| AI features | 3 | 0% | 0.0 |
+| **Ready for real work** | **100** | | **~72%** |
 
 The weights put most of the number on what professionals use daily (features, interaction, files, stability).
 Generative AI also sits inside the features row at weight 2 of 105, so it is counted slightly twice; that moves
@@ -1604,7 +1604,7 @@ what keeps it from beta, not from alpha.
 
 | Dimension | % | One agent (h) | Kind | Doc |
 |---|---:|---:|---|---|
-| Features (depth, weighted, generative AI apart) | 90% (90% with it) | 138–268 | estimated, 2026-12-27 | this file |
+| Features (depth, weighted, generative AI apart) | 90% (89% with it) | 138–268 | estimated, 2026-12-27 | this file |
 | UI/UX fidelity (look ~80%, interaction ~50%) | 60% | 70–110 | estimated | [ui-parity.md](ui-parity.md); Tools sits inside left-side panels beside the canvas (layout choice; no rescoring); held spinner arrows keep stepping (#6307); Vector Halftone Preview keeps the selection box without the dot marks (#6369) |
 | File formats | 90% | 10–19 | estimated, 2026-12-27 | [file-format-parity.md](file-format-parity.md) |
 | Hardware (GPU, pen, touch, displays) | 45% | 25–45 | estimated | [hardware-parity.md](hardware-parity.md) |
@@ -1613,7 +1613,7 @@ what keeps it from beta, not from alpha.
 | Stability | ~55% | 30–50 | estimated | [gaps.md](gaps.md) |
 | Platforms (macOS, Windows x64/arm64, Linux, FreeBSD, web) | 82% | 15–25 | estimated | [gaps.md](gaps.md) |
 | Ecosystem and plug-ins (scripting, third-party plug-ins) | 30% | 30–60 | estimated | [gaps.md](gaps.md) |
-| AI features (generative) | 90% | not estimated | estimated, 2026-12-27 | [gaps.md](gaps.md) |
+| AI features (generative) | 0% | not estimated | measured (absent) | [gaps.md](gaps.md) |
 | Agent automation (MCP, CLI, control channel) | beyond Illustrator | — | measured | [mcp.md](mcp.md) |
 
 The dimension hours overlap (the feature rows already hold some UI, format and AI work), so they don't add up

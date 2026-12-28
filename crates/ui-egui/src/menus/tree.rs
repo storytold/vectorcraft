@@ -44,9 +44,6 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
-    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
-    /// off.
-    pub hide_generate_image: bool,
     /// Whether Window moves items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork
     /// Libraries to its top level, along with the bars in Toolbars and Fonts and Retype in Type
     /// (User Interface › Menus › Show All Panels in One List).
@@ -63,7 +60,6 @@ impl Listed {
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
-            hide_generate_image: !crate::artcraft_generate::listed(app),
             panels_in_one_list: app.session.prefs.window_panels_in_one_list,
         }
     }

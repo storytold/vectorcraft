@@ -253,7 +253,7 @@ These describe the source on main and work in review; check the release notes
 for the features in a distributed build.
 
 **Last scored assessment (2026-12-27): alpha.** About 99% of core menu items, tools, effects and formats exist
-(every menu item does something), feature depth is ~90%, and we estimate ~71% ready for real work for a mainstream illustrator (~75% for full Illustrator use, including hardware, stability, and localization): everyday
+(every menu item does something), feature depth is ~90%, and we estimate ~71% ready for real work for a mainstream illustrator (~72% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
 files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).
@@ -281,7 +281,7 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 - type core still needs automatic hyphenation without a Language pack for some languages;
 - advanced type still needs the rest of Retype recognition;
 - remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
-- Turntable views. Generative AI works through an ArtCraft account: [target-app-parity.md](docs/target-app-parity.md#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) lists what is there and what VectorCraft leaves out.
+- Turntable views. VectorCraft has no generative AI features: [target-app-parity.md](docs/target-app-parity.md#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) lists what it leaves out.
 
 **Where we're going:** next is the interaction-fidelity pass, `.ai` files from real users and start-up stability,
 alongside the raster-effects package; then type, recent additions and 3D. The ranked list is in

@@ -250,7 +250,6 @@ impl Session {
             art_hand_off: None,
             embed_hand_off: None,
             trace_hand_off: None,
-            trace_enlarger: None,
             centerline_hand_off: None,
             concept: Default::default(),
             retype_hand_off: None,

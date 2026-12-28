@@ -1046,26 +1046,18 @@ impl Placed {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
     }
 
-    /// A place of art that is no editable clip group, with `warnings`.
-    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
-        Placed { warnings, clip_group: false }
-    }
-
-    /// Show it in the status bar: [`Self::counted`], with all the warnings in the status bar's hover
-    /// ([`crate::io::show_with_notes`]). Art placed in a clip group also says how to edit its contents
-    /// or release it. A place without warnings outside a clip group shows nothing.
+    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
+    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
+    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
     pub(crate) fn report(self, app: &mut VectorcraftApp) {
-        if let Some(status) = self.counted() {
-            crate::io::show_with_notes(app, status, self.warnings);
-        } else if self.clip_group {
-            app.status(PLACED_CLIP_GROUP);
-        }
-    }
-
-    /// The message with the first warning and how many there are. `None` without warnings.
-    pub(crate) fn counted(&self) -> Option<String> {
-        let first = self.warnings.first()?;
-        let (one, other) = if self.clip_group {
+        let Placed { warnings, clip_group } = self;
+        let Some(first) = warnings.first() else {
+            if clip_group {
+                app.status(PLACED_CLIP_GROUP);
+            }
+            return;
+        };
+        let (one, other) = if clip_group {
             (
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
@@ -1073,7 +1065,8 @@ impl Placed {
         } else {
             ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
         };
-        Some(crate::i18n::msg_n(self.warnings.len() as u64, one, other, &[("first", first)]))
+        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
+        crate::io::show_with_notes(app, status, warnings);
     }
 }
 

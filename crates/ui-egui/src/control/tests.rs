@@ -10,26 +10,6 @@ use vectorcraft_ui_dialogs::control::testing::{leave_out_unreadable_params, unre
 
 include!("../tests/support/control/tests.rs");
 
-/// A person can give a layer or a document any name, also the one that a request for a hidden control asks for instead.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_control_that_is_not_there_has_a_name_and_an_id_that_nothing_else_has() {
-    let first = super::NoSuchControl::beside(&[], "");
-    let taken = [format!("Layer {}", first.name.to_uppercase()), first.id.clone()];
-    let second = super::NoSuchControl::beside(&taken, "");
-    assert!(second.name != first.name && second.id != first.id);
-    let request = json!({"name": "Lake 1", "within": second.name}).to_string();
-    let mut third = super::NoSuchControl::beside(&taken, &request);
-    assert!(third.name != first.name && third.name != second.name, "{}", third.name);
-
-    let mut target = json!({"name": "Lake \"1\"", "within": second.name});
-    let asked = third.replace_in(&mut target);
-    assert_eq!((asked.as_str(), &target["name"]), ("Lake \"1\"", &json!(third.name)));
-    third.name = "none".into();
-    let Reply::Done(answer) = third.named_again(Reply::Done(json!({"error": "no `none`, no \"none\""})), &asked) else { panic!("an answer") };
-    assert_eq!(answer["error"], "no `Lake \"1\"`, no \"Lake \\\"1\\\"\"");
-}
-
 /// A reply hides a hidden library's id and path at every occurrence, in an error that wraps them in
 /// spaces, brackets or quotes, follows them with more path text, or quotes the path with `{:?}`.
 #[test]
