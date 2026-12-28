@@ -558,6 +558,18 @@ fn replaced_artwork_keeps_the_center_and_its_own_proportions() {
     assert!(s.doc().unwrap().doc.node(id).is_none());
 }
 
+/// The new artwork is not stretched with a photo that was stretched before it came.
+#[test]
+fn replaced_artwork_keeps_its_own_proportions_on_a_stretched_photo() {
+    let (mut s, photo, _, id) = mockup();
+    select(&mut s, &[photo]);
+    s.execute("object.setBounds", &json!({"x": 0, "y": 0, "width": 800, "height": 400, "reference": 0})).unwrap();
+    let square = rect(&mut s, 500.0, 300.0, 20.0, 20.0);
+    s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [square.0]})).unwrap();
+    let b = artwork(&mut s, id);
+    assert!(near(b, Rect::new(250.0, 100.0, 350.0, 200.0)), "{b:?}");
+}
+
 #[test]
 fn replacement_artwork_must_fit_the_mockups_intertwine_group() {
     let (mut s, _, square, id) = mockup();
