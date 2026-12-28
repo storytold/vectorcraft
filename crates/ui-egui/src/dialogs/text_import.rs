@@ -160,7 +160,7 @@ pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Ar
         if !crate::opening::available() {
             return crate::io::open_document_on_disk_then(app, &path, &file, &p, then).map(|_| ());
         }
-        let file = file.again().map_err(|e| e.to_string())?;
+        let file = file.again();
         crate::opening::start_with_then(app, &path, file.into(), p, false, then);
         Ok(())
     })

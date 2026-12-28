@@ -1987,7 +1987,9 @@ while a long call runs (#2165, #2171, #2172):
   Other import options, such as `colorMode` or `profileChoice`, change nothing about that.
   With `--connect`, the server stops waiting and drops the connection if it observes cancellation
   while waiting for the app's reply. The command can continue in the app.
-  With an `importer` or `linkPages: true`, `document.open` reads the whole TIFF first. Otherwise, whatever
+  With an `importer` or `linkPages: true`, `document.open` reads the whole TIFF first, except that, without
+  `linkPages: true`, an `importer` that lists the file's extension and whose manifest sets `readsParts` reads the parts
+  it needs. Otherwise, whatever
   other import options the call gives, it checks for
   cancellation and file changes when it reads a TIFF by path. It reads a CMYK TIFF or one with
   damaged or unusual directories whole. Otherwise it skips runs of pixels of one image when the run
@@ -5027,8 +5029,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   A copy with the same bytes can be read from its new location. That is VectorCraft's own rule. So is this one: a DXF or DWG drawing or an HP-GL plot
   that is read again because the artboard it is placed on changed since is placed there from what was first read of
   each of its files that is gone or can't be read by then, with a warning that says so. A drawing or plot of more than
-  64 MB is not kept in memory but held open, so placing it gives an error when the contents of its file are changed by
-  then. A drawing that the import options hold open is read from there, without a warning, also when it is gone from its path.
+  64 MB is not kept in memory but held open. If it has to be read from there, because the file at its path is gone or can't
+  be read, placing it gives an error when the contents of the open file are changed by then. A drawing that the import options hold open is read from there, without a warning, also when it is gone from its path.
   The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
   to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
@@ -22108,7 +22110,8 @@ parts unpacked, the file and picture limits are for each 4 MiB of the package, a
 each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
 picture that does is left out with a warning. So are a `.docx` document's headers, footers, notes and lists past what a
 package of 64 KiB may unpack to, and list definitions past one part's in a `.docx` or RTF file. When the memory for more than one 4 MiB part's worth isn't free, a
-`.doc` file's list of sections is not read, no more than one part's records of its drawings are, and the merged cells
+`.doc` file's list of more than 100,000 sections is not read, the properties of its sections are left out if they take its
+formatting properties past 16 MiB, no more than one part's records of its drawings are read, and the merged cells
 of the tables past one part's properties or paragraphs keep their text. In the web app the limits are for the whole file, and a text or RTF
 file can be 4 MiB at most.
 
@@ -25120,6 +25123,8 @@ A file that changes while it is read in parts opens nothing. If it changes befor
 new color settings, it keeps the colors from the first read and adds a note. `file.place` and the import options of
 File › Place hold a file of up to 64 MB in memory and read a larger one from disk in parts. `document.open` reads the
 whole PSD or PSB file first only when it is given an `importer` or `linkPages: true`. `importer: null` counts as omitted.
+Without `linkPages: true`, an `importer` that lists the file's extension and whose manifest sets `readsParts` is the
+exception: it reads the parts it needs. `file.place` with an `importer` that doesn't set `readsParts` reads the whole file, also one over 64 MB.
 All other parameters, such as `layers`, `layerComp`, `colorMode` and `profileChoice`, allow reads in parts.
 This only decides how the file is read. The values are still checked, so `layers: {}` and `importer: {}` are errors.
 

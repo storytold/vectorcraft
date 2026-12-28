@@ -2681,7 +2681,7 @@ impl InkFile {
     fn of(name: &str, file: FileSource<'_>, loaded: &Loaded, rest: Rest) -> Result<Option<Self>> {
         let Some(inks) = loaded.inks.clone() else { return Ok(None) };
         let file = match file {
-            FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => on_disk.again().ok().map(FileInput::File),
+            FileSource::File(on_disk) if loaded.format.raster && !on_disk.is_held_whole() => Some(FileInput::File(on_disk.again())),
             _ if !has_room_to_keep(file) => None,
             _ => match file.whole() {
                 Ok(file) => FileBytes::at_hand(file).kept().map(FileInput::Bytes),
