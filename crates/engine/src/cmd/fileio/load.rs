@@ -255,11 +255,8 @@ pub(super) fn restore_or_import(
     let mut fallback = None;
     if let Some((intact, bytes)) = editing {
         let native = if intact { bytes() } else { None };
-        match native.and_then(|b| decode_native_file(&b).ok()) {
-            Some((mut doc, _, mut warnings)) => {
-                warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
-                return Ok((doc, warnings, true));
-            }
+        match native.and_then(|b| restore(&b)) {
+            Some((doc, warnings)) => return Ok((doc, warnings, true)),
             None => fallback = Some(if intact { EDITING_DAMAGED } else { EDITING_STALE }),
         }
     }
@@ -270,6 +267,14 @@ pub(super) fn restore_or_import(
         warnings.insert(0, why.to_string());
     }
     Ok((doc, warnings, false))
+}
+
+/// The native document that a file of another format carries, from its `bytes`, with its warnings. `None`
+/// when it doesn't read.
+pub(super) fn restore(bytes: &[u8]) -> Option<(Document, Vec<String>)> {
+    let (mut doc, _, mut warnings) = decode_native_file(bytes).ok()?;
+    warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+    Some((doc, warnings))
 }
 
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
@@ -1643,9 +1648,9 @@ fn read_source(
     let through = match format.id {
         "freehand" | "cdr" | "cdt" => reading.through,
         _ if format.raster => Some(raster_inks),
-        _ => return Ok((None, read(file, reading).map(Box::new)?)),
+        _ => return Ok((None, read_boxed(read, file, reading)?)),
     };
-    match importing_drawing(&mut noted, through, || read(file, reading).map(Box::new)) {
+    match importing_drawing(&mut noted, through, || read_boxed(read, file, reading)) {
         Ok(mut read) => {
             read.inks = noted;
             Ok((None, read))
@@ -1654,6 +1659,12 @@ fn read_source(
         // Any settings noted were for the drawing that couldn't be read.
         Err(error) => picture_in(file).map(|(pict, picture)| (Some(pict), Box::new(picture))).ok_or(error),
     }
+}
+
+/// What `read` makes of `file`, kept on the heap.
+#[inline(never)]
+fn read_boxed(read: reader::ReadSource, file: FileSource<'_>, reading: &Reading<'_>) -> Result<Box<reader::Read>> {
+    read(file, reading).map(Box::new)
 }
 
 /// The PICT picture that `file` is, with its format, for a file that looks like a FreeHand drawing and

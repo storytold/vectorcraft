@@ -20,7 +20,7 @@ use super::super::flatten::{
 };
 use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
-use super::load::{err, importing_drawing, restore_or_import};
+use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption, file_name};
 
@@ -38,6 +38,14 @@ const THUMBNAIL: f64 = 128.0;
 /// that our EPS files carry, unpacked as it is read, else what the program draws, read in order as it
 /// runs. The preview behind a binary header is read only when the program can't be shown.
 pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    read_boxed(source, reading).map(|read| *read)
+}
+
+/// [`read`], what is read kept on the heap. The program can draw placed EPS files, each read in turn while
+/// the read of the one around it waits here: the steps before and after it are functions of their own, so
+/// that a level takes little stack.
+#[inline(never)]
+fn read_boxed(source: Source<'_>, reading: &Reading<'_>) -> Result<Box<Read>> {
     let name = file_name(reading.name);
     let refused = |e| match e {
         ReadError::Source(e) => e.into(),
@@ -48,26 +56,43 @@ pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     if file.is_dcs()? {
         return Err(err(format!("can't open `{name}`: {}", crate::cmd::place::dcs::LINK_ONLY)));
     }
-    let editing = if file.has_native()? {
+    let carried = file.has_native()?;
+    if carried {
         let native = file.native()?;
         // A native document installs its color profiles as it is decoded.
         source.finish()?;
-        Some((true, move || native))
-    } else {
-        None
-    };
+        if let Some(read) = restored(native, &file)? {
+            return Ok(read);
+        }
+    }
     let opts = reading.options;
     // A `.ai` keeps the artboard its header gives; an EPS comes in on its page.
     let ai_file = matches!(super::extension(reading.name).as_str(), "ai" | "ait");
-    let (mut inks, mut preview) = (None, false);
-    let (doc, warnings, restored) = restore_or_import(editing, || {
-        let import = || vectorcraft_eps::import_file(&file, opts.editing_data, opts.trust_editing_data, opts.legacy_names, ai_file);
-        let read = importing_drawing(&mut inks, reading.through, import).map_err(refused)?;
-        preview = read.preview;
-        Ok((read.document, read.warnings))
-    })?;
-    let editable = restored && file.has_editable_data()?;
-    Ok(Read { restored, inks, eps: Some(Eps { preview, editable }), ..Read::of(doc, warnings) })
+    let mut inks = None;
+    let import = || vectorcraft_eps::import_file(&file, opts.editing_data, opts.trust_editing_data, opts.legacy_names, ai_file);
+    let drawn = importing_drawing(&mut inks, reading.through, import);
+    vectorcraft_doc::cancel::check()?;
+    let mut read = drawn_read(drawn.map_err(refused)?);
+    read.inks = inks;
+    if carried {
+        read.warnings.insert(0, EDITING_DAMAGED.to_string());
+    }
+    Ok(read)
+}
+
+/// The native document `native` that `file` carries. `None` when it doesn't read.
+#[inline(never)]
+fn restored(native: Option<Vec<u8>>, file: &EpsFile<'_>) -> Result<Option<Box<Read>>> {
+    let Some((doc, warnings)) = native.and_then(|bytes| restore(&bytes)) else { return Ok(None) };
+    let eps = Some(Eps { preview: false, editable: file.has_editable_data()? });
+    Ok(Some(Box::new(Read { restored: true, eps, ..Read::of(doc, warnings) })))
+}
+
+/// What the program of an EPS file draws, as its reader gives it.
+#[inline(never)]
+fn drawn_read(drawn: Box<vectorcraft_eps::Imported>) -> Box<Read> {
+    let eps = Some(Eps { preview: drawn.preview, editable: false });
+    Box::new(Read { eps, ..Read::of(drawn.document, drawn.warnings) })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
