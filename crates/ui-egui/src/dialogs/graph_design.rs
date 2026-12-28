@@ -27,10 +27,10 @@ use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Pad, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, Entry, Pad, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -582,7 +582,7 @@ struct Side<'a> {
     actions: &'a mut Vec<Action>,
 }
 
-/// The list of designs with a preview of the first one picked beside it; `under_list` and `under_preview` add the
+/// The list of designs with a preview of the first one picked beside it, or under it without room for both; `under_list` and `under_preview` add the
 /// dialog's own rows below each, sharing `side`.
 fn picker<S>(
     ui: &mut egui::Ui,
@@ -595,7 +595,7 @@ fn picker<S>(
 ) {
     let rows = lists.rows(kind);
     let source = Rows(&rows);
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             design_list(kind, selection).show_items(ui, &source, &mut |key, _| row(key, lists));
             under_list(ui, selection, side);
@@ -637,22 +637,24 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
         Entry::new(ColumnType::Repeating, tl!("Repeating").to_owned()),
         Entry::new(ColumnType::Sliding, tl!("Sliding").to_owned()),
     ];
-    Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
-    });
-    Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
-        let mut each = Some(options.each);
-        NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
-            .range(EACH_RANGE)
-            .fixed_decimals(4)
-            .enabled(repeating)
-            .show(ui);
-        // A cleared field keeps the last number.
-        options.each = each.unwrap_or(options.each);
-    });
     let fractions = [Entry::new(Fractions::Chop, tl!("Chop Design").to_owned()), Entry::new(Fractions::Scale, tl!("Scale Design").to_owned())];
-    Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
-        Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+    FieldGroup::new(tl!("Graph Column")).show(ui, |ui, _| {
+        Field::new(tl!("Column Type:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("Column Type").to_owned(), Bind::bound(&mut options.column_type), &types).show(ui);
+        });
+        Field::new(tl!("Each Design Represents:").to_owned()).show(ui, |ui, _| {
+            let mut each = Some(options.each);
+            NumberField::new(tl!("Each Design Represents").to_owned(), Bind::bound(&mut each))
+                .range(EACH_RANGE)
+                .fixed_decimals(4)
+                .enabled(repeating)
+                .show(ui);
+            // A cleared field keeps the last number.
+            options.each = each.unwrap_or(options.each);
+        });
+        Field::new(tl!("For Fractions:").to_owned()).show(ui, |ui, _| {
+            Select::new(tl!("For Fractions").to_owned(), Bind::bound(&mut options.fractions), &fractions).enabled(repeating).show(ui);
+        });
     });
 }
 

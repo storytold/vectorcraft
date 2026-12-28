@@ -154,6 +154,8 @@ fn rows_that_belong_together_share_a_line_with_room_for_both() {
         ("Ellipse…", "effect.dialog", json!({"effect": "convertToShape.ellipse"}), "Extra W", "Extra H"),
         ("Transform Each…", "object.transformEach", json!({}), "Transform Objects", "Transform Patterns"),
         ("Rectangular Grid Tool Options", "tool.options", json!({"tool": "rectangularGrid"}), "Width", "Height"),
+        ("Dimension Tool Options", "tool.options", json!({"tool": "dimension"}), "Line Weight", "Line Type"),
+        ("Adjust Color Balance…", "ui.colorBalanceDialog", json!({}), "Fill", "Stroke"),
     ] {
         assert!(on_one_line(&texts_at(1200.0, label, command, &params), left, right), "{command}: `{right}` after `{left}` in a wide window");
         let narrow = texts_at(420.0, label, command, &params);
@@ -161,6 +163,108 @@ fn rows_that_belong_together_share_a_line_with_room_for_both() {
         let (upper, lower) = (all(&narrow, left), all(&narrow, right));
         assert!(upper.iter().any(|a| lower.iter().any(|b| a.bottom() <= b.top())), "{command}: `{left}` above `{right}`");
     }
+}
+
+/// The window with `command`'s dialog open over a selected column graph, `width` points wide.
+fn over_a_graph(width: f32, command: &str) -> Window {
+    let mut h = window_in(egui::vec2(width, 900.0));
+    h.state_mut().run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150, "csv": ",a,b\nQ1,1,2\nQ2,3,4"})).unwrap();
+    crate::menus::invoke(h.state_mut(), command, json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    h
+}
+
+/// Adjust Colors shows its channels under their heading, from the edge where the heading starts, so the heading takes
+/// no width from the sliders in a narrow window.
+#[test]
+fn adjust_colors_shows_its_channels_under_their_heading() {
+    let shown = texts_at(420.0, "Adjust Color Balance…", "ui.colorBalanceDialog", &json!({}));
+    let (heading, red) = (one(&shown, "Channels"), one(&shown, "Red"));
+    assert!(heading.bottom() <= red.top(), "Red under Channels: {heading:?}, {red:?}");
+    assert!((heading.left() - red.left()).abs() < 2.0, "Red starts where Channels does: {heading:?}, {red:?}");
+}
+
+/// Every text field on a page of File Info ends where the others end.
+#[test]
+fn file_info_fields_end_in_one_line() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "ui.fileInfoDialog", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let end = |label: &str| h.get_by_label(label).rect().right();
+    let title = end("Document Title:");
+    for label in ["Author:", "Author Title:", "Keywords:"] {
+        assert!((end(label) - title).abs() < 1.0, "`{label}` ends at {}, Document Title at {title}", end(label));
+    }
+}
+
+/// The captions in a box of Dimension Tool Options end in one column, and each color well has one.
+#[test]
+fn dimension_options_caption_their_colors_in_the_label_column() {
+    let shown = texts_at(1200.0, "Dimension Tool Options", "tool.options", &json!({"tool": "dimension"}));
+    // A caption of a box and a later one in the same column, each with its place among the captions that read the same.
+    for (upper, lower) in [(("Line Weight", 0), ("Color", 0)), (("Line Weight", 1), ("Color", 1)), (("Font Style", 0), ("Color", 2))] {
+        let at = |(label, nth): (&str, usize)| all(&shown, label)[nth];
+        assert!((at(upper).right() - at(lower).right()).abs() < 1.0, "{lower:?} ends at {:?}, {upper:?} at {:?}", at(lower), at(upper));
+    }
+}
+
+/// Graph Design keeps the whole labels of its buttons in a narrow window, and Graph Data keeps every control in it.
+#[test]
+fn graph_dialogs_keep_their_controls_in_a_narrow_window() {
+    const WIDTH: f32 = 420.0;
+    for (command, labels) in [
+        ("graph.design", ["New Design", "Rename", "Delete Design", "Paste Design", "Select Unused"].as_slice()),
+        ("graph.setData", ["Import Data…", "Transpose", "Switch x/y", "Revert", "Column Width"].as_slice()),
+    ] {
+        let h = over_a_graph(WIDTH, command);
+        let shapes = crate::tests_labels::painted_shapes(&h.output().shapes);
+        for label in labels {
+            let (text, at, clip) = shapes
+                .iter()
+                .find_map(|(shape, transform, clip)| match shape {
+                    egui::Shape::Text(t) if t.galley.text().trim().trim_end_matches(':') == *label => {
+                        Some((t, *transform * t.visual_bounding_rect(), *clip))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{command}: `{label}` is drawn"));
+            assert!(!text.galley.elided && clip.expand(1.0).contains_rect(at), "{command}: `{label}` is whole: {at:?} in {clip:?}");
+        }
+    }
+}
+
+/// The captions of Graph Column's options end in one column.
+#[test]
+fn graph_column_options_share_a_label_column() {
+    let shown = drawn(&over_a_graph(1200.0, "graph.column"));
+    let column = one(&shown, "Each Design Represents").right();
+    for label in ["Column Type", "For Fractions"] {
+        assert!((one(&shown, label).right() - column).abs() < 1.0, "`{label}` ends at {column}");
+    }
+}
+
+/// A 3D effect's dialog shows a slider on the line of its caption, on the Lighting page's light settings too.
+#[test]
+fn the_3d_dialogs_show_sliders_beside_their_captions() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "effect.dialog", json!({"effect": "threeD.extrude"}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let beside_caption = |h: &Window, label: &str| {
+        let caption = one(&drawn(h), label);
+        h.query_all_by_role(egui::accesskit::Role::Slider).any(|slider| beside(caption, slider.rect()))
+    };
+    assert!(beside_caption(&h, "Depth"), "Depth's slider on its line");
+    h.get_by_label("Lighting").click();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(beside_caption(&h, "Intensity"), "Intensity's slider on its line");
 }
 
 /// The three Convert to Shape effects ask for the width before the height, on one line, in absolute sizes too.
