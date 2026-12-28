@@ -604,7 +604,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: metafile::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(metafile::read),
     },
     Format {
         id: "wmf",
@@ -615,7 +615,7 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: metafile::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(metafile::read),
     },
     // HP-GL/2 plot files, read by `vectorcraft_cad::hpgl` into paths and written as pen moves.
     Format {
@@ -699,7 +699,7 @@ pub const FORMATS: &[Format] = &[
         options: cmx::OPTIONS,
         reader: Reader::WholeFile,
     },
-    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict` into paths, type and images,
+    // QuickDraw pictures, read by `vectorcraft_metafile::import_pict_from` into paths, type and images,
     // and written by `vectorcraft_metafile::export` as version 2 pictures (`.pct`).
     Format {
         id: "pict",
@@ -710,11 +710,11 @@ pub const FORMATS: &[Format] = &[
         write: true,
         raster: false,
         options: metafile::OPTIONS,
-        reader: Reader::WholeFile,
+        reader: Reader::Source(metafile::read_pict),
     },
-    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
+    // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm_from` into paths,
     // type and images.
-    reader("cgm", "CGM", &["cgm"], "image/cgm", false, Reader::WholeFile),
+    reader("cgm", "CGM", &["cgm"], "image/cgm", false, Reader::Source(metafile::read_cgm)),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true, Reader::WholeFile),

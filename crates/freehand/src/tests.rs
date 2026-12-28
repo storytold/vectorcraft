@@ -566,6 +566,20 @@ fn a_file_past_the_limit_is_refused_before_it_is_read() {
 }
 
 #[test]
+fn a_prefix_that_starts_with_a_chunk_may_wrap_a_drawing() {
+    // Another chunk comes first, and the prefix ends inside it.
+    let mut file = vec![0x1C, 0, 1, 0x80, 4, 0, 0, 0, 100];
+    file.resize(9 + 100, 0);
+    file.extend(chunk_wrapped(&synth::demo_at(11)));
+    assert!(has_drawing_structure(&file));
+    assert!(may_wrap_drawing(&file[..100]) && !may_be_drawing(&file[..100]), "nothing of the drawing has arrived");
+    assert!(may_wrap_drawing(&synth::macbinary(b"Drawing", &file)[..200]));
+    assert!(may_wrap_drawing(&[0x1C, 0, 1, 0, 20]), "a short chunk");
+    assert!(!may_wrap_drawing(&[0x1C, 0, 1, 0x80, 3]), "no chunk has a length of three bytes");
+    assert!(!may_wrap_drawing(&synth::demo_at(11)) && !may_wrap_drawing(b""));
+}
+
+#[test]
 fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
     let drawing = synth::demo_at(11);
     let file = synth::macbinary(b"Drawing", &drawing);

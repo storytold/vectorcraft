@@ -1698,9 +1698,15 @@ fn recognized<'a>(name: &str, file: FileSource<'a>) -> Result<(Option<&'static F
 /// the bytes tell the format. A name alone doesn't: the signature of a zipped drawing is at its end.
 /// It does for a Targa file, which has no signature, when the header is one of a Targa file.
 /// A plot has no signature: its first instructions tell it, when `head` holds as many as are checked.
+/// Nor does a QuickDraw picture, which can start after 512 bytes of any kind, in what can still be a zipped, a
+/// `WL` (CDR versions 1 and 2) or a FreeHand drawing: those are told by offsets that can lie past `head`.
 pub(super) fn read_in_parts(name: &str, head: &[u8]) -> Option<&'static Format> {
     let takes_parts = |format: &Format| reader_of(format, head).takes_parts();
     let named = detect(name, head).filter(|format| takes_parts(format) && !may_be_jpeg_ls(name, head))?;
+    let drawing = || head.starts_with(b"PK\x03\x04") || head.starts_with(b"WL") || vectorcraft_freehand::may_wrap_drawing(head);
+    if detect_prefix(name, head).is_none_or(|format| format.id != named.id) || (named.id == "pict" && drawing()) {
+        return None;
+    }
     let told = match named.id {
         // A shorter head is the whole file.
         "hpgl" if head.len() < vectorcraft_doc::source::HEAD => vectorcraft_cad::hpgl::is_named_hpgl(head),
@@ -2125,18 +2131,6 @@ fn load_through(
         // references are found from the drawing's folder (when it has a path).
         "dxf" | "dwg" | "dwt" => {
             let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref(), opts.xrefs.as_ref())?;
-            (doc, warnings, false)
-        }
-        "emf" | "wmf" => {
-            let (doc, warnings) = super::metafile::import(bytes)?;
-            (doc, warnings, false)
-        }
-        "pict" => {
-            let (doc, warnings) = super::metafile::import_pict(bytes)?;
-            (doc, warnings, false)
-        }
-        "cgm" => {
-            let (doc, warnings) = super::metafile::import_cgm(bytes)?;
             (doc, warnings, false)
         }
         "affinity" => {

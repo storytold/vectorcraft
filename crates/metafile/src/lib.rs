@@ -26,6 +26,9 @@
 //! that can't be applied and raster operations that can't be played each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
 //! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
+//! For a file on disk, [`import_from`], [`import_pict_from`] and [`import_cgm_from`] keep a copy of
+//! its first 64 KiB. They also hold one window of 64 KiB or the size of the largest record, whichever is larger.
+//! They assemble an EMF inside a WMF and the parameters of a CGM element from multiple records.
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
@@ -40,9 +43,12 @@ mod encode;
 mod import;
 mod pict;
 mod scene;
+mod source;
 
 use craft_geom::Rect;
+pub use source::ReadError;
 use vectorcraft_doc::Document;
+use vectorcraft_doc::source::Source;
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
@@ -286,7 +292,12 @@ pub struct Imported {
 /// Read an EMF or WMF file (with or without a placeable header) into a document whose one
 /// artboard is the picture's frame.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let mut i = import_to_scale(bytes)?;
+    import_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import`] of a file that is read one record at a time.
+pub fn import_from(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = to_scale(source)?;
     keep_strokes_in_range(&mut i.document);
     Ok(i)
 }
@@ -295,7 +306,11 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 /// picture's, also past the ranges a document takes. The caller keeps them in range once the art
 /// is scaled ([`vectorcraft_doc::Node::keep_strokes_in_range`]).
 pub fn import_to_scale(bytes: &[u8]) -> Result<Imported, String> {
-    let mut i = import::import(bytes)?;
+    to_scale(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+fn to_scale(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = source::finished(source, import::import(source))?;
     i.document.limit_depth_noting(&mut i.warnings);
     Ok(i)
 }
@@ -324,7 +339,12 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 /// Read a QuickDraw picture (version 1 or 2; a PICT file, or a picture on its own) into a document
 /// whose one artboard is the picture's frame.
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_pict(bytes)?;
+    import_pict_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_pict`] of a file that is read opcode by opcode.
+pub fn import_pict_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_pict(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
     keep_strokes_in_range(&mut p.document);
     Ok(p)
@@ -338,7 +358,12 @@ pub fn is_cgm(bytes: &[u8]) -> bool {
 /// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
 /// document whose one artboard is the picture's VDC extent.
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_cgm(bytes)?;
+    import_cgm_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_cgm`] of a file that is read one element at a time.
+pub fn import_cgm_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_cgm(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
     keep_strokes_in_range(&mut p.document);
     Ok(p)
