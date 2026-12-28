@@ -1033,6 +1033,10 @@ fn kept_vertical_pdf(content: &str) -> Vec<u8> {
 }
 
 fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
+    kept_cid_pdf_with_program(content, resources, encoding, mappings_count, mappings, &crate::tests::live_text::uninstalled_serif())
+}
+
+fn kept_cid_pdf_with_program(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str, program: &[u8]) -> Vec<u8> {
     let font =
         format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
     let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
@@ -1040,7 +1044,7 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
     let map = format!(
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
     );
-    let extra = [descendant, descriptor, stream("", &crate::tests::live_text::uninstalled_serif()), stream("", map.as_bytes())];
+    let extra = [descendant, descriptor, stream("", program), stream("", map.as_bytes())];
     custom_pdf(content, font.as_bytes(), resources, &extra)
 }
 
@@ -1261,6 +1265,25 @@ fn a_conflicting_visible_glyph_leaves_the_replacement_in_invisible_type() {
         assert_eq!(invisible, [false, true], "{content}");
         assert!(path_ink(&report).is_some_and(|ink| ink.x0 > 150.0), "{content}: the visible glyph of the span is an outline");
     }
+}
+
+#[test]
+fn an_unwritable_visible_glyph_leaves_the_replacement_in_invisible_type() {
+    let source = crate::tests::live_text::uninstalled_serif();
+    let font = skrifa::FontRef::new(&source).unwrap();
+    // At 48 units per em, A still fits the kept font, but the wider W exceeds its coordinate limit.
+    let mut head = font.table_data(skrifa::Tag::new(b"head")).unwrap().as_bytes().to_vec();
+    head[18..20].copy_from_slice(&48u16.to_be_bytes());
+    let program = vectorcraft_text::test_fonts::with_tables(&source, &[(b"head", Some(head))]).unwrap();
+    let [a, w] = ['A', 'W'].map(|c| kept_glyph(c).0);
+    let mappings = format!("<{a:04X}> <0041> <{w:04X}> <0057>");
+    let show = format!("1 0 0 1 20 600 Tm <{w:04X}> Tj");
+    let content = format!("/F 4 Tf <{a:04X}> Tj /Span << /ActualText (W) >> BDC 3 Tr {show} 0 Tr {show} EMC");
+    let bytes = kept_cid_pdf_with_program(&content, "", "Identity-H", 2, &mappings, &program);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A", "W"], "{:?}", report.warnings);
+    assert!(texts(&report)[1].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some(), "the visible W is an outline");
 }
 
 /// Visible glyphs in a kept font take the whole replacement, even when they appear on separate lines.

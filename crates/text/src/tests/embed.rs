@@ -32,6 +32,7 @@ fn the_stricter_flags_of_two_fonts_keep_the_limits_of_both() {
         // No subsetting and bitmaps only add up with the usage of the other font.
         (Some(0x0108), Some(0x0004), Some(0x0104)),
         (Some(0x0108), Some(0x0204), Some(0x0304)),
+        (Some(0x0100), Some(0x0200), Some(0x0300)),
         (Some(0x0100), Some(0x0002), Some(0x0102)),
         // A font without flags reads as preview and print.
         (None, Some(0x0008), Some(0x0004)),

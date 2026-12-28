@@ -111,7 +111,8 @@ impl FontFace {
     /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
     /// when it is embedded whole. One without an `OS/2` or `post` table, or with one too short,
     /// gets that table: browsers refuse a font without them. `None` when the licence forbids
-    /// embedding or the font can't be read.
+    /// embedding, a kept partial font's licence forbids subsetting ([`Self::embedding`]), or the
+    /// font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());

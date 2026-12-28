@@ -1551,7 +1551,7 @@ impl Builder<'_> {
             }
             // Programs of the same family and style share one kept font.
             let first = glyphs.entry((g.look.family.as_str(), g.look.style.as_str(), ch)).or_insert_with(|| (outline.clone(), advance));
-            unfit = *first != (outline, advance);
+            unfit = (inked && !vectorcraft_text::can_write_file_glyph(&outline)) || *first != (outline, advance);
         }
         (kept, unfit || (seen_kept && seen_other), inked_space)
     }
