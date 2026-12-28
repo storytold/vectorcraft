@@ -1147,7 +1147,9 @@ fn tate_chu_yoko_keeps_its_cell_with_desired_spacing_and_full_justification() {
 fn tate_chu_yoko_controls_keep_letter_spacing_at_the_block_edges() {
     let plain = CharStyle { size: 20.0, ..CharStyle::default() };
     let marked = CharStyle { tate_chu_yoko: true, ..plain.clone() };
-    for (first, first_style, second, second_style) in [("A", &plain, "\u{00AD}B", &marked), ("A\u{200B}", &marked, "B", &plain)] {
+    for (first, first_style, second, second_style) in
+        [("A", &plain, "\u{00AD}B", &marked), ("A\u{200B}", &marked, "B", &plain), ("A\u{00AD}", &marked, "B", &plain)]
+    {
         let mut t = vertical("");
         t.runs = vec![TextRun::new(first, first_style.clone()), TextRun::new(second, second_style.clone())];
         let original = layout(FontDb::global(), &t);
