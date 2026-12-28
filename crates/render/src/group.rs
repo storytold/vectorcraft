@@ -360,6 +360,7 @@ impl Renderer {
         let sub = frame_over(f, r);
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
+        let made = self.made_drawn;
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
         let push = |ctx: &mut RenderContext, mode: BlendMode| {
@@ -403,7 +404,7 @@ impl Renderer {
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.
             Some(b) => {
-                let alone = self.offscreen(r, &sub, None, draw);
+                let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
                 push(ctx, blend_mode(blend));
                 draw_pixmap(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
             }
@@ -419,11 +420,12 @@ impl Renderer {
 
     /// Render what `ctx` holds so far, and start it again from that picture (so later drawing sees
     /// it unchanged). Returns the pixels of `r`.
-    fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
+    pub(crate) fn flatten(&mut self, ctx: &mut RenderContext, r: Region) -> Arc<Pixmap> {
         #[cfg(test)]
         BACKDROPS_COPIED.with(|n| n.set(n.get() + 1));
         let all = self.finish(ctx, self.raster);
         ctx.reset();
+        self.queued = 0;
         let crop = if (r.x, r.y, r.w, r.h) == (0, 0, all.width(), all.height()) { None } else { Some(Arc::new(cropped(&all, r))) };
         let all = Arc::new(all);
         // With 8-bit compositing, rendering over the picture gives the pixels that drawing it back
@@ -472,10 +474,11 @@ impl Renderer {
             std::mem::replace(&mut self.backdrop, backdrop),
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
+            std::mem::take(&mut self.queued),
         );
         draw(self, &mut ctx, sub);
         let pm = self.finish(&mut ctx, self.raster);
-        (self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        (self.nested, self.backdrop, self.clip_paths, self.picture, self.queued) = outer;
         pm
     }
 
@@ -640,8 +643,9 @@ impl Renderer {
         let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
+        let made = self.made_drawn;
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
-        let shape = self.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver));
+        let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
         draw_pixmap(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));

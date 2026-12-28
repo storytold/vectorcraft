@@ -318,6 +318,19 @@ pub struct Renderer {
     /// [`Self::placed_art`] did not keep, evaluations of live objects and effect art that their
     /// caches did not keep, and brush art that the brush cache did not keep.
     made_again: bool,
+    /// How many outlines of such art `strokes` has been given since they were last let go
+    /// ([`Self::forget_made`]).
+    made_strokes: usize,
+    /// Whether the art being drawn was made by a live object or an effect.
+    in_made_art: bool,
+    /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
+    made_drawn: u64,
+    /// Whether this frame left out made art that could affect cached pixels.
+    made_art_omitted: bool,
+    /// About how many tiles the edges drawn into the current context cross since it was last
+    /// rendered, and the most it holds ([`Self::render_queued`]).
+    queued: u64,
+    queue_limit: u64,
     /// The node `draw_shape_fx` may cache the live-effect geometry of (the one `draw_arc` is drawing).
     /// In Outline view its path comes from `geom` too ([`Self::outline_path`]), and
     /// [`Self::draw_outline_member`] sets it to each member of a clip group or shape of an Image
@@ -327,8 +340,9 @@ pub struct Renderer {
     /// a member of a clip group in Outline view, kept brush art): [`Self::draw_content`] draws its
     /// evaluation from the live cache.
     live_root: Option<Arc<Node>>,
-    /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`.
-    fx_geom: PtrMap<usize, fx::FxGeom>,
+    /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`, within a
+    /// byte budget.
+    fx_geom: FrameCache<usize, fx::FxGeom>,
     /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
     /// identity like `fx_geom` ([`FxStage`]).
     fx_stages: PtrMap<usize, FxStage>,
@@ -686,6 +700,7 @@ mod clock;
 mod frame;
 mod geometry;
 mod kept_paths;
+mod made_art;
 mod node_checks;
 mod options;
 mod renderer;
@@ -709,6 +724,7 @@ use frame::{
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
+pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]

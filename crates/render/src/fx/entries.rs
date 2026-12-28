@@ -881,7 +881,20 @@ pub(crate) struct FxGeom {
     pub(super) items: Vec<Option<ItemGeom>>,
     /// Painted bounds, measured when object filters need them, and what they were measured with.
     pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
-    pub(crate) stamp: u64,
+}
+
+impl FxGeom {
+    /// Approximate bytes of the geometry, without the node it was made of.
+    pub(super) fn bytes(&self) -> usize {
+        let items: usize = self.items.iter().flatten().map(|(path, ..)| size_of::<BezPath>() + crate::lru::path_bytes(path)).sum();
+        let carried = self.carried.as_deref().map_or(0, crate::lru::node_bytes);
+        size_of::<Self>()
+            + size_of::<BezPath>()
+            + crate::lru::path_bytes(&self.g)
+            + self.items.len() * size_of::<Option<ItemGeom>>()
+            + items
+            + carried
+    }
 }
 
 /// What the painted bounds of a path are measured with besides the path and its effects.

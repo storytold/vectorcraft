@@ -1008,7 +1008,13 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
     let mut r = vectorcraft_render::Renderer::new();
-    let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let render_opts = RenderOptions {
+        background: Some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        made_art: Some(vectorcraft_render::PICTURE_ART),
+        ..Default::default()
+    };
     let doc = &*doc.without_template_sublayers();
     areas
         .into_iter()

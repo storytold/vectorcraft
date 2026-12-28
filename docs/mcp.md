@@ -3517,10 +3517,15 @@ Native files: `run_command document.save {compress: true}` writes a gzip-compres
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
 their content). `version: 2` or `1` writes a file older VectorCraft versions open (format name `drawcraft`, never
 compressed). Native files and templates embed a PNG of the first artboard, at most 1024 px on its longer side, for
-file browsers and thumbnails; `preview: false` leaves it out and gives a smaller file. A save without `preview` uses the
-value the document was last saved with (a native file that holds a preview opens with it on), else the last native
-save's, else `true`. A native file without a preview opens with no choice of its own, so its next save takes the last
-native save's choice and can add a preview; pass `preview: false` to keep it out.
+file browsers and thumbnails; `preview: false` leaves it out and gives a smaller file. That picture shows the art that
+live objects (such as blends) and effects make up to 16,777,216 path elements (a move, line, curve or close), each
+object of such art counting as 16 more, and leaves out such art past it. The file itself holds all of the document.
+The same limit applies to `vectorcraft-cli thumbnail`, the page thumbnails in a PDF, and the preview and thumbnail
+in an EPS file. `vectorcraft-cli thumbnail` uses a large enough preview in the file as it is. It reports the art it
+leaves out on stderr only when it draws the document. A save or an export gives no warning about it.
+A save without `preview` uses the value the document was last saved with (a native file that holds a preview opens
+with it on), else the last native save's, else `true`. A native file without a preview opens with no choice of its
+own, so its next save takes the last native save's choice and can add a preview; pass `preview: false` to keep it out.
 With `useRememberedOptions: false`, saves use format defaults for omitted options. The native defaults are
 `pdfCompatible: true`, `preview: true` and `compress: false`. Explicit options still apply.
 For VectorCraft documents and templates, `rememberCompression: false` applies `compress` to the current write.
@@ -14086,6 +14091,9 @@ Blends, envelopes, repeats and symbol instances share one limit on the objects t
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
 changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
 shows, the message is "Flatten Transparency: the symbol instances make too many objects".
+The first message is also the error when the command makes an image of art in which live objects and effects make more
+than 33,554,432 path elements, each object of such art counting as 16 more. The same applies to PDF, EPS and print
+output that flattens transparency.
 Visible type with inline graphics takes from the same limit, also in objects that the command then keeps, unless it is on
 a perspective plane or only clips. The objects of its graphics and the outlines of its letters both count. When they do
 not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with

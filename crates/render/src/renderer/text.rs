@@ -395,7 +395,7 @@ impl Renderer {
                 && gradient.contour().is_some()
             {
                 overprint(ctx, run.style.overprint_fill);
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
             } else {
                 let blend = darken(overprint_fill);
                 let probed = f.probes_paint(fill, blend);
@@ -752,7 +752,7 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
                             r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }

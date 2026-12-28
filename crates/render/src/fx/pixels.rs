@@ -509,6 +509,7 @@ impl Renderer {
         };
         // During a drag, what the frame shows of the content, against the content's anchor.
         let crop = keep_k.map(|d| (d, shown(full, screen, f.view * content.reach.origin(), d)));
+        let made_start = self.made_drawn;
         if interacting
             && (whole || crop.is_some())
             && let Some(key) = key
@@ -576,7 +577,7 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        let charged = feathers_loose_art(content, &chain).then(|| self.draw_work());
+        let charged = feathers_loose_art(content, &chain).then(|| (made_start, self.draw_work()));
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
         let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
         let image = TileId::image(owner, colors, f.opts.plans_coverage());
@@ -584,7 +585,10 @@ impl Renderer {
         let tile = std::mem::replace(&mut self.tile_side, side);
         let (((mut pm, grid), lobe_fallback), nesting) = with_nesting(|| {
             with_lobe_fallback(|| {
-                self.charge_image_once(content.kept, KeptMode::of(f.opts), image, |r| r.pixel_source(&draw, content, &chain, paint))
+                // A failed move can already have drawn the source.
+                self.charge_image_once(content.kept, KeptMode::of(f.opts), image, |r| {
+                    r.drawing_again(made_start, |r| r.pixel_source(&draw, content, &chain, paint))
+                })
             })
         });
         // The art is drawn on the same grid, so the effects in it take the same scale.
@@ -829,6 +833,7 @@ impl Renderer {
         let repeat_symbols = self.repeat_symbol_nodes;
         let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
+        let made = self.made_drawn;
         let mut cmy = vello_cpu::Pixmap::new(w, h);
         let ((), cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }));
         ctx.flush();
@@ -848,7 +853,7 @@ impl Renderer {
         }
         let mut k = vello_cpu::Pixmap::new(w, h);
         let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
-            r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
+            r.with_ink_stack_allowance(banded, budgets.4, |r| r.drawing_again(made, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame })));
         });
         self.repeat_charge = self.repeat_charge.max(cmy_repeat_charge);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
@@ -1488,6 +1493,7 @@ impl Renderer {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
         let before = self.bitmap_work();
+        let made = self.made_drawn;
         let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
         let live_opts = crate::RenderOptions { coverage_opacity: false, coverage_bands: false, ..opts.clone() };
@@ -1501,7 +1507,7 @@ impl Renderer {
             if !band_pixels.in_coverage_pass() {
                 r.band_pixels.set_live_draws(&live_charge);
             }
-            draw(r, opts)
+            r.drawing_again(made, |r| draw(r, opts))
         });
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn, repeat_symbols, repeat_charge) = self.bitmap_work();
@@ -1615,7 +1621,7 @@ impl Renderer {
             let plan = Frame { opts, ..*draw.plan };
             let output = Frame { opts, ..*draw.output };
             let draw = PixelDraw { plan: &plan, output: &output, ..*draw };
-            let before = feathers_loose_art(&content, chain).then(|| r.draw_work());
+            let before = feathers_loose_art(&content, chain).then(|| (r.made_drawn, r.draw_work()));
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             let art = before.and_then(|before| r.feather_art(&output, &content, chain, (&pm, &grid, before), paint));
@@ -1633,7 +1639,7 @@ impl Renderer {
         frame: &Frame,
         content: &Content,
         chain: &[&RasterFx],
-        (pm, grid, before): (&Pixmap, &SourceGrid, DrawWork),
+        (pm, grid, (made, before)): (&Pixmap, &SourceGrid, (u64, DrawWork)),
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<Pixmap> {
         if matches!(grid, SourceGrid::Filtered) {
@@ -1648,7 +1654,9 @@ impl Renderer {
         // The draw of the content itself reports what goes wrong in it.
         let (failures, contours) = (crate::paint::DecodeMark::now(), self.stats.contours());
         let (full, size) = (Frame { opts: &opts, ..*frame }, (pm.width(), pm.height()));
-        let art = without_lobe_fallback(|| self.charge_with_last_draw(content, frame.opts, &before, |r| r.content_raster(&full, chain, size, paint)));
+        let art = without_lobe_fallback(|| {
+            self.charge_with_last_draw(content, frame.opts, (made, &before), |r| r.content_raster(&full, chain, size, paint))
+        });
         failures.restore();
         self.stats.restore_contours(contours);
         Some(art)
@@ -1886,7 +1894,9 @@ impl Renderer {
         #[cfg(test)]
         BAND_DESTINATION.set(data.as_ptr() as usize);
         let work = (self.symbol_nodes, self.stack_work);
+        let made = self.made_drawn;
         let repeat_charge = self.repeat_charge;
+        let made_left_out = crate::made_art_left_out();
         let mut largest_repeat_charge = repeat_charge;
         let mut largest_charge = (0, 0);
         // Several bands can each charge up to the stack budget, which may be u64::MAX.
@@ -1914,7 +1924,8 @@ impl Renderer {
             }
             // Cull against the whole image so band boundaries do not change which symbols enter the draw.
             // Only the kept image contributes stroke warnings to the enclosing draw.
-            let (image, band_lobe_fallback) = without_lobe_fallback(|| with_lobe_fallback(|| self.rasterize_image(f, r, *part, Some(rect), paint)));
+            let (image, band_lobe_fallback) =
+                without_lobe_fallback(|| with_lobe_fallback(|| self.drawing_again(made, |s| s.rasterize_image(f, r, *part, Some(rect), paint))));
             lobe_fallback |= band_lobe_fallback;
             largest_repeat_charge = largest_repeat_charge.max(self.repeat_charge);
             (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = live;
@@ -1954,11 +1965,12 @@ impl Renderer {
         self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(extra_symbols);
         self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(extra_stacks);
         if let Some(rejection) = rejection {
-            (self.stats, self.image_left_out) = (stats, image_left_out);
+            (self.stats, self.image_left_out, self.made_drawn) = (stats, image_left_out, made);
             failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_images_left_out(pattern_images_left_out);
+            crate::made_art::restore_made_art_left_out(made_left_out);
             for (mark, before) in marks.into_iter().flatten() {
                 mark.set(before);
             }
@@ -2345,8 +2357,9 @@ impl Renderer {
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                         && g.contour().is_some()
                     {
-                        r.draw_contour(ctx, f, g, ig, rule, true);
+                        r.draw_contour(ctx, f, g, ig, rule, (true, true));
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
+                        r.count_painted(ctx, f.view, ig, true);
                         r.fill_effect_path(ctx, f, ig, rule);
                     }
                 });

@@ -31,6 +31,7 @@ mod clipped_art;
 mod images;
 pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
+pub(crate) use nodes::geom_key;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
@@ -169,9 +170,15 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
+            made_strokes: 0,
+            in_made_art: false,
+            made_drawn: 0,
+            made_art_omitted: false,
+            queued: 0,
+            queue_limit: super::made_art::QUEUE_LIMIT,
             fx_owner: None,
             live_root: None,
-            fx_geom: PtrMap::default(),
+            fx_geom: FrameCache::new(lru::FX_GEOM_BUDGET, 256),
             fx_stages: PtrMap::default(),
             fx_placement: None,
             fx_placed: None,
@@ -710,6 +717,9 @@ impl Renderer {
 
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
+        if std::mem::take(&mut self.made_art_omitted) {
+            self.clear_drawn_pixels();
+        }
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
@@ -718,6 +728,8 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        self.in_made_art = false;
+        self.count_made_art_again();
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
         self.repeat_levels = 0;
@@ -826,9 +838,7 @@ impl Renderer {
         if self.shadows.len() > 256 {
             self.shadows.retain(|_, e| recent(e.stamp));
         }
-        if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| recent(e.stamp));
-        }
+        self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
         }
@@ -892,6 +902,7 @@ impl Renderer {
         }
         (self.nested, self.backdrop, self.picture) = (0, None, None);
         self.clip_paths.clear();
+        self.count_made_art_again();
         if opts.trim && !f.doc.artboards.is_empty() {
             let mut clip = BezPath::new();
             for ab in &f.doc.artboards {
@@ -1309,6 +1320,7 @@ impl Renderer {
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
             (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
             r.clip_paths.clear();
+            r.count_made_art_again();
             let frame = Frame { ink, ..frame };
             if forced {
                 r.draw_forced_arc(&mut ctx, &frame, n);
@@ -1740,7 +1752,7 @@ fn reshapes(path: &Node) -> bool {
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.
-fn region_options(white: bool) -> RenderOptions {
+pub(crate) fn region_options(white: bool) -> RenderOptions {
     RenderOptions { background: white.then_some([255, 255, 255, 255]), skip_templates: true, ..Default::default() }
 }
 

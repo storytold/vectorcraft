@@ -712,13 +712,8 @@ impl Renderer {
         if items.iter().any(Option::is_some) {
             let bytes = available - remaining;
             self.measured_bytes += bytes;
-            self.measured_fx_geom.insert(
-                key,
-                (
-                    FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None, stamp: self.stamp },
-                    bytes,
-                ),
-            );
+            self.measured_fx_geom
+                .insert(key, (FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None }, bytes));
         }
         Some(bounds.map(|b| {
             let pad = crate::brush_fx::pad(symbols, a);
@@ -755,10 +750,9 @@ impl Renderer {
         let places = self.places_of(n);
         let mut cached = owner.or_else(|| places.as_ref().map(|p| p.stage.clone())).map(|o| {
             let key = Arc::as_ptr(&o) as usize;
-            let stamp = self.stamp;
             let found = match &places {
                 Some(places) => places.geom.take(),
-                None => self.fx_geom.remove(&key),
+                None => self.fx_geom.take(&key),
             };
             let e = match found {
                 Some(e) if Arc::ptr_eq(&e.node, &o) => {
@@ -769,7 +763,7 @@ impl Renderer {
                 }
                 _ => {
                     if let Some(e) = self.take_measured_fx_geom(&o, bp) {
-                        return (key, FxGeom { stamp, ..e });
+                        return (key, e);
                     }
                     let ((g, carry), lobe_fallback) = with_lobe_fallback(|| effected_path_carrying(f.symbols.document(), n, bp));
                     FxGeom {
@@ -779,11 +773,10 @@ impl Renderer {
                         items: vec![None; n.appearance.items.len()],
                         painted_bounds: None,
                         node: o,
-                        stamp,
                     }
                 }
             };
-            (key, FxGeom { stamp, ..e })
+            (key, e)
         });
         let (g, carried) = match &cached {
             Some((_, e)) => (e.g.clone(), e.carried.clone()),
@@ -799,7 +792,8 @@ impl Renderer {
                 places.geom.replace(Some(e));
             }
             (Some((key, e)), None) => {
-                self.fx_geom.insert(key, e);
+                let bytes = e.bytes();
+                self.fx_geom.insert(key, e, bytes, self.stamp);
             }
             (None, _) => {}
         }
@@ -1487,11 +1481,11 @@ impl Renderer {
             _ => None,
         };
         if snap.is_none() {
-            return self.draw_fx_art(ctx, f, a, art);
+            return self.drawing_made_art(|r| r.draw_fx_art(ctx, f, a, art));
         }
         let art = self.group_art(made_in, a, false, snap);
         let outer = std::mem::replace(&mut self.made_again, true);
-        self.draw_fx_art(ctx, f, a, &art);
+        self.drawing_made_art(|r| r.draw_fx_art(ctx, f, a, &art));
         self.made_again = outer;
     }
 
@@ -2431,6 +2425,7 @@ impl Renderer {
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
+        let made_start = self.made_drawn;
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
@@ -2455,10 +2450,10 @@ impl Renderer {
         });
         let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             let outer_casting = std::mem::replace(&mut r.fx_casting, true);
-            match plates {
+            r.drawing_again(made_start, |r| match plates {
                 Some(plates) => r.paint_on_plates(c, fr, plates, paint),
                 None => paint(r, c, fr),
-            }
+            });
             r.fx_casting = outer_casting;
         };
         let cast: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame) = &mut cast;
@@ -2516,7 +2511,7 @@ impl Renderer {
         }
         if let Some(f) = shadows_only {
             // Then those that the content paints below its art.
-            return paint(self, ctx, f);
+            return self.drawing_again(made_start, |r| paint(r, ctx, f));
         }
         // Discard grids recorded while drawing the content for shadows.
         content.set_seen_letters_grid(None);
@@ -2530,13 +2525,13 @@ impl Renderer {
             if blended {
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(blend_mode(content.blend)), None, None, None);
-                self.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint));
+                self.drawing_again(made_start, |r| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)));
                 ctx.pop_layer();
             } else {
-                self.pixel_content(ctx, f, content, rfx, paint);
+                self.drawing_again(made_start, |r| r.pixel_content(ctx, f, content, rfx, paint));
             }
         } else {
-            paint(self, ctx, f);
+            self.drawing_again(made_start, |r| paint(r, ctx, f));
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
@@ -2590,7 +2585,7 @@ impl Renderer {
                     }
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
                     let outer_casting = std::mem::replace(&mut r.fx_casting, true);
-                    paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr });
+                    r.drawing_again(made_start, |r| paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr }));
                     r.fx_casting = outer_casting;
                     if !*center {
                         c.pop_layer();
@@ -2631,12 +2626,12 @@ impl Renderer {
                     // to the same area, so it holds the same symbols.
                     Some(before) => {
                         let mask = Frame { opts, visible, ..*f };
-                        self.charge_with_last_draw(content, opts, before, |r| r.inside_layer(|r| paint(r, ctx, &mask)));
+                        self.charge_with_last_draw(content, opts, (made_start, before), |r| r.inside_layer(|r| paint(r, ctx, &mask)));
                     }
                     None => {
                         // What earlier effects painted comes from the image that the glow's source drew.
                         let outer_casting = std::mem::replace(&mut self.fx_casting, casting || painted);
-                        self.inside_layer(|r| paint(r, ctx, &Frame { opts, ..*f }));
+                        self.drawing_again(made_start, |r| r.inside_layer(|r| paint(r, ctx, &Frame { opts, ..*f })));
                         self.fx_casting = outer_casting;
                     }
                 }
