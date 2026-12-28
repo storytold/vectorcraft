@@ -1929,7 +1929,8 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
         }
     });
     assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
-    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    // The two shades each cover 32 of the ring's 64 retained pixels.
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 5 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
     assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
     assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
     assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
