@@ -1602,16 +1602,6 @@ fn box_cols(src: &[Px16], dst: &mut [Px16], w: usize, r: usize) {
     }
 }
 
-/// Box-blur `w`-wide rows of pixels in place with radius `r` along both axes.
-pub(super) fn box_blur(px: &mut [Px16], w: usize, r: usize) {
-    if r == 0 || w == 0 {
-        return;
-    }
-    let mut tmp = vec![[0u16; 4]; px.len()];
-    box_rows(px, &mut tmp, w, r);
-    box_cols(&tmp, px, w, r);
-}
-
 /// `p` with the share `side` (in 65536ths) of each of its neighbors `before` and `after`,
 /// transparent where there is none.
 fn near(p: &Px16, before: Option<&Px16>, after: Option<&Px16>, side: u64) -> Px16 {
