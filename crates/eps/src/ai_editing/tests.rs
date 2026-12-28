@@ -28322,6 +28322,30 @@ fn a_pattern_style_link_does_not_replace_the_paths_own_pattern_placement() {
     assert_eq!(linked_style(&back, &back.layers[0].children().unwrap()[0]), None);
 }
 
+#[test]
+fn a_pattern_whose_definition_name_is_shortened_keeps_its_style_link() {
+    let mut doc = Document::new(200.0, 100.0);
+    let long = "Dots with a long pattern definition name that needs shortening";
+    let dots = dot_pattern(&mut doc, long);
+    doc.patterns.push(dots);
+    let transform = Affine::translate((3.0, 4.0));
+    let appearance = Appearance::basic(patterned(long, transform), Paint::None, 0.0);
+    let mut style = vectorcraft_doc::GraphicStyle::new("Filled", appearance.clone());
+    style.id = 9;
+    doc.graphic_styles.push(style);
+    let mut path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), appearance);
+    path.extras_mut().graphic_style = Some(9);
+    put(&mut doc, path);
+
+    let back = read_back(&doc);
+    let object = &back.layers[0].children().unwrap()[0];
+    let Paint::Pattern { pattern, xf } = object.appearance.fill_paint() else { panic!("the linked path must still paint with its pattern") };
+    assert_ne!(pattern, long);
+    assert!(back.pattern(&pattern).is_some());
+    assert_eq!(xf, transform);
+    assert_eq!(linked_style(&back, object), Some("Filled"));
+}
+
 /// A path or compound path with no points writes nothing, with or without a style; a group with no
 /// members keeps its effects.
 #[test]

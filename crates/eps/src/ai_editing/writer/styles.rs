@@ -5658,6 +5658,9 @@ fn object_reads(
     let colors = in_document_colors(doc, &n.appearance);
     let mut expected = appearance_in_path_coords(&colors, node_closure(n));
     leave_out_brush_settings(&mut expected);
+    if let Some(patterns) = patterns {
+        rename_style_patterns(expected.to_mut(), patterns);
+    }
     let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
     let key = vectorcraft_effects::STROKE_BOUNDS;
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && read.appearance.effects.iter().any(measured) {
@@ -5708,13 +5711,7 @@ fn type_reads(doc: &Document, n: &Node, mut read: Appearance, patterns: Option<&
     }
     let mut expected = in_document_colors(doc, &n.appearance);
     if let Some(patterns) = patterns {
-        for item in &mut expected.to_mut().items {
-            if let Paint::Pattern { pattern, .. } = item.paint_mut()
-                && let Some(written) = patterns.names.get(pattern.as_str())
-            {
-                pattern.clone_from(written);
-            }
-        }
+        rename_style_patterns(expected.to_mut(), patterns);
     }
     // An untouched placement isn't in an appearance's data, so one that the written numbers move
     // by less than they are rounded to is compared as the object's.
@@ -5728,6 +5725,17 @@ fn type_reads(doc: &Document, n: &Node, mut read: Appearance, patterns: Option<&
         }
     }
     same_appearance(&read, &expected)
+}
+
+/// Use the definition names that the reader sees, including names shortened for the file.
+fn rename_style_patterns(appearance: &mut Appearance, patterns: &StylePatterns) {
+    for item in &mut appearance.items {
+        if let Paint::Pattern { pattern, .. } = item.paint_mut()
+            && let Some(written) = patterns.names.get(pattern.as_str())
+        {
+            pattern.clone_from(written);
+        }
+    }
 }
 
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
