@@ -110,7 +110,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 
 /// The art of a placed document that live evaluation gives as it is, its effects live. They follow
 /// the placement: raster effects as they follow a Transform effect, Transform and Twist effects with
-/// the art ([`follow_effects`]), and the distances of the other effects by its mean scale. Symbol
+/// the art ([`follow_effects`]), and the distances of the other effects by its mean scale. Plain
+/// paths whose effects cannot follow the placement are evaluated in the file's coordinates. Symbol
 /// instances stay live, except those that placing alone would draw differently
 /// ([`symbols_to_place`]): with a document, they become their art where [`LiveInstances`] can
 /// replace them. In art that another placed document shows, the effects also follow the Transform
@@ -138,12 +139,67 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         art
     };
     file.show_unsliced(&mut art);
+    let linear = file.xf.with_translation(Vec2::ZERO);
+    if resized && around == Later::NONE && linear.inverse().is_finite() && !same_linear(linear, Affine::scale(effect_scale(linear))) {
+        let source = doc.unwrap_or(&file.read.doc);
+        if let Some(materialized) = materialize_path_effects(&art, source, linear) {
+            art = materialized;
+        }
+    }
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
     if resized {
-        follow_placement(&mut art, file.xf.with_translation(Vec2::ZERO), around);
+        follow_placement(&mut art, linear, around);
     }
     Some(art)
+}
+
+/// Evaluate a simple path's own geometry before placement when moving its effect parameters
+/// cannot reproduce what the file draws. Use the ordinary path evaluator for bounds, paint and
+/// work accounting. Live sources and clipping paths keep their own evaluation order.
+pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine) -> Option<Node> {
+    if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || n.extras().mask.is_some() {
+        return None;
+    }
+    if matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. }) {
+        let mut visible = n.appearance.effects.iter().filter(|e| e.visible);
+        let effect = visible.next()?;
+        if visible.next().is_some()
+            || n.appearance.items.iter().any(|i| !i.effects().is_empty() || !matches!(i.paint(), Paint::Solid { .. } | Paint::None))
+            || vectorcraft_brush::has_brush(n)
+        {
+            return None;
+        }
+        if effect.id == TRANSFORM {
+            let seed = Some(n.id.0);
+            let original = crate::raster::transform_step(effect, seed)?;
+            let mut followed = effect.clone();
+            follow_transform_effect(&mut followed, linear, linear);
+            let placed = crate::raster::transform_step(&followed, seed)?;
+            if same_linear(linear * original * linear.inverse(), placed) {
+                return None;
+            }
+        } else if !matches!(effect.id.as_str(), "distort.freeDistort" | "distort.tweak") && !effect.id.starts_with("warp.") {
+            return None;
+        }
+        let mut art = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)).ok()??;
+        art.stand_in_for(n);
+        return Some(art);
+    }
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.appearance.effects.iter().any(|e| e.visible) {
+        return None;
+    }
+    let children = n.children()?;
+    let clip = n.clipping_path_index();
+    let mut changed = None;
+    for (i, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
+        if let Some(art) = materialize_path_effects(c, doc, linear) {
+            changed.get_or_insert_with(|| children.clone())[i] = Arc::new(art);
+        }
+    }
+    let mut out = n.clone();
+    *out.children_mut()? = changed?;
+    Some(out)
 }
 
 /// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. Art that
