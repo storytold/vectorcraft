@@ -2361,8 +2361,8 @@ const MAX_LOOK_PAIRS: usize = 4_000_000;
 pub const MAX_FILE_LOOK_PAIRS: usize = 16 * MAX_LOOK_PAIRS;
 
 /// Measure the shown Warps and Twists on path or compound path `object`, whose `appearance` paints a
-/// stroke, from the bounds with the strokes where that puts its outline closer to the points of its
-/// drawn look `look` ([`vectorcraft_effects::STROKE_BOUNDS`]). The points of the look's `copies`, on
+/// stroke, from the bounds with the strokes where that puts its outline and the edges of its strokes
+/// closer to the points of its drawn look `look` ([`vectorcraft_effects::STROKE_BOUNDS`]). The points of the look's `copies`, on
 /// `%_` lines, are left out. The effects stay as they are where the look has no points, where a fill or
 /// stroke has an effect of its own that gives it another outline, and where either outline is too
 /// detailed ([`MAX_LOOK_PAIRS`]) or needs more distances than are `left`, which they are taken from.
@@ -2390,7 +2390,19 @@ pub fn measure_with_strokes(object: &Node, appearance: &mut Appearance, look: &N
     if points.is_empty() {
         return;
     }
-    // The sum of the distances from the look's points to the outline that `appearance` draws.
+    // How far the edges of the strokes are from the outline: a look can hold a stroke as its filled outline.
+    let edges: Vec<f64> = appearance
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
+                Some(if s.align == vectorcraft_doc::StrokeAlign::Center { s.width / 2.0 } else { s.width })
+            }
+            _ => None,
+        })
+        .collect();
+    // The sum of the distances from the look's points to the outline that `appearance` draws, or to the
+    // edges of its strokes.
     let mut away = |appearance: &Appearance| {
         use kurbo::{ParamCurve, ParamCurveNearest};
         let mut n = object.clone();
@@ -2412,7 +2424,10 @@ pub fn measure_with_strokes(object: &Node, appearance: &mut Appearance, look: &N
             }
         }
         *left = left.saturating_sub(lines.len().saturating_mul(points.len()));
-        let nearest = |p: &kurbo::Point| lines.iter().map(|l| l.nearest(*p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+        let nearest = |p: &kurbo::Point| {
+            let from = lines.iter().map(|l| l.nearest(*p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+            edges.iter().map(|edge| (from - edge).abs()).fold(from, f64::min)
+        };
         Some(points.iter().map(nearest).sum::<f64>()).filter(|sum| sum.is_finite())
     };
     let mut stroked = appearance.clone();
