@@ -193,13 +193,63 @@ fn read_drawing(
         Source::Borrowed(_) | Source::Shared(_) if !portion.is_checked() => whole(file.head(), limits).map_err(ReadError::File),
         _ => parts(&InParts { file, memory: portion.is_checked().then(MemoryCheck::default) }, limits),
     };
-    read.map_err(|e| match e {
+    read.map_err(|e| read_error(e, portion, refused))
+}
+
+/// The import's error for `e`: the memory error where memory ran out or gave the drawing smaller limits, and
+/// `refused`'s for a drawing that can't be read.
+fn read_error(e: ReadError, portion: Portion, refused: fn(craft_cdr::Error) -> EngineError) -> EngineError {
+    match e {
         ReadError::Source(e) if e.kind() == std::io::ErrorKind::OutOfMemory => SourceError::Memory.into(),
         ReadError::Source(e) => SourceError::from(e).into(),
         // With more free memory the drawing would have got more, but no more members.
         ReadError::File(craft_cdr::Error::Limit(what)) if portion.short && what != MEMBERS_LIMIT => SourceError::Memory.into(),
         ReadError::File(why) => refused(why),
-    })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn read_errors_distinguish_memory_from_file_limits() {
+    use std::io::{Error, ErrorKind};
+
+    let refused = |why: craft_cdr::Error| err(format!("drawing refused ({why})"));
+    let memory = SourceError::Memory.to_string();
+    let mut portion = Portion::default();
+    for short in [false, true] {
+        portion.short = short;
+        for e in [Error::other(SourceError::Memory), Error::from(ErrorKind::OutOfMemory)] {
+            assert_eq!(read_error(ReadError::Source(e), portion, refused).to_string(), memory);
+        }
+        for what in ["inflated size", MEMBERS_LIMIT] {
+            let limit = craft_cdr::Error::Limit(what);
+            let expected = if short && what == "inflated size" { memory.clone() } else { refused(limit).to_string() };
+            let got = read_error(ReadError::File(craft_cdr::Error::Limit(what)), portion, refused);
+            assert_eq!(got.to_string(), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_reader_reports_the_package_member_limit() {
+    use craft_cdr::synth;
+
+    let package = synth::sample_file(1400, false);
+    let read = craft_cdr::read(&package, Limits { members: 0, ..Limits::default() });
+    assert!(matches!(read, Err(craft_cdr::Error::Limit(MEMBERS_LIMIT))));
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn a_read_in_parts_fails_when_the_memory_check_is_due() {
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    let memory = MemoryCheck::default();
+    memory.take(portion::CHECK_BYTES - 1, 0).unwrap();
+    let parts = InParts { file: Source::Borrowed(b"x"), memory: Some(memory) };
+    let got = with_free(Some(SPARE_MEMORY - 1), None, || parts.read_at(0, &mut [0]));
+    assert!(matches!(got.map_err(SourceError::from), Err(SourceError::Memory)));
 }
 
 /// [`import_from`] of a file in memory.
@@ -339,8 +389,9 @@ fn may_have_left_more_out(portion: Portion, warnings: &[Warning], b: &shapes::Bu
             || b.notes.contains(&Warning::TooDeep)
             || b.text_straightened
             || b.bitmaps_left_out > 0
+            || b.recolored_cut
             || b.pattern_art_left == 0
-            || doc.patterns.len() >= b.chunks.count(tiles::MAX_PATTERNS))
+            || doc.patterns.len().max(b.patterns.len()) >= b.chunks.count(tiles::MAX_PATTERNS))
 }
 
 #[cfg(test)]
@@ -374,6 +425,16 @@ fn a_drawing_short_on_chunks_warns_when_it_may_have_left_more_out() {
     assert!(may_have_left_more_out(portion, &[], &b, &doc));
     b.pattern_art_left = 1;
     doc.patterns.push(pattern);
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    doc.patterns.truncate(max_patterns - 1);
+    let raster = Arc::new(cd::Raster { width: 2, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None });
+    b.patterns.extend((0..max_patterns).map(|at| ((at, [None, None], [0, 0]), (Arc::clone(&raster), None))));
+    assert!(may_have_left_more_out(portion, &[], &b, &doc));
+    b.patterns.clear();
+    b.recolored_left = 1;
+    assert!(b.stored_bitmap(&raster, [Some([0; 3]), None]).is_some());
+    assert!(!may_have_left_more_out(portion, &[], &b, &doc));
+    assert!(b.stored_bitmap(&raster, [Some([255; 3]), None]).is_none());
     assert!(may_have_left_more_out(portion, &[], &b, &doc));
 }
 

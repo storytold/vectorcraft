@@ -19,6 +19,7 @@ pub(super) const CHECK_BYTES: u64 = 16 << 20;
 /// The chunks that a drawing gets the import limits for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Portion {
+    /// The chunks the drawing gets limits for, which can be fewer than the file has.
     pub(super) chunks: Chunks,
     /// The free memory has room for fewer chunks than the file has.
     pub(super) short: bool,
@@ -32,7 +33,10 @@ impl Portion {
     /// the free memory.
     pub(super) fn of(len: u64, chunk_bytes: u64) -> Result<Self, SourceError> {
         let chunks = Chunks::of(len, chunk_bytes).most(1);
-        let Some(free) = free_memory().filter(|_| chunks > 1) else { return Ok(Self::default()) };
+        if chunks == 1 {
+            return Ok(Self::default());
+        }
+        let Some(free) = free_memory() else { return Ok(Self::default()) };
         let input = (len > Limits::default().input as u64).then_some(len);
         if input.is_some() {
             need_memory(len)?;
@@ -103,7 +107,8 @@ impl MemoryCheck {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
 mod tests {
     use vectorcraft_doc::source::with_free;
 

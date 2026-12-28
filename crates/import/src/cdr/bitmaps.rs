@@ -90,10 +90,15 @@ impl Builder {
             return found.clone();
         }
         let again = !self.bitmaps_seen.insert(at);
+        let pixels = u64::from(r.width) * u64::from(r.height);
         if again {
-            self.recolored_left = self.recolored_left.checked_sub(u64::from(r.width) * u64::from(r.height))?;
+            let Some(left) = self.recolored_left.checked_sub(pixels) else {
+                self.recolored_cut = true;
+                return None;
+            };
+            self.recolored_left = left;
         }
-        if !self.has_memory_for_pixels(u64::from(r.width) * u64::from(r.height)) {
+        if !self.has_memory_for_pixels(pixels) {
             return None;
         }
         let found = raster(r, colors).ok().map(|RasterImage { key, blob, width, height, .. }| {

@@ -88,6 +88,8 @@ pub(super) struct Builder {
     /// How many pixels of 1-bit bitmaps may still be stored again in other colors
     /// ([`super::bitmaps::MAX_RECOLORED_PIXELS`] at the start).
     pub(super) recolored_left: u64,
+    /// A bitmap in new colors was left out because its pixels did not fit in `recolored_left`.
+    pub(super) recolored_cut: bool,
     /// The pattern swatches already made for fills of tiles.
     pub(super) patterns: super::tiles::Made,
     /// The pattern swatches already made for vector pattern fills.
@@ -176,6 +178,7 @@ impl Builder {
             bitmaps: HashMap::new(),
             bitmaps_seen: HashSet::new(),
             recolored_left: chunks.most(super::bitmaps::MAX_RECOLORED_PIXELS),
+            recolored_cut: false,
             patterns: HashMap::new(),
             vector_patterns: HashMap::new(),
             pattern_drawings: HashMap::new(),
@@ -277,6 +280,9 @@ impl Builder {
     }
 
     fn objects_at(&mut self, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Vec<Arc<Node>> {
+        if self.no_memory {
+            return Vec::new();
+        }
         if depth > MAX_DEPTH {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
@@ -955,7 +961,15 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
+            let (doc, warnings, _) = super::super::build(
+                &d,
+                super::super::Portion::default(),
+                super::super::note,
+                super::super::PAGES_CUT,
+                super::super::BITMAPS_CUT,
+                None,
+            )
+            .unwrap();
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;

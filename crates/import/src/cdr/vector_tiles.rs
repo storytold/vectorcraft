@@ -567,19 +567,25 @@ pub(super) mod tests {
     /// enough are left out with the warning, and one whose swatch is made still opens.
     #[test]
     fn fills_past_a_limit_are_left_out() {
+        use vectorcraft_doc::source::Chunks;
+
         let t = tiles();
         let other = showing(&t, [0.0, 0.0, 36.0, 36.0]);
         let one = crate::cdr::copy_cost(&t.objects);
-        // The swatches made before the fill, the art they leave room for, and whether it opens.
-        let rows: [(usize, usize, &cd::VectorTiles, bool); _] = [
-            (MAX_PATTERNS - 1, one, &other, true),
-            (MAX_PATTERNS, one, &other, false),
-            (1, one - 1, &other, false),
-            (1, one, &showing(&t, [0.0, 0.0, 1e-3, 36.0]), false),
-            (1, one, &showing(&t, [0.0, 0.0, f64::INFINITY, 36.0]), false),
+        // The chunks, the swatches made before the fill, the room for art, the fill and whether it opens.
+        let rows = [
+            (1, MAX_PATTERNS - 1, one, &other, true),
+            (1, MAX_PATTERNS, one, &other, false),
+            #[cfg(not(target_family = "wasm"))]
+            (2, MAX_PATTERNS, one, &other, true),
+            #[cfg(not(target_family = "wasm"))]
+            (2, 2 * MAX_PATTERNS, one, &other, false),
+            (1, 1, one - 1, &other, false),
+            (1, 1, one, &showing(&t, [0.0, 0.0, 1e-3, 36.0]), false),
+            (1, 1, one, &showing(&t, [0.0, 0.0, f64::INFINITY, 36.0]), false),
         ];
-        for (made, art_left, fill, opens) in rows {
-            let mut b = Builder::new();
+        for (chunks, made, art_left, fill, opens) in rows {
+            let mut b = Builder::in_chunks(Chunks::of(chunks, 1));
             placed(&mut b, &t, Affine::FLIP_Y);
             let def = b.doc.patterns[0].clone();
             b.doc.patterns.resize(made, def);

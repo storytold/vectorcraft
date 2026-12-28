@@ -460,6 +460,14 @@ mod tests {
         assert!(b.tile_fill(&picture, Affine::IDENTITY, AREA).is_some());
         assert_eq!(b.notes, [Warning::UnsupportedFills]);
         assert_eq!(b.doc.patterns.len(), MAX_PATTERNS);
+
+        #[cfg(not(target_family = "wasm"))]
+        for (made, opens) in [(MAX_PATTERNS, true), (2 * MAX_PATTERNS, false)] {
+            let mut two = Builder::in_chunks(vectorcraft_doc::source::Chunks::of(2, 1));
+            two.doc.patterns.resize(made, PatternDef::new("Tile", vec![]));
+            assert_eq!(two.tile_fill(&picture, Affine::IDENTITY, AREA).is_some(), opens);
+            assert_eq!(two.doc.patterns.len(), made + usize::from(opens));
+        }
     }
 
     /// A swatch uses an image when its paths need too many anchors. A swatch that exceeds the

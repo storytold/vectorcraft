@@ -24887,13 +24887,18 @@ damaged parts or parts past the import limits were left out. The limits on what 
 all hold for each 64 MB of the file, so a larger file gets them once for each 64 MB. Among them are 1,000,000 objects and
 16,000,000 path points read, 4,194,304 objects and 33,554,432 anchor points made (10,000 of those objects are reserved
 for layers), 1 GB of decompressed data, 512 MB of bitmap pixels, 100,000 guides, 4,096 pattern swatches, and the
-limits above on arrowheads and on the paths of text. The limits on one image, the nesting of groups, the pages, the layers and the spot colors stay the same for
-a file of any size. When the free memory has no room for 2 GB for each 64 MB of the file, the file gets the limits
-of as many parts as fit, and a warning says so if parts were left out. A file of more than 512 MB opens when it fits in
-the free memory with 512 MB to spare, and is refused with an error that names the memory when it doesn't. An import that
-runs out of memory fails with the same error. Where the free memory can't be read, and in the web app, the limits hold
-for the whole file: at most 512 MB, or 256 MB, 524,288 objects and 4,194,304 anchor points on the web. A drawing with
-more objects or anchor points than a saved VectorCraft file opens with has a warning. Drawings of versions after 27 are refused with a message, and so
+limits above on arrowheads and on the paths of text. The limits on the nesting of groups, the pages, the layers and the
+spot colors stay the same for a file of any size. The file gets the limits of as many parts as fit in free memory at
+2 GB per part after setting aside a 512 MB reserve. It always gets the limits of at least one part, and a warning says
+when fewer parts fit and more of the drawing may have been left out. With more free memory, more parts can fit and
+the total limit on bitmap pixels grows. On computers where the app gives a larger raster allowance, a long enough
+file can also get a higher limit on bitmap pixels, including for one image. A file of more than 512 MB opens when
+it fits in the free memory with 512 MB to spare, and is refused with an error that names the memory when it doesn't.
+An import that runs out of memory fails with the same error. Where the free memory can't be read, and in the web app,
+the limits hold for the whole file.
+On the web, the file itself is limited to 256 MB, decompressed data to 512 MB and bitmap pixels to 256 MB. The web
+app can make up to 524,288 objects and 4,194,304 anchor points. A drawing with more objects or anchor points than
+a saved VectorCraft file opens with has a warning. Drawings of versions after 27 are refused with a message, and so
 are packages that are encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
