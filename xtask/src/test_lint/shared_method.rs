@@ -694,7 +694,7 @@ fn declares_value(m: &[u8], name: &str, own: usize) -> bool {
     let before = m[..own].trim_ascii_end();
     let after = m[own + name.len()..].trim_ascii_start();
     // The `const` of a generic parameter (`fn rows<const N: usize>`) declares nothing around its item.
-    let is_const = ends_with_word(before, "const") &&!matches!(before[..before.len() - "const".len()].trim_ascii_end().last(), Some(b'<' | b','));
+    let is_const = ends_with_word(before, "const") && !matches!(before[..before.len() - "const".len()].trim_ascii_end().last(), Some(b'<' | b','));
     ends_with_word(before, "fn")
         || after.starts_with(b":")
             && (is_const
