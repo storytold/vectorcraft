@@ -1102,7 +1102,7 @@ fn a_flattened_layer_keeps_its_hidden_objects_and_guides() {
         let kept = node(&s, inside[1]);
         assert_eq!((kept.is_layer(), kept.visible, kept.opacity, kept.clips()), (true, false, 0.5, clip), "clip {clip}");
         if clip {
-            let path = &kept.children().unwrap()[0];
+            let path = kept.clipping_path().unwrap();
             assert!(path.is_clipping_path());
             assert!(matches!(path.kind, NodeKind::Path { rule: craft_geom::FillRule::EvenOdd, .. }), "the fill rule of the clipping path");
         }

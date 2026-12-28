@@ -6,8 +6,8 @@
 
 use super::memo::Recent;
 use super::{
-    arm_end, block_arm_end, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds, pattern_places, skip_turbofish,
-    skip_ws, split_args, statement_end, words,
+    arm_end, block_arm_end, closure_body_start, enclosing_open, is_ident, let_body, let_pattern_end, loop_body, matching, pattern_binds,
+    pattern_places, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -278,7 +278,8 @@ fn closures(body: &[u8]) -> Vec<Closure> {
             continue;
         }
         count_read();
-        let from = skip_ws(body, close + 1);
+        // A `,` of the return type (`|n| -> Result<u8, E> { … }`) does not end the closure.
+        let from = closure_body_start(body, close, body.len());
         let end = match body.get(from) {
             Some(b'{') => matching(body, from),
             _ => expression_end(body, from),
@@ -338,6 +339,16 @@ mod tests {
             assert_eq!(inner_binding(body, &format!("d{n}"), place("d")), bound(format!("|d{n}|")));
         }
         assert_eq!(READ.get(), 10 * 5, "a `let`, a `for`, two arms and a closure in each function, once each");
+    }
+
+    #[test]
+    fn a_parameter_reaches_the_body_after_a_return_type() {
+        for returns in ["", " -> u8", " -> Result<u8, E>", " -> Row<{ 3 }>"] {
+            let body = format!("each(|n|{returns} {{ use_it(n) }}, n);");
+            let place = |text: &str| body.find(text).unwrap() + text.len();
+            assert_eq!(inner_binding(body.as_bytes(), "n", place("use_it(")), Some("each(".len()), "{returns}");
+            assert_eq!(inner_binding(body.as_bytes(), "n", place("}, ")), None, "{returns}");
+        }
     }
 
     /// A lookup in another text of the same length does not find the binders of the first one, also

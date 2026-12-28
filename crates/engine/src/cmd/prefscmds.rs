@@ -243,6 +243,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
     p!("showClippedArtInIsolation", "General", "Options", "Show Clipped Art in Isolation Mode", bool),
+    p!(
+        "isolateActiveLayerWhenNothingSelected",
+        "General",
+        "Options",
+        "Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected",
+        bool
+    ),
     p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
@@ -590,6 +597,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
+    p!("windowPanelsInOneList", "User Interface", "Menus", "Show All Panels in One List", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),

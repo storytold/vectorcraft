@@ -65,11 +65,15 @@ fn master_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
     Text::new(tr("Draw glyphs for other point sizes. The font gets an optical size axis from the smallest to the largest size.")).show(ui);
     changed |= captioned_number(ui, tr("Size of the regular drawings (pt)"), &mut studio.features.optical_size, OPTICAL_SIZES);
     let fields = &mut studio.optical_masters.master;
-    captioned_number(ui, tr("Master weight"), &mut fields.weight, 400..=900);
-    captioned_number(ui, tr("Master size (pt)"), &mut fields.optical_size, OPTICAL_SIZES);
-    let caption = tr("Master rules at this weight and size (A=B)");
-    Text::new(caption).show(ui);
-    let rules = TextField::new(caption, Bind::bound(&mut fields.rules)).limit(None).escape_keeps().show(ui).response.id;
+    field_pair(ui, "optical-master", |ui| {
+        field_cell(ui, "weight", |ui| {
+            captioned_number(ui, tr("Master weight"), &mut fields.weight, 400..=900);
+        });
+        field_cell(ui, "size", |ui| {
+            captioned_number(ui, tr("Master size (pt)"), &mut fields.optical_size, OPTICAL_SIZES);
+        });
+    });
+    let (rules, _) = wide_text(ui, tr("Master rules at this weight and size (A=B)"), 1, &mut fields.rules);
     if Button::new(tr("Set master")).enabled(!fields.rules.trim().is_empty()).show(ui).clicked() {
         let master = LocationMaster { rules: fields.rules.trim().to_owned(), ..fields.clone() };
         let before = studio.features.location_masters.clone();
@@ -91,8 +95,7 @@ fn master_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
     control_list(ui, "optical-masters", 170., |ui, view| {
         for (index, master) in masters.iter().enumerate() {
             let place = place(master.weight, master.optical_size);
-            list_row(ui, (master.weight, master.optical_size), |ui| {
-                Text::new(format!("{place} · {}", master.rules)).show(ui);
+            button_row(ui, (master.weight, master.optical_size), &format!("{place} · {}", master.rules), |ui| {
                 let button = Button::new(format!("{} {place}", tr("Edit master"))).painted(tr("Edit master")).show(ui);
                 reveal_in_list(&button, view);
                 if button.clicked() {
@@ -130,11 +133,15 @@ fn instance_fields(ui: &mut egui::Ui, studio: &mut Studio, rules: egui::Id, lang
     let mut changed = false;
     Text::new(tr("Named instances at a size")).show(ui);
     let fields = &mut studio.optical_masters.instance;
-    captioned_number(ui, tr("Instance weight"), &mut fields.weight, 400..=900);
-    captioned_number(ui, tr("Instance size (pt)"), &mut fields.optical_size, OPTICAL_SIZES);
-    let caption = tr("Instance name");
-    Text::new(caption).show(ui);
-    let name = TextField::new(caption, Bind::bound(&mut fields.name)).limit(None).escape_keeps().show(ui).response.id;
+    field_pair(ui, "optical-instance", |ui| {
+        field_cell(ui, "weight", |ui| {
+            captioned_number(ui, tr("Instance weight"), &mut fields.weight, 400..=900);
+        });
+        field_cell(ui, "size", |ui| {
+            captioned_number(ui, tr("Instance size (pt)"), &mut fields.optical_size, OPTICAL_SIZES);
+        });
+    });
+    let (name, _) = wide_text(ui, tr("Instance name"), 1, &mut fields.name);
     if Button::new(tr("Set named instance")).enabled(!fields.name.trim().is_empty()).show(ui).clicked() {
         let instance = LocationInstance { name: fields.name.trim().to_owned(), ..fields.clone() };
         let before = studio.features.location_instances.clone();
@@ -156,8 +163,7 @@ fn instance_fields(ui: &mut egui::Ui, studio: &mut Studio, rules: egui::Id, lang
     control_list(ui, "optical-instances", 170., |ui, view| {
         for (index, instance) in instances.iter().enumerate() {
             let label = format!("{} {}", place(instance.weight, instance.optical_size), instance.name);
-            list_row(ui, (instance.weight, instance.optical_size), |ui| {
-                Text::new(label.clone()).show(ui);
+            button_row(ui, (instance.weight, instance.optical_size), &label, |ui| {
                 let button = Button::new(format!("{} {label}", tr("Remove instance"))).painted(tr("Remove instance")).show(ui);
                 reveal_in_list(&button, view);
                 if button.clicked() {

@@ -50,6 +50,8 @@
 //!   its name holds the text typed, it is one of the object kinds ticked under By Object and it is
 //!   in one of the states ticked under By Layer (a section with nothing ticked takes every row), or
 //!   when a row inside it stays. Neither changes the document, its open rows or the selection.
+//! - Show Opacity in the ≡ menu (`ui.layers.showOpacity`, off by default) adds an Opacity slider and field under
+//!   Search All, for the highlighted rows ([`opacity`]).
 //!
 //! While an opacity mask is edited the panel lists only its art, under an `<Opacity Mask>` entry.
 //!
@@ -78,6 +80,8 @@ use vectorcraft_ui_dialogs::panels::layers::cells;
 use vectorcraft_ui_dialogs::panels::layers::controls;
 use vectorcraft_ui_dialogs::panels::layers::model;
 mod hand_over;
+mod opacity;
+pub(crate) use opacity::opacity_points;
 mod rows;
 use vectorcraft_ui_dialogs::panels::layers::thumbs;
 
@@ -123,6 +127,8 @@ pub struct LayersUi {
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
     rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
+    /// What the Opacity control showed last, while Show Opacity is on.
+    opacity: Option<opacity::Shown>,
 }
 
 impl Default for LayersUi {
@@ -130,7 +136,17 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), handed: None, sweep: None, rows: None }
+        Self {
+            filter,
+            rename: None,
+            focused: false,
+            target_anchor: None,
+            art_anchors: HashMap::new(),
+            handed: None,
+            sweep: None,
+            rows: None,
+            opacity: None,
+        }
     }
 }
 
@@ -172,6 +188,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     thumbnails.hold(app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy());
     let settings = app.ui.layers_panel.settings();
     refresh_rows(app);
+    let opacity = opacity::shown(app);
+    let header = opacity.as_ref().map(|shown| opacity::header(ui, &mut filter, shown, &shown.edit_target(app)));
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
     let names_too = app.session.prefs.arrow_keys_nudge_after_layers_click;
@@ -184,6 +202,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .thumbnails(&thumbnails, &source)
         .filter(Bind::bound(&mut filter))
         .filter_types([FilterBy::Objects])
+        // With the Opacity control the header holds the filter bar, so that the control is under it.
+        .filter_bar(header.is_none())
+        .external_filter_search_focused(header.as_ref().is_some_and(|header| header.search_focused))
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
         .hidden_eye_box(false)
@@ -244,7 +265,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
-    let rect = output.response.rect;
+    let rect = header.as_ref().map_or(output.response.rect, |header| header.rect.union(output.response.rect));
     hand_over::shown(app, ctx, rect);
     // A click on a circle or a square counts once its command has run: one refused (a locked row) selects nothing.
     let (row_click, cell_click) = if target.is_some() || art.is_some() { (None, click) } else { (click, None) };
@@ -257,6 +278,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(st) = app.session.active_mut() {
             st.layers_reveal = pending;
         }
+    }
+    // Before the rows' events: a press on a row that ends the typing of a value picks other rows.
+    if let (Some(shown), Some(edits)) = (&opacity, header.and_then(|header| header.edits)) {
+        opacity::apply(app, shown, &edits);
     }
     rows::apply(app, output.events);
     let cell_row = art_click.or(target_click).map(|(id, _)| id);

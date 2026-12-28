@@ -134,6 +134,23 @@ fn menu_command(app: &VectorcraftApp, command: &str) -> CommandRef {
     row.expect("the panel menu has the command")
 }
 
+/// Show Opacity is checked while it is on and is kept with the UI state.
+#[test]
+fn show_opacity_is_checked_and_kept_with_the_ui_state() {
+    let (mut app, _, _) = two_rects();
+    app.run("ui.layers.showOpacity", json!({"on": true})).unwrap();
+    let row = menu_command(&app, "ui.layers.showOpacity");
+    assert_eq!(row.params, json!({"on": false}));
+    assert_eq!(menu_states(&app).get(&row).unwrap().is_checked(), Some(true));
+
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+    assert!(back.layers_panel.show_opacity);
+    assert_eq!(saved["layers_panel"].as_object_mut().unwrap().remove("showOpacity"), Some(json!(true)));
+    let old: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert!(!old.layers_panel.show_opacity, "options saved without it");
+}
+
 /// Presses the footer's Locate: runs the command its pick gives.
 fn footer_locate(app: &mut VectorcraftApp) {
     let (id, params) = controls::footer_pick(&doc_layers(app), controls::LOCATE, Mods::NONE).expect("Locate runs a command");

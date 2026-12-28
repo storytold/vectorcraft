@@ -100,6 +100,34 @@ fn the_entries_of_a_saved_list_that_can_be_read_are_kept_and_the_others_are_name
     assert_eq!(unread, expected);
 }
 
+/// A group of options saved as a list of its fields in order, and a choice saved as an object of one key, are values
+/// of the wrong type too, alone or in a list or a group.
+#[test]
+fn saved_options_in_a_list_and_choices_in_an_object_are_not_read() {
+    let mut saved = json!({"keyboardIncrement": 7, "printPresets": [{"name": "Proof"}]});
+    let (expected, _) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(expected.print_presets.len(), 1);
+    for (key, value) in [
+        ("pathfinder", json!([0.5, true])),
+        ("pluginInstructionBudget", json!({"large": null})),
+        ("transparencyGridSize", json!({"large": null})),
+        ("printPresets", json!([{"name": "Proof"}, ["Lost"]])),
+    ] {
+        saved[key] = value;
+    }
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs, expected);
+    unread.sort_unstable();
+    let left_out = |key: &str, entries: &[&str]| UnreadPreference { key: key.into(), entries: entries.iter().map(|e| (*e).into()).collect() };
+    let named = [
+        left_out("pathfinder", &[]),
+        left_out("pluginInstructionBudget", &[]),
+        left_out("printPresets", &["#2"]),
+        left_out("transparencyGridSize", &[]),
+    ];
+    assert_eq!(unread, named);
+}
+
 /// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
 #[test]
 fn a_saved_version_that_cannot_be_read_updates_no_setting() {

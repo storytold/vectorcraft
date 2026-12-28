@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
+use std::ops::Range;
 use std::rc::Rc;
 
 use flate2::read::ZlibDecoder;
@@ -207,17 +208,22 @@ fn unsupported(n: &str) -> Error {
     format!("unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI").into()
 }
 
-fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+fn inflate(data: impl Read, max: usize) -> Result<Vec<u8>, Error> {
     let mut dec = ZlibDecoder::new(data);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = match dec.read(&mut buf) {
             Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 return Err("the FreeHand file is cut off in its compressed data".into());
             }
-            Err(_) => return Err("the FreeHand file's compressed data is damaged".into()),
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) => {
+                return Err("the FreeHand file's compressed data is damaged".into());
+            }
+            // The file itself could not be read.
+            Err(e) => return Err(e.to_string().into()),
         };
         if n == 0 {
             break;
@@ -259,6 +265,17 @@ pub fn has_drawing_structure(bytes: &[u8]) -> bool {
 /// probe stops inside the block, dictionary or type list. Do not read on to find out.
 pub fn may_be_drawing(prefix: &[u8]) -> bool {
     drawing_structure(prefix) != Structure::Invalid
+}
+
+/// Whether `prefix` starts with a chunk, as a wrapped drawing does. The drawing's own chunk can come
+/// after the end of `prefix`, so a prefix can show another format that only the whole file rules out.
+pub fn may_wrap_drawing(prefix: &[u8]) -> bool {
+    match without_macbinary(prefix) {
+        // A long chunk gives its length in four bytes.
+        [0x1C, _, _, 0x80, size, ..] => *size == 4,
+        [first, ..] => *first == 0x1C,
+        [] => false,
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -316,19 +333,38 @@ fn drawing_structure(bytes: &[u8]) -> Structure {
     Structure::Complete
 }
 
-pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
-    if bytes.is_empty() {
+/// What the header says about the drawing and where its parts are in the file.
+struct Header {
+    /// The product version, 8 to 11.
+    version: u16,
+    /// The record stream as the file stores it.
+    stored: Range<usize>,
+    /// Where the dictionary and the record list, which follow the stream, end at the latest.
+    end: usize,
+}
+
+/// Whether `head`, the first bytes of a file, reaches past the drawing's header.
+fn holds_header(head: &[u8]) -> bool {
+    let bytes = without_macbinary(head);
+    locate(bytes).is_some_and(|(start, _)| bytes.len() - start >= 12)
+}
+
+/// The header of a file of `len` bytes. `head` is the whole file, or its first bytes when they
+/// reach past the header ([`holds_header`]).
+fn header(head: &[u8], len: usize, limits: &Limits) -> Result<Header, Error> {
+    if len == 0 {
         return Err("the FreeHand file is empty".into());
     }
-    if bytes.len() > limits.max_input {
+    if len > limits.max_input {
         return Err("the FreeHand file is larger than can be read".into());
     }
-    let bytes = without_macbinary(bytes);
+    let fork = macbinary::data_fork_range(head, len).unwrap_or(0..len);
+    let bytes = without_macbinary(head);
     if bytes.starts_with(b"ALDUS LZW") {
         return Err(unsupported("1"));
     }
-    let Some((start, _)) = locate(bytes).filter(|&(pos, len)| len <= bytes.len() - pos) else {
-        if product_text(bytes) || bytes.len() < 4 {
+    let Some((start, _)) = locate(bytes).filter(|&(pos, payload)| payload <= fork.len() - pos) else {
+        if product_text(bytes) || fork.len() < 4 {
             return Err("the FreeHand file is cut off in the header".into());
         }
         return Err("not a FreeHand file".into());
@@ -355,10 +391,17 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     if data_len > limits.max_input {
         return Err("the FreeHand file is larger than can be read".into());
     }
-    if file.len() < data_len {
+    let start = fork.start + start;
+    if fork.end - start < data_len {
         return Err("the FreeHand file's data block runs past the end of the file".into());
     }
-    let payload = file.get(12..data_len).ok_or_else(|| Error::new("the FreeHand file is cut off in the header"))?;
+    Ok(Header { version, stored: start + 12..start + data_len, end: fork.end })
+}
+
+/// The drawing in `bytes`, a whole file.
+pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
+    let Header { version, stored, end } = header(bytes, bytes.len(), limits)?;
+    let payload = bytes.get(stored.clone()).ok_or_else(|| Error::new("the FreeHand file is cut off in the header"))?;
     // Version 9 and later store zlib here. Older files store the records raw, so the
     // payload slice is the stream: nothing is copied before the records are parsed.
     let max_stream = limits.stream_limit(payload.len());
@@ -366,8 +409,84 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     if inflated.is_none() && payload.len() > max_stream {
         return Err("the FreeHand file decompresses past the safety limit".into());
     }
-    let tail_bytes = file.get(data_len..).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
-    let mut tail = Cur::phased(tail_bytes, Phase::Dict);
+    let tail = bytes.get(stored.end..end).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
+    let types = record_types(tail, version, limits)?;
+    let body = match &inflated {
+        Some(stream) => Cur::shared(stream),
+        None => Cur::new(payload),
+    };
+    parse(body, types, version, limits)
+}
+
+/// [`open`] of a file of `len` bytes that starts with `head`, whose bytes from an offset on `from`
+/// reads. The compressed stream is decompressed as it is read, so it is never held beside the
+/// records. A file whose header is past `head` is read whole.
+pub(crate) fn open_parts<R: Read>(head: &[u8], len: usize, from: impl Fn(u64) -> R, limits: &Limits) -> Result<RawFile, Error> {
+    if len > limits.max_input {
+        return Err("the FreeHand file is larger than can be read".into());
+    }
+    if head.len() >= len {
+        return open(head, limits);
+    }
+    if !holds_header(head) {
+        return open(&read_part(from(0), len)?, limits);
+    }
+    let Header { version, stored, end } = header(head, len, limits)?;
+    let max_stream = limits.stream_limit(stored.len());
+    let part = from(stored.start as u64);
+    let stream = if version >= 9 {
+        inflate(Plain(part.take(stored.len() as u64)), max_stream)?
+    } else if stored.len() > max_stream {
+        return Err("the FreeHand file decompresses past the safety limit".into());
+    } else {
+        read_part(part, stored.len())?
+    };
+    let rest = end - stored.end;
+    let mut len = rest.min(TAIL);
+    let types = loop {
+        let tail = read_part(from(stored.end as u64), len)?;
+        match record_types(&tail, version, limits) {
+            // The dictionary or the list goes on past this part.
+            Err(e) if len < rest && ends_early(&e) => len = rest.min(len.saturating_mul(2)),
+            types => break types?,
+        }
+    };
+    parse(Cur::shared(&Rc::new(stream)), types, version, limits)
+}
+
+/// Whether `error` is that of [`record_types`] for bytes that end inside the dictionary or the list.
+fn ends_early(error: &Error) -> bool {
+    matches!(error.0.as_str(), "the FreeHand file is cut off in the dictionary" | "the FreeHand file is cut off in the record list")
+}
+
+/// A file whose read errors, other than an interruption, all have the kind [`ErrorKind::Other`], which [`inflate`] tells from the
+/// errors of the compressed data.
+struct Plain<R>(R);
+
+impl<R: Read> Read for Plain<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(out).map_err(|e| if e.kind() == ErrorKind::Interrupted { e } else { std::io::Error::other(e) })
+    }
+}
+
+/// How much of what follows the record stream is read at first. It is more than the dictionary and the
+/// record list take in most files, and leaves out a long trailer after them.
+const TAIL: usize = 4 << 20;
+
+/// The next `len` bytes of `file`, all of which it has.
+fn read_part(file: impl Read, len: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+    file.take(len as u64).read_to_end(&mut out).map_err(|e| Error::new(e.to_string()))?;
+    if out.len() < len {
+        return Err("the FreeHand file's data block runs past the end of the file".into());
+    }
+    Ok(out)
+}
+
+/// The type of each record, from the dictionary and the record list that `tail` starts with.
+fn record_types(tail: &[u8], version: u16, limits: &Limits) -> Result<Vec<Rc<str>>, Error> {
+    let mut tail = Cur::phased(tail, Phase::Dict);
     let count = usize::from(tail.u16()?);
     if count > limits.max_dict {
         return Err("the FreeHand file claims a dictionary larger than can be read".into());
@@ -389,12 +508,13 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
         types.push(name);
     }
     // Anything after the list (a `FlateDecode` trailer, when present) is not the drawing.
-    let mut body = match &inflated {
-        Some(stream) => Cur::shared(stream),
-        None => Cur::new(payload),
-    };
+    Ok(types)
+}
+
+/// The records of `types` in `body`, the decompressed stream, and the references after them.
+fn parse(mut body: Cur<'_>, types: Vec<Rc<str>>, version: u16, limits: &Limits) -> Result<RawFile, Error> {
     let recs = records::parse(&mut body, &types, version, limits)?;
-    let (block_id, props_id, fallback) = read_tail(body.rest(), rec_count)?;
+    let (block_id, props_id, fallback) = read_tail(body.rest(), types.len())?;
     Ok(RawFile { version, recs, names: types, block_id, props_id, fallback })
 }
 

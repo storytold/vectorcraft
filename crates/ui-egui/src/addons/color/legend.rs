@@ -66,12 +66,12 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     dialogs::open(app, &SPEC, fields, move |fields| {
         let mut rows = vec![
             Param::new("columns", tl!("Columns:"), ParamKind::int(Some(1), Some(50), 4)),
-            Param::number("size", tl!("Size:"), 72.0, 1.0, 2).length(lengths).bounds(Some(8.0), Some(1000.0)),
+            Param::number("size", tl!("Size:"), 72.0, 1.0, 2).length(lengths).bounds(Some(8.0), Some(1000.0)).beside_next(),
             Param::number("gap", tl!("Gap:"), 12.0, 1.0, 2).length(lengths).bounds(Some(0.0), Some(1000.0)),
             // None ticked: each swatch shows the values of its own colour model.
             Param::section(tl!("Show:")),
         ];
-        rows.extend(VALUES.iter().map(|&(value, label)| Param::new(value, tl!(label), ParamKind::bool(false))));
+        rows.extend(VALUES.iter().map(|&(value, label)| Param::new(value, tl!(label), ParamKind::bool(false)).beside_previous()));
         // Only the swatches selected in the Swatches panel, when some are.
         if fields.list("names").is_some_and(|names| !names.is_empty()) {
             rows.push(Param::new("selectedOnly", tl!("Selected Swatches Only"), ParamKind::bool(false)));

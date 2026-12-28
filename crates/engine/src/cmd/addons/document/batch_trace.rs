@@ -119,7 +119,7 @@ pub(super) fn batch_trace_folder(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute(trace, &json!({ "preset": preset }))?;
             let stem = fileio::file_stem(path);
             // Names this batch already took count as taken, as do files on disk.
-            let free = super::free_name(&dest, &stem, ext, |o| taken.iter().any(|t| t == o) || std::path::Path::new(o).exists())
+            let free = super::free_name(&dest, &stem, ext, |o| taken.iter().any(|t| t == o) || super::is_taken(o))
                 .ok_or_else(|| bad(ID, "every numbered name for the result is taken"))?;
             s.execute("document.save", &json!({ "path": free, "format": format }))?;
             Ok(free)

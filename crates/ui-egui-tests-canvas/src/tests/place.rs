@@ -635,7 +635,7 @@ fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
     let group = &st.doc.layers[0].children().unwrap()[0];
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
     let ids: Vec<u64> = group.children().unwrap().iter().map(|c| c.id.0).collect();
-    assert_eq!((ids[1], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[0]]));
+    assert_eq!((ids[0], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[1]]));
 }
 
 #[test]
@@ -1395,6 +1395,8 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
 
 #[test]
 fn a_file_placed_while_idle_follows_its_changes() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread, however long it takes: a frame finished by the render
     // worker during the idle frames asks for a repaint.
@@ -1431,6 +1433,8 @@ fn a_file_placed_while_idle_follows_its_changes() {
 /// 100 ms, and the next look, on schedule, reads a changed file again.
 #[test]
 fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
     app.canvas.worker_started = true;

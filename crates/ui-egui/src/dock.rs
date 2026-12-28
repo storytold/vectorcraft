@@ -110,6 +110,7 @@ fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "color"
                 | "docInfo"
                 | "magicWand"
+                | crate::panels::mockup::ID
                 | "openType"
                 | "paragraph"
                 | crate::panels::path_length::ID
@@ -777,6 +778,8 @@ impl ObjectStyle {
             list_count: t.list_count,
             file_fonts: t.file_fonts.clone(),
             source_lines: t.source_lines.clone(),
+            cap_height_lines: t.cap_height_lines,
+            source_spacing: t.source_spacing.clone(),
             list_level_counts: t.list_level_counts.clone(),
             type_path_paint: t.type_path_paint.clone(),
             fitted: t.fitted.clone(),

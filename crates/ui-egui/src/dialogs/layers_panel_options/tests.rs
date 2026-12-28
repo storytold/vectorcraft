@@ -34,12 +34,14 @@ fn apply(app: &mut VectorcraftApp, edits: &[(&str, Value)]) {
 #[test]
 fn panel_options_round_trip_and_apply() {
     let mut app = app();
+    app.ui.layers_panel.show_opacity = true;
     app.run("ui.layersPanelOptions", json!({})).unwrap();
     assert_eq!(open_dialog(&app).1["rowSize"], json!("medium"));
     apply(&mut app, &[("layersOnly", json!(true)), ("rowSize", json!("large")), ("thumbObjects", json!(false))]);
     let o = &app.ui.layers_panel;
     assert!(o.layers_only && !o.thumb_objects && o.thumb_layers);
     assert_eq!(o.row_size, RowSize::Large);
+    assert!(o.show_opacity, "OK keeps the panel menu's Show Opacity");
     app.run("ui.layersPanelOptions", json!({})).unwrap();
     assert_eq!(open_dialog(&app).1["rowSize"], json!("large"), "opens on the saved size");
     // Options saved with a row height in points load as the nearest size.
