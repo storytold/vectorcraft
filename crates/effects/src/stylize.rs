@@ -202,7 +202,7 @@ fn scribble_param_eq(a: &Value, b: &Value) -> bool {
 /// fallback, overlapping bands still depend on the inherited fill rule.
 pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     // The page is y down, where a positive rotation turns clockwise.
-    let angle = (0.0 - num(p, "angle", 30.0)).to_radians();
+    let clockwise = 0.0 - num(p, "angle", 30.0);
     let overlap = num(p, "overlap", 0.0);
     let width = num(p, "strokeWidth", 3.0).clamp(0.01, 1000.0);
     let curviness = num(p, "curviness", 5.0).clamp(0.0, 100.0);
@@ -213,7 +213,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let across = num(p, "spacingVariation", 0.5).clamp(0.0, 100.0);
     let seed = seed(p);
     let c = b.center();
-    let to_local = Affine::translate(c.to_vec2()) * Affine::rotate(angle) * Affine::translate(-c.to_vec2());
+    let to_local = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(clockwise) * Affine::translate(-c.to_vec2());
     let from_local = to_local.inverse();
     let polys: Vec<Vec<Point>> = flatten(path).into_iter().map(|pl| pl.into_iter().map(|q| from_local * q).collect()).collect();
     let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
