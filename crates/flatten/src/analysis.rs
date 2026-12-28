@@ -1418,6 +1418,9 @@ impl Scratch {
         // Tile art can contain symbols and brushed strokes too. Classify and expand the art
         // they actually paint, with this file's brushes and composite fonts still in effect.
         if prepare {
+            // Every placement of the file paints with these tiles, so their type does not follow what
+            // takes the paths of the groups around this one.
+            let _shapes = effects::TypeOnOnePath::separate();
             // Resource tiles have their own coordinates and transparency context.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
             let faces = std::mem::take(&mut self.faces);
