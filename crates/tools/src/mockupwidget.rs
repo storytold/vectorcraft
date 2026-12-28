@@ -4,10 +4,12 @@
 //! handle by one screen pixel (Shift: by ten), and Escape or a switch to another tool puts the
 //! Mockup back. Where the artwork can't lie on the surface, it stays at the last place where it
 //! can. Each drag previews `object.mockup.set` and is one undo step; a click changes nothing. The
-//! canvas draws the handles from the same geometry.
+//! canvas draws the handles from the same geometry. A Mockup that a blend moves as its key has its
+//! handles where the blend draws it.
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::json;
+use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::mockup::{MockupSpec, parts, photo_share};
 use vectorcraft_doc::{Document, Node, NodeId, Selection};
 
@@ -32,7 +34,7 @@ pub enum MockupHandle {
 }
 
 impl MockupHandle {
-    /// Where the handle is on the photo `image` with the surface `spec`.
+    /// Where the handle is on the photo `image`, as stored, with the surface `spec`.
     fn place(self, image: &Node, spec: &MockupSpec) -> Option<Point> {
         // The surface's own corners, which a bend leaves in place.
         let ends = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
@@ -46,8 +48,10 @@ impl MockupHandle {
 /// The handles of the selected Mockup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MockupWidget {
+    /// The Mockup.
     pub id: NodeId,
-    /// Each handle and its place in the document. The first one within reach takes a press.
+    /// Each handle and its place on the canvas ([`drawn_transform`]). The first one within reach takes
+    /// a press.
     pub handles: Vec<(MockupHandle, Point)>,
 }
 
@@ -63,8 +67,9 @@ impl MockupWidget {
         if !doc.is_editable(*id) || !doc.is_editable(envelope.id) {
             return None;
         }
+        let drawn = drawn_transform(doc, *id);
         let handles = std::iter::once(MockupHandle::Artwork).chain((0..4).map(MockupHandle::Corner));
-        Some(Self { id: *id, handles: handles.filter_map(|handle| Some((handle, handle.place(image, spec)?))).collect() })
+        Some(Self { id: *id, handles: handles.filter_map(|handle| Some((handle, drawn * handle.place(image, spec)?))).collect() })
     }
 
     fn at_point(cx: &ToolContext, p: Point) -> Option<(NodeId, MockupHandle, Point)> {
@@ -125,16 +130,18 @@ impl MockupDrag {
         true
     }
 
-    /// The parameters that put the handle at the document's point `p`. They name only what the
+    /// The parameters that put the handle at the canvas point `p`. They name only what the
     /// handle moves: the rest of the Mockup is as the drag began, or as a command during the drag
     /// left it. `None` where the artwork can't lie on the surface.
     fn moved(&self, cx: &ToolContext, p: Point) -> Option<serde_json::Value> {
         let doc = cx.interaction_doc.unwrap_or(cx.doc);
         let (image, _, now) = parts(doc.node(self.id)?)?;
+        let drawn = drawn_transform(doc, self.id);
+        let stored = drawn.inverse() * p;
         let mut spec = now.clone();
-        let params = match self.handle {
+        let mut params = match self.handle {
             MockupHandle::Corner(i) => {
-                spec.corners[i] = photo_share(image, p)?;
+                spec.corners[i] = photo_share(image, stored)?;
                 if spec.corners != now.corners {
                     spec = spec.measured(image);
                 }
@@ -143,12 +150,15 @@ impl MockupDrag {
                 json!({ "id": self.id.0, "corners": corners })
             }
             MockupHandle::Artwork => {
-                let uv = now.center_at(image, p)?;
+                let uv = now.center_at(image, stored)?;
                 let (x, y) = (uv.x * 100.0, uv.y * 100.0);
                 (spec.placement.x, spec.placement.y) = (x / 100.0, y / 100.0);
                 json!({ "id": self.id.0, "placement": {"x": x, "y": y} })
             }
         };
+        if drawn != Affine::IDENTITY {
+            params["drawn"] = json!(true);
+        }
         spec.envelope_on_canvas(image, doc.canvas).is_ok().then_some(params)
     }
 
@@ -165,6 +175,8 @@ impl MockupDrag {
         out
     }
 
+    /// The pointer moves to `p`: the handle follows it once it has left the click. Nothing where the
+    /// artwork can't lie on the surface.
     pub fn drag(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         if !self.began && p.distance(self.start) < cx.tol(SLOP_PX) {
             return vec![];
@@ -187,11 +199,12 @@ impl MockupDrag {
         };
         // A command during the drag can leave a Mockup that refuses the last place, which then shows
         // the handle where the command left it.
+        let doc = cx.interaction_doc.unwrap_or(cx.doc);
         if self.moved(cx, self.placed).is_none()
-            && let Some((image, _, spec)) = cx.interaction_doc.unwrap_or(cx.doc).node(self.id).and_then(parts)
+            && let Some((image, _, spec)) = doc.node(self.id).and_then(parts)
             && let Some(at) = self.handle.place(image, spec)
         {
-            (self.placed, self.follows) = (at, false);
+            (self.placed, self.follows) = (drawn_transform(doc, self.id) * at, false);
         }
         let by = (right * dx + down * dy) * if big { 10.0 } else { 1.0 };
         let out = self.preview(cx, self.placed + by);
@@ -202,6 +215,7 @@ impl MockupDrag {
         out
     }
 
+    /// The release of the pointer: records the drag as one undo step, and nothing for a click.
     pub fn finish(self) -> Vec<Action> {
         if self.began { vec![Action::Commit] } else { vec![] }
     }
@@ -211,7 +225,7 @@ impl MockupDrag {
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Rect, shapes};
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::live::{EnvelopeOptions, default_fidelity};
     use vectorcraft_doc::mockup::{MockupSpec, Placement};
     use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
@@ -225,16 +239,18 @@ mod tests {
     /// selected.
     fn mockup_doc() -> (Document, NodeId, Selection) {
         let mut d = Document::new(400.0, 400.0);
-        let (layer, photo, art, envelope, id) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let image = ImageObject {
-            key: "photo".into(),
-            width: 400,
-            height: 400,
-            xf: Affine::IDENTITY,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        };
+        let (layer, group) = (d.layers[0].id, mockup(&mut d, Affine::IDENTITY));
+        let id = group.id;
+        d.insert(Some(layer), 0, group).unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        (d, id, s)
+    }
+
+    /// A Mockup of a 400 × 400 photo that `xf` places, for `d`, with a square on the middle of it.
+    fn mockup(d: &mut Document, xf: Affine) -> Node {
+        let (photo, art, envelope, id) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let image = ImageObject { key: "photo".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
         let image = Node::new(photo, NodeKind::Image(Box::new(image)));
         let corners = [(0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75)].map(Point::from);
         let spec = MockupSpec { corners, aspect: 1.0, bend: [0.0; 2], relief: None, placement: Placement::FULL };
@@ -244,10 +260,7 @@ mod tests {
         let artwork = NodeKind::Envelope { content: vec![Arc::new(square)], kind, fidelity: default_fidelity(), editing: false, options, frame };
         let mut group = Node::group(id, vec![Arc::new(image), Arc::new(Node::new(envelope, artwork))]);
         group.extras_mut().mockup = Some(Box::new(spec));
-        d.insert(Some(layer), 0, group).unwrap();
-        let mut s = Selection::default();
-        s.add(id);
-        (d, id, s)
+        group
     }
 
     fn ev(kind: PointerKind, p: Point) -> PointerEvent {
@@ -382,6 +395,60 @@ mod tests {
     fn top_right(actions: &[Action]) -> Point {
         let corner = &previewed(actions)["corners"][1];
         Point::new(corner[0].as_f64().unwrap(), corner[1].as_f64().unwrap())
+    }
+
+    /// A blend that turns the Mockup draws its handles there too. A drag and the arrow keys move them on
+    /// the canvas, and the command is told that the places are where the canvas shows them.
+    #[test]
+    fn the_handles_of_a_turned_blend_key_are_where_it_is_drawn() {
+        let mut d = Document::new(400.0, 400.0);
+        // A 200 × 200 photo about (100, 100), its surface from (50, 50) to (150, 150).
+        let group = mockup(&mut d, Affine::scale(0.5));
+        let id = group.id;
+        let m = add_turned_blend_key(&mut d, group);
+        let mut s = Selection::default();
+        s.add(id);
+        let stored = [(100.0, 100.0), (50.0, 50.0), (150.0, 50.0), (150.0, 150.0), (50.0, 150.0)].map(Point::from);
+        let handles = MockupWidget::of(&d, &s).unwrap().handles;
+        assert_eq!(handles.len(), stored.len());
+        for ((handle, at), stored) in handles.iter().zip(stored) {
+            assert!(at.distance(m * stored) < 1e-6, "{handle:?} at {at:?}");
+        }
+
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let mut t = SelectionTool::default();
+        // The top right corner is drawn at the bottom right.
+        let (corner, by) = (m * stored[2], Vec2::new(-10.0, 5.0));
+        assert!(corner.distance(Point::new(150.0, 150.0)) < 1e-6, "{corner:?}");
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, corner)), vec![]);
+        let a = t.pointer(&c, &ev(PointerKind::Drag, corner + by));
+        assert_eq!(previewed(&a)["drawn"], true);
+        assert!(top_right(&a).distance(corner + by) < 1e-6, "{a:?}");
+        let at = top_right(&t.key(&c, ToolKey::Right, Default::default()));
+        assert!(at.distance(corner + by + Vec2::new(1.0, 0.0)) < 1e-6, "{at:?}");
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, corner + by)), vec![Action::Commit]);
+
+        // A command during the drag can leave a surface that refuses the last place: the keys then go on
+        // from where the blend draws the corner that the command left.
+        let mut higher = d.clone();
+        let corners = [(0.25, 0.05), (0.75, 0.05), (0.75, 0.2), (0.25, 0.2)].map(Point::from);
+        higher.node_mut(id).unwrap().extras_mut().mockup.as_mut().unwrap().corners = corners;
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, corner)), vec![]);
+        top_right(&t.pointer(&c, &ev(PointerKind::Drag, corner + by)));
+        let after = ToolContext { revision: (0, 1), interaction_doc: Some(&higher), ..cx(&higher, &s, &p) };
+        let at = top_right(&t.key(&after, ToolKey::Right, Default::default()));
+        assert!(at.distance(m * Point::new(150.0, 10.0) + Vec2::new(1.0, 0.0)) < 1e-6, "{at:?}");
+
+        // The middle handle moves the artwork by the same turn: down on the canvas is right on the photo.
+        let middle = m * stored[0];
+        let mut t = SelectionTool::default();
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Down, middle)), vec![]);
+        let a = t.pointer(&c, &ev(PointerKind::Drag, middle + Vec2::new(0.0, 10.0)));
+        let place = &previewed(&a)["placement"];
+        assert!(close(&place["x"], 60.0) && close(&place["y"], 50.0), "{place}");
+        assert_eq!(previewed(&a)["drawn"], true);
     }
 
     /// After the pointer went where the artwork can't lie, the arrow keys move the corner from its

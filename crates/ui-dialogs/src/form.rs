@@ -220,7 +220,7 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
 }
 
 /// The JSON value of the dialog value `value` of the row `row`: a number is encoded as [`typed_number`] does.
-fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
+pub(crate) fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
     match value {
         FieldValue::Number(x) => typed_number(*x),
         FieldValue::Color([r, g, b]) => json!(format!("#{:02x}{:02x}{:02x}", encode(*r), encode(*g), encode(*b))),

@@ -131,7 +131,7 @@ const DIRECT: &[Direct<'_>] = &[
         &[("changed_in_file", 1), ("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
         "the libraries in the app's own folder",
     ),
-    ("crates/engine/src/cmd/linkfiles.rs", &[("items", 2)], "a file that a search found in a folder it checked"),
+    ("crates/engine/src/cmd/linkfiles.rs", &[("items_until", 2)], "a file that a search found in a folder it checked"),
     ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     (
         "crates/engine/src/cmd/materials.rs",

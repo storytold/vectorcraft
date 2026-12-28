@@ -380,28 +380,24 @@ pub(super) type GridImage = (std::rc::Rc<(Vec<u8>, usize, usize)>, Option<Letter
 
 #[derive(Clone)]
 pub(super) enum KeptImage {
-    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
-    /// content that failed to decode while it was made: each draw of the image from here counts
-    /// them again ([`crate::paint::DecodeFailures::count_again`]).
+    /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and its export warnings.
     /// The image comes with the grid that effects before the Rasterize drew its type on
     /// ([`Letters::seen`]). The remaining values record omitted images, the pattern tiles drawn, a
-    /// stroke lobe fallback, contour gradients and band fallbacks, including whether they depend on
-    /// the frame's allowance.
-    Grid(GridImage, crate::paint::DecodeFailures, bool, Nesting, bool, crate::contour::ContourCounts, u64, bool),
+    /// stroke lobe fallback, contour gradients and whether band fallbacks depend on the frame's allowance.
+    Grid(GridImage, crate::paint::DrawWarnings, bool, Nesting, bool, crate::contour::ContourCounts, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space with the grid that drew its type ([`Letters::seen`]). The remaining values
-    /// record decode failures, omitted images, the pattern tiles drawn, a stroke lobe fallback,
-    /// contour gradients and band fallbacks, including whether they depend on the frame's allowance.
+    /// record export warnings, omitted images, the pattern tiles drawn, a stroke lobe fallback,
+    /// contour gradients and whether band fallbacks depend on the frame's allowance.
     Raster(
         Arc<vello_cpu::Pixmap>,
         (Affine, Option<LettersGrid>),
-        crate::paint::DecodeFailures,
+        crate::paint::DrawWarnings,
         bool,
         Nesting,
         bool,
         crate::contour::ContourCounts,
-        u64,
         bool,
     ),
 }
@@ -433,15 +429,12 @@ pub(crate) struct ShadowEntry {
     /// Made for the object before it moved ([`Renderer::move_shadow`]), or made over rasters
     /// made before their objects moved: only a frame rendered while interacting draws it.
     pub(super) moved: bool,
-    /// The images in the silhouette that failed to decode while the raster was made, as
-    /// [`PixelEntry::failed`].
-    pub(super) failed: crate::paint::DecodeFailures,
+    /// Export warnings from making the silhouette, replayed whenever the shadow is drawn.
+    pub(super) warnings: crate::paint::DrawWarnings,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
     /// The pattern tiles in the silhouette.
     pub(super) nesting: Nesting,
-    /// How many Rasterize band fallbacks each reuse of this shadow reports.
-    pub(super) rasterize_band_fallbacks: u64,
     /// The banded request, the reach of effects above the shadow, and their crop.
     pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
     /// What drawing the silhouette charged the frame's allowances: each frame that reuses the
@@ -881,7 +874,20 @@ pub(crate) struct FxGeom {
     pub(super) items: Vec<Option<ItemGeom>>,
     /// Painted bounds, measured when object filters need them, and what they were measured with.
     pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
-    pub(crate) stamp: u64,
+}
+
+impl FxGeom {
+    /// Approximate bytes of the geometry, without the node it was made of.
+    pub(super) fn bytes(&self) -> usize {
+        let items: usize = self.items.iter().flatten().map(|(path, ..)| size_of::<BezPath>() + crate::lru::path_bytes(path)).sum();
+        let carried = self.carried.as_deref().map_or(0, crate::lru::node_bytes);
+        size_of::<Self>()
+            + size_of::<BezPath>()
+            + crate::lru::path_bytes(&self.g)
+            + self.items.len() * size_of::<Option<ItemGeom>>()
+            + items
+            + carried
+    }
 }
 
 /// What the painted bounds of a path are measured with besides the path and its effects.

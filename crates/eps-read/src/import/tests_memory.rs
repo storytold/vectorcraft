@@ -4,11 +4,12 @@
 
 use std::rc::Rc;
 
-use craft_geom::{Affine, Rect};
-use vectorcraft_doc::Document;
+use craft_geom::{Affine, PathData, Rect};
+use vectorcraft_doc::source::{Chunks, with_art_chunk, with_free};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 
-use super::graphics::{GState, Out};
-use super::interp::{Interp, max_ops, with_live_limit, with_ops_limit};
+use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, TOO_MUCH};
+use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
 use super::obj::{Obj, PsError, Res, live_bytes};
 
 /// An interpreter that ran `src`, and how that ended.
@@ -370,6 +371,75 @@ fn dropped_names_stop_counting() {
         it.release();
         drop(it);
         assert_eq!(live_bytes(), before, "{src}");
+    }
+}
+
+/// What a program holds is limited for each chunk of it. One of more chunks runs where there is memory for
+/// it, and else ends with an error that names the memory.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn what_a_program_holds_is_limited_for_each_chunk_of_it() {
+    // About 6.5 MB, and 60 bytes of program.
+    let program = "/a 100 array def 0 1 99 { a exch 65535 string put } for 1 pop 1 pop";
+    let too_much = Err(PsError::Limit("the program uses too much memory"));
+    for (chunk, free, expected) in
+        [(1 << 20, Some(1 << 40), too_much.clone()), (10, None, too_much), (10, Some(1 << 40), Ok(())), (10, Some(0), Err(NO_MEMORY))]
+    {
+        let (mut it, end) = with_free(free, None, || with_art_chunk(chunk, || with_live_limit(4 << 20, || ran(program))));
+        assert_eq!(end, expected, "chunks of {chunk} bytes, {free:?} bytes free");
+        it.release();
+    }
+}
+
+/// What a file draws is limited for each chunk of it. Without memory for more than one chunk draws, a
+/// warning names the memory.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn what_a_file_draws_is_limited_for_each_chunk_of_it() {
+    let node = || Node::path(NodeId(1), PathData::default(), Appearance::default());
+    for (chunks, free, note) in
+        [(1, Some(1 << 40), Some(TOO_MUCH)), (2, Some(1 << 40), None), (2, Some(0), Some(NO_MEMORY_FOR_ART)), (3, Some(1 << 40), None)]
+    {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, page).in_chunks(Chunks::of(chunks, 1));
+        out.elements = 1 << 24;
+        out.elements += 1;
+        let drawn = with_free(free, None, || out.push(node(), &[])).is_some();
+        assert_eq!((drawn, out.warnings), (note.is_none(), note.map(String::from).into_iter().collect()), "{chunks} chunks, {free:?} bytes free");
+    }
+}
+
+/// An outline can cross the first chunk's limit. A line drawn at its mean weight warns why its outline was left out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_note_for_a_mean_weight_names_the_outline_limit() {
+    use vectorcraft_doc::stroke_geometry::stretched::{MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
+
+    let src = b"1 3 scale 1 setlinewidth 10 5 moveto 15 25 lineto 20 5 lineto stroke";
+    for (chunk, outlined, free, expected) in [
+        (src.len() as u64, MAX_OUTLINED, 0, Some(MEAN_WEIGHTS)),
+        (src.len() as u64, MAX_OUTLINED - 1, 0, None),
+        (1, MAX_OUTLINED - 1, 0, Some(MEAN_WEIGHTS_MEMORY)),
+        (1, MAX_OUTLINED - 1, 1 << 40, None),
+    ] {
+        let (mut it, end) = with_free(Some(free), None, || {
+            with_art_chunk(chunk, || {
+                let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+                let out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, page);
+                let mut it = Interp::new(src, GState::default(), out);
+                it.out.outlined = outlined;
+                let end = it.run();
+                (it, end)
+            })
+        });
+        assert_eq!(end, Ok(()));
+        if outlined < MAX_OUTLINED {
+            assert!(it.out.outlined > MAX_OUTLINED, "the line's outline crosses the first chunk");
+        } else {
+            assert_eq!(it.out.outlined, outlined, "the outline was skipped at the file's limit");
+        }
+        assert_eq!(it.out.warnings, expected.map(String::from).into_iter().collect::<Vec<_>>());
+        it.release();
     }
 }
 

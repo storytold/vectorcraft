@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::source::{SourceError, with_free};
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, TextObject};
 
@@ -245,16 +246,23 @@ fn the_text_of_shapes_counts_towards_the_limits() {
     let bold = r#"<a:r><a:rPr b="1"/><a:t>b</a:t></a:r><a:r><a:t>r</a:t></a:r>"#;
     let past = [
         ("text boxes", text_shape(&line("x")).repeat(10_001)),
-        ("text", shape(&line(&"x".repeat(2_100_000))).repeat(2)),
         ("paragraphs", shape(&["<a:p/>".repeat(100_001), line("end")].concat())),
         ("runs", shape(&format!("<a:p>{}</a:p>", bold.repeat(50_001)))),
     ];
     for (what, shapes) in past {
-        let docx = document(&[words("Text"), canvas(&shapes)].concat());
-        let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(&docx)});
-        let e = session().execute("file.place", &params).unwrap_err().to_string();
+        let e = refused(&shapes);
         assert!(e.contains("too much text or formatting"), "{what}: {e}");
     }
+    // More text than one chunk may have needs the memory of a second one.
+    let e = with_free(Some(0), None, || refused(&shape(&line(&"x".repeat(2_100_000))).repeat(2)));
+    assert_eq!(e, SourceError::Memory.to_string());
+}
+
+/// The error for placing a document whose text a canvas of `shapes` follows.
+fn refused(shapes: &str) -> String {
+    let docx = document(&[words("Text"), canvas(shapes)].concat());
+    let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(&docx)});
+    session().execute("file.place", &params).unwrap_err().to_string()
 }
 
 /// Each row of a table is a paragraph with its cells separated by tabs. The runs have their own
@@ -428,16 +436,18 @@ fn the_text_of_tables_counts_towards_the_limits() {
     let end = cell("", &line("end"));
     let mut rows = vec!["<a:tc/>"; 100_001];
     rows.push(&end);
+    let past = [("text boxes", table(&[&cell("", &line("x"))]).repeat(10_001)), ("rows", table_frame(&rows))];
+    for (what, tables) in past {
+        let e = refused(&tables);
+        assert!(e.contains("too much text or formatting"), "{what}: {e}");
+    }
+    // More text and more runs than one chunk may have need the memory of a second one.
     let past = [
-        ("text boxes", table(&[&cell("", &line("x"))]).repeat(10_001)),
         ("text", table_frame(&[&cell("", &line(&"x".repeat(2_100_000))).repeat(2)])),
-        ("rows", table_frame(&rows)),
         ("runs", table_frame(&[&[cell("", bold), cell("", &line("r"))].concat().repeat(50_001)])),
     ];
     for (what, tables) in past {
-        let docx = document(&[words("Text"), canvas(&tables)].concat());
-        let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(&docx)});
-        let e = session().execute("file.place", &params).unwrap_err().to_string();
-        assert!(e.contains("too much text or formatting"), "{what}: {e}");
+        let e = with_free(Some(0), None, || refused(&tables));
+        assert_eq!(e, SourceError::Memory.to_string(), "{what}");
     }
 }

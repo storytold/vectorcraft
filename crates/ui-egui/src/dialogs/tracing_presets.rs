@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYTES};
 
 use super::host::open_held;
+use super::preset_manager::no_preset;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::panels::image_trace::rows::{self, RowsData, RowsHost};
@@ -213,11 +214,6 @@ pub(crate) fn open(app: &mut VectorcraftApp, selected: Option<&Value>) -> Result
     let manager = Manager { list, selected, data: RowsData::of(app), action: None, import_owner: Arc::new(()) };
     app.dialogs().ok_or("no window")?.with(|host| host.open(manager));
     Ok(())
-}
-
-/// The error for a `name` that no preset has.
-fn no_preset(name: &str) -> String {
-    format!("no preset named `{name}`")
 }
 
 /// Gives the open manager the presets as they are now. When a command left no preset of the selected name

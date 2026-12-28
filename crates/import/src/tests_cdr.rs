@@ -6,21 +6,94 @@ use vectorcraft_doc::{Node, NodeKind};
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_readers.rs");
 include!("../../engine/src/tests/support/cmd/fileio/tests_cdr_import.rs");
 
-#[test]
-fn bitmap_limits_follow_the_larger_raster_allowance_for_long_files() {
-    use super::cdr::limits_for_len;
-    use vectorcraft_doc::{MAX_RASTER_ALLOC, with_max_raster_alloc};
+/// A drawing of version 11 with a rectangle.
+#[cfg(not(target_family = "wasm"))]
+fn rectangle_drawing() -> Vec<u8> {
+    let v = V(1100);
+    let rect = synth::object(v, 1, &[(30, v.rect(30.0, 10.0, 0.0))], None);
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect])]);
+    synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), page])
+}
 
-    let defaults = craft_cdr::Limits::default();
-    let long = 2 << 20;
-    let large = 4u64 << 30;
-    assert_eq!(with_max_raster_alloc(MAX_RASTER_ALLOC, || limits_for_len(long)), defaults);
-    with_max_raster_alloc(large, || {
-        let raised = |bytes| craft_cdr::Limits { image_bytes: bytes, bitmap_bytes: bytes, tile_bytes: bytes, ..defaults };
-        let expected = usize::try_from(large).map_or(defaults, raised);
-        assert_eq!(limits_for_len(long), expected);
-        assert_eq!(limits_for_len(100), defaults);
-    });
+/// What the first bytes and the directory of a file say doesn't hold once the file has changed.
+#[test]
+fn a_file_that_changes_while_it_is_looked_at_is_not_told_apart() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.zip");
+    let mut bytes = b"PK\x03\x04".to_vec();
+    bytes.resize(200 << 10, 0);
+    std::fs::write(&path, &bytes).unwrap();
+    let open = OpenFile::open(&path).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Ok(false)));
+    bytes.push(0);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(super::cdr::is_cdr_file(&open), Err(SourceError::Changed)));
+}
+
+/// A `.cmx` file with a square.
+#[cfg(not(target_family = "wasm"))]
+fn square_exchange_file() -> Vec<u8> {
+    use craft_cdr::synth_cmx as cmx;
+    let page = [
+        cmx::begin_page(Some((2_540_000, 2_540_000))),
+        cmx::begin_layer("Art", None),
+        cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000),
+        cmx::end_layer(),
+        cmx::end_page(),
+    ];
+    let mut parts = vec![cmx::cont(b'4', 1e-7), cmx::page(&page)];
+    parts.extend(cmx::tables());
+    cmx::riff(&parts)
+}
+
+/// A drawing of many chunks opens as one of one chunk does, from memory and from disk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_drawing_of_many_chunks_opens_the_same() {
+    use vectorcraft_doc::source::{OpenFile, Source, with_free};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes, whole, in_chunks) in [
+        ("a.cdr", rectangle_drawing(), super::cdr::import as fn(&[u8]) -> _, super::cdr::import_in_chunks as fn(Source<'_>, u64) -> _),
+        ("a.cmx", square_exchange_file(), super::cdr::import_cmx, super::cdr::import_cmx_in_chunks),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let expected = whole(&bytes).unwrap();
+        assert_eq!(paths(&expected.0).len(), 1, "{name}");
+        for source in [Source::Borrowed(&bytes), Source::File(&file)] {
+            let got = with_free(Some(1 << 40), None, || in_chunks(source, 64)).unwrap();
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+}
+
+/// A file longer than the reader's limit for one read opens when it fits in the free memory. The error
+/// names the memory when it doesn't, and the size where the free memory isn't known.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_file_past_the_size_of_one_read_needs_the_free_memory_for_it() {
+    use vectorcraft_doc::source::{OpenFile, Source, SourceError, with_free};
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes, import) in [
+        ("a.cdr", rectangle_drawing(), super::cdr::import_from as fn(Source<'_>) -> _),
+        ("a.cmx", square_exchange_file(), super::cdr::import_cmx_from),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        // The bytes past the drawing are never written, so they take no time.
+        let long = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        long.set_len(craft_cdr::Limits::default().input as u64 + 1).unwrap();
+        drop(long);
+        let file = OpenFile::open(&path).unwrap();
+        let open = |free| with_free(free, None, || import(Source::File(&file)));
+        let (doc, _) = open(Some(4 << 30)).unwrap();
+        assert_eq!(paths(&doc).len(), 1, "{name}");
+        let refused = |free| open(free).unwrap_err().to_string();
+        assert!(refused(Some(1 << 29)).contains(&SourceError::Memory.to_string()), "{name}");
+        assert!(refused(None).contains("input size"), "{name}");
+    }
 }
 
 #[test]

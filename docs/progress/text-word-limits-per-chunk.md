@@ -1,0 +1,1 @@
+Text, RTF and Word import: the limits on a file's text, paragraphs, formatting runs, properties, text boxes, pictures and unpacked parts hold for each chunk of it, so a file has no limit of its own except in the web app. A file that does not fit in memory says so. File › Open's Text Import Options leave a text file over 64 MiB on disk until OK. Headline numbers unchanged.

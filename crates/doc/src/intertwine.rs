@@ -361,7 +361,7 @@ impl Comparison<'_> {
 
     /// Could the first of `keys` draw like the first of `art` once it is moved and turned, and the last of
     /// `keys` like the last of `art`? This looks at what neither changes: the opacity, the blend mode, the
-    /// number of fills and strokes, that a path is one, and the distances between its anchors. A live shape
+    /// number of fills and strokes, that a path is one, and how its anchors lie to each other. A live shape
     /// can get other anchors, as its corners are cut again ([`crate::LiveShape::transform`]).
     fn same_ends_elsewhere(&self, keys: &[Arc<Node>], art: &[Arc<Node>]) -> bool {
         let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
@@ -370,23 +370,37 @@ impl Comparison<'_> {
                 (k.visible, k.opacity, k.blend, k.isolate) == (e.visible, e.opacity, e.blend, e.isolate)
                     && k.appearance.items.len() == e.appearance.items.len()
                     && match (&k.kind, &e.kind) {
-                        (NodeKind::Path { path, live: None, .. }, NodeKind::Path { path: p, .. }) => self.same_distances(path, p),
+                        (NodeKind::Path { path, live: None, .. }, NodeKind::Path { path: p, .. }) => self.same_elsewhere(path, p),
                         (key, end) => matches!(key, NodeKind::Path { .. }) == matches!(end, NodeKind::Path { .. }),
                     }
             })
         })
     }
 
-    /// Are the anchors of each subpath of `a` as far from its first one as those of `b` are, but for rounding?
-    /// Both ends of a distance can be off by as much as [`Self::near`] takes.
-    fn same_distances(&self, a: &PathData, b: &PathData) -> bool {
+    /// Could each subpath of `a` be the one of `b` moved and turned, but for rounding? Its anchors are then as
+    /// far from the first one as those of `b` are, and in the same directions from the farthest one as seen
+    /// from there. A mirrored subpath has only the distances. Both ends of a distance can be off by as much
+    /// as [`Self::near`] takes.
+    fn same_elsewhere(&self, a: &PathData, b: &PathData) -> bool {
+        const OFF: f64 = 3e-6;
+        let arm = |of: &craft_geom::SubPath, i: usize| of.anchors[i].p - of.anchors[0].p;
         a.subpaths.len() == b.subpaths.len()
             && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
-                let far = |of: &craft_geom::SubPath, i: usize| of.anchors[0].p.distance(of.anchors[i].p);
-                self.takes(1)
+                let count = a.anchors.len();
+                let distances = self.takes(1)
                     && a.closed == b.closed
-                    && a.anchors.len() == b.anchors.len()
-                    && (0..a.anchors.len()).all(|i| self.takes(1) && (far(a, i) - far(b, i)).abs() <= 3e-6)
+                    && count == b.anchors.len()
+                    && (0..count).all(|i| self.takes(1) && (arm(a, i).hypot() - arm(b, i).hypot()).abs() <= OFF);
+                if !distances {
+                    return false;
+                }
+                let Some(far) = (0..count).max_by(|i, j| arm(a, *i).hypot().total_cmp(&arm(a, *j).hypot())) else { return true };
+                let (x, y) = (arm(a, far), arm(b, far));
+                (0..count).all(|i| {
+                    let (p, q) = (arm(a, i), arm(b, i));
+                    let off = OFF * (x.hypot() + p.hypot());
+                    self.takes(1) && (x.dot(p) - y.dot(q)).abs() <= off && (x.cross(p) - y.cross(q)).abs() <= off
+                })
             })
     }
 
@@ -1370,18 +1384,22 @@ mod tests {
 
     /// A blend along a path that is too large to compare does not keep the copy of a group from its member,
     /// which has other effects by now, when the ends of the group have another size or opacity than those of
-    /// the blend, or are groups where those are paths or the other way around. The blend's own effects do not
-    /// matter. With the same ends in another place the copy could be that of the blend.
+    /// the blend, are mirrored, or are groups where those are paths or the other way around. The blend's own
+    /// effects do not matter. With the same ends in another place the copy could be that of the blend.
     #[test]
     fn a_blend_too_large_to_compare_leaves_a_group_its_copy() {
+        // A width below 0 mirrors the square.
         let end = |id: u64, x: f64, (width, opacity, grouped): (f64, f32, bool)| {
-            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + width, 10.0)), crate::Appearance::default());
+            let placed = craft_geom::Affine::translate((x, 0.0)) * craft_geom::Affine::scale_non_uniform(width / 10.0, 1.0);
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)).transformed(placed);
+            let mut n = Node::path(NodeId(id), square, crate::Appearance::default());
             n.opacity = opacity;
             Arc::new(if grouped { Node::group(NodeId(id + 10), vec![Arc::new(n)]) } else { n })
         };
         let plain = (10.0, 1.0, false);
         for (what, key, member, refused) in [
             ("size", plain, (20.0, 1.0, false), false),
+            ("side", plain, (-10.0, 1.0, false), false),
             ("opacity", plain, (10.0, 0.5, false), false),
             ("kind", plain, (10.0, 1.0, true), false),
             ("kind of key", (10.0, 1.0, true), plain, false),
