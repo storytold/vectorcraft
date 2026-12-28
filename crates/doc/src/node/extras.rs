@@ -68,6 +68,19 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
+/// The part that a shape in evaluated art is of, among members that pass over each other
+/// ([`NodeExtras::woven`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WovenPart {
+    /// The number of the group of members among those that the effect has found so far.
+    pub weave: usize,
+    /// The index of the shape's member in that group, back to front.
+    pub part: usize,
+    /// Shapes of different levels do not pass over each other: the own fills and strokes of a group
+    /// around the members have stacked those apart.
+    pub level: usize,
+}
+
 /// How the images that Transform effects place are counted and blended for an object in evaluated
 /// art ([`NodeExtras::image_marks`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +226,10 @@ pub struct NodeExtras {
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
+    /// The members of Intertwines that this shape is part of, from the innermost Intertwine out, while an
+    /// Effect › Pathfinder effect takes members that pass over each other. Copies keep it. Documents do
+    /// not save it.
+    pub woven: Vec<WovenPart>,
     /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
     /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
     /// each character with a stroke weight above 0. Documents do not save this flag.
@@ -371,7 +388,8 @@ pub struct NodeExtras {
     /// mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
-    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
+    /// the member is raised ([`crate::intertwine::raised_runs`]). Art expanded under
     /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
     /// leaves in a compound shape or in a group with a Pathfinder effect.
     pub raised_copy: bool,
@@ -457,6 +475,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     converted_type: false,
     outlined_text_stroke: false,
     shape_source: None,
+    woven: Vec::new(),
     hidden_text_strokes: false,
     pixelated: false,
     shaper: None,

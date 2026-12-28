@@ -409,6 +409,7 @@ fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>, Li
         return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
     }
     super::shaper::keep_source_groups(d, &others)?;
+    super::object::check_moved_masks(d, &others, Some(into))?;
     let live_paint = LivePaintMove::plan(d, &others, Some(into), false)?;
     Ok((into, others, live_paint))
 }

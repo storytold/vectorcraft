@@ -392,7 +392,7 @@ fn view_pick(ui: &mut Ui, current: TraceView) -> Option<TraceView> {
 /// Show the selected Image Trace objects with `view` (no new trace).
 fn set_view(app: &mut VectorcraftApp, view: TraceView) {
     if let Err(e) = app.run("imageTrace.setView", json!({ "view": view.id() })) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -622,7 +622,7 @@ pub(crate) fn open_settings(app: &mut VectorcraftApp) {
     if app.ui.open_panel.as_deref() != Some("imageTrace")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
     {
-        app.ui.status = e;
+        app.status(e);
         return;
     }
     app.ui.image_trace_advanced = true;
@@ -730,7 +730,7 @@ fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
         Ok(_) => adopt(st, &target(app)),
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 

@@ -242,6 +242,16 @@ pub(crate) fn check_mask_copies(d: &Document, containers: impl IntoIterator<Item
     check_mask_objects(objects)
 }
 
+/// [`check_mask_copies`] for the objects `ids` before they move into container `to` (`None`: the top
+/// level or a new layer). Paths that stay in a compound path or go into one take no mask. A command
+/// checks this before its edit, which ends typing in progress even when it then fails.
+pub(crate) fn check_moved_masks(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Result<()> {
+    if to.and_then(|id| d.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+        return Ok(());
+    }
+    check_mask_copies(d, ids.iter().filter_map(|id| d.parent_of(*id)))
+}
+
 /// Take the opacity masks off the compound paths of `d` that hold one of `paths`, in a copy of the
 /// document that only tells whether the paths can leave. No mask is copied for them then.
 pub(crate) fn drop_masks_around(d: &mut Document, paths: &[NodeId]) {
@@ -675,6 +685,57 @@ mod tests {
         assert!(check_mask_copies(d, std::iter::repeat_n(compound, 250)).is_ok(), "250,000 objects are within the limit");
         assert!(check_mask_copies(d, std::iter::repeat_n(compound, 251)).is_err());
         assert!(check_mask_copies(d, std::iter::repeat_n(layer, 300)).is_ok(), "a layer gives no mask");
+    }
+
+    /// Commands that move or copy rows out of a compound path are refused over the limit before they end
+    /// typing in progress: the typing goes on, and it is one undo step in the end.
+    #[test]
+    fn a_move_refused_for_its_opacity_masks_leaves_the_typing_in_progress() {
+        let refusal = check_mask_objects(usize::MAX).unwrap_err().to_string();
+        let (rows, layer, compound, paths) = masked_compound(251, 1000);
+        // Release Compound Path selects its objects first, so it is not one of these.
+        let of_rows = commands_that_copy_masks(layer, compound, &paths).into_iter().take(4).collect::<Vec<_>>();
+        // One path takes one copy, so the mask alone is over the limit.
+        let (one, layer, _, paths) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
+        let of_one = vec![("node.move", json!({"id": paths[0].0, "parent": layer.0}))];
+        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1)] {
+            assert_eq!(commands.len(), count);
+            let id = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "a"})).unwrap()["id"].as_u64().unwrap();
+            let view = crate::ViewInfo::default();
+            s.select_tool("type", view).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+            s.tool_text("b", view).unwrap();
+            assert!(s.typing_in_progress());
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            for (command, p) in commands {
+                assert_eq!(s.execute(command, &p).unwrap_err().to_string(), refusal, "{command} {p}");
+                assert!(s.typing_in_progress(), "{command} {p}");
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command} {p}");
+                assert_eq!(s.doc().unwrap().doc, before, "{command} {p}");
+            }
+            s.tool_text("c", view).unwrap();
+            s.keep_typing().unwrap();
+            let st = s.doc().unwrap();
+            let text = match &st.doc.node(NodeId(id)).unwrap().kind {
+                NodeKind::Text(t) => t.plain_text(),
+                other => panic!("type is {other:?}"),
+            };
+            assert_eq!(text, "abc");
+            assert_eq!(st.history.undo.len(), steps + 1, "the typing is one step");
+        }
+    }
+
+    /// A path that stays in its compound path takes no opacity mask, so a mask over the limit does not
+    /// stop `node.move` from changing its place there.
+    #[test]
+    fn a_path_moves_within_a_compound_path_whose_opacity_mask_is_over_the_limit() {
+        let (mut s, _, compound, paths) = masked_compound(2, MAX_COPIED_MASK_OBJECTS + 1);
+        s.execute("node.move", &json!({"id": paths[0].0, "parent": compound.0, "index": 1})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let order: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(order, [paths[1], paths[0]]);
+        assert_eq!(MASKS_COPIED.get(), 0);
     }
 
     /// The ruler guides in mask art, and the art of masks in it, count toward the limit.

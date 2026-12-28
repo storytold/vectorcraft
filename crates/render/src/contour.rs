@@ -323,16 +323,6 @@ impl ContourCounts {
     pub(crate) const FALLBACK: Self = Self { fallbacks: 1, reduced: 0 };
     /// One gradient drawn at a lower resolution.
     const REDUCED: Self = Self { fallbacks: 0, reduced: 1 };
-
-    /// Those counted on this thread so far.
-    pub(crate) fn on_thread() -> Self {
-        COUNTED.get()
-    }
-
-    /// Those of these that `before` does not hold.
-    pub(crate) fn since(self, before: Self) -> Self {
-        Self { fallbacks: self.fallbacks.wrapping_sub(before.fallbacks), reduced: self.reduced.wrapping_sub(before.reduced) }
-    }
 }
 
 thread_local! {

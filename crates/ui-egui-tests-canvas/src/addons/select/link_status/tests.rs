@@ -55,6 +55,26 @@ fn edit_original_tracks_a_missing_link_until_its_file_returns() {
 }
 
 #[test]
+fn edit_original_rechecks_a_file_found_beside_the_document() {
+    let original = Folder::new("edit-original-stored-path");
+    let relocated = Folder::new("edit-original-document-folder");
+    let (mut app, _, harbour, _) = app(&original);
+    app.session.doc_mut().unwrap().path = Some(relocated.0.join("drawing.vectorcraft").to_string_lossy().into_owned());
+    app.run("select.set", json!({"ids": [harbour]})).unwrap();
+    refresh(&mut app, 1.0);
+    assert!(!menus::enabled(&app, "links.editOriginal"));
+
+    let path = relocated.file("harbour.png", &png(30, 20));
+    refresh(&mut app, 4.0);
+    assert!(menus::enabled(&app, "links.editOriginal"));
+
+    std::fs::remove_file(path).unwrap();
+    assert!(menus::enabled(&app, "links.editOriginal"));
+    refresh(&mut app, 7.0);
+    assert!(!menus::enabled(&app, "links.editOriginal"));
+}
+
+#[test]
 fn links_menu_refreshes_when_tabs_switch_and_when_undo_restores_art() {
     let dir = Folder::new("cached-tabs-undo");
     let (mut app, _, harbour, _) = app(&dir);

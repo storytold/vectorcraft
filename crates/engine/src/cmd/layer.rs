@@ -814,9 +814,11 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
-/// clip group or a clipping layer, without which the clip would be released, rows that would leave a clipping path or go into one ([`ClippingPathsAround::keep_shape`]), and the
+/// clip group or a clipping layer, without which the clip would be released,
+/// rows that would leave a clipping path or go into one ([`ClippingPathsAround::keep_shape`]), the
 /// sources group of a Shaper Group or a Live Paint group ([`super::shaper::keep_source_groups`],
-/// [`LivePaintMove::plan`]).
+/// [`LivePaintMove::plan`]), and paths whose opacity masks would hold too many objects
+/// ([`super::object::check_moved_masks`]).
 fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMove> {
     const C: &str = "layer.collectInNew";
     if ids.iter().any(|id| is_clipping_path(d, *id)) {
@@ -830,6 +832,7 @@ fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMo
         return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
     }
     super::shaper::keep_source_groups(d, ids)?;
+    super::object::check_moved_masks(d, ids, None)?;
     LivePaintMove::plan(d, ids, d.layer_containing(top), false)
 }
 
@@ -925,8 +928,8 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
 /// is tried on a copy of the document. So it is for a row inside a Shaper Group or a Live Paint group
 /// that may have nothing left to be made again from ([`draws_without`]). A Shaper Group left with no
 /// original shape is removed there too, which can take a Template Repeater's last source. The copy has
-/// none of the opacity masks that paths take from a compound path they leave: their size is
-/// checked, and the masks are not copied.
+/// none of the opacity masks that paths take from a compound path they leave, so none is copied. The
+/// caller has checked their size ([`super::object::check_moved_masks`]).
 pub(super) fn can_leave<T>(d: &Document, roots: &[NodeId], leave: impl FnOnce(&mut Document) -> Result<T>) -> bool {
     let moved: HashSet<NodeId> = roots.iter().copied().collect();
     let gives_up =
@@ -935,9 +938,6 @@ pub(super) fn can_leave<T>(d: &Document, roots: &[NodeId], leave: impl FnOnce(&m
     above.retain(|id| !moved.contains(id));
     if above.iter().all(gives_up) {
         return true;
-    }
-    if super::object::check_mask_copies(d, roots.iter().filter_map(|id| d.parent_of(*id))).is_err() {
-        return false;
     }
     let mut copy = d.clone();
     copy.clear_checked_templates();
@@ -1073,11 +1073,15 @@ enum Place {
     Inside,
 }
 
-/// An error when the rows `ids` include the sources group of a Live Paint group or a Shaper Group, which
-/// does not leave it, or, for a `copy` of them, when the opacity masks that copies of paths take from
-/// their compound paths would hold too many objects ([`super::object::check_mask_copies`]).
-fn check_rows_leave(d: &Document, ids: &[NodeId], copy: bool) -> Result<()> {
-    if copy { super::object::check_mask_copies(d, ids.iter().filter_map(|id| d.parent_of(*id))) } else { super::shaper::keep_source_groups(d, ids) }
+/// An error when the rows `ids`, which go into `parent`, include the sources group of a Live Paint group
+/// or a Shaper Group, which does not leave it but can be copied (`copy`), or when the opacity masks that
+/// the paths or their copies take from compound paths would hold too many objects
+/// ([`super::object::check_mask_copies`]).
+fn check_rows_leave(d: &Document, ids: &[NodeId], parent: Option<NodeId>, copy: bool) -> Result<()> {
+    if !copy {
+        super::shaper::keep_source_groups(d, ids)?;
+    }
+    super::object::check_moved_masks(d, ids, parent)
 }
 
 /// Drag rows in the Layers panel.
@@ -1134,7 +1138,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     if parent.is_some_and(|p| locked_within(d, p)) {
         return Err(EngineError::Other("the layer or group is locked".into()));
     }
-    check_rows_leave(d, &ids, copy)?;
+    check_rows_leave(d, &ids, parent, copy)?;
     // Rows that go into a Live Paint group join its paths, as Live Paint › Merge adds them.
     let live_paint = LivePaintMove::plan(d, &ids, parent, copy)?;
     let label = if live_paint.joins() {
@@ -1266,6 +1270,7 @@ impl NodeMove {
         if let Some(what) = super::intertwine::refused_in(d, parent, n) {
             return Err(bad(cmd, format!("{what} can't be intertwined")));
         }
+        super::object::check_moved_masks(d, &[id], parent)?;
         let live_paint = LivePaintMove::plan(d, &[id], parent, false)?;
         let left = super::intertwine::groups_of(d, &[id]);
         Ok(Self { id, placed: Placed::leaving(d, &[id], parent), parent, index, into, paint, from_aligned, left, live_paint })

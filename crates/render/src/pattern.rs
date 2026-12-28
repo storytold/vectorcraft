@@ -1,8 +1,8 @@
 //! Pattern fills and the pattern-editing preview.
 //!
 //! A pattern paint is drawn as a repeating image: the tiling's rectangular super-tile
-//! ([`PatternDef::period`]) is rasterized at the device scale it is painted at, rounded up to a
-//! power of two and capped ([`raster_scale`]), and used as an image paint with `Extend::Repeat`,
+//! ([`PatternDef::period`]) is rasterized at the device scale it is painted at, a larger one along
+//! an axis that is stretched, rounded up to a power of two and capped ([`raster_scale`]), and used as an image paint with `Extend::Repeat`,
 //! with the paint transform mapping pixels → pattern space → document. A tile that is squeezed too
 //! far below a pixel to be repeated is averaged down first ([`repeat`]). Tiles are cached per
 //! pattern name, raster scale, undecoded-image mark setting and ink plane (see [`crate::ink`]) within
@@ -42,7 +42,7 @@ use crate::{Frame, RenderOptions, Rendered, Renderer};
 
 mod repeat;
 
-/// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
+/// A tile key includes the pattern's name, the bits of its raster scale along x and y ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
 /// Rasterize banding, coverage opacity and coverage bands, overprint preview settings, original mask source, document raster
@@ -53,7 +53,7 @@ mod repeat;
 /// tile that leaving them out does not change ([`view_can_change`]).
 type TileKey = (
     String,
-    u64,
+    (u64, u64),
     Ink,
     std::mem::Discriminant<ColorMode>,
     (bool, (bool, bool), bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
@@ -819,10 +819,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     if def.nests_too_deep(xf, depth) {
         return set_stand_in(ctx, def, f);
     }
-    let dev = *ctx.transform() * xf;
-    let s = dev.determinant().abs().sqrt();
     let (pw, ph) = def.period();
-    let scale = raster_scale(s, (pw, ph));
+    let scale = raster_scale(*ctx.transform() * xf, (pw, ph));
     let params = (def.tile, def.tile_type, def.overlap);
     let plate_generation = f.plates.map(|plates| plates.generation);
     let rasterize_bands = crate::fx::draws_in_bands(f.opts);
@@ -831,7 +829,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let key_for = |draft: bool, (bitmap_depth, cut): (Option<u8>, Option<u32>), view: (bool, bool, bool)| {
         (
             name.to_string(),
-            scale.to_bits(),
+            (scale.0.to_bits(), scale.1.to_bits()),
             ink,
             std::mem::discriminant(&doc.color_mode),
             (
