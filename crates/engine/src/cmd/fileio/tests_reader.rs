@@ -1438,6 +1438,34 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
     assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
 }
 
+/// A large drawing that is gone when the changed artboard has it laid out again comes in as it was first read,
+/// as a small one does.
+#[test]
+fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
+    let mut large = super::tests_dxfimport::plan();
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing-gone");
+    let path = dir.join("plan.dxf");
+    let params = json!({"path": path.to_string_lossy(), "dxf": {"fit": true}});
+    let placed = |gone: bool| {
+        std::fs::write(&path, &large).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false);
+    let (one, gone) = placed(true);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
+}
+
 #[test]
 fn a_drawing_that_changes_or_is_canceled_while_it_opens_opens_no_document() {
     let (_dir, paths) = drawings();

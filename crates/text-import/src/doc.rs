@@ -101,7 +101,9 @@
 //! loop. Text boxes or notes of one kind, or headers and footers, whose own structures or text are
 //! damaged are left out instead, and ones whose lists are missing or damaged don't count toward the
 //! characters. A header or footer that no section uses does. These limits, that of the sections and
-//! those of the pictures hold for each chunk of the file ([`limits`]).
+//! those of the pictures hold for each chunk of the file ([`limits`]). Without the memory for more than one
+//! chunk's, sections and drawing records are left out as those past the limit are, and covered table cells
+//! keep their text.
 
 use std::borrow::Cow;
 
@@ -295,10 +297,12 @@ fn too_long(cmd: &str) -> EngineError {
 }
 
 /// Takes `bytes` of properties from `left`, the bytes not yet read of the [`MAX_PRL_BYTES`] for each
-/// chunk; an error when fewer are left.
+/// chunk; an error when fewer are left, or when there isn't the memory for the chunks that are read then.
 fn spend(left: &mut usize, bytes: usize, cmd: &str) -> Result<()> {
-    *left = left.checked_sub(bytes).ok_or_else(|| {
-        let most = limits::count(MAX_PRL_BYTES) >> 20;
+    let most = limits::count(MAX_PRL_BYTES);
+    let after = left.checked_sub(bytes).filter(|after| !past(most.saturating_sub(*after), MAX_PRL_BYTES));
+    *left = after.ok_or_else(|| {
+        let most = most >> 20;
         bad(cmd, format!("the Word document has more than {most} MB of formatting properties, too many to place"))
     })?;
     Ok(())
@@ -2300,6 +2304,27 @@ mod tests {
         assert!(refused.contains("4 MB of text"), "{refused}");
         assert_eq!(read(text::MAX_TEXT + 1, 1 << 40), Ok(long.len() - 1));
         assert_eq!(read(text::MAX_TEXT + 1, 0), Err(SourceError::Memory.to_string()));
+    }
+
+    /// The properties of a second chunk need its memory, those of the first one none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn more_formatting_properties_than_one_chunk_has_need_free_memory() {
+        let read = |free: u64, lists: &[usize]| {
+            let spent = with_free(Some(free), None, || {
+                limits::reading(text::MAX_TEXT as u64 + 1, || {
+                    let mut left = limits::count(MAX_PRL_BYTES);
+                    lists.iter().try_for_each(|bytes| spend(&mut left, *bytes, "test"))?;
+                    Ok(left)
+                })
+            });
+            spent.map_err(|e| e.to_string())
+        };
+        assert_eq!(read(0, &[MAX_PRL_BYTES]), Ok(MAX_PRL_BYTES));
+        assert_eq!(read(0, &[MAX_PRL_BYTES, 1]), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(1 << 40, &[MAX_PRL_BYTES, 1]), Ok(MAX_PRL_BYTES - 1));
+        let refused = read(1 << 40, &[MAX_PRL_BYTES, MAX_PRL_BYTES, 1]).unwrap_err();
+        assert!(refused.contains("more than 32 MB of formatting properties"), "{refused}");
     }
 
     /// Blank text longer than the limit is dropped at the end of a story, and refused when text

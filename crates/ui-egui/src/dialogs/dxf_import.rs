@@ -274,6 +274,11 @@ impl DxfImportDialog {
         self.preview.as_ref().is_none_or(|(shown, _)| *shown != wanted).then_some(wanted)
     }
 
+    /// Why OK refuses the scale of the current choices, once their preview has found that it does.
+    fn shown_refusal(&self) -> Option<String> {
+        self.preview_refused.clone().filter(|_| self.wanted_preview().is_none())
+    }
+
     /// The revision of the preview of the current choices.
     fn revision(&self) -> Revision {
         let board = self.board.map(|(size, at)| {
@@ -376,7 +381,7 @@ impl StackDialog for DxfImportDialog {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         let refusal = self.held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
-        let preview_refused = self.preview_refused.clone().filter(|_| self.wanted_preview().is_none());
+        let preview_refused = self.shown_refusal();
         let ctx = ui.ctx().clone();
         let waiting = self.held.is_waiting();
         if !waiting {
@@ -961,7 +966,8 @@ fn options(c: &DxfChoices) -> Value {
 
 /// OK: open or place the drawing with the choices; an error keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> Result<(), String> {
-    let xref_held = app.dialogs().and_then(|windows| windows.with(|h| h.get::<DxfImportDialog>().map(|d| d.xref_held.clone()))).unwrap_or_default();
+    let shown = |d: &DxfImportDialog| (d.xref_held.clone(), d.shown_refusal().filter(|_| d.choices == *choices));
+    let (xref_held, preview_refusal) = app.dialogs().and_then(|windows| windows.with(|h| h.get::<DxfImportDialog>().map(shown))).unwrap_or_default();
     let dxf = options(choices);
     let remembered = Value::Object(REMEMBERED.iter().map(|k| (k.to_string(), dxf[*k].clone())).collect());
     match &source.place {
@@ -1032,6 +1038,10 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                 Held::Bytes(bytes) => io::open_document(app, &source.name, bytes, source.path.clone(), &p).map(|_| ()),
                 // Asked for off the UI thread, it is read there too, and the conversions last until it is.
                 Held::OnDisk(file) if source.converted.is_some() && crate::opening::available() => {
+                    // A scale that the preview of these choices refused keeps the dialog open.
+                    if let Some(refused) = preview_refusal {
+                        return Err(refused);
+                    }
                     let file = file.again().map_err(|e| e.to_string())?;
                     let conversions = (source.converted.as_ref().and_then(|c| c.held.clone()), xref_held);
                     let then: crate::opening::Then = Box::new(move |_| drop(conversions));
@@ -2069,6 +2079,44 @@ pub(super) mod tests {
                 assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
                 std::fs::write(&path, &large).unwrap();
             }
+        });
+    }
+
+    /// A scale that the preview refused keeps the dialog of a large drawing open too, though OK would read the
+    /// drawing off the UI thread. A scale that fits opens it.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_refused_scale_keeps_the_dialog_of_a_large_drawing_open() {
+        let dir = crate::tests_folder::Folder::new("dxf-import-large-refused");
+        let mut large = outlined();
+        large.resize(MAX_HELD as usize + 1, b'\n');
+        let path = dir.join("plan.dxf");
+        std::fs::write(&path, &large).unwrap();
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+            io::open_file(&mut app, &path.to_string_lossy(), true).unwrap();
+            finish_conversions(&mut app);
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            set(&app, "fit", json!(false));
+            set(&app, "scale", json!(1e-6));
+            pump(&mut app, &ctx);
+            let run = jobs.clone();
+            std::thread::spawn(move || run.run_all()).join().unwrap();
+            finish_preview(&app).unwrap();
+            pump(&mut app, &ctx);
+            let refused = app.dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().shown_refusal()).unwrap();
+            assert_eq!(host::confirm(&mut app, KIND), Err(refused));
+            assert!(host::is_open(&app, KIND) && app.opening.pending.is_empty(), "nothing is read");
+
+            set(&app, "scale", json!(1.0));
+            host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.opening.pending.len(), 1);
+            jobs.run_all();
+            crate::opening::wait_read(&mut app);
+            crate::opening::poll(&mut app);
+            assert_eq!(app.session.documents().len(), 1);
         });
     }
 

@@ -215,6 +215,32 @@ fn the_copies_of_array_inserts_past_one_chunk_need_free_memory() {
     }
 }
 
+/// Multilines whose names go past what one chunk may have are drawn while there is memory, and are left out
+/// with a warning when there isn't, as they were when no drawing could have more.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_names_of_multilines_past_one_chunk_need_free_memory() {
+    // Up to 5 copies of a layer name of 1,000 bytes each: about 200 KB against the 64 KB that tests allow.
+    let layer = "W".repeat(1000);
+    let mut one = vec![(0, "MLINE"), (8, layer.as_str()), (2, "Wall"), (70, "1"), (71, "1")];
+    for x in ["0", "100"] {
+        one.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+        one.extend([(74, "2"), (41, "5"), (41, "0"), (75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+    }
+    let bytes = file(&[("ENTITIES", &one.repeat(40))]);
+    let read = |free| {
+        let room = Room { chunk_bytes: 1 << 10, ..Room::default() };
+        let options = ImportOptions::default();
+        let read = with_free(Some(free), None, || import_impl(Source::Borrowed(&bytes), &options, &Xrefs::none(), false, room));
+        let read = read.unwrap().0;
+        let drawn: usize = read.document.layers.iter().map(|layer| layer.children().map_or(0, Vec::len)).sum();
+        (drawn, read.warnings.iter().any(|w| w.contains("don't fit in the free memory")))
+    };
+    assert_eq!(read(CHUNK_MEMORY + SPARE_MEMORY), (40, false));
+    let (drawn, warned) = read(0);
+    assert!((1..40).contains(&drawn) && warned, "{drawn} drawn, warned: {warned}");
+}
+
 /// Array inserts in a paper layout's own block check available memory in the batched path.
 #[cfg(not(target_family = "wasm"))]
 #[test]

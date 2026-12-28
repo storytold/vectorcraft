@@ -282,6 +282,7 @@ mod tests {
         let set =
             |text: String| with_free(Some(SPARE_MEMORY + (1 << 20)), None, || text::Story::plain(text).check_memory()).map_err(|e| e.to_string());
         assert_eq!(set("a".repeat(MAX_TEXT)), Ok(()), "one chunk asks for no memory");
+        assert_eq!(set("€".repeat(MAX_TEXT)), Ok(()), "nor does one whose text takes three bytes a character");
         assert_eq!(set("a".repeat(MAX_TEXT + 1)), Err(SourceError::Memory.to_string()));
         assert_eq!(set("words\n".repeat(MAX_TEXT / 5)), Ok(()));
         // An RTF file of one paragraph in one formatting.

@@ -21877,7 +21877,9 @@ formatting, list markers and automatic numbers given below are for each 4 MiB of
 those of a `.doc` file's streams and records. For a `.docx` document, the text limits are for each 4 MiB of its XML
 parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
 each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
-picture that does is left out with a warning. In the web app the limits are for the whole file, and a text or RTF
+picture that does is left out with a warning. When the memory for more than one 4 MiB part's worth isn't free, a
+`.doc` file's list of sections is not read, no more than one part's records of its drawings are, and the merged cells
+of the tables past one part's properties keep their text. In the web app the limits are for the whole file, and a text or RTF
 file can be 4 MiB at most.
 
 An RTF file (any file but a `.txt` that starts with `{\rtf` after any leading white space) is placed the same way,
@@ -22590,7 +22592,8 @@ with a warning. Points, leaders and multilines past 4,000,000 path points in all
 any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. Those on a drawing's
 dashes, clipping steps, measured text, objects and path points in all hold for each 64 MB of its DXF, that of the
 drawings it references included, so a larger drawing gets them once for each 64 MB; in the web app they hold for the
-whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error. Native saves allow up to 4,194,304 objects and 33,554,432 anchors on desktop, and 524,288 objects and
+whole drawing. A drawing of more than 64 MB that needs more memory than is free is refused with an error, but
+multilines whose layer and linetype names alone need it are left out with a warning. Native saves allow up to 4,194,304 objects and 33,554,432 anchors on desktop, and 524,288 objects and
 4,194,304 anchors in the web app. An import that exceeds either limit gives a warning. A native save above either limit returns an error. A block shows the text of
 its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
 attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
